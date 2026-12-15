@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "moss-zfs-simd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Runtime-dispatched Zen 5 AVX-512F / SHA-NI / VAES+VPCLMULQDQ hardware acceleration for moss-zfs"
+
+[features]
+default = []
+std = ["moss-zfs/std"]
+
+[dependencies]
+moss-zfs = { path = "../moss-zfs", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
