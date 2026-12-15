@@ -77,14 +77,29 @@ impl VirtualMemory for Aarch64 {
     type PageTableRoot = PgTableArray<L0Table>;
     type ProcessAddressSpace = Arm64ProcessAddressSpace;
     type KernelAddressSpace = Arm64KernelAddressSpace;
+    type KernelAddressSpaceGuard<'a>
+        = libkernel::sync::spinlock::SpinLockIrqGuard<'a, Self::KernelAddressSpace, Self>
+    where
+        Self: 'a;
 
     fn kern_address_space() -> &'static SpinLock<Self::KernelAddressSpace> {
         KERN_ADDR_SPC.get().unwrap()
+    }
+
+    fn lock_kern_address_space<'a>() -> Self::KernelAddressSpaceGuard<'a>
+    where
+        Self: 'a,
+    {
+        Self::kern_address_space().lock_save_irq()
     }
 }
 
 impl Arch for Aarch64 {
     type UserContext = ExceptionState;
+    type UserContextRef<'a>
+        = &'a Self::UserContext
+    where
+        Self: 'a;
     type PTraceGpRegs = Arm64PtraceGPRegs;
 
     const PAGE_OFFSET: usize = PAGE_OFFSET;

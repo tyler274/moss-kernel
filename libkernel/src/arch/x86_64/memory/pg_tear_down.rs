@@ -1,5 +1,6 @@
 //! Utilities for tearing down and freeing page table hierarchies.
 
+use super::canonicalize_va;
 use super::pg_descriptors::PML4E;
 use super::pg_tables::{PDPTable, PML4Table, PTable};
 use crate::error::Result;
@@ -138,7 +139,9 @@ where
 
         match next_item {
             Some((idx, pdp_addr)) => {
-                let entry_va = VA::from_value(idx << PML4E::MAP_SHIFT);
+                // Sign-extend bit 47 so upper-half entries (idx >= 256) report
+                // canonical VAs (0xFFFF_8000_...) to both `control` and `TLBInvalidator`.
+                let entry_va = VA::from_value(canonicalize_va(idx << PML4E::MAP_SHIFT));
                 let entry = TeardownEntry {
                     kind: EntryKind::IntermediateTable,
                     depth: 1,
@@ -691,5 +694,30 @@ mod tests {
                 ("Mapping", 3, Some(0x1_0000_0000)), // mapped page
             ]
         );
+    }
+
+    #[test]
+    fn teardown_reports_canonical_upper_half_va() {
+        let mut harness = TestHarness::new(10);
+        let kernel_va = 0xFFFF_8000_0001_0000usize;
+        harness
+            .map_4k_pages(0x2_0000, kernel_va, 1, PtePermissions::rw(false))
+            .unwrap();
+
+        let mut mapping_vas = Vec::new();
+        tear_down_address_space(
+            harness.inner.root_table,
+            &mut harness.inner.create_walk_ctx(),
+            |entry| {
+                if let EntryKind::Mapping(virt) = &entry.kind {
+                    mapping_vas.push(virt.start_address().value());
+                }
+                TeardownAction::FreeAndClear
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(mapping_vas, vec![kernel_va]);
     }
 }

@@ -67,6 +67,20 @@ const _: () = {
     assert!(offset_of!(ExceptionState, fpsimd).is_multiple_of(16));
 };
 
+impl crate::arch::UserContextOps for ExceptionState {
+    fn set_return_value(&mut self, val: usize) {
+        self.x[0] = val as u64;
+    }
+
+    fn set_tls(&mut self, tls: usize) {
+        self.tpid_el0 = tls as u64;
+    }
+
+    fn set_stack_pointer(&mut self, sp: usize) {
+        self.sp_el0 = sp as u64;
+    }
+}
+
 impl Display for ExceptionState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         writeln!(f, "X0:  0x{:016x}, X1:  0x{:016x}", self.x[0], self.x[1])?;

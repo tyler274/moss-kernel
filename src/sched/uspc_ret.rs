@@ -11,7 +11,6 @@ use crate::{
     },
     sched::syscall_ctx::ProcessCtx,
 };
-use alloc::boxed::Box;
 use core::{ptr, sync::atomic::Ordering, task::Poll};
 
 enum State {
@@ -112,7 +111,7 @@ pub fn dispatch_userspace_task(frame: *mut UserCtx) {
                     {
                         Poll::Ready(Ok(restored)) => {
                             // Signal actioning is complete. Return to userspace.
-                            unsafe { ptr::copy_nonoverlapping(&restored as _, frame, 1) };
+                            unsafe { ptr::copy_nonoverlapping(&raw const restored, frame, 1) };
                             return;
                         }
                         Poll::Ready(Err(_)) => {
@@ -288,7 +287,7 @@ pub fn dispatch_userspace_task(frame: *mut UserCtx) {
                             let ctx2 = unsafe { ctx.clone() };
                             let fut = ArchImpl::do_signal(ctx2, id, action);
 
-                            ctx.task_mut().ctx.put_signal_work(Box::pin(fut));
+                            ctx.task_mut().ctx.set_signal_future(fut);
 
                             state = State::ProcessKernelWork;
                             continue 'dispatch;

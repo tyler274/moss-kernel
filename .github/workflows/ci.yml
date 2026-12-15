@@ -8,7 +8,8 @@ on:
     branches: [ master ]
 
 jobs:
-  lint:
+  tier0-lint-and-unit:
+    name: Tier 0 — fmt, clippy (arm64 + x86_64 + libkernel), unit tests, x86_64 link
     runs-on: ubuntu-latest
 
     steps:
@@ -28,14 +29,30 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run clippy
-        run: cargo clippy -- -D warnings
+      - name: Run clippy (aarch64 kernel)
+        run: cargo clippy --target aarch64-unknown-none-softfloat -- -D warnings
+
+      - name: Run clippy (x86_64 kernel)
+        run: cargo clippy --target x86_64-unknown-none -- -D warnings
 
       - name: Run clippy for libkernel (all features, including tests)
         run: >
           cargo clippy -p libkernel
           --target x86_64-unknown-linux-gnu
           --all-features --all-targets -- -D warnings
+
+      - name: Run libkernel unit tests (arm64 + x86_64 paging & core)
+        run: |
+          cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu
+          cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu arch::arm64
+          cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu arch::x86_64
+
+      - name: Build and verify x86_64 bare-metal ELF (higher-half + PVH note)
+        run: |
+          cargo build --target x86_64-unknown-none
+          readelf -h -l -n target/x86_64-unknown-none/debug/moss
+          readelf -n target/x86_64-unknown-none/debug/moss | grep -q "Xen"
+          readelf -l target/x86_64-unknown-none/debug/moss | grep -q "0xffffffff80"
 
   libkernel-features:
     runs-on: ubuntu-latest

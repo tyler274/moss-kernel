@@ -23,8 +23,8 @@ pub fn create_idle_task() -> OwnedTask {
         static __idle_end: u8;
     }
 
-    let idle_start_ptr = unsafe { &__idle_start } as *const u8;
-    let idle_end_ptr = unsafe { &__idle_end } as *const u8;
+    let idle_start_ptr = &raw const __idle_start;
+    let idle_end_ptr = &raw const __idle_end;
     let code_sz = idle_end_ptr.addr() - idle_start_ptr.addr();
 
     unsafe {

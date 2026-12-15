@@ -9,6 +9,7 @@ use crate::memory::uaccess::copy_to_user;
 use crate::sched::sched_task::Work;
 use crate::sched::syscall_ctx::ProcessCtx;
 use crate::{
+    arch::UserContextOps,
     process::{TASK_LIST, Task},
     sched::{self},
     sync::SpinLock,
@@ -82,12 +83,11 @@ pub async fn sys_clone(
 
         let mut user_ctx = *current_task.ctx.user();
 
-        // TODO: Make this arch independent. The child returns '0' on clone.
-        user_ctx.x[0] = 0;
+        // The child returns `0` from clone/fork.
+        user_ctx.set_return_value(0);
 
         if flags.contains(CloneFlags::CLONE_SETTLS) {
-            // TODO: Make this arch independent.
-            user_ctx.tpid_el0 = tls as _;
+            user_ctx.set_tls(tls);
         }
 
         let tg = if flags.contains(CloneFlags::CLONE_THREAD) {
@@ -96,7 +96,7 @@ pub async fn sys_clone(
                 // set.
                 return Err(KernelError::InvalidValue);
             }
-            user_ctx.sp_el0 = newsp.value() as _;
+            user_ctx.set_stack_pointer(newsp.value());
 
             // A new task within this thread group.
             current_task.process.clone()

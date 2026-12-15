@@ -1,6 +1,9 @@
 use super::{DM, DeviceDescriptor, init::PLATFORM_BUS, probe::FdtFlags};
 use alloc::vec::Vec;
-use core::ptr::NonNull;
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use fdt_parser::Fdt;
 use libkernel::{
     error::{KernelError, ProbeError},
@@ -8,18 +11,20 @@ use libkernel::{
 };
 use log::{error, warn};
 
-static mut FDT: TVA<u8> = TVA::from_value(usize::MAX);
+static FDT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 pub fn set_fdt_va(fdt: TVA<u8>) {
-    unsafe { FDT = fdt };
+    FDT.store(fdt.value(), Ordering::Release);
 }
 
 pub fn get_fdt() -> Fdt<'static> {
-    if unsafe { FDT.value() } == usize::MAX {
+    let raw = FDT.load(Ordering::Acquire);
+    if raw == usize::MAX {
         panic!("Attempted to access FDT VA before set");
     }
 
-    unsafe { Fdt::from_ptr(NonNull::new_unchecked(FDT.as_ptr_mut())).unwrap() }
+    let fdt_va = TVA::<u8>::from_value(raw);
+    unsafe { Fdt::from_ptr(NonNull::new_unchecked(fdt_va.as_ptr_mut())).unwrap() }
 }
 
 pub fn is_intc_root(node: &fdt_parser::Node) -> bool {

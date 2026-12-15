@@ -3,7 +3,10 @@ use crate::arch::arm64::memory::{
     set_kimage_start,
 };
 use crate::memory::INITAL_ALLOCATOR;
-use core::ptr::NonNull;
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use libkernel::{
     arch::arm64::memory::{
         pg_descriptors::MemoryType,
@@ -104,20 +107,19 @@ pub fn setup_allocator(dtb_ptr: TPA<u8>, image_start: PA, image_end: PA) -> Resu
 pub fn allocate_kstack_region() -> VirtMemoryRegion {
     // Start allocating stacks at the second valid stack slot in
     // `KERNEL_STACK_AREA`. This ensures that the faulting address of a stack
-    // overflow on the first allocated stack would still lie withing
+    // overflow on the first allocated stack would still lie within
     // `KERNEL_STACK_AREA`.
-    static mut CURRENT_VA: VA = KERNEL_STACK_AREA
-        .start_address()
-        .add_bytes(KERNEL_STACK_SZ * 2);
+    // Add a guard region between allocations, ensuring that the
+    // `KERNEL_STACK_SHIFT` bit is set between stacks so stack overflows can be detected.
+    static CURRENT_VA: AtomicUsize = AtomicUsize::new(
+        KERNEL_STACK_AREA
+            .start_address()
+            .add_bytes(KERNEL_STACK_SZ * 2)
+            .value(),
+    );
 
-    let range = VirtMemoryRegion::new(unsafe { CURRENT_VA }, KERNEL_STACK_SZ);
-
-    // Add a guard region between allocations, this ensures that the
-    // `KERNEL_STACK_SHIFT` bit is set between stacks, allow us to detect stack
-    // overflow in the kernel.
-    unsafe { CURRENT_VA = CURRENT_VA.add_bytes(KERNEL_STACK_SZ * 2) };
-
-    range
+    let start = CURRENT_VA.fetch_add(KERNEL_STACK_SZ * 2, Ordering::Relaxed);
+    VirtMemoryRegion::new(VA::from_value(start), KERNEL_STACK_SZ)
 }
 
 // Returns the address that should be loaded into the SP.

@@ -1,4 +1,7 @@
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use libkernel::memory::address::{PA, VA};
 
@@ -17,12 +20,12 @@ pub const MMIO_BASE: VA = VA::from_value(0xffff_d000_0000_0000);
 pub const EXCEPTION_BASE: VA = VA::from_value(0xffff_e000_0000_0000);
 
 const BOGUS_START: PA = PA::from_value(usize::MAX);
-static mut KIMAGE_START: PA = BOGUS_START;
+static KIMAGE_START: AtomicUsize = AtomicUsize::new(BOGUS_START.value());
 
 #[macro_export]
 macro_rules! ksym_pa {
     ($sym:expr) => {{
-        let v = libkernel::memory::address::VA::from_value(core::ptr::addr_of!($sym) as usize);
+        let v = libkernel::memory::address::VA::from_value((&raw const $sym).addr());
         $crate::arch::arm64::memory::translate_kernel_va(v)
     }};
 }
@@ -36,23 +39,26 @@ macro_rules! kfunc_pa {
 }
 
 pub fn set_kimage_start(pa: PA) {
-    unsafe {
-        if KIMAGE_START != BOGUS_START {
-            panic!("Attempted to change RAM_START, once set");
-        }
-
-        KIMAGE_START = pa;
+    if KIMAGE_START
+        .compare_exchange(
+            BOGUS_START.value(),
+            pa.value(),
+            Ordering::Release,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        panic!("Attempted to change RAM_START, once set");
     }
 }
 
 pub fn get_kimage_start() -> PA {
-    unsafe {
-        if KIMAGE_START == BOGUS_START {
-            panic!("attempted to access RAM_START before being set");
-        }
-
-        KIMAGE_START
+    let raw = KIMAGE_START.load(Ordering::Acquire);
+    if raw == BOGUS_START.value() {
+        panic!("attempted to access RAM_START before being set");
     }
+
+    PA::from_value(raw)
 }
 
 pub fn translate_kernel_va(addr: VA) -> PA {

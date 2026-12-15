@@ -9,6 +9,8 @@ pub(super) struct BufConsole {
 }
 
 impl BufConsole {
+    // Only evaluated in a `static` initializer (`EARLY_BOOT_BUFFER`), never on a runtime stack.
+    #[allow(clippy::large_unopt_stack_frames)]
     pub const fn new() -> Self {
         Self {
             data: [0; BUF_CONSOLE_SZ],

@@ -22,7 +22,7 @@ impl Context {
         }
     }
 
-    pub fn user(&self) -> &UserCtx {
+    pub fn user(&self) -> <ArchImpl as Arch>::UserContextRef<'_> {
         &self.user
     }
 
@@ -31,13 +31,18 @@ impl Context {
     }
 
     pub fn save_user_ctx(&mut self, ctx: *const UserCtx) {
-        unsafe { ptr::copy_nonoverlapping(ctx, ptr::from_mut(&mut self.user), 1) };
+        unsafe { ptr::copy_nonoverlapping(ctx, &raw mut self.user, 1) };
     }
 
     pub fn restore_user_ctx(&self, ctx: *mut UserCtx) {
         unsafe {
-            ptr::copy_nonoverlapping(&self.user as _, ctx, 1);
+            ptr::copy_nonoverlapping(&raw const self.user, ctx, 1);
         }
+    }
+
+    /// Pin and store an async signal-delivery future (AFIT/Pin ergonomics).
+    pub fn set_signal_future(&mut self, fut: impl Future<Output = Result<UserCtx>> + 'static) {
+        self.put_signal_work(Box::pin(fut));
     }
 
     pub fn put_signal_work(&mut self, work: SignalWork) {
@@ -49,6 +54,11 @@ impl Context {
 
     pub fn take_signal_work(&mut self) -> Option<SignalWork> {
         self.signal.take()
+    }
+
+    /// Pin and store an async kernel-work future (AFIT/Pin ergonomics).
+    pub fn set_kernel_future(&mut self, fut: impl Future<Output = ()> + 'static + Send) {
+        self.put_kernel_work(Box::pin(fut));
     }
 
     pub fn put_kernel_work(&mut self, work: KernelWork) {

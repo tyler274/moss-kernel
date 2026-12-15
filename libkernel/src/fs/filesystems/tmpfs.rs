@@ -1098,9 +1098,9 @@ mod tests {
 
         // We don't guarantee order in the current implementation (it's a Vec push),
         // but let's verify existence.
-        assert!(names.contains(&"a.txt".to_string()));
-        assert!(names.contains(&"b.dir".to_string()));
-        assert!(names.contains(&"c.txt".to_string()));
+        assert!(names.iter().any(|name| name == "a.txt"));
+        assert!(names.iter().any(|name| name == "b.dir"));
+        assert!(names.iter().any(|name| name == "c.txt"));
         assert_eq!(names.len(), 3);
     }
 

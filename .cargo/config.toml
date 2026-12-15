@@ -3,3 +3,12 @@ target = "aarch64-unknown-none-softfloat"
 
 [target.aarch64-unknown-none-softfloat]
 runner = "scripts/qemu_runner.py"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "code-model=kernel",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=max-page-size=0x1000",
+    "--cfg", "chacha20_backend=\"soft\"",
+]

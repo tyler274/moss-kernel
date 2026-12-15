@@ -158,6 +158,20 @@ pub struct PgTableArray<K: PgTable, const N: usize = 512> {
 impl<K: PgTable, const N: usize> PgTableArray<K, N> {
     /// Creates a zeroed page table array (all entries invalid).
     pub const fn new() -> Self {
+        const {
+            assert!(
+                N == K::DESCRIPTORS_PER_PAGE,
+                "PgTableArray entry count must match PgTable::DESCRIPTORS_PER_PAGE"
+            );
+            assert!(
+                core::mem::size_of::<Self>() == PAGE_SIZE,
+                "PgTableArray must occupy exactly one page"
+            );
+            assert!(
+                core::mem::align_of::<Self>() == PAGE_SIZE,
+                "PgTableArray must be page-aligned"
+            );
+        }
         Self {
             pages: [K::Descriptor::INVALID; N],
         }

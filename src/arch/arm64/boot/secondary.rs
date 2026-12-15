@@ -19,6 +19,7 @@ use crate::{
 use aarch64_cpu::asm::barrier::{SY, isb};
 use core::{
     arch::naked_asm,
+    cell::SyncUnsafeCell,
     hint::spin_loop,
     mem::MaybeUninit,
     sync::atomic::{AtomicBool, Ordering},
@@ -107,7 +108,8 @@ fn find_enable_method(node: &fdt_parser::Node<'static>) -> Result<EntryMethod> {
 }
 
 fn prepare_for_secondary_entry() -> Result<(PA, PA)> {
-    static mut SECONDARY_BOOT_CTX: MaybeUninit<SecondaryBootInfo> = MaybeUninit::uninit();
+    static SECONDARY_BOOT_CTX: SyncUnsafeCell<MaybeUninit<SecondaryBootInfo>> =
+        SyncUnsafeCell::new(MaybeUninit::uninit());
 
     let entry_fn = kfunc_pa!(do_secondary_start as *const () as usize);
     let boot_stack = ksym_pa!(__boot_stack);
@@ -120,24 +122,24 @@ fn prepare_for_secondary_entry() -> Result<(PA, PA)> {
         .alloc_frames(KERNEL_STACK_PG_ORDER as _)?
         .leak();
 
-    ArchImpl::kern_address_space().lock_save_irq().map_normal(
+    ArchImpl::lock_kern_address_space().map_normal(
         kstack_paddr,
         kstack_vaddr,
         PtePermissions::rw(false),
     )?;
 
     unsafe {
-        let boot_ctx = &raw mut SECONDARY_BOOT_CTX as *mut SecondaryBootInfo;
+        let boot_ctx = SECONDARY_BOOT_CTX.get().cast::<SecondaryBootInfo>();
 
         boot_ctx.write(SecondaryBootInfo {
             boot_stack_addr: boot_stack,
             kstack_addr: kstack_vaddr.end_address(),
-            kmem_ttbr: ArchImpl::kern_address_space().lock_save_irq().table_pa(),
+            kmem_ttbr: ArchImpl::lock_kern_address_space().table_pa(),
             idmap_ttbr: *IDMAP_ADDR
                 .get()
                 .ok_or(KernelError::Other("Idmap not set"))?,
             start_fn: VA::from_value(arch_init_secondary as *const () as usize),
-            exception_ret: VA::from_value(&exception_return as *const _ as usize),
+            exception_ret: VA::from_value((&raw const exception_return).addr()),
         });
 
         // Flush the cache to SRAM. Since the secondary will start without the

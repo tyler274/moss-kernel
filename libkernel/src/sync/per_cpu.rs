@@ -284,10 +284,8 @@ pub unsafe fn setup_percpu(num_cpus: usize) {
         static __percpu_end: u8;
     }
 
-    let start_ptr =
-        unsafe { &__percpu_start } as *const u8 as *const &'static (dyn PerCpuInitializer + Sync);
-    let end_ptr =
-        unsafe { &__percpu_end } as *const u8 as *const &'static (dyn PerCpuInitializer + Sync);
+    let start_ptr = (&raw const __percpu_start).cast::<&'static (dyn PerCpuInitializer + Sync)>();
+    let end_ptr = (&raw const __percpu_end).cast::<&'static (dyn PerCpuInitializer + Sync)>();
 
     let mut current_ptr = start_ptr;
     let mut objs_setup = 0;

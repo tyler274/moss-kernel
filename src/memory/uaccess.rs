@@ -30,7 +30,7 @@ pub unsafe trait UserCopyable: Copy {}
 pub async fn copy_to_user<T: UserCopyable>(dst: TUA<T>, obj: T) -> Result<()> {
     unsafe {
         ArchImpl::copy_to_user(
-            (&obj) as *const _ as *const _,
+            (&raw const obj).cast(),
             dst.to_untyped(),
             core::mem::size_of::<T>(),
         )
@@ -44,7 +44,7 @@ pub async fn copy_from_user<T: UserCopyable>(src: TUA<T>) -> Result<T> {
     unsafe {
         ArchImpl::copy_from_user(
             src.to_untyped(),
-            uninit.as_mut_ptr() as *mut _ as *mut _,
+            uninit.as_mut_ptr().cast(),
             core::mem::size_of::<T>(),
         )
         .await?;
@@ -61,7 +61,7 @@ pub fn try_copy_from_user<T: UserCopyable>(src: TUA<T>) -> Result<T> {
     unsafe {
         ArchImpl::try_copy_from_user(
             src.to_untyped(),
-            uninit.as_mut_ptr() as *mut _ as *mut _,
+            uninit.as_mut_ptr().cast(),
             core::mem::size_of::<T>(),
         )
     }?;
@@ -95,7 +95,7 @@ pub async fn copy_objs_to_user<T: UserCopyable>(src: &[T], mut dst: TUA<T>) -> R
 }
 
 pub async fn copy_from_user_slice(src: UA, dst: &mut [u8]) -> Result<()> {
-    unsafe { ArchImpl::copy_from_user(src, dst.as_mut_ptr() as *mut _ as *mut _, dst.len()).await }
+    unsafe { ArchImpl::copy_from_user(src, dst.as_mut_ptr().cast(), dst.len()).await }
 }
 
 pub async fn copy_to_user_slice(src: &[u8], dst: UA) -> Result<()> {

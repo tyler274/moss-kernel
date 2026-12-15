@@ -377,10 +377,22 @@ pub struct PageOffsetTranslator<const OFFSET: usize>;
 
 impl<T, const OFFSET: usize> AddressTranslator<T> for PageOffsetTranslator<OFFSET> {
     fn virt_to_phys(va: TVA<T>) -> TPA<T> {
+        const {
+            assert!(
+                OFFSET & PAGE_MASK == 0,
+                "PageOffsetTranslator OFFSET must be page-aligned"
+            );
+        }
         TPA::from_value(va.value() - OFFSET)
     }
 
     fn phys_to_virt(pa: TPA<T>) -> TVA<T> {
+        const {
+            assert!(
+                OFFSET & PAGE_MASK == 0,
+                "PageOffsetTranslator OFFSET must be page-aligned"
+            );
+        }
         TVA::from_value(pa.value() + OFFSET)
     }
 }

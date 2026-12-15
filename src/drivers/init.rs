@@ -87,8 +87,8 @@ pub unsafe fn run_initcalls() {
     }
 
     unsafe {
-        let start = &__driver_inits_start as *const _ as *const InitFunc;
-        let end = &__driver_inits_end as *const _ as *const InitFunc;
+        let start = (&raw const __driver_inits_start).cast::<InitFunc>();
+        let end = (&raw const __driver_inits_end).cast::<InitFunc>();
         let mut current = start;
 
         let mut bus = PLATFORM_BUS.lock_save_irq();

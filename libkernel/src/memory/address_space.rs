@@ -4,6 +4,7 @@
 //! and filesystems.
 
 use alloc::vec::Vec;
+use core::ops::DerefMut;
 
 use crate::{
     CpuOps,
@@ -222,6 +223,17 @@ pub trait VirtualMemory: CpuOps + Sized {
     /// The address space type used for the kernel.
     type KernelAddressSpace: KernAddressSpace;
 
+    /// Borrowed guard providing IRQ-safe mutable access to the kernel address space.
+    type KernelAddressSpaceGuard<'a>: DerefMut<Target = Self::KernelAddressSpace> + 'a
+    where
+        Self: 'a;
+
     /// Obtain a reference to the kernel's address space.
     fn kern_address_space() -> &'static SpinLockIrq<Self::KernelAddressSpace, Self>;
+
+    /// Acquire IRQ-safe mutable access to the kernel address space via the
+    /// architecture's GAT guard type.
+    fn lock_kern_address_space<'a>() -> Self::KernelAddressSpaceGuard<'a>
+    where
+        Self: 'a;
 }

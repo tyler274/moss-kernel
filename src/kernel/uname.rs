@@ -48,14 +48,12 @@ unsafe impl UserCopyable for OldUtsname {}
 fn copy_str_to_c_char_arr(dest: &mut [c_char], src: &[u8]) {
     let len = core::cmp::min(dest.len(), src.len());
 
-    // This is safe because c_char is i8, which has the same size and alignment
-    // as u8. We are just changing the "signedness" of the byte while copying.
-    unsafe {
-        let dest_ptr = dest.as_mut_ptr();
-        let dest_slice = core::slice::from_raw_parts_mut(dest_ptr, dest.len());
-        dest_slice[..len].copy_from_slice(&src[..len]);
+    // `c_char` is `u8` on AArch64 and `i8` on x86_64; convert element-wise so
+    // copying works safely across both architectures without unsafe casts.
+    for (dst, &byte) in dest[..len].iter_mut().zip(&src[..len]) {
+        *dst = byte as c_char;
     }
-    // The rest of `dest` will remain zeroed from the initial `mem::zeroed`.
+    // The rest of `dest` remains zeroed from `OldUtsname::default()`.
 }
 
 /// Build an `OldUtsname` struct with the current system information, without involving the

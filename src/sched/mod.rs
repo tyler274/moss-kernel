@@ -142,7 +142,7 @@ fn yield_requested() -> bool {
 }
 
 pub fn spawn_kernel_work(ctx: &mut ProcessCtx, fut: impl Future<Output = ()> + 'static + Send) {
-    ctx.task_mut().ctx.put_kernel_work(Box::pin(fut));
+    ctx.task_mut().ctx.set_kernel_future(fut);
 }
 
 #[cfg(feature = "smp")]

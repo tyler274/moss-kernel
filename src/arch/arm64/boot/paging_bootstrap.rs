@@ -98,8 +98,7 @@ fn do_paging_bootstrap(static_pages: PA, image_addr: PA, fdt_addr: PA) -> Result
     let idmap_l0 = bump_alloc.allocate_page_table::<L0Table>()?;
 
     // IDMAP kernel image.
-    let image_size =
-        unsafe { (&__image_end as *const u8).addr() - (&__image_start as *const u8).addr() };
+    let image_size = (&raw const __image_end).addr() - (&raw const __image_start).addr();
 
     let kernel_range = PhysMemoryRegion::new(image_addr, image_size);
 

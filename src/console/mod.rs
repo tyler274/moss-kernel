@@ -1,7 +1,7 @@
 use alloc::sync::{Arc, Weak};
 use core::{
+    cell::SyncUnsafeCell,
     fmt::{self, Write},
-    ptr::addr_of_mut,
     str,
 };
 use libkernel::{driver::CharDevDescriptor, error::KernelError};
@@ -25,7 +25,7 @@ pub trait Console: Send + Sync {
     fn register_input_handler(&self, handler: Weak<dyn TtyInputHandler>);
 }
 
-static mut EARLY_BOOT_BUFFER: BufConsole = BufConsole::new();
+static EARLY_BOOT_BUFFER: SyncUnsafeCell<BufConsole> = SyncUnsafeCell::new(BufConsole::new());
 
 /// Current console state.
 enum ConsoleState {
@@ -45,7 +45,7 @@ pub fn write_fmt(args: fmt::Arguments) -> fmt::Result {
         ConsoleState::Buffered => {
             // SAFETY: The lock on CONSOLE_STATE ensures that no other thread
             // can be reading or writing to the buffer at the same time.
-            unsafe { (*addr_of_mut!(EARLY_BOOT_BUFFER)).write_fmt(args) }
+            unsafe { (*EARLY_BOOT_BUFFER.get()).write_fmt(args) }
         }
         ConsoleState::Device(ref console, _) => console.write_fmt(args),
     }
@@ -68,7 +68,7 @@ pub fn set_active_console(
         // SAFETY: We still hold the lock, and since we just transitioned the
         // state away from `Buffered`, we have exclusive, one-time access to
         // read the buffer's contents. No new writers can appear.
-        let buf_contents = unsafe { (*addr_of_mut!(EARLY_BOOT_BUFFER)).data() };
+        let buf_contents = unsafe { (*EARLY_BOOT_BUFFER.get()).data() };
 
         if let Ok(s) = str::from_utf8(buf_contents) {
             let _ = console.write_fmt(format_args!("{s}"));

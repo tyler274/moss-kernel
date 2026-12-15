@@ -1,6 +1,9 @@
 //! x86_64 page table structures, levels, and mapping logic.
 
-use super::pg_descriptors::{MemoryType, PDE, PDPE, PML4E, PTE};
+use super::{
+    is_canonical_va_range,
+    pg_descriptors::{MemoryType, PDE, PDPE, PML4E, PTE},
+};
 use crate::{
     error::{MapError, Result},
     memory::{
@@ -107,6 +110,20 @@ impl_pgtable!(
     /// page table (4 kiB per entry).
     PTable, desc: PTE
 );
+
+const _: () = {
+    assert!(PAGE_SIZE == 4096);
+    assert!(PML4Table::DESCRIPTORS_PER_PAGE == 512);
+    assert!(PDPTable::DESCRIPTORS_PER_PAGE == 512);
+    assert!(PDTable::DESCRIPTORS_PER_PAGE == 512);
+    assert!(PTable::DESCRIPTORS_PER_PAGE == 512);
+    assert!(PML4E::MAP_SHIFT == 39);
+    assert!(PDPE::MAP_SHIFT == 30);
+    assert!(PDE::MAP_SHIFT == 21);
+    assert!(PTE::MAP_SHIFT == 12);
+    assert!(core::mem::size_of::<PgTableArray<PML4Table>>() == PAGE_SIZE);
+    assert!(core::mem::align_of::<PgTableArray<PML4Table>>() == PAGE_SIZE);
+};
 
 /// Describes the attributes of a memory range to be mapped.
 pub struct MapAttributes<SrcKind: MemKind = Virtual> {
@@ -222,10 +239,11 @@ where
     }
 
     // x86_64 canonical address check: bits [63:48] must be a sign-extension of
-    // bit 47. Check that here.
-    let start = attrs.virt.start_address().value() as i64;
-
-    if R::REQUIRES_CANONICAL_ADDRESS && (start << 16) >> 16 != start {
+    // bit 47 for the entire mapped range (never crossing the non-canonical hole
+    // or wrapping `usize::MAX`).
+    if R::REQUIRES_CANONICAL_ADDRESS
+        && !is_canonical_va_range(attrs.virt.start_address().value(), attrs.virt.size())
+    {
         Err(MapError::NonCanonicalAddress)?;
     }
 
@@ -943,6 +961,41 @@ pub mod tests {
                 MapAttributes {
                     phys,
                     virt: bad_virt2,
+                    mem_type: MemoryType::WB,
+                    perms: PtePermissions::rw(false),
+                },
+                &mut harness.create_map_ctx()
+            ),
+            Err(KernelError::MappingError(MapError::NonCanonicalAddress))
+        ));
+
+        // Starts canonical in the lower half, but crosses into the non-canonical hole.
+        let crossing_phys = PhysMemoryRegion::new(PA::from_value(0x8_0000), PAGE_SIZE * 2);
+        let crossing_virt =
+            VirtMemoryRegion::new(VA::from_value(0x0000_7FFF_FFFF_F000), PAGE_SIZE * 2);
+        assert!(matches!(
+            map_range(
+                harness.inner.root_table,
+                MapAttributes {
+                    phys: crossing_phys,
+                    virt: crossing_virt,
+                    mem_type: MemoryType::WB,
+                    perms: PtePermissions::rw(false),
+                },
+                &mut harness.create_map_ctx()
+            ),
+            Err(KernelError::MappingError(MapError::NonCanonicalAddress))
+        ));
+
+        // Starts canonical at the very last upper-half page, but wraps past usize::MAX.
+        let wrapping_virt =
+            VirtMemoryRegion::new(VA::from_value(0xFFFF_FFFF_FFFF_F000), PAGE_SIZE * 2);
+        assert!(matches!(
+            map_range(
+                harness.inner.root_table,
+                MapAttributes {
+                    phys: crossing_phys,
+                    virt: wrapping_virt,
                     mem_type: MemoryType::WB,
                     perms: PtePermissions::rw(false),
                 },

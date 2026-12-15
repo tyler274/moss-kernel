@@ -28,11 +28,29 @@ use libkernel::{
     },
 };
 
+/// Architecture-independent mutations on a saved userspace register frame
+/// (used by `clone(2)` / `fork(2)` without leaking arch-specific field names).
+pub trait UserContextOps {
+    /// Sets the syscall return value register (e.g. `x0` on AArch64, `rax` on x86_64).
+    fn set_return_value(&mut self, val: usize);
+
+    /// Sets the userspace TLS base register (e.g. `TPIDR_EL0` on AArch64, `FS_BASE` on x86_64).
+    fn set_tls(&mut self, tls: usize);
+
+    /// Sets the userspace stack pointer (e.g. `SP_EL0` on AArch64, `RSP` on x86_64).
+    fn set_stack_pointer(&mut self, sp: usize);
+}
+
 pub trait Arch: CpuOps + VirtualMemory {
     /// The type representing the state saved to the stack on an exception or
     /// context switch. The kernel's scheduler and exception handlers will work
     /// with this type.
-    type UserContext: Sized + Send + Sync + Clone;
+    type UserContext: UserContextOps + Sized + Send + Sync + Clone;
+
+    /// Borrowed view over the saved userspace register context (GAT).
+    type UserContextRef<'a>: core::ops::Deref<Target = Self::UserContext> + 'a
+    where
+        Self: 'a;
 
     /// The type for GP regs copied via `PTRACE_GETREGSET`.
     type PTraceGpRegs: UserCopyable + for<'a> From<&'a Self::UserContext>;
@@ -212,3 +230,9 @@ mod arm64;
 
 #[cfg(target_arch = "aarch64")]
 pub use self::arm64::Aarch64 as ArchImpl;
+
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
+#[cfg(target_arch = "x86_64")]
+pub use self::x86_64::X86_64 as ArchImpl;

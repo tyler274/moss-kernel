@@ -16,10 +16,12 @@
         };
         shell = pkgs.mkShell {
           buildInputs = with pkgs; [
+            binutils
             dosfstools
             e2fsprogs
             just
             jq
+            lld
             pkg-config
             python3
             pkgsCross.aarch64-embedded.stdenv.cc
