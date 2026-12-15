@@ -682,3 +682,314 @@ fn big_endian_synthetic_vdev_cross_endian_probe() {
         Endianness::Big
     );
 }
+
+fn oracle_v2_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MOSS_ZFS_ORACLE_V2_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    let default = PathBuf::from("/tmp/curie-zfs-oracle-fixtures-v2");
+    if default.is_dir() {
+        Some(default)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn oracle_m3a_full_pool_datasets_snapshots_and_zpl_posix() {
+    use moss_zfs::{DatasetKey, ZfsPool, ZplFilesystem, ZplNodeType};
+
+    let Some(dir) = oracle_v2_dir() else {
+        return;
+    };
+
+    // ------------------------------------------------------------------
+    // 1. plain.img (v2): 3-level nested datasets, diverged snapshots,
+    //    CoW clone, cross-dir hardlinks (nlink=3), modes, short + 320B spill
+    //    SA xattrs (file & dir), 80-entry fatZAP dir, symlinks, multi-hole sparse!
+    // ------------------------------------------------------------------
+    {
+        let pool = ZfsPool::open(FileDevice::open(dir.join("plain.img")).unwrap()).unwrap();
+        assert_eq!(pool.name(), "plain");
+        assert_eq!(pool.ashift(), 12);
+
+        let ds_names: Vec<String> = pool
+            .list_datasets()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(
+            ds_names,
+            vec!["plain", "plain/clone1", "plain/nested", "plain/nested/deep"]
+        );
+
+        let nested_snaps = pool.list_snapshots("plain/nested").unwrap();
+        let snap_names: Vec<&str> = nested_snaps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(snap_names, vec!["snap1", "snap2"]);
+
+        // Verify CoW clone origin_snap_obj matches plain/nested@snap1!
+        let clone_info = pool
+            .list_datasets()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "plain/clone1")
+            .unwrap();
+        let snap1_info = nested_snaps.iter().find(|s| s.name == "snap1").unwrap();
+        assert_eq!(clone_info.origin_snap_obj, snap1_info.dataset_obj);
+
+        // Mount root `plain` ZPL filesystem
+        let root_ds = pool.open_dataset("plain", DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &root_ds).unwrap();
+
+        // Cross-directory hardlinks: hardlink_a.txt, hardlink_b.txt, dir/hardlink_c.txt
+        let ino_a = fs.resolve_path("/hardlink_a.txt", true).unwrap();
+        let ino_b = fs.resolve_path("/hardlink_b.txt", true).unwrap();
+        let ino_c = fs.resolve_path("/dir/hardlink_c.txt", true).unwrap();
+        assert_eq!(ino_a, ino_b);
+        assert_eq!(ino_a, ino_c);
+        let st_a = fs.stat(ino_a).unwrap();
+        assert_eq!(st_a.node_type, ZplNodeType::RegularFile);
+        assert_eq!(st_a.nlink, 3);
+        assert_eq!(st_a.mode & 0o7777, 0o644);
+        assert_eq!(st_a.size, 33);
+        assert_eq!(
+            hex_lower(&sha256_digest(&fs.read_file_all(ino_a).unwrap())),
+            "bfe4459b8b0645832cad692aa83461c97d04bbb3836a6b9c3ada200733b5b40c"
+        );
+
+        // Explicit POSIX modes
+        let exec_st = fs
+            .stat(fs.resolve_path("/executable.sh", true).unwrap())
+            .unwrap();
+        assert_eq!(exec_st.mode & 0o7777, 0o755);
+        assert_eq!(
+            hex_lower(&sha256_digest(&fs.read_file_all(exec_st.ino).unwrap())),
+            "b4d644d4279594903f1a9911956432d9473041f2984fc6014c14d7402c7d126c"
+        );
+        let ro_st = fs
+            .stat(fs.resolve_path("/readonly.txt", true).unwrap())
+            .unwrap();
+        assert_eq!(ro_st.mode & 0o7777, 0o444);
+        assert_eq!(
+            hex_lower(&sha256_digest(&fs.read_file_all(ro_st.ino).unwrap())),
+            "ae9b5fb5b6f0693d8eaf250aa9a0688b10032e1c8af70d5bc32027abf9f3a9cf"
+        );
+
+        // Short + 320-byte spill SA xattrs on hello.txt AND directory SA xattr on dir/
+        let hello_ino = fs.resolve_path("/hello.txt", true).unwrap();
+        assert_eq!(
+            fs.get_xattr(hello_ino, "user.curie_oracle").unwrap(),
+            Some(b"openzfs-sa-xattr".to_vec())
+        );
+        assert_eq!(
+            fs.get_xattr(hello_ino, "user.curie_long").unwrap(),
+            Some(vec![b'X'; 320])
+        );
+        let dir_ino = fs.resolve_path("/dir", true).unwrap();
+        assert_eq!(
+            fs.get_xattr(dir_ino, "user.dir_tag").unwrap(),
+            Some(b"zpl-dir-sa-xattr".to_vec())
+        );
+
+        // Symlinks: readlink + symlink-following resolve_path
+        let link_hello_ino = fs.resolve_path("/link_hello", false).unwrap();
+        assert_eq!(
+            fs.stat(link_hello_ino).unwrap().node_type,
+            ZplNodeType::Symlink
+        );
+        assert_eq!(fs.readlink(link_hello_ino).unwrap(), "hello.txt");
+        assert_eq!(fs.resolve_path("/link_hello", true).unwrap(), hello_ino);
+        let link_abs_ino = fs.resolve_path("/link_abs", false).unwrap();
+        assert_eq!(fs.readlink(link_abs_ino).unwrap(), "/nix/store");
+
+        // 80-entry Fat-ZAP directory
+        let fz_ino = fs.resolve_path("/fat_zap_dir", true).unwrap();
+        let fz_entries = fs.readdir(fz_ino).unwrap();
+        assert_eq!(fz_entries.len(), 80);
+        let e0_ino = fs
+            .resolve_path(
+                "/fat_zap_dir/entry_000_long_filename_to_promote_microzap_to_fatzap.txt",
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&fs.read_file_all(e0_ino).unwrap())),
+            "cf4c99550fb3b1e86f57c5815546eea9ebc9612331c9bf5ec707b3f76fb1f284"
+        );
+        let e79_ino = fs
+            .resolve_path(
+                "/fat_zap_dir/entry_079_long_filename_to_promote_microzap_to_fatzap.txt",
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&fs.read_file_all(e79_ino).unwrap())),
+            "2046a8322ad9d244259a2e5af82458fe7311ddd4f51158e31f40897146f6101d"
+        );
+
+        // Multi-hole indirect sparse file (`sparse_multi.bin`: 1,310,737 bytes)
+        let sm_ino = fs.resolve_path("/sparse_multi.bin", true).unwrap();
+        let sm_bytes = fs.read_file_all(sm_ino).unwrap();
+        assert_eq!(sm_bytes.len(), 1_310_737);
+        assert_eq!(
+            hex_lower(&sha256_digest(&sm_bytes)),
+            "d68423ce52426e56a19466eac9557ba4f2fec8f259b344340c8073676e236f5e"
+        );
+        // Arbitrary-offset read spanning a hole boundary
+        let mut slice_buf = [0u8; 64];
+        let n = fs.read_file(sm_ino, 131_056, &mut slice_buf).unwrap();
+        assert_eq!(n, 64);
+        assert_eq!(&slice_buf[..], &sm_bytes[131_056..131_120]);
+
+        // Diverged snapshots: plain/nested@snap1 vs @snap2 vs live HEAD
+        let snap1_ds = pool
+            .open_dataset("plain/nested@snap1", DatasetKey::None)
+            .unwrap();
+        assert!(snap1_ds.is_snapshot());
+        let snap1_fs = ZplFilesystem::open(pool.device(), &snap1_ds).unwrap();
+        let eph_ino = snap1_fs
+            .resolve_path("/ephemeral_in_snap1.txt", true)
+            .unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&snap1_fs.read_file_all(eph_ino).unwrap())),
+            "41d0215569b928ff5374f5f4ac5c9247df31469bcf7e19b933b1648ed986348b"
+        );
+        let base_s1 = snap1_fs.resolve_path("/base.txt", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&snap1_fs.read_file_all(base_s1).unwrap())),
+            "82d37c25827f0c2281f5df4b1f7b3c99e68f56cff3585a30092e897ae97076cb"
+        );
+
+        let snap2_ds = pool
+            .open_dataset("plain/nested@snap2", DatasetKey::None)
+            .unwrap();
+        let snap2_fs = ZplFilesystem::open(pool.device(), &snap2_ds).unwrap();
+        assert_eq!(
+            snap2_fs.resolve_path("/ephemeral_in_snap1.txt", true),
+            Err(ZfsError::PathNotFound)
+        );
+        let base_s2 = snap2_fs.resolve_path("/base.txt", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&snap2_fs.read_file_all(base_s2).unwrap())),
+            "455679e140a938063a9936df541678b9e215f855c54932e6c5929ed250454475"
+        );
+
+        // 3rd-level nested dataset `plain/nested/deep`
+        let deep_ds = pool
+            .open_dataset("plain/nested/deep", DatasetKey::None)
+            .unwrap();
+        let deep_fs = ZplFilesystem::open(pool.device(), &deep_ds).unwrap();
+        let deep_file = deep_fs.resolve_path("/deep_file.txt", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&deep_fs.read_file_all(deep_file).unwrap())),
+            "15674433f60f9ec6f31f5482185388cd557b09dff9d386899faa2d7a27b8d652"
+        );
+        let lpb = deep_fs.resolve_path("/link_parent_base", false).unwrap();
+        assert_eq!(deep_fs.readlink(lpb).unwrap(), "../base.txt");
+
+        // CoW clone `plain/clone1`
+        let clone_ds = pool.open_dataset("plain/clone1", DatasetKey::None).unwrap();
+        let clone_fs = ZplFilesystem::open(pool.device(), &clone_ds).unwrap();
+        let delta_ino = clone_fs.resolve_path("/clone_delta.txt", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&clone_fs.read_file_all(delta_ino).unwrap())),
+            "d97010455e2b1bdb55480d63ea5ca56551ae85c401f8be274833ef00a0d87d26"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 2. compressed.img (v2): ZSTD snapshot `compressed/zstd@s1` + clone
+    // ------------------------------------------------------------------
+    {
+        let pool = ZfsPool::open(FileDevice::open(dir.join("compressed.img")).unwrap()).unwrap();
+        let s1_ds = pool
+            .open_dataset("compressed/zstd@s1", DatasetKey::None)
+            .unwrap();
+        let s1_fs = ZplFilesystem::open(pool.device(), &s1_ds).unwrap();
+        let ztxt = s1_fs.resolve_path("/text_zstd.txt", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&s1_fs.read_file_all(ztxt).unwrap())),
+            "e16e9cd6e1d522504d5c00c8231774477f90eb58d1bd29b11adb8185a31e434b"
+        );
+
+        let clone_ds = pool
+            .open_dataset("compressed/zstd_clone", DatasetKey::None)
+            .unwrap();
+        let clone_fs = ZplFilesystem::open(pool.device(), &clone_ds).unwrap();
+        let extra = clone_fs.resolve_path("/extra.txt", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&clone_fs.read_file_all(extra).unwrap())),
+            "4df215e449b8a897e026914500fc60385a0bad845c1835fd8fae9c9e696fd1c5"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 3. encraw.img (v2): encrypted hardlink, symlink, SA xattr, & snapshot!
+    // ------------------------------------------------------------------
+    {
+        let raw_key = std::fs::read(dir.join("encrypted-raw.key")).unwrap();
+        let pool = ZfsPool::open(FileDevice::open(dir.join("encraw.img")).unwrap()).unwrap();
+
+        let root_ds = pool
+            .open_dataset("encraw", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &root_ds).unwrap();
+        let sec = fs.resolve_path("/secret.txt", true).unwrap();
+        let sec_hl = fs.resolve_path("/secret_hardlink.txt", true).unwrap();
+        assert_eq!(sec, sec_hl);
+        assert_eq!(fs.stat(sec).unwrap().nlink, 2);
+        assert_eq!(
+            fs.get_xattr(sec, "user.enc_xattr").unwrap(),
+            Some(b"encrypted-sa-raw".to_vec())
+        );
+        let sec_link = fs.resolve_path("/secret_link", false).unwrap();
+        assert_eq!(fs.readlink(sec_link).unwrap(), "secret.txt");
+        assert_eq!(fs.resolve_path("/secret_link", true).unwrap(), sec);
+
+        // Encrypted snapshot `encraw/child@enc1`
+        let snap_ds = pool
+            .open_dataset("encraw/child@enc1", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let snap_fs = ZplFilesystem::open(pool.device(), &snap_ds).unwrap();
+        let csec = snap_fs.resolve_path("/child_secret.bin", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&snap_fs.read_file_all(csec).unwrap())),
+            "f779dbe3aeaa609beb32212579f3aea441f244621d13c977cb8b52d7ec3016d9"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 4. encpass.img (v2): passphrase encryption-root inheritance + encrypted snapshot!
+    // ------------------------------------------------------------------
+    {
+        let pass_raw = std::fs::read_to_string(dir.join("encrypted-passphrase.txt")).unwrap();
+        let pass = pass_raw.trim_end_matches(['\r', '\n']).as_bytes();
+        let pool = ZfsPool::open(FileDevice::open(dir.join("encpass.img")).unwrap()).unwrap();
+
+        let root_ds = pool
+            .open_dataset("encpass", DatasetKey::Passphrase(pass))
+            .unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &root_ds).unwrap();
+        let sec = fs.resolve_path("/secret.txt", true).unwrap();
+        assert_eq!(fs.stat(sec).unwrap().nlink, 2);
+        assert_eq!(
+            fs.get_xattr(sec, "user.enc_xattr").unwrap(),
+            Some(b"encrypted-sa-passphrase".to_vec())
+        );
+
+        // Encrypted child snapshot automatically inherits PBKDF2 params from `encpass`!
+        let snap_ds = pool
+            .open_dataset("encpass/child@enc1", DatasetKey::Passphrase(pass))
+            .unwrap();
+        let snap_fs = ZplFilesystem::open(pool.device(), &snap_ds).unwrap();
+        let csec = snap_fs.resolve_path("/child_secret.bin", true).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&snap_fs.read_file_all(csec).unwrap())),
+            "f779dbe3aeaa609beb32212579f3aea441f244621d13c977cb8b52d7ec3016d9"
+        );
+    }
+}

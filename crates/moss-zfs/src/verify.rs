@@ -18,9 +18,14 @@ mod kani_proofs {
     use crate::crypto::ct_eq_16;
     use crate::error::ZfsError;
     use crate::nvlist::{parse_nvlist_stream_header, parse_nvpair_header};
+    use crate::sa::{SA_MAGIC, SaDecoded, SaTable};
     use crate::uberblock::{
         MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock, compare_uberblocks,
         elect_best_uberblock,
+    };
+    use crate::zpl::{
+        DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, S_IFBLK, S_IFCHR, S_IFDIR,
+        S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK, ZplNodeType, decode_zpl_dirent, encode_zpl_dirent,
     };
 
     #[kani::proof]
@@ -388,6 +393,63 @@ mod kani_proofs {
         let mut ok_out = [0x55u8; 4];
         assert!(verify_tag_or_zero(&computed_tag, &computed_tag, &mut ok_out).is_ok());
         assert_eq!(ok_out, [0x55u8; 4]);
+    }
+
+    #[kani::proof]
+    fn kani_zpl_dirent_and_mode_roundtrip() {
+        let ino: u64 = kani::any();
+        kani::assume(ino < (1u64 << 48));
+        let d_type: u8 = kani::any();
+        kani::assume(d_type <= 15);
+        let raw = encode_zpl_dirent(ino, d_type);
+        let (dec_ino, dec_type) = decode_zpl_dirent(raw);
+        assert_eq!(dec_ino, ino);
+        assert_eq!(dec_type, d_type);
+
+        let perms: u32 = kani::any();
+        kani::assume(perms <= 0o7777);
+        assert_eq!(ZplNodeType::from_mode(S_IFREG | perms).to_d_type(), DT_REG);
+        assert_eq!(ZplNodeType::from_mode(S_IFDIR | perms).to_d_type(), DT_DIR);
+        assert_eq!(ZplNodeType::from_mode(S_IFLNK | perms).to_d_type(), DT_LNK);
+        assert_eq!(ZplNodeType::from_mode(S_IFCHR | perms).to_d_type(), DT_CHR);
+        assert_eq!(ZplNodeType::from_mode(S_IFBLK | perms).to_d_type(), DT_BLK);
+        assert_eq!(ZplNodeType::from_mode(S_IFIFO | perms).to_d_type(), DT_FIFO);
+        assert_eq!(
+            ZplNodeType::from_mode(S_IFSOCK | perms).to_d_type(),
+            DT_SOCK
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(28)]
+    fn kani_sa_header_bounds_panic_free() {
+        let mut table = SaTable::new();
+        table.register_attr(0, 8, 0, "ZPL_MODE");
+        table.register_attr(1, 0, 3, "ZPL_SYMLINK");
+        table.register_layout(2, alloc::vec![0, 1]);
+
+        let mut buf: [u8; 24] = kani::any();
+        // Force SA_MAGIC in half the paths so the parser reaches layout & length stepping.
+        let use_magic: bool = kani::any();
+        let endian = if kani::any() {
+            Endianness::Little
+        } else {
+            Endianness::Big
+        };
+        if use_magic {
+            let m = match endian {
+                Endianness::Little => SA_MAGIC.to_le_bytes(),
+                Endianness::Big => SA_MAGIC.to_be_bytes(),
+            };
+            buf[0] = m[0];
+            buf[1] = m[1];
+            buf[2] = m[2];
+            buf[3] = m[3];
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut decoded = SaDecoded::default();
+        let _ = table.parse_sa_buffer(&buf[..len], endian, &mut decoded);
     }
 }
 
@@ -1240,5 +1302,89 @@ mod host_twins {
         // Corrupt gang header -> zio_eck_t rejects it!
         disk[base + 0x4000] ^= 0x80;
         assert!(read_block(&SliceDevice::new(&disk), &gang_bp, &ctx).is_err());
+    }
+
+    // ---- Twin 8 (ZFS-M3a): SA layout alignment, DXATTR nvlist, microZAP, & ZPL dirents ----
+
+    #[test]
+    fn twin_sa_microzap_and_zpl_dirents() {
+        use crate::dmu::parse_micro_zap;
+        use crate::sa::{SA_MAGIC, SaDecoded, SaTable, decode_sa_dxattrs};
+        use crate::zpl::{
+            DT_DIR, DT_LNK, DT_REG, S_IFDIR, S_IFLNK, S_IFREG, ZplNodeType, decode_zpl_dirent,
+            encode_zpl_dirent,
+        };
+
+        // Dirent roundtrip & POSIX mode classification
+        for (ino, dt) in [(1u64, DT_DIR), (135, DT_REG), ((1u64 << 48) - 1, DT_LNK)] {
+            assert_eq!(decode_zpl_dirent(encode_zpl_dirent(ino, dt)), (ino, dt));
+        }
+        assert_eq!(ZplNodeType::from_mode(S_IFREG | 0o755).to_d_type(), DT_REG);
+        assert_eq!(ZplNodeType::from_mode(S_IFDIR | 0o755).to_d_type(), DT_DIR);
+        assert_eq!(ZplNodeType::from_mode(S_IFLNK | 0o777).to_d_type(), DT_LNK);
+
+        // SA buffer with fixed + variable-length attribute + 8-byte alignment + XDR dxattr
+        let mut table = SaTable::new();
+        table.register_attr(0, 8, 0, "ZPL_MODE");
+        table.register_attr(1, 0, 3, "ZPL_SYMLINK");
+        table.register_attr(2, 0, 3, "ZPL_DXATTR");
+        table.register_layout(2, vec![0, 1, 2]);
+
+        let mut xattr_nvl = NvList::new();
+        xattr_nvl.insert("user.test", NvValue::ByteArray(b"hello-sa".to_vec()));
+        let dxattr_bytes = encode_xdr_nvlist(&xattr_nvl);
+
+        let sym = b"target.txt";
+        // Header: 4B magic + 2B layout_info + 2*2B lengths = 10B -> aligned to 16B (hdr_size = 2*8)
+        let mut buf = vec![0u8; 16];
+        buf[0..4].copy_from_slice(&SA_MAGIC.to_le_bytes());
+        let layout_info: u16 = 2 | (2 << 10);
+        buf[4..6].copy_from_slice(&layout_info.to_le_bytes());
+        buf[6..8].copy_from_slice(&(sym.len() as u16).to_le_bytes());
+        buf[8..10].copy_from_slice(&(dxattr_bytes.len() as u16).to_le_bytes());
+        // Attr 0: ZPL_MODE (8B)
+        buf.extend_from_slice(&u64::from(S_IFLNK | 0o777).to_le_bytes());
+        // Attr 1: ZPL_SYMLINK (10B -> padded to 16B)
+        buf.extend_from_slice(sym);
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        // Attr 2: ZPL_DXATTR
+        buf.extend_from_slice(&dxattr_bytes);
+
+        let mut decoded = SaDecoded::default();
+        table
+            .parse_sa_buffer(&buf, Endianness::Little, &mut decoded)
+            .unwrap();
+        assert_eq!(
+            decoded.values.get(&1).map(Vec::as_slice),
+            Some(sym.as_slice())
+        );
+        let parsed_xattrs = decode_sa_dxattrs(decoded.values.get(&2).unwrap()).unwrap();
+        assert_eq!(
+            parsed_xattrs,
+            vec![(String::from("user.test"), b"hello-sa".to_vec())]
+        );
+
+        // Truncated SA buffer must error cleanly (never panic)
+        assert!(
+            table
+                .parse_sa_buffer(
+                    &buf[..buf.len() - 1],
+                    Endianness::Little,
+                    &mut SaDecoded::default()
+                )
+                .is_err()
+        );
+
+        // MicroZAP synthetic parse + panic-freedom on short slice
+        assert!(parse_micro_zap(&[0u8; 16], Endianness::Little).is_err());
+        let mut mzap = vec![0u8; 128];
+        mzap[64..72].copy_from_slice(&42u64.to_le_bytes());
+        mzap[78..82].copy_from_slice(b"ROOT");
+        let entries = parse_micro_zap(&mzap, Endianness::Little).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "ROOT");
+        assert_eq!(entries[0].as_u64().unwrap(), 42);
     }
 }

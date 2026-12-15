@@ -78,6 +78,24 @@ pub enum ZfsError {
     NoValidLabel,
     /// No valid active uberblock could be elected from any label ring.
     NoValidUberblock,
+    /// Requested dataset path was not found in the pool MOS.
+    DatasetNotFound,
+    /// Requested snapshot name was not found on the dataset.
+    SnapshotNotFound,
+    /// Requested POSIX path or directory entry was not found in the ZPL dataset.
+    PathNotFound,
+    /// Expected a ZPL directory inode.
+    NotADirectory,
+    /// Expected a ZPL regular file inode.
+    NotARegularFile,
+    /// Expected a ZPL symbolic link inode.
+    NotASymlink,
+    /// Symbolic link traversal exceeded the loop recursion limit.
+    SymlinkLoop,
+    /// Malformed OpenZFS System Attributes (`sa_hdr_phys_t`) buffer.
+    InvalidSaHeader(&'static str),
+    /// Referenced SA layout number was not present in the dataset's `LAYOUTS` ZAP.
+    UnknownSaLayout(u16),
 }
 
 impl fmt::Display for ZfsError {
@@ -169,6 +187,15 @@ impl fmt::Display for ZfsError {
             Self::EmptyUberblock => write!(f, "uberblock slot is empty (txg == 0)"),
             Self::NoValidLabel => write!(f, "no valid vdev label found in L0..L3"),
             Self::NoValidUberblock => write!(f, "no valid uberblock found across L0..L3"),
+            Self::DatasetNotFound => write!(f, "dataset not found in pool MOS"),
+            Self::SnapshotNotFound => write!(f, "snapshot not found on dataset"),
+            Self::PathNotFound => write!(f, "path not found in ZPL dataset"),
+            Self::NotADirectory => write!(f, "ZPL object is not a directory"),
+            Self::NotARegularFile => write!(f, "ZPL object is not a regular file"),
+            Self::NotASymlink => write!(f, "ZPL object is not a symbolic link"),
+            Self::SymlinkLoop => write!(f, "too many levels of symbolic links"),
+            Self::InvalidSaHeader(msg) => write!(f, "invalid System Attributes header: {msg}"),
+            Self::UnknownSaLayout(id) => write!(f, "unknown System Attributes layout id: {id}"),
         }
     }
 }
