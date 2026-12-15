@@ -19,6 +19,8 @@ jobs:
       # Use the toolchain from rust-toolchain.toml
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
 
       - name: Verify installed toolchain and targets
         run: |
@@ -64,6 +66,8 @@ jobs:
       # Use the toolchain from rust-toolchain.toml
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@cargo-hack
