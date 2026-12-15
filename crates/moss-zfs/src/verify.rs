@@ -13,11 +13,15 @@ mod kani_proofs {
         ChecksumAlgorithm, Endianness, ZioCksum, fletcher4_byteswap, fletcher4_native,
         stamp_embedded_tail, verify_embedded_tail,
     };
+    use crate::compress::{zfs_lz4_decompress, zfs_zle_decompress};
+    use crate::crypto::{aes_gcm_decrypt, aes_gcm_encrypt, ct_eq_16};
+    use crate::error::ZfsError;
     use crate::nvlist::{parse_nvlist_stream_header, parse_nvpair_header};
     use crate::uberblock::{
         MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock, compare_uberblocks,
         elect_best_uberblock,
     };
+    use crate::zio::read_embedded_bp;
 
     #[kani::proof]
     fn kani_blkptr_bitfields_roundtrip() {
@@ -272,6 +276,92 @@ mod kani_proofs {
             }
         }
     }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn kani_lz4_and_zle_bounds_panic_free() {
+        let src: [u8; 12] = kani::any();
+        let src_len: usize = kani::any();
+        kani::assume(src_len <= src.len());
+        let dst_len: usize = kani::any();
+        kani::assume(dst_len <= 8);
+        let mut dst = [0u8; 8];
+        let _ = zfs_lz4_decompress(&src[..src_len], &mut dst[..dst_len]);
+        let _ = zfs_zle_decompress(&src[..src_len], &mut dst[..dst_len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn kani_embedded_bp_decode_bounds() {
+        let comp_choice: u8 = kani::any();
+        let comp = match comp_choice % 3 {
+            0 => CompressionAlgo::Off,
+            1 => CompressionAlgo::Lz4,
+            _ => CompressionAlgo::Zle,
+        };
+        let lsize: u64 = kani::any();
+        kani::assume((1..=8).contains(&lsize));
+        let psize: u64 = kani::any();
+        kani::assume((1..=8).contains(&psize));
+
+        let mut bp = Blkptr::zero();
+        bp.prop = Blkptr::pack_embedded_prop(
+            lsize,
+            psize,
+            comp,
+            EmbeddedType::Data,
+            19,
+            0,
+            Endianness::Little,
+        );
+        bp.dva[0].words[0] = kani::any();
+        bp.dva[0].words[1] = kani::any();
+
+        if let Ok(res) = read_embedded_bp(&bp) {
+            assert_eq!(res.data.len(), lsize as usize);
+            assert!(res.dva_used.is_none());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn kani_ct_eq_16_exact_equivalence() {
+        let a: [u8; 16] = kani::any();
+        let b: [u8; 16] = kani::any();
+        let mut manual = true;
+        let mut i = 0;
+        while i < 16 {
+            if a[i] != b[i] {
+                manual = false;
+            }
+            i += 1;
+        }
+        assert_eq!(ct_eq_16(&a, &b), manual);
+    }
+
+    #[kani::proof]
+    fn kani_aes_gcm_mac_flip_fails_closed() {
+        let key = [0x42u8; 32];
+        let iv = [0x11u8; 12];
+        let pt = [0xdeu8, 0xad, 0xbe, 0xef];
+        let mut ct = [0u8; 4];
+        let tag = aes_gcm_encrypt(&key, &iv, &[], &pt, &mut ct).unwrap();
+
+        let flip_byte: usize = kani::any();
+        kani::assume(flip_byte < 16);
+        let flip_bit: u8 = kani::any();
+        kani::assume(flip_bit < 8);
+
+        let mut bad_tag = tag;
+        bad_tag[flip_byte] ^= 1u8 << flip_bit;
+        let mut out = [0xaau8; 4];
+        let res = aes_gcm_decrypt(&key, &iv, &[], &ct, &bad_tag, &mut out);
+        assert!(matches!(res, Err(ZfsError::MacVerificationFailed)));
+        assert_eq!(out[0], 0);
+        assert_eq!(out[1], 0);
+        assert_eq!(out[2], 0);
+        assert_eq!(out[3], 0);
+    }
 }
 
 #[cfg(test)]
@@ -290,10 +380,18 @@ mod host_twins {
         verify_embedded_tail, verify_label_eck, zio_checksum_blake3_byteswap,
         zio_checksum_blake3_native, zio_checksum_sha256,
     };
+    use crate::compress::{
+        zfs_lz4_decompress, zfs_zle_decompress, zfs_zstd_parse_header, zstd_decompress_frame,
+    };
+    use crate::crypto::{
+        WrappingKey, ZioCryptKey, ZioCryptSuite, aes_gcm_decrypt, aes_gcm_encrypt, hkdf_sha256,
+        hkdf_sha512, pbkdf2_hmac_sha1, sha1::sha1_digest, sha512::sha512_digest,
+    };
     use crate::error::ZfsError;
     use crate::label::{
-        VDEV_LABEL_SIZE, VDEV_PHYS_OFFSET, VDEV_UBERBLOCK_RING_OFFSET, format_vdev_phys,
-        probe_vdev, probe_vdev_with_max_txg, read_vdev_label, vdev_label_bases, vdev_label_offset,
+        VDEV_LABEL_SIZE, VDEV_LABEL_START_SIZE, VDEV_PHYS_OFFSET, VDEV_UBERBLOCK_RING_OFFSET,
+        format_vdev_phys, probe_vdev, probe_vdev_with_max_txg, read_vdev_label, vdev_label_bases,
+        vdev_label_offset,
     };
     use crate::nvlist::{NvList, NvValue, VdevLabelConfig, decode_xdr_nvlist, encode_xdr_nvlist};
     use crate::uberblock::{
@@ -301,6 +399,7 @@ mod host_twins {
         elect_best_uberblock, uberblock_count_for_ashift, uberblock_shift_for_ashift,
         uberblock_size_for_ashift,
     };
+    use crate::zio::{ZioReadContext, format_gang_header, read_block, read_embedded_bp};
 
     fn hex(bytes: &[u8]) -> String {
         const LUT: &[u8; 16] = b"0123456789abcdef";
@@ -825,5 +924,294 @@ mod host_twins {
         );
 
         let _ = VDEV_LABEL_SIZE;
+    }
+
+    // ---- Twin 5: LZ4, ZLE, ZSTD, and Embedded BP decoding ----
+
+    #[test]
+    fn twin_compression_and_embedded_bp() {
+        // LZ4: 4-byte BE length + literal "abcd" + overlapping RLE match (offset=4, len=8) => "abcdabcdabcd"
+        let lz4_payload: [u8; 11] = [
+            0, 0, 0, 7,    // BE compressed length = 7
+            0x44, // token: 4 literals, match_len = 4 + 4 = 8
+            b'a', b'b', b'c', b'd', // 4 literals
+            4, 0, // LE offset = 4
+        ];
+        let mut lz4_out = [0u8; 12];
+        zfs_lz4_decompress(&lz4_payload, &mut lz4_out).unwrap();
+        assert_eq!(&lz4_out, b"abcdabcdabcd");
+        // Truncated or malformed LZ4 must fail cleanly (never panic)
+        assert!(zfs_lz4_decompress(&lz4_payload[..3], &mut lz4_out).is_err());
+        assert!(zfs_lz4_decompress(&lz4_payload, &mut [0u8; 10]).is_err());
+
+        // ZLE (n=64): 3 literals "xyz" (b=2), then 5 zeros (b = 64 + 5 - 1 = 68)
+        let zle_payload: [u8; 5] = [2, b'x', b'y', b'z', 68];
+        let mut zle_out = [0xffu8; 8];
+        zfs_zle_decompress(&zle_payload, &mut zle_out).unwrap();
+        assert_eq!(&zle_out, b"xyz\0\0\0\0\0");
+        assert!(zfs_zle_decompress(&zle_payload, &mut [0u8; 7]).is_err());
+
+        // Embedded BP with LZ4 payload
+        let mut ebp = Blkptr::zero();
+        ebp.prop = Blkptr::pack_embedded_prop(
+            12,
+            lz4_payload.len() as u64,
+            CompressionAlgo::Lz4,
+            EmbeddedType::Data,
+            19,
+            0,
+            Endianness::Little,
+        );
+        let mut w0 = [0u8; 8];
+        w0.copy_from_slice(&lz4_payload[..8]);
+        let mut w1 = [0u8; 8];
+        w1[..3].copy_from_slice(&lz4_payload[8..11]);
+        ebp.dva[0].words[0] = u64::from_le_bytes(w0);
+        ebp.dva[0].words[1] = u64::from_le_bytes(w1);
+        let emb_res = read_embedded_bp(&ebp).unwrap();
+        assert_eq!(emb_res.data, b"abcdabcdabcd");
+        assert!(emb_res.dva_used.is_none());
+
+        // ZSTD header parsing (level 3, version 1.4.5 = 10405 = 0x0028A5)
+        let zhdr = [0, 0, 0, 12, 0x03, 0x00, 0x28, 0xa5];
+        let meta = zfs_zstd_parse_header(&zhdr).unwrap();
+        assert_eq!(meta.compressed_len, 12);
+        assert_eq!(meta.level, 3);
+        assert_eq!(meta.version, 10405);
+
+        // Minimal RFC 8878 ZSTD frame: magic + FHD(single_segment=1, fcs=1B) + fcs=5 + Raw block("hello")
+        let zframe: [u8; 14] = [
+            0x28,
+            0xb5,
+            0x2f,
+            0xfd, // ZSTD magic
+            0x20, // FHD: single_segment=1, fcs_flag=0 (1-byte FCS)
+            5,    // FCS = 5
+            (5 << 3) | 1,
+            0,
+            0, // last_block=1, type=Raw(0), size=5
+            b'h',
+            b'e',
+            b'l',
+            b'l',
+            b'o',
+        ];
+        assert_eq!(zstd_decompress_frame(&zframe, 64).unwrap(), b"hello");
+
+        // RLE ZSTD frame: 10 x 'Z'
+        let zrle: [u8; 10] = [
+            0x28,
+            0xb5,
+            0x2f,
+            0xfd,
+            0x20,
+            10,
+            (10 << 3) | (1 << 1) | 1,
+            0,
+            0,
+            b'Z',
+        ];
+        assert_eq!(zstd_decompress_frame(&zrle, 64).unwrap(), [b'Z'; 10]);
+    }
+
+    // ---- Twin 6: NIST/RFC Crypto Vectors & Fail-Closed AES-256-GCM ----
+
+    #[test]
+    fn twin_crypto_vectors_and_fail_closed() {
+        // FIPS 180-4 SHA-1 & SHA-512
+        assert_eq!(
+            hex(&sha1_digest(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(&sha512_digest(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+
+        // RFC 6070 PBKDF2-HMAC-SHA1 Test Vectors
+        let mut dk = [0u8; 20];
+        pbkdf2_hmac_sha1(b"password", b"salt", 1, &mut dk);
+        assert_eq!(hex(&dk), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+        pbkdf2_hmac_sha1(b"password", b"salt", 2, &mut dk);
+        assert_eq!(hex(&dk), "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
+
+        // RFC 5869 HKDF-SHA256 Test Case 1
+        let ikm = [0x0bu8; 22];
+        let salt: [u8; 13] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let info: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        let mut okm = [0u8; 42];
+        hkdf_sha256(&ikm, &salt, &info, &mut okm).unwrap();
+        assert_eq!(
+            hex(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+
+        // HKDF-SHA512 determinism
+        let mut okm512 = [0u8; 32];
+        hkdf_sha512(&ikm, &[], b"12345678", &mut okm512).unwrap();
+        let mut okm512_2 = [0u8; 32];
+        hkdf_sha512(&ikm, &[], b"12345678", &mut okm512_2).unwrap();
+        assert_eq!(okm512, okm512_2);
+
+        // NIST SP 800-38D AES-256-GCM Test Case 13 (all-zero key, IV, empty PT/AAD)
+        let key0 = [0u8; 32];
+        let iv0 = [0u8; 12];
+        let mut empty_ct = [];
+        let tag13 = aes_gcm_encrypt(&key0, &iv0, &[], &[], &mut empty_ct).unwrap();
+        assert_eq!(hex(&tag13), "530f8afbc74536b9a963b4f1c4cb738b");
+
+        // NIST SP 800-38D AES-256-GCM Test Case 14 (all-zero 16B PT)
+        let pt14 = [0u8; 16];
+        let mut ct14 = [0u8; 16];
+        let tag14 = aes_gcm_encrypt(&key0, &iv0, &[], &pt14, &mut ct14).unwrap();
+        assert_eq!(hex(&ct14), "cea7403d4d606b6e074ec5d3baf39d18");
+        assert_eq!(hex(&tag14), "d0d1c8a799996bf0265b98b5d48ab919");
+
+        let mut dec14 = [0xffu8; 16];
+        aes_gcm_decrypt(&key0, &iv0, &[], &ct14, &tag14, &mut dec14).unwrap();
+        assert_eq!(dec14, pt14);
+
+        // Flip any bit in MAC -> fail closed AND wipe plaintext buffer!
+        let mut bad_tag = tag14;
+        bad_tag[7] ^= 0x08;
+        let mut wiped = [0xaau8; 16];
+        assert_eq!(
+            aes_gcm_decrypt(&key0, &iv0, &[], &ct14, &bad_tag, &mut wiped),
+            Err(ZfsError::MacVerificationFailed)
+        );
+        assert_eq!(wiped, [0u8; 16]);
+
+        // ZioCryptKey wrap/unwrap + normal block encrypt/decrypt roundtrip
+        let wkey =
+            WrappingKey::from_passphrase(b"moss-zfs-test", 0x1122_3344_5566_7788, 10).unwrap();
+        let orig_key = ZioCryptKey::from_unwrapped(
+            ZioCryptSuite::Aes256Gcm,
+            1,
+            0xdead_beef_cafe_1234,
+            [0x33u8; 32],
+            [0x77u8; 64],
+        );
+        let wrapped = orig_key.wrap(&wkey, [0x99u8; 12]).unwrap();
+        let unwrapped = ZioCryptKey::unwrap(&wkey, &wrapped).unwrap();
+
+        let (ct_blk, mac_blk) = unwrapped
+            .encrypt_normal_block(&[1, 2, 3, 4, 5, 6, 7, 8], &[9; 12], b"secret zfs payload")
+            .unwrap();
+        let pt_blk = unwrapped
+            .decrypt_normal_block(&[1, 2, 3, 4, 5, 6, 7, 8], &[9; 12], &mac_blk, &ct_blk)
+            .unwrap();
+        assert_eq!(pt_blk, b"secret zfs payload");
+
+        // Wrong wrapping key must fail closed
+        let wrong_wkey = WrappingKey::from_raw([0xffu8; 32]);
+        assert_eq!(
+            ZioCryptKey::unwrap(&wrong_wkey, &wrapped).err(),
+            Some(ZfsError::MacVerificationFailed)
+        );
+    }
+
+    // ---- Twin 7: ZIO Multi-DVA Failover & Gang Block Assembly ----
+
+    #[test]
+    fn twin_zio_dva_failover_and_gang_assembly() {
+        let dev_size = (VDEV_LABEL_START_SIZE as usize) + 64 * 1024;
+        let mut disk = vec![0u8; dev_size];
+        let base = VDEV_LABEL_START_SIZE as usize;
+
+        // Place 3 copies of a 1024-byte block at offsets 0x1000, 0x2000, 0x3000.
+        let payload: Vec<u8> = (0..1024usize).map(|i| (i.wrapping_mul(37)) as u8).collect();
+        disk[base + 0x1000..base + 0x1400].copy_from_slice(&payload);
+        disk[base + 0x2000..base + 0x2400].copy_from_slice(&payload);
+        disk[base + 0x3000..base + 0x3400].copy_from_slice(&payload);
+
+        let cksum = compute_block_checksum(
+            ChecksumAlgorithm::Fletcher4,
+            Endianness::Little,
+            &payload,
+            None,
+        )
+        .unwrap();
+
+        let mut bp = Blkptr::zero();
+        bp.dva[0] = Dva::from_fields(0, 0x1000, 1024, false);
+        bp.dva[1] = Dva::from_fields(0, 0x2000, 1024, false);
+        bp.dva[2] = Dva::from_fields(0, 0x3000, 1024, false);
+        bp.prop = Blkptr::pack_prop(
+            1024,
+            1024,
+            CompressionAlgo::Off,
+            ChecksumAlgorithm::Fletcher4,
+            19,
+            0,
+            false,
+            false,
+            Endianness::Little,
+        );
+        bp.cksum = cksum;
+
+        let ctx = ZioReadContext::default();
+
+        // Corrupt DVA[0] -> fails over to DVA[1]
+        disk[base + 0x1000] ^= 0x01;
+        let r1 = read_block(&SliceDevice::new(&disk), &bp, &ctx).unwrap();
+        assert_eq!(r1.dva_used, Some(1));
+        assert_eq!(r1.failover_count, 1);
+        assert_eq!(r1.data, payload);
+
+        // Corrupt DVA[1] -> fails over to DVA[2]
+        disk[base + 0x2000] ^= 0x02;
+        let r2 = read_block(&SliceDevice::new(&disk), &bp, &ctx).unwrap();
+        assert_eq!(r2.dva_used, Some(2));
+        assert_eq!(r2.failover_count, 2);
+        assert_eq!(r2.data, payload);
+
+        // Corrupt DVA[2] -> all 3 copies bad -> ChecksumMismatch
+        disk[base + 0x3000] ^= 0x04;
+        assert!(matches!(
+            read_block(&SliceDevice::new(&disk), &bp, &ctx),
+            Err(ZfsError::ChecksumMismatch { .. })
+        ));
+
+        // Gang block test: split the 1024-byte payload into two 512-byte child blocks
+        // at offsets 0x5000 and 0x6000, with gang header at 0x4000.
+        disk[base + 0x5000..base + 0x5200].copy_from_slice(&payload[..512]);
+        disk[base + 0x6000..base + 0x6200].copy_from_slice(&payload[512..1024]);
+
+        let mut c0 = Blkptr::zero();
+        c0.dva[0] = Dva::from_fields(0, 0x5000, 512, false);
+        c0.prop = Blkptr::pack_prop(
+            512,
+            512,
+            CompressionAlgo::Off,
+            ChecksumAlgorithm::Off,
+            19,
+            0,
+            false,
+            false,
+            Endianness::Little,
+        );
+
+        let mut c1 = Blkptr::zero();
+        c1.dva[0] = Dva::from_fields(0, 0x6000, 512, false);
+        c1.prop = c0.prop;
+
+        let gbh = format_gang_header(&[c0, c1], 0, 0x4000, 77, Endianness::Little).unwrap();
+        disk[base + 0x4000..base + 0x4200].copy_from_slice(&gbh);
+
+        let mut gang_bp = Blkptr::zero();
+        gang_bp.dva[0] = Dva::from_fields(0, 0x4000, 1536, true);
+        gang_bp.prop = bp.prop;
+        gang_bp.birth_word = [0, 77];
+        gang_bp.cksum = cksum;
+
+        let gr = read_block(&SliceDevice::new(&disk), &gang_bp, &ctx).unwrap();
+        assert_eq!(gr.gang_headers_read, 1);
+        assert_eq!(gr.data, payload);
+
+        // Corrupt gang header -> zio_eck_t rejects it!
+        disk[base + 0x4000] ^= 0x80;
+        assert!(read_block(&SliceDevice::new(&disk), &gang_bp, &ctx).is_err());
     }
 }

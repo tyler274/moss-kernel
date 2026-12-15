@@ -30,6 +30,26 @@ pub enum ZfsError {
     UnsupportedChecksum(u8),
     /// Missing 32-byte checksum salt for a salted checksum algorithm (such as BLAKE3).
     MissingChecksumSalt,
+    /// Unsupported compression algorithm identifier.
+    UnsupportedCompression(u8),
+    /// Decompression failed due to corrupted, truncated, or out-of-bounds stream data.
+    DecompressionFailed(&'static str),
+    /// Gang block nesting exceeded the maximum allowed recursion depth.
+    GangDepthExceeded { max_depth: usize },
+    /// All valid DVAs in a block pointer failed to read or verify.
+    AllDvasFailed,
+    /// Block requires a decryption key that was not provided.
+    MissingEncryptionKey,
+    /// Unsupported OpenZFS encryption suite identifier.
+    UnsupportedCryptoSuite(u64),
+    /// Key or parameter slice had an invalid length.
+    InvalidKeyLength { expected: usize, actual: usize },
+    /// AES-GCM authentication tag or HMAC-SHA512 MAC verification failed (fail-closed).
+    MacVerificationFailed,
+    /// Invalid or unsupported DMU objset / dnode / ZAP structure.
+    InvalidDmuObject(&'static str),
+    /// Requested key was not found in a ZAP object.
+    ZapKeyNotFound,
     /// XDR nvlist encoding header is unsupported or malformed.
     InvalidNvListHeader { encoding: u8, endian: u8 },
     /// XDR nvlist version is unsupported (OpenZFS expects version `0`).
@@ -108,6 +128,24 @@ impl fmt::Display for ZfsError {
                     "missing 32-byte checksum salt for salted checksum algorithm"
                 )
             }
+            Self::UnsupportedCompression(id) => {
+                write!(f, "unsupported compression algorithm id: {id}")
+            }
+            Self::DecompressionFailed(msg) => write!(f, "decompression failed: {msg}"),
+            Self::GangDepthExceeded { max_depth } => {
+                write!(f, "gang block recursion exceeded limit of {max_depth}")
+            }
+            Self::AllDvasFailed => write!(f, "all valid DVAs failed checksum or I/O verification"),
+            Self::MissingEncryptionKey => {
+                write!(f, "encrypted block requires an unwrapped ZioCryptKey")
+            }
+            Self::UnsupportedCryptoSuite(id) => write!(f, "unsupported ZFS crypto suite: {id}"),
+            Self::InvalidKeyLength { expected, actual } => {
+                write!(f, "invalid key length: expected {expected}, got {actual}")
+            }
+            Self::MacVerificationFailed => write!(f, "cryptographic MAC verification failed"),
+            Self::InvalidDmuObject(msg) => write!(f, "invalid DMU object: {msg}"),
+            Self::ZapKeyNotFound => write!(f, "ZAP key not found"),
             Self::InvalidNvListHeader { encoding, endian } => write!(
                 f,
                 "invalid nvlist stream header: encoding={encoding}, endian={endian}"

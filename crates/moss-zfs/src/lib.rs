@@ -1,15 +1,11 @@
 //! `moss-zfs` — Pure-Rust `#![no_std]` + `alloc` OpenZFS implementation for Moss.
 //!
-//! Milestone ZFS-M1 provides:
-//! - [`checksum`]: OpenZFS-compatible `fletcher2`, `fletcher4`, `sha256`, `blake3`,
-//!   and `zio_eck_t` embedded tail verification.
-//! - [`nvlist`]: Bounds-checked, recursion-bounded XDR `nvlist` decoder/encoder
-//!   and OpenZFS vdev label configuration parser.
-//! - [`blkptr`]: Exact 128-byte `Blkptr` and 16-byte `Dva` bitfield decoders.
-//! - [`uberblock`]: `ashift`-scaled uberblock decoding, validation, and highest-TXG election.
-//! - [`label`]: 4×256 KiB vdev label locator (L0/L1/L2/L3), `vdev_phys_t` verification,
-//!   and full vdev probing.
-//! - [`verify`]: Bounded `#[kani::proof]` harnesses and matching host unit test twins.
+//! - **ZFS-M1**: On-disk vdev labels (`L0..L3`), XDR `nvlist`, uberblock election,
+//!   128-byte `Blkptr`, and checksums (`fletcher2`, `fletcher4`, `sha256`, `blake3`, `zio_eck_t`).
+//! - **ZFS-M2**: ZIO block-read pipeline (multi-DVA failover, gang blocks, embedded BPs),
+//!   pure `no_std` decompression (`lz4`, `zle`, `zstd`), native OpenZFS `aes-256-gcm`
+//!   encryption (`PBKDF2-HMAC-SHA1`, `HKDF-SHA512`/`HKDF-SHA256`, `DSL_CRYPTO_KEY` unwrapping,
+//!   dnode/normal decryption, `objset_phys_t` HMAC verification), and MOS/ZAP traversal.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -21,18 +17,34 @@ extern crate std;
 
 pub mod blkptr;
 pub mod checksum;
+pub mod compress;
+pub mod crypto;
+pub mod dmu;
 pub mod error;
 pub mod label;
 pub mod nvlist;
 pub mod uberblock;
 pub mod verify;
+pub mod zio;
 
-pub use blkptr::{Blkptr, CompressionAlgo, Dva, EmbeddedType};
+pub use blkptr::{Blkptr, CompressionAlgo, Dva, EmbeddedType, dmu_ot_is_encrypted};
 pub use checksum::{
     ChecksumAlgorithm, Endianness, ZEC_MAGIC, ZioCksum, ZioEck, compute_block_checksum,
     fletcher2_byteswap, fletcher2_native, fletcher4_byteswap, fletcher4_native,
     verify_embedded_tail, verify_label_eck, zio_checksum_blake3_byteswap,
     zio_checksum_blake3_native, zio_checksum_sha256,
+};
+pub use compress::{
+    ZLE_DEFAULT_N, ZstdHeaderMeta, decompress, lz4_decompress_block, zfs_lz4_decompress,
+    zfs_zle_decompress, zfs_zstd_decompress, zfs_zstd_parse_header, zstd_decompress_frame,
+};
+pub use crypto::{
+    WrappedKeyParams, WrappingKey, ZioCryptKey, ZioCryptSuite, aes_gcm_decrypt, aes_gcm_encrypt,
+    hkdf_sha256, hkdf_sha512, hmac_sha1, hmac_sha256, hmac_sha512, pbkdf2_hmac_sha1,
+};
+pub use dmu::{
+    DnodePhys, DslDatasetPhys, DslDirPhys, ObjsetPhys, OnDiskCryptoKey, ZapEntry, read_dnode,
+    read_dnode_block, read_mos_directory_info, read_zap_entries, resolve_dnode_blkptr, zap_lookup,
 };
 pub use error::ZfsError;
 pub use label::{
@@ -49,6 +61,10 @@ pub use uberblock::{
     ElectedUberblock, MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock,
     compare_uberblocks, elect_best_uberblock, uberblock_count_for_ashift,
     uberblock_shift_for_ashift, uberblock_size_for_ashift,
+};
+pub use zio::{
+    MAX_GANG_DEPTH, ZioReadContext, ZioReadResult, format_gang_header, read_block,
+    read_embedded_bp, verify_bp_checksum,
 };
 
 /// Read-only random-access block device abstraction used by `moss-zfs`.

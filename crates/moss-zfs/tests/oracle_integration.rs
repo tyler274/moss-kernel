@@ -1,12 +1,14 @@
-//! Integration and real OpenZFS differential oracle tests for `moss-zfs`.
+//! Integration and real OpenZFS differential oracle tests for `moss-zfs` (ZFS-M1 + ZFS-M2).
 #![cfg(feature = "std")]
 
 use std::path::PathBuf;
 
 use moss_zfs::{
-    Blkptr, BlockDevice, ChecksumAlgorithm, CompressionAlgo, Endianness, FileDevice, NvList,
-    NvValue, SliceDevice, Uberblock, ZfsError, compute_block_checksum, probe_vdev, read_vdev_label,
-    vdev_label_offset,
+    Blkptr, BlockDevice, ChecksumAlgorithm, CompressionAlgo, DslDatasetPhys, DslDirPhys,
+    Endianness, FileDevice, NvList, NvValue, ObjsetPhys, OnDiskCryptoKey, SliceDevice, Uberblock,
+    ZfsError, ZioReadContext, checksum::sha256_digest, compute_block_checksum, probe_vdev,
+    read_block, read_dnode, read_dnode_block, read_mos_directory_info, read_vdev_label,
+    read_zap_entries, resolve_dnode_blkptr, vdev_label_offset, zap_lookup,
 };
 
 fn oracle_dir() -> Option<PathBuf> {
@@ -24,8 +26,17 @@ fn oracle_dir() -> Option<PathBuf> {
     }
 }
 
-/// Extract a simple `"key": <u64>` or `"key": "<str>"` field from a JSON slice.
-/// Keeps `moss-zfs` zero-dependency (no `serde_json` needed).
+fn hex_lower(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(LUT[(b >> 4) as usize] as char);
+        s.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Extract a simple `"key": <u64>` field from a JSON slice.
 fn json_extract_u64_after(haystack: &str, key: &str) -> Option<u64> {
     let needle = format!("\"{key}\":");
     let pos = haystack.find(&needle)?;
@@ -45,10 +56,107 @@ fn json_extract_str_after<'a>(haystack: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+struct ReadFileResult {
+    bytes: Vec<u8>,
+    comps: Vec<CompressionAlgo>,
+    cksums: Vec<ChecksumAlgorithm>,
+}
+
+/// Read an entire ZFS plain file (object ID inside `dataset_os`) using its SA/znode size or
+/// `expected_size`, returning the exact file bytes after ZIO checksum + decrypt + decompress.
+fn read_dataset_file_bytes<D: BlockDevice>(
+    dev: &D,
+    dataset_os: &ObjsetPhys,
+    obj_id: u64,
+    expected_size: usize,
+    ctx: &ZioReadContext<'_>,
+) -> Result<ReadFileResult, ZfsError> {
+    let dnode = read_dnode(dev, &dataset_os.meta_dnode, obj_id, ctx)?;
+    let blksz = dnode.data_block_size();
+    assert!(blksz > 0, "file dnode must have positive data block size");
+
+    let mut out = Vec::with_capacity(expected_size);
+    let mut comps = Vec::new();
+    let mut cksums = Vec::new();
+    let num_blocks = if expected_size == 0 {
+        0
+    } else {
+        expected_size.div_ceil(blksz) as u64
+    };
+    for blkid in 0..num_blocks {
+        let bp = resolve_dnode_blkptr(dev, &dnode, blkid, ctx)?;
+        if let Some(c) = bp.compression() {
+            comps.push(c);
+        }
+        if let Some(ck) = bp.checksum() {
+            cksums.push(ck);
+        }
+        let blk = if bp.is_hole() {
+            vec![0u8; blksz]
+        } else {
+            read_block(dev, &bp, ctx)?.data
+        };
+        let rem = expected_size - out.len();
+        let take = rem.min(blk.len());
+        out.extend_from_slice(&blk[..take]);
+    }
+    Ok(ReadFileResult {
+        bytes: out,
+        comps,
+        cksums,
+    })
+}
+
+/// Resolve a file object ID inside a ZPL dataset's root directory by filename.
+fn lookup_root_dir_file<D: BlockDevice>(
+    dev: &D,
+    dataset_os: &ObjsetPhys,
+    filename: &str,
+    ctx: &ZioReadContext<'_>,
+) -> Result<u64, ZfsError> {
+    // Object 1 in a ZPL objset is the ZFS Master Node ZAP (`ROOT` -> root dir object ID).
+    let master_dn = read_dnode(dev, &dataset_os.meta_dnode, 1, ctx)?;
+    let root_dir_obj = zap_lookup(dev, &master_dn, "ROOT", ctx)?.as_u64()?;
+    let root_dir_dn = read_dnode(dev, &dataset_os.meta_dnode, root_dir_obj, ctx)?;
+    let raw_entry = zap_lookup(dev, &root_dir_dn, filename, ctx)?.as_u64()?;
+    // ZPL directory ZAP values encode `(dirent_type << 60) | object_id`.
+    Ok(raw_entry & ((1u64 << 48) - 1))
+}
+
+/// Open a child dataset's `dsl_dir` object ID under `parent_dsl_dir_obj` in the MOS.
+fn lookup_child_dsl_dir<D: BlockDevice>(
+    dev: &D,
+    mos: &ObjsetPhys,
+    parent_dsl_dir_obj: u64,
+    child_name: &str,
+    mos_ctx: &ZioReadContext<'_>,
+) -> Result<u64, ZfsError> {
+    let parent_dn = read_dnode(dev, &mos.meta_dnode, parent_dsl_dir_obj, mos_ctx)?;
+    let parent_dd = DslDirPhys::parse(&parent_dn.bonus, parent_dn.endian)?;
+    let child_map_dn = read_dnode(dev, &mos.meta_dnode, parent_dd.child_dir_zapobj, mos_ctx)?;
+    zap_lookup(dev, &child_map_dn, child_name, mos_ctx)?.as_u64()
+}
+
+/// Open the active head `ObjsetPhys` for a `dsl_dir` object in the MOS.
+fn open_dataset_objset<D: BlockDevice>(
+    dev: &D,
+    mos: &ObjsetPhys,
+    dsl_dir_obj: u64,
+    mos_ctx: &ZioReadContext<'_>,
+    ds_ctx: &ZioReadContext<'_>,
+) -> Result<(DslDatasetPhys, ObjsetPhys), ZfsError> {
+    let dd_dn = read_dnode(dev, &mos.meta_dnode, dsl_dir_obj, mos_ctx)?;
+    let dd = DslDirPhys::parse(&dd_dn.bonus, dd_dn.endian)?;
+    let ds_dn = read_dnode(dev, &mos.meta_dnode, dd.head_dataset_obj, mos_ctx)?;
+    let ds = DslDatasetPhys::parse(&ds_dn.bonus, ds_dn.endian)?;
+    let os_res = read_block(dev, &ds.bp, ds_ctx)?;
+    let os = ObjsetPhys::parse(&os_res.data, ds.bp.byte_order())?;
+    Ok((ds, os))
+}
+
 #[test]
 fn oracle_real_openzfs_pools_and_negative_fixtures() {
     let Some(dir) = oracle_dir() else {
-        // Fixtures are generated locally via `curie-zfs-oracle generate --out /tmp/curie-zfs-oracle-fixtures`.
         return;
     };
 
@@ -75,7 +183,6 @@ fn oracle_real_openzfs_pools_and_negative_fixtures() {
         assert_eq!(cfg.version, 5000);
         assert_eq!(cfg.ashift(), Some(12));
 
-        // Cross-check against OpenZFS `zdb -lu` ground truth recorded in manifest.json.
         let pool_marker = format!("\"pool_name\": \"{pool_name}\"");
         let section_start = manifest
             .find(&pool_marker)
@@ -114,7 +221,6 @@ fn oracle_real_openzfs_pools_and_negative_fixtures() {
             "{pool_name}: ub_timestamp"
         );
 
-        // Verify rootbp checksum hex string matches zdb -lu verbatim.
         let bp = &ub.uberblock.rootbp;
         let cksum_hex = format!(
             "cksum={:016x}:{:016x}:{:016x}:{:016x}",
@@ -125,7 +231,6 @@ fn oracle_real_openzfs_pools_and_negative_fixtures() {
             "{pool_name}: rootbp cksum mismatch: ours={cksum_hex}, zdb={expected_rootbp_str}"
         );
 
-        // Read all valid DVA copies of the MOS objset_phys_t from disk and verify their checksum!
         let psize = bp.psize() as usize;
         assert!(psize > 0 && psize <= 128 * 1024);
         let algo = bp
@@ -151,7 +256,7 @@ fn oracle_real_openzfs_pools_and_negative_fixtures() {
         }
     }
 
-    // Negative fixture 1: corrupt-label0.img -> L0 rejected, L1..L3 valid, pool still readable!
+    // Negative fixture 1: corrupt-label0.img
     {
         let dev = FileDevice::open(dir.join("corrupt-label0.img")).unwrap();
         assert!(matches!(
@@ -167,8 +272,7 @@ fn oracle_real_openzfs_pools_and_negative_fixtures() {
         );
     }
 
-    // Negative fixture 2: corrupt-uberblock.img -> active slot flipped in all 4 labels,
-    // cleanly rejected and rolls back to previous valid TXG!
+    // Negative fixture 2: corrupt-uberblock.img
     {
         let clean_probe = probe_vdev(&FileDevice::open(dir.join("plain.img")).unwrap()).unwrap();
         let corrupt_dev = FileDevice::open(dir.join("corrupt-uberblock.img")).unwrap();
@@ -176,8 +280,7 @@ fn oracle_real_openzfs_pools_and_negative_fixtures() {
         assert_eq!(corrupt_probe.valid_label_count(), 4);
         assert!(
             corrupt_probe.active_uberblock.uberblock.txg
-                < clean_probe.active_uberblock.uberblock.txg,
-            "corrupted active uberblock must be rejected in favor of an earlier valid TXG"
+                < clean_probe.active_uberblock.uberblock.txg
         );
         assert_eq!(
             corrupt_probe.scan_stats.corrupted_slots,
@@ -185,16 +288,321 @@ fn oracle_real_openzfs_pools_and_negative_fixtures() {
         );
     }
 
-    // Negative fixture 3: corrupt-all-labels.img -> all 4 labels flipped, must fail with NoValidLabel!
+    // Negative fixture 3: corrupt-all-labels.img
     {
         let dev = FileDevice::open(dir.join("corrupt-all-labels.img")).unwrap();
         assert_eq!(probe_vdev(&dev), Err(ZfsError::NoValidLabel));
     }
 }
 
+/// ZFS-M2 Real OpenZFS 2.4.5 End-to-End Differential Oracle:
+/// - `plain.img`: live multi-DVA failover on real MOS `rootbp` + sparse & multi-block file reads.
+/// - `compressed.img`: real OpenZFS `lz4 + sha256` and `zstd + keyed blake3` decompression & SHA-256 verification.
+/// - `encraw.img`: real OpenZFS `aes-256-gcm` (`keyformat=raw`) key unwrapping, `objset_phys_t` HMACs,
+///   encrypted `DMU_OT_DNODE` decryption, encrypted `zstd + blake3` file decryption, and fail-closed rejection.
+/// - `encpass.img`: real OpenZFS `aes-256-gcm` (`keyformat=passphrase`, PBKDF2-HMAC-SHA1) key unwrapping,
+///   encrypted `lz4 + sha256` file decryption, and wrong-passphrase fail-closed rejection.
+#[test]
+fn oracle_m2_zio_compression_and_native_encryption_end_to_end() {
+    let Some(dir) = oracle_dir() else {
+        return;
+    };
+
+    // ------------------------------------------------------------------
+    // 1. plain.img: ZIO multi-DVA failover on real MOS rootbp + file reads
+    // ------------------------------------------------------------------
+    {
+        let mut img_bytes = std::fs::read(dir.join("plain.img")).unwrap();
+        let clean_dev = SliceDevice::new(&img_bytes);
+        let probe = probe_vdev(&clean_dev).unwrap();
+        let rootbp = probe.active_uberblock.uberblock.rootbp;
+        let mos_ctx = ZioReadContext::default();
+
+        let clean_mos = read_block(&clean_dev, &rootbp, &mos_ctx).unwrap();
+        assert_eq!(clean_mos.dva_used, Some(0));
+        assert_eq!(clean_mos.failover_count, 0);
+
+        // Corrupt DVA[0] of rootbp on disk -> ZIO pipeline must fail over to DVA[1] seamlessly!
+        let dva0_phys = rootbp.dva[0].physical_offset().unwrap() as usize;
+        img_bytes[dva0_phys + 16] ^= 0xff;
+        let failover_dev = SliceDevice::new(&img_bytes);
+        let recovered_mos = read_block(&failover_dev, &rootbp, &mos_ctx).unwrap();
+        assert_eq!(recovered_mos.dva_used, Some(1));
+        assert_eq!(recovered_mos.failover_count, 1);
+        assert_eq!(recovered_mos.data, clean_mos.data);
+
+        // Verify sparse.bin (1,048,587 bytes with hole BPs) & multi_block.bin (300,000 bytes)
+        let mos = ObjsetPhys::parse(&clean_mos.data, rootbp.byte_order()).unwrap();
+        let (root_ds_dir, _salt) = read_mos_directory_info(&failover_dev, &mos).unwrap();
+        let (_ds, plain_os) =
+            open_dataset_objset(&failover_dev, &mos, root_ds_dir, &mos_ctx, &mos_ctx).unwrap();
+
+        let hello_obj =
+            lookup_root_dir_file(&failover_dev, &plain_os, "hello.txt", &mos_ctx).unwrap();
+        let hello =
+            read_dataset_file_bytes(&failover_dev, &plain_os, hello_obj, 40, &mos_ctx).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&hello.bytes)),
+            "6fd1d572beb131cfb04848214d719cae58705b022720dfb8ad513d299c571913"
+        );
+
+        let multi_obj =
+            lookup_root_dir_file(&failover_dev, &plain_os, "multi_block.bin", &mos_ctx).unwrap();
+        let multi = read_dataset_file_bytes(&failover_dev, &plain_os, multi_obj, 300_000, &mos_ctx)
+            .unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&multi.bytes)),
+            "1bb182f649a789fda17412a4839e9d5dd50b4068089bc334655f78e6db797370"
+        );
+
+        let sparse_obj =
+            lookup_root_dir_file(&failover_dev, &plain_os, "sparse.bin", &mos_ctx).unwrap();
+        let sparse =
+            read_dataset_file_bytes(&failover_dev, &plain_os, sparse_obj, 1_048_587, &mos_ctx)
+                .unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&sparse.bytes)),
+            "3129ba338129ac3f64a3992358e33a542b60b15e8169e10a634d86e388b6a8d6"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 2. compressed.img: real OpenZFS lz4+sha256 AND zstd+keyed-blake3!
+    // ------------------------------------------------------------------
+    {
+        let dev = FileDevice::open(dir.join("compressed.img")).unwrap();
+        let probe = probe_vdev(&dev).unwrap();
+        let rootbp = probe.active_uberblock.uberblock.rootbp;
+        let base_ctx = ZioReadContext::default();
+        let mos_bytes = read_block(&dev, &rootbp, &base_ctx).unwrap().data;
+        let mos = ObjsetPhys::parse(&mos_bytes, rootbp.byte_order()).unwrap();
+        let (root_ds_dir, salt) = read_mos_directory_info(&dev, &mos).unwrap();
+        assert!(
+            salt.is_some(),
+            "compressed.img with blake3 dataset must store org.illumos:checksum_salt in MOS"
+        );
+        let ctx = ZioReadContext {
+            checksum_salt: salt,
+            crypt_key: None,
+        };
+
+        // Dataset `compressed/lz4`: lz4 + sha256
+        let lz4_dd = lookup_child_dsl_dir(&dev, &mos, root_ds_dir, "lz4", &ctx).unwrap();
+        let (_ds, lz4_os) = open_dataset_objset(&dev, &mos, lz4_dd, &ctx, &ctx).unwrap();
+        let txt_obj = lookup_root_dir_file(&dev, &lz4_os, "text_lz4.txt", &ctx).unwrap();
+        let txt = read_dataset_file_bytes(&dev, &lz4_os, txt_obj, 122_880, &ctx).unwrap();
+        assert!(txt.comps.contains(&CompressionAlgo::Lz4));
+        assert!(txt.cksums.contains(&ChecksumAlgorithm::Sha256));
+        assert_eq!(
+            hex_lower(&sha256_digest(&txt.bytes)),
+            "e16e9cd6e1d522504d5c00c8231774477f90eb58d1bd29b11adb8185a31e434b"
+        );
+
+        // Dataset `compressed/zstd`: zstd + keyed blake3!
+        let zstd_dd = lookup_child_dsl_dir(&dev, &mos, root_ds_dir, "zstd", &ctx).unwrap();
+        let (_ds, zstd_os) = open_dataset_objset(&dev, &mos, zstd_dd, &ctx, &ctx).unwrap();
+        // Verify metadata blocks in `compressed/zstd` are verified with keyed BLAKE3:
+        let zstd_meta_bp0 = resolve_dnode_blkptr(&dev, &zstd_os.meta_dnode, 0, &ctx).unwrap();
+        assert_eq!(zstd_meta_bp0.checksum(), Some(ChecksumAlgorithm::Blake3));
+        // Wrong checksum salt must fail closed on keyed BLAKE3 block!
+        let bad_salt_ctx = ZioReadContext {
+            checksum_salt: Some([0x55u8; 32]),
+            crypt_key: None,
+        };
+        assert!(matches!(
+            read_block(&dev, &zstd_meta_bp0, &bad_salt_ctx),
+            Err(ZfsError::ChecksumMismatch { .. })
+        ));
+
+        let ztxt_obj = lookup_root_dir_file(&dev, &zstd_os, "text_zstd.txt", &ctx).unwrap();
+        let ztxt = read_dataset_file_bytes(&dev, &zstd_os, ztxt_obj, 122_880, &ctx).unwrap();
+        assert!(ztxt.comps.contains(&CompressionAlgo::Zstd));
+        assert_eq!(
+            hex_lower(&sha256_digest(&ztxt.bytes)),
+            "e16e9cd6e1d522504d5c00c8231774477f90eb58d1bd29b11adb8185a31e434b"
+        );
+
+        // Also verify incompressible.bin (ZSTD + embedded BP or normal block)
+        let inc_obj = lookup_root_dir_file(&dev, &zstd_os, "incompressible.bin", &ctx).unwrap();
+        let inc = read_dataset_file_bytes(&dev, &zstd_os, inc_obj, 32_768, &ctx).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&inc.bytes)),
+            "368ff891f6f3a4e2a34313d18b824b1f692e7c1b0615f07bc01663e50c930b24"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 3. encraw.img: real OpenZFS aes-256-gcm (keyformat=raw, zstd+blake3)
+    // ------------------------------------------------------------------
+    {
+        let dev = FileDevice::open(dir.join("encraw.img")).unwrap();
+        let raw_key = std::fs::read(dir.join("encrypted-raw.key")).unwrap();
+        assert_eq!(raw_key.len(), 32);
+
+        let probe = probe_vdev(&dev).unwrap();
+        let rootbp = probe.active_uberblock.uberblock.rootbp;
+        let base_ctx = ZioReadContext::default();
+        let mos_bytes = read_block(&dev, &rootbp, &base_ctx).unwrap().data;
+        let mos = ObjsetPhys::parse(&mos_bytes, rootbp.byte_order()).unwrap();
+        let (root_ds_dir, salt) = read_mos_directory_info(&dev, &mos).unwrap();
+        let mos_ctx = ZioReadContext {
+            checksum_salt: salt,
+            crypt_key: None,
+        };
+
+        let on_disk_key = OnDiskCryptoKey::load_for_dsl_dir(&dev, &mos, root_ds_dir, &mos_ctx)
+            .expect("encraw root dsl_dir must have com.datto:crypto_key_obj");
+
+        // Fail-closed: wrong raw key must fail with MacVerificationFailed!
+        let mut bad_key = raw_key.clone();
+        bad_key[0] ^= 0x01;
+        assert_eq!(
+            on_disk_key.unwrap_with_raw(&bad_key).err(),
+            Some(ZfsError::MacVerificationFailed)
+        );
+
+        // Unwrap with real raw key
+        let crypt_key = on_disk_key
+            .unwrap_with_raw(&raw_key)
+            .expect("real encrypted-raw.key must unwrap encraw DSL_CRYPTO_KEY");
+        let ds_ctx = ZioReadContext {
+            checksum_salt: salt,
+            crypt_key: Some(&crypt_key),
+        };
+
+        // Open root encrypted dataset (verifies os_portable_mac & os_local_mac!)
+        let (_ds, enc_os) =
+            open_dataset_objset(&dev, &mos, root_ds_dir, &mos_ctx, &ds_ctx).unwrap();
+
+        // Reading encrypted dnode block WITHOUT crypt_key must fail closed with MissingEncryptionKey!
+        let dnode_bp0 = resolve_dnode_blkptr(&dev, &enc_os.meta_dnode, 0, &mos_ctx).unwrap();
+        assert_eq!(
+            read_block(&dev, &dnode_bp0, &mos_ctx),
+            Err(ZfsError::MissingEncryptionKey)
+        );
+
+        // Read & decrypt secret.txt (24 bytes) in `encraw` root dataset
+        let secret_obj = lookup_root_dir_file(&dev, &enc_os, "secret.txt", &ds_ctx).unwrap();
+        let secret = read_dataset_file_bytes(&dev, &enc_os, secret_obj, 24, &ds_ctx).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&secret.bytes)),
+            "0e1c6a823a526f5bcef6d246bbecd05cf967ecd795756dc4a76534278e85ab36"
+        );
+
+        // Read & decrypt child/child_secret.bin (65,536 bytes, child dataset's own DSL_CRYPTO_KEY wrapped by raw_key!)
+        let child_dd = lookup_child_dsl_dir(&dev, &mos, root_ds_dir, "child", &mos_ctx).unwrap();
+        let child_key = OnDiskCryptoKey::load_for_dsl_dir(&dev, &mos, child_dd, &mos_ctx)
+            .unwrap()
+            .unwrap_with_raw(&raw_key)
+            .unwrap();
+        let child_ctx = ZioReadContext {
+            checksum_salt: salt,
+            crypt_key: Some(&child_key),
+        };
+        let (_cds, child_os) =
+            open_dataset_objset(&dev, &mos, child_dd, &mos_ctx, &child_ctx).unwrap();
+        let csec_obj =
+            lookup_root_dir_file(&dev, &child_os, "child_secret.bin", &child_ctx).unwrap();
+        let csec = read_dataset_file_bytes(&dev, &child_os, csec_obj, 65_536, &child_ctx).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&csec.bytes)),
+            "f779dbe3aeaa609beb32212579f3aea441f244621d13c977cb8b52d7ec3016d9"
+        );
+
+        // Tamper MAC bit on encrypted data block BP -> must fail closed with MacVerificationFailed!
+        let csec_dn = read_dnode(&dev, &child_os.meta_dnode, csec_obj, &child_ctx).unwrap();
+        let mut tampered_bp = resolve_dnode_blkptr(&dev, &csec_dn, 0, &child_ctx).unwrap();
+        tampered_bp.cksum.words[2] ^= 1;
+        assert_eq!(
+            read_block(&dev, &tampered_bp, &child_ctx),
+            Err(ZfsError::MacVerificationFailed)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 4. encpass.img: real OpenZFS aes-256-gcm (keyformat=passphrase, PBKDF2-HMAC-SHA1)
+    // ------------------------------------------------------------------
+    {
+        let dev = FileDevice::open(dir.join("encpass.img")).unwrap();
+        let pass_raw = std::fs::read_to_string(dir.join("encrypted-passphrase.txt")).unwrap();
+        let passphrase = pass_raw.trim_end_matches(['\r', '\n']);
+
+        let probe = probe_vdev(&dev).unwrap();
+        let rootbp = probe.active_uberblock.uberblock.rootbp;
+        let mos_ctx = ZioReadContext::default();
+        let mos_bytes = read_block(&dev, &rootbp, &mos_ctx).unwrap().data;
+        let mos = ObjsetPhys::parse(&mos_bytes, rootbp.byte_order()).unwrap();
+        let (root_ds_dir, salt) = read_mos_directory_info(&dev, &mos).unwrap();
+        let mos_ctx = ZioReadContext {
+            checksum_salt: salt,
+            crypt_key: None,
+        };
+
+        let on_disk_key = OnDiskCryptoKey::load_for_dsl_dir(&dev, &mos, root_ds_dir, &mos_ctx)
+            .expect("encpass root dsl_dir must have com.datto:crypto_key_obj");
+        assert!(on_disk_key.pbkdf2_salt.is_some());
+        assert!(on_disk_key.pbkdf2_iters.unwrap_or(0) >= 100_000);
+
+        // Fail-closed: wrong passphrase must fail with MacVerificationFailed!
+        assert_eq!(
+            on_disk_key
+                .unwrap_with_passphrase(b"wrong-passphrase")
+                .err(),
+            Some(ZfsError::MacVerificationFailed)
+        );
+
+        // Unwrap with real passphrase via PBKDF2-HMAC-SHA1
+        let crypt_key = on_disk_key
+            .unwrap_with_passphrase(passphrase.as_bytes())
+            .expect("real passphrase must unwrap encpass DSL_CRYPTO_KEY");
+        let ds_ctx = ZioReadContext {
+            checksum_salt: salt,
+            crypt_key: Some(&crypt_key),
+        };
+
+        let (_ds, enc_os) =
+            open_dataset_objset(&dev, &mos, root_ds_dir, &mos_ctx, &ds_ctx).unwrap();
+        let secret_obj = lookup_root_dir_file(&dev, &enc_os, "secret.txt", &ds_ctx).unwrap();
+        let secret = read_dataset_file_bytes(&dev, &enc_os, secret_obj, 31, &ds_ctx).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&secret.bytes)),
+            "d37e9b2452263dbed7dfce540e7d4838457698164788960e2786a182f8d28e56"
+        );
+
+        let child_dd = lookup_child_dsl_dir(&dev, &mos, root_ds_dir, "child", &mos_ctx).unwrap();
+        let child_on_disk =
+            OnDiskCryptoKey::load_for_dsl_dir(&dev, &mos, child_dd, &mos_ctx).unwrap();
+        // Child dataset inherits pbkdf2salt/pbkdf2iters from its encryption root (`encpass`)!
+        let wkey = moss_zfs::WrappingKey::from_passphrase(
+            passphrase.as_bytes(),
+            on_disk_key.pbkdf2_salt.unwrap(),
+            on_disk_key.pbkdf2_iters.unwrap(),
+        )
+        .unwrap();
+        let child_key = moss_zfs::ZioCryptKey::unwrap(&wkey, &child_on_disk.wrapped).unwrap();
+        let child_ctx = ZioReadContext {
+            checksum_salt: salt,
+            crypt_key: Some(&child_key),
+        };
+        let (_cds, child_os) =
+            open_dataset_objset(&dev, &mos, child_dd, &mos_ctx, &child_ctx).unwrap();
+        let csec_obj =
+            lookup_root_dir_file(&dev, &child_os, "child_secret.bin", &child_ctx).unwrap();
+        let csec = read_dataset_file_bytes(&dev, &child_os, csec_obj, 65_536, &child_ctx).unwrap();
+        assert_eq!(
+            hex_lower(&sha256_digest(&csec.bytes)),
+            "f779dbe3aeaa609beb32212579f3aea441f244621d13c977cb8b52d7ec3016d9"
+        );
+    }
+
+    let _ = (
+        read_dnode_block::<FileDevice>,
+        read_zap_entries::<FileDevice>,
+    );
+}
+
 #[test]
 fn big_endian_synthetic_vdev_cross_endian_probe() {
-    // Prove moss-zfs decodes big-endian OpenZFS labels & uberblocks seamlessly on LE hosts.
     let dev_size = 2 * 1024 * 1024usize;
     let mut img = vec![0u8; dev_size];
 
@@ -202,7 +610,7 @@ fn big_endian_synthetic_vdev_cross_endian_probe() {
     vdev_tree.insert("type", NvValue::String("disk".into()));
     vdev_tree.insert("id", NvValue::Uint64(0));
     vdev_tree.insert("guid", NvValue::Uint64(0xfeed_face_cafe_babe));
-    vdev_tree.insert("ashift", NvValue::Uint64(10)); // 1 KiB uberblock slots (128/label)
+    vdev_tree.insert("ashift", NvValue::Uint64(10));
 
     let mut cfg = NvList::new();
     cfg.insert("version", NvValue::Uint64(5000));

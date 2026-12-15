@@ -19,6 +19,47 @@ pub const BLKPTR_SIZE: usize = 128;
 /// Maximum payload bytes stored inline in an embedded `blkptr_t` (`14 * 8 = 112`).
 pub const BPE_PAYLOAD_SIZE: usize = 112;
 
+/// OpenZFS `DMU_OT_NEWTYPE` flag (bit 7 of `dmu_object_type_t`).
+pub const DMU_OT_NEWTYPE: u8 = 0x80;
+/// OpenZFS `DMU_OT_ENCRYPTED` flag for new-type DMU object types (bit 5).
+pub const DMU_OT_ENCRYPTED: u8 = 0x20;
+/// `DMU_OT_INTENT_LOG` (`9`).
+pub const DMU_OT_INTENT_LOG: u8 = 9;
+/// `DMU_OT_DNODE` (`10`).
+pub const DMU_OT_DNODE: u8 = 10;
+/// `DMU_OT_OBJSET` (`11`).
+pub const DMU_OT_OBJSET: u8 = 11;
+
+/// Exact OpenZFS `DMU_OT_IS_ENCRYPTED(ot)` predicate (`module/zfs/dmu.c`).
+#[must_use]
+pub const fn dmu_ot_is_encrypted(ot: u8) -> bool {
+    if (ot & DMU_OT_NEWTYPE) != 0 {
+        (ot & DMU_OT_ENCRYPTED) != 0
+    } else {
+        matches!(
+            ot,
+            9 | 10
+                | 18
+                | 19
+                | 20
+                | 22
+                | 23
+                | 25
+                | 26
+                | 33
+                | 34
+                | 35
+                | 39
+                | 40
+                | 44
+                | 45
+                | 46
+                | 47
+                | 49
+        )
+    }
+}
+
 /// OpenZFS compression algorithm identifiers (`enum zio_compress` in `include/sys/zio_compress.h`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,11 +653,23 @@ impl Blkptr {
         [self.cksum.words[2], self.cksum.words[3]]
     }
 
+    /// Whether this level-0 BP references an encrypted block (`BP_IS_ENCRYPTED`).
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.uses_crypt() && self.level() == 0 && dmu_ot_is_encrypted(self.object_type())
+    }
+
+    /// Whether this level-0 BP references an HMAC-authenticated unencrypted block (`BP_IS_AUTHENTICATED`).
+    #[must_use]
+    pub const fn is_authenticated(&self) -> bool {
+        self.uses_crypt() && self.level() == 0 && !dmu_ot_is_encrypted(self.object_type())
+    }
+
     /// Extract the inline payload bytes from an embedded `Blkptr` (`decode_embedded_bp_compressed`).
     ///
-    /// Copies up to `BPE_PAYLOAD_SIZE` (112) bytes from the 14 payload words
-    /// (excluding word 6 `blk_prop` and word 10 `blk_birth_word[1]`) in the
-    /// block pointer's own byte order.
+    /// OpenZFS packs byte `i` into bits `(i % 8) * 8 .. +8` of each 64-bit payload word
+    /// (little-endian byte order within every word regardless of host endianness),
+    /// skipping word 6 (`blk_prop`) and word 10 (`blk_birth_word[1]`).
     #[must_use]
     pub fn embedded_payload(&self) -> Option<([u8; BPE_PAYLOAD_SIZE], usize)> {
         if !self.is_embedded() {
@@ -627,14 +680,13 @@ impl Blkptr {
             return None;
         }
         let words = self.as_u64_words();
-        let endian = self.byte_order();
         let mut buf = [0u8; BPE_PAYLOAD_SIZE];
         let mut dst = 0usize;
         for (idx, &word) in words.iter().enumerate() {
             if idx == 6 || idx == 10 {
                 continue;
             }
-            let bytes = endian.write_u64(word);
+            let bytes = word.to_le_bytes();
             buf[dst..dst + 8].copy_from_slice(&bytes);
             dst += 8;
         }

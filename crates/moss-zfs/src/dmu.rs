@@ -1,0 +1,705 @@
+//! Minimal OpenZFS DMU (`objset_phys_t`, `dnode_phys_t`), ZAP (microZAP & fatZAP),
+//! and MOS dataset/crypto-key traversal used to validate real OpenZFS 2.4.x pools.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::BlockDevice;
+use crate::blkptr::{BLKPTR_SIZE, Blkptr, SPA_MINBLOCKSIZE};
+use crate::checksum::Endianness;
+use crate::crypto::{
+    SHA512_HMAC_KEYLEN, WrappedKeyParams, WrappingKey, ZIO_DATA_IV_LEN, ZIO_DATA_MAC_LEN,
+    ZioCryptKey, ZioCryptSuite,
+};
+use crate::error::ZfsError;
+use crate::zio::{ZioReadContext, read_block};
+
+/// On-disk size of a single `dnode_phys_t` slot (`512` bytes).
+pub const DNODE_SIZE: usize = 512;
+/// Fixed header size of `dnode_phys_t` before `dn_blkptr` (`64` bytes).
+pub const DNODE_CORE_SIZE: usize = 64;
+/// `DNODE_FLAG_SPILL_BLKPTR`.
+pub const DNODE_FLAG_SPILL_BLKPTR: u8 = 1 << 2;
+/// Minimum `objset_phys_t` size (`OBJSET_PHYS_SIZE_V1 = 1024`).
+pub const OBJSET_PHYS_MIN_SIZE: usize = 1024;
+/// Object ID of the MOS Object Directory ZAP (`DMU_POOL_DIRECTORY_OBJECT = 1`).
+pub const DMU_POOL_DIRECTORY_OBJECT: u64 = 1;
+/// ZAP block type: fatZAP leaf (`ZBT_LEAF`).
+pub const ZBT_LEAF: u64 = 1u64 << 63;
+/// ZAP block type: fatZAP header (`ZBT_HEADER`).
+pub const ZBT_HEADER: u64 = (1u64 << 63) + 1;
+/// ZAP block type: microZAP (`ZBT_MICRO`).
+pub const ZBT_MICRO: u64 = (1u64 << 63) + 3;
+/// `ZAP_MAGIC`.
+pub const ZAP_MAGIC: u64 = 0x0002_F52A_B2AB_u64;
+/// `ZAP_LEAF_MAGIC`.
+pub const ZAP_LEAF_MAGIC: u32 = 0x02AB_1EAF;
+
+const ZAP_CHUNK_ENTRY: u8 = 252;
+const ZAP_CHUNK_ARRAY: u8 = 251;
+const ZAP_LEAF_CHUNKSIZE: usize = 24;
+const ZAP_LEAF_ARRAY_BYTES: usize = 21;
+const CHAIN_END: u16 = 0xffff;
+
+/// Decoded on-disk `dnode_phys_t` (512 bytes or `(extra_slots + 1) * 512` bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnodePhys {
+    pub dn_type: u8,
+    pub dn_indblkshift: u8,
+    pub dn_nlevels: u8,
+    pub dn_nblkptr: u8,
+    pub dn_bonustype: u8,
+    pub dn_checksum: u8,
+    pub dn_compress: u8,
+    pub dn_flags: u8,
+    pub dn_datablkszsec: u16,
+    pub dn_bonuslen: u16,
+    pub dn_extra_slots: u8,
+    pub dn_maxblkid: u64,
+    pub dn_used: u64,
+    pub blkptrs: Vec<Blkptr>,
+    pub bonus: Vec<u8>,
+    pub spill_bp: Option<Blkptr>,
+    pub endian: Endianness,
+}
+
+impl DnodePhys {
+    /// Parse a `DnodePhys` from a byte slice starting at the dnode's slot.
+    pub fn parse(bytes: &[u8], endian: Endianness) -> Result<Self, ZfsError> {
+        if bytes.len() < DNODE_SIZE {
+            return Err(ZfsError::InvalidDmuObject("dnode shorter than 512 bytes"));
+        }
+        let extra_slots = bytes[12] as usize;
+        let total_size = (extra_slots + 1) * DNODE_SIZE;
+        if bytes.len() < total_size {
+            return Err(ZfsError::InvalidDmuObject(
+                "dnode extra_slots exceeds slice length",
+            ));
+        }
+
+        let dn_type = bytes[0];
+        let dn_indblkshift = bytes[1];
+        let dn_nlevels = bytes[2];
+        let dn_nblkptr = bytes[3];
+        let dn_bonustype = bytes[4];
+        let dn_checksum = bytes[5];
+        let dn_compress = bytes[6];
+        let dn_flags = bytes[7];
+
+        let read_u16 = |off: usize| match endian {
+            Endianness::Little => u16::from_le_bytes([bytes[off], bytes[off + 1]]),
+            Endianness::Big => u16::from_be_bytes([bytes[off], bytes[off + 1]]),
+        };
+        let dn_datablkszsec = read_u16(8);
+        let dn_bonuslen = read_u16(10);
+        let dn_maxblkid = endian.read_u64(bytes[16..24].try_into().unwrap());
+        let dn_used = endian.read_u64(bytes[24..32].try_into().unwrap());
+
+        let nblkptr = dn_nblkptr as usize;
+        let bp_end = DNODE_CORE_SIZE + nblkptr * BLKPTR_SIZE;
+        let has_spill = (dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0;
+        let spill_bytes = if has_spill { BLKPTR_SIZE } else { 0 };
+        if bp_end + spill_bytes > total_size {
+            return Err(ZfsError::InvalidDmuObject("dnode nblkptr out of bounds"));
+        }
+
+        let mut blkptrs = Vec::with_capacity(nblkptr);
+        for i in 0..nblkptr {
+            let off = DNODE_CORE_SIZE + i * BLKPTR_SIZE;
+            let mut raw = [0u8; BLKPTR_SIZE];
+            raw.copy_from_slice(&bytes[off..off + BLKPTR_SIZE]);
+            blkptrs.push(Blkptr::from_bytes(&raw, endian));
+        }
+
+        let max_bonus = total_size - bp_end - spill_bytes;
+        let bonus_len = (dn_bonuslen as usize).min(max_bonus);
+        let bonus = bytes[bp_end..bp_end + bonus_len].to_vec();
+
+        let spill_bp = if has_spill {
+            let mut raw = [0u8; BLKPTR_SIZE];
+            raw.copy_from_slice(&bytes[total_size - BLKPTR_SIZE..total_size]);
+            Some(Blkptr::from_bytes(&raw, endian))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            dn_type,
+            dn_indblkshift,
+            dn_nlevels,
+            dn_nblkptr,
+            dn_bonustype,
+            dn_checksum,
+            dn_compress,
+            dn_flags,
+            dn_datablkszsec,
+            dn_bonuslen,
+            dn_extra_slots: bytes[12],
+            dn_maxblkid,
+            dn_used,
+            blkptrs,
+            bonus,
+            spill_bp,
+            endian,
+        })
+    }
+
+    /// Logical data block size in bytes (`dn_datablkszsec << 9`).
+    #[must_use]
+    pub const fn data_block_size(&self) -> usize {
+        (self.dn_datablkszsec as usize) * (SPA_MINBLOCKSIZE as usize)
+    }
+
+    /// Number of indirect block pointers per indirect block (`1 << (dn_indblkshift - 7)`).
+    #[must_use]
+    pub const fn epbs(&self) -> usize {
+        if self.dn_indblkshift < 7 {
+            0
+        } else {
+            1usize << (self.dn_indblkshift - 7)
+        }
+    }
+}
+
+/// Decoded on-disk `objset_phys_t`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjsetPhys {
+    pub meta_dnode: DnodePhys,
+    pub os_type: u64,
+    pub os_flags: u64,
+    pub portable_mac: [u8; 32],
+    pub local_mac: [u8; 32],
+    pub endian: Endianness,
+}
+
+impl ObjsetPhys {
+    /// Parse an `objset_phys_t` from decrypted/decompressed block bytes.
+    pub fn parse(bytes: &[u8], endian: Endianness) -> Result<Self, ZfsError> {
+        if bytes.len() < OBJSET_PHYS_MIN_SIZE {
+            return Err(ZfsError::InvalidDmuObject("objset_phys_t too short"));
+        }
+        let meta_dnode = DnodePhys::parse(&bytes[..DNODE_SIZE], endian)?;
+        let os_type = endian.read_u64(bytes[704..712].try_into().unwrap());
+        let os_flags = endian.read_u64(bytes[712..720].try_into().unwrap());
+        let portable_mac: [u8; 32] = bytes[720..752].try_into().unwrap();
+        let local_mac: [u8; 32] = bytes[752..784].try_into().unwrap();
+        Ok(Self {
+            meta_dnode,
+            os_type,
+            os_flags,
+            portable_mac,
+            local_mac,
+            endian,
+        })
+    }
+}
+
+/// Resolve the level-0 [`Blkptr`] for block `blkid` in `dnode` (traversing `dn_nlevels - 1`
+/// indirect blocks if needed).
+pub fn resolve_dnode_blkptr<D: BlockDevice>(
+    dev: &D,
+    dnode: &DnodePhys,
+    blkid: u64,
+    ctx: &ZioReadContext<'_>,
+) -> Result<Blkptr, ZfsError> {
+    if dnode.dn_nlevels == 0 || dnode.blkptrs.is_empty() {
+        return Err(ZfsError::InvalidDmuObject(
+            "dnode has zero levels or blkptrs",
+        ));
+    }
+    let levels = dnode.dn_nlevels as usize;
+    if levels == 1 {
+        return dnode
+            .blkptrs
+            .get(blkid as usize)
+            .copied()
+            .ok_or(ZfsError::InvalidDmuObject("blkid exceeds dn_nblkptr"));
+    }
+
+    let shift = (dnode.dn_indblkshift as u32)
+        .checked_sub(7)
+        .ok_or(ZfsError::InvalidDmuObject("invalid dn_indblkshift"))?;
+    let epb_mask = (1u64 << shift) - 1;
+
+    let top_shift = shift
+        .checked_mul((levels - 1) as u32)
+        .ok_or(ZfsError::InvalidDmuObject("indirect shift overflow"))?;
+    let top_idx = (blkid >> top_shift) as usize;
+    let mut bp = *dnode
+        .blkptrs
+        .get(top_idx)
+        .ok_or(ZfsError::InvalidDmuObject("top blkid exceeds dn_nblkptr"))?;
+
+    for lvl in (1..levels).rev() {
+        if bp.is_hole() {
+            return Ok(Blkptr::zero());
+        }
+        let ind_data = read_block(dev, &bp, ctx)?.data;
+        let idx = ((blkid >> (shift * (lvl as u32 - 1))) & epb_mask) as usize;
+        let off = idx * BLKPTR_SIZE;
+        if off + BLKPTR_SIZE > ind_data.len() {
+            return Err(ZfsError::InvalidDmuObject(
+                "indirect bp index out of bounds",
+            ));
+        }
+        let mut raw = [0u8; BLKPTR_SIZE];
+        raw.copy_from_slice(&ind_data[off..off + BLKPTR_SIZE]);
+        bp = Blkptr::from_bytes(&raw, bp.byte_order());
+    }
+
+    Ok(bp)
+}
+
+/// Read level-0 data block `blkid` of `dnode` through the full ZIO pipeline.
+pub fn read_dnode_block<D: BlockDevice>(
+    dev: &D,
+    dnode: &DnodePhys,
+    blkid: u64,
+    ctx: &ZioReadContext<'_>,
+) -> Result<Vec<u8>, ZfsError> {
+    let bp = resolve_dnode_blkptr(dev, dnode, blkid, ctx)?;
+    if bp.is_hole() {
+        return Ok(alloc::vec![0u8; dnode.data_block_size()]);
+    }
+    Ok(read_block(dev, &bp, ctx)?.data)
+}
+
+/// Read `DnodePhys` for `object_id` from an objset's `meta_dnode`.
+pub fn read_dnode<D: BlockDevice>(
+    dev: &D,
+    meta_dnode: &DnodePhys,
+    object_id: u64,
+    ctx: &ZioReadContext<'_>,
+) -> Result<DnodePhys, ZfsError> {
+    let blk_sz = meta_dnode.data_block_size();
+    if blk_sz < DNODE_SIZE || !blk_sz.is_multiple_of(DNODE_SIZE) {
+        return Err(ZfsError::InvalidDmuObject("invalid metadnode block size"));
+    }
+    let dnodes_per_blk = (blk_sz / DNODE_SIZE) as u64;
+    let blkid = object_id / dnodes_per_blk;
+    let slot = (object_id % dnodes_per_blk) as usize;
+
+    let bp = resolve_dnode_blkptr(dev, meta_dnode, blkid, ctx)?;
+    let block = read_block(dev, &bp, ctx)?.data;
+    let off = slot * DNODE_SIZE;
+    DnodePhys::parse(&block[off..], bp.byte_order())
+}
+
+// ---------------------------------------------------------------------------
+// MicroZAP & FatZAP Reader
+// ---------------------------------------------------------------------------
+
+/// A decoded ZAP entry (integer array or raw bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZapEntry {
+    pub name: String,
+    pub int_size: u8,
+    pub raw_value: Vec<u8>,
+}
+
+impl ZapEntry {
+    /// Interpret this entry as a single `u64` (standard for microZAP and `int_size == 8` fatZAP).
+    pub fn as_u64(&self) -> Result<u64, ZfsError> {
+        if self.int_size == 8 && self.raw_value.len() >= 8 {
+            Ok(u64::from_be_bytes(self.raw_value[..8].try_into().unwrap()))
+        } else {
+            Err(ZfsError::InvalidDmuObject("ZAP entry is not a u64"))
+        }
+    }
+
+    /// Interpret this entry as a raw byte slice (`int_size == 1`).
+    pub fn as_bytes(&self) -> Result<&[u8], ZfsError> {
+        if self.int_size == 1 {
+            Ok(&self.raw_value)
+        } else {
+            Err(ZfsError::InvalidDmuObject("ZAP entry is not a byte array"))
+        }
+    }
+}
+
+/// Read all entries from a microZAP or fatZAP object dnode.
+pub fn read_zap_entries<D: BlockDevice>(
+    dev: &D,
+    dnode: &DnodePhys,
+    ctx: &ZioReadContext<'_>,
+) -> Result<Vec<ZapEntry>, ZfsError> {
+    let bp0 = resolve_dnode_blkptr(dev, dnode, 0, ctx)?;
+    let endian = bp0.byte_order();
+    let blk0 = read_block(dev, &bp0, ctx)?.data;
+    if blk0.len() < 64 {
+        return Err(ZfsError::InvalidDmuObject("ZAP block 0 too short"));
+    }
+
+    let block_type = endian.read_u64(blk0[0..8].try_into().unwrap());
+    if block_type == ZBT_MICRO {
+        return parse_micro_zap(&blk0, endian);
+    }
+    if block_type != ZBT_HEADER {
+        return Err(ZfsError::InvalidDmuObject("unknown ZAP block type"));
+    }
+
+    let magic = endian.read_u64(blk0[8..16].try_into().unwrap());
+    if magic != ZAP_MAGIC {
+        return Err(ZfsError::InvalidDmuObject("invalid fatZAP magic"));
+    }
+
+    // Collect distinct leaf block IDs from the pointer table.
+    let ptrtbl_blk = endian.read_u64(blk0[16..24].try_into().unwrap());
+    let ptrtbl_numblks = endian.read_u64(blk0[24..32].try_into().unwrap());
+    let ptrtbl_shift = endian.read_u64(blk0[32..40].try_into().unwrap());
+
+    let mut leaf_blks: Vec<u64> = Vec::new();
+    let mut push_unique = |id: u64| {
+        if id != 0 && !leaf_blks.contains(&id) {
+            leaf_blks.push(id);
+        }
+    };
+
+    if ptrtbl_numblks == 0 {
+        // Embedded pointer table occupies the second half of block 0.
+        let half = blk0.len() / 2;
+        let count = (1usize << ptrtbl_shift.min(16)).min(half / 8);
+        for i in 0..count {
+            let off = half + i * 8;
+            let leaf_id = endian.read_u64(blk0[off..off + 8].try_into().unwrap());
+            push_unique(leaf_id);
+        }
+    } else {
+        for b in 0..ptrtbl_numblks {
+            let pt_blk = read_dnode_block(dev, dnode, ptrtbl_blk + b, ctx)?;
+            let (chunks, _) = pt_blk.as_chunks::<8>();
+            for c in chunks {
+                push_unique(endian.read_u64(*c));
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for leaf_id in leaf_blks {
+        let leaf_bp = resolve_dnode_blkptr(dev, dnode, leaf_id, ctx)?;
+        let leaf_data = read_block(dev, &leaf_bp, ctx)?.data;
+        parse_fat_zap_leaf(&leaf_data, leaf_bp.byte_order(), &mut entries)?;
+    }
+    Ok(entries)
+}
+
+/// Look up a key by exact name in a ZAP object.
+pub fn zap_lookup<D: BlockDevice>(
+    dev: &D,
+    dnode: &DnodePhys,
+    key: &str,
+    ctx: &ZioReadContext<'_>,
+) -> Result<ZapEntry, ZfsError> {
+    let entries = read_zap_entries(dev, dnode, ctx)?;
+    entries
+        .into_iter()
+        .find(|e| e.name == key)
+        .ok_or(ZfsError::ZapKeyNotFound)
+}
+
+fn parse_micro_zap(blk: &[u8], endian: Endianness) -> Result<Vec<ZapEntry>, ZfsError> {
+    let mut out = Vec::new();
+    let mut off = 64usize;
+    while off + 64 <= blk.len() {
+        let name_bytes = &blk[off + 14..off + 64];
+        let nul = name_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_bytes.len());
+        if nul > 0 {
+            let val = endian.read_u64(blk[off..off + 8].try_into().unwrap());
+            let name =
+                core::str::from_utf8(&name_bytes[..nul]).map_err(|_| ZfsError::InvalidUtf8)?;
+            out.push(ZapEntry {
+                name: String::from(name),
+                int_size: 8,
+                raw_value: val.to_be_bytes().to_vec(),
+            });
+        }
+        off += 64;
+    }
+    Ok(out)
+}
+
+fn parse_fat_zap_leaf(
+    leaf: &[u8],
+    endian: Endianness,
+    out: &mut Vec<ZapEntry>,
+) -> Result<(), ZfsError> {
+    if leaf.len() < 512 || !leaf.len().is_power_of_two() {
+        return Err(ZfsError::InvalidDmuObject("invalid fatZAP leaf size"));
+    }
+    let btype = endian.read_u64(leaf[0..8].try_into().unwrap());
+    let magic = match endian {
+        Endianness::Little => u32::from_le_bytes(leaf[24..28].try_into().unwrap()),
+        Endianness::Big => u32::from_be_bytes(leaf[24..28].try_into().unwrap()),
+    };
+    if btype != ZBT_LEAF || magic != ZAP_LEAF_MAGIC {
+        return Err(ZfsError::InvalidDmuObject("invalid fatZAP leaf header"));
+    }
+
+    let bs = leaf.len().trailing_zeros() as usize;
+    let hash_entries = 1usize << (bs - 5);
+    let chunks_offset = 48 + hash_entries * 2;
+    if chunks_offset >= leaf.len() {
+        return Err(ZfsError::InvalidDmuObject(
+            "fatZAP chunks offset out of bounds",
+        ));
+    }
+    let num_chunks = (leaf.len() - chunks_offset) / ZAP_LEAF_CHUNKSIZE;
+
+    let read_u16 = |slice: &[u8]| match endian {
+        Endianness::Little => u16::from_le_bytes([slice[0], slice[1]]),
+        Endianness::Big => u16::from_be_bytes([slice[0], slice[1]]),
+    };
+
+    let read_chain = |start_chunk: u16, total_bytes: usize| -> Result<Vec<u8>, ZfsError> {
+        let mut buf = Vec::with_capacity(total_bytes);
+        let mut cur = start_chunk;
+        let mut hops = 0usize;
+        while buf.len() < total_bytes {
+            if cur == CHAIN_END || (cur as usize) >= num_chunks || hops > num_chunks {
+                return Err(ZfsError::InvalidDmuObject("fatZAP array chain broken"));
+            }
+            let c_off = chunks_offset + (cur as usize) * ZAP_LEAF_CHUNKSIZE;
+            if leaf[c_off] != ZAP_CHUNK_ARRAY {
+                return Err(ZfsError::InvalidDmuObject("fatZAP expected array chunk"));
+            }
+            let take = ZAP_LEAF_ARRAY_BYTES.min(total_bytes - buf.len());
+            buf.extend_from_slice(&leaf[c_off + 1..c_off + 1 + take]);
+            cur = read_u16(&leaf[c_off + 22..c_off + 24]);
+            hops += 1;
+        }
+        Ok(buf)
+    };
+
+    for idx in 0..num_chunks {
+        let off = chunks_offset + idx * ZAP_LEAF_CHUNKSIZE;
+        if leaf[off] != ZAP_CHUNK_ENTRY {
+            continue;
+        }
+        let int_size = leaf[off + 1];
+        let name_chunk = read_u16(&leaf[off + 4..off + 6]);
+        let name_numints = read_u16(&leaf[off + 6..off + 8]) as usize;
+        let value_chunk = read_u16(&leaf[off + 8..off + 10]);
+        let value_numints = read_u16(&leaf[off + 10..off + 12]) as usize;
+
+        let name_raw = read_chain(name_chunk, name_numints)?;
+        let nul = name_raw
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_raw.len());
+        let name = core::str::from_utf8(&name_raw[..nul]).map_err(|_| ZfsError::InvalidUtf8)?;
+
+        let val_bytes = (int_size as usize)
+            .checked_mul(value_numints)
+            .ok_or(ZfsError::InvalidDmuObject("fatZAP value size overflow"))?;
+        let raw_value = read_chain(value_chunk, val_bytes)?;
+
+        out.push(ZapEntry {
+            name: String::from(name),
+            int_size,
+            raw_value,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// High-level MOS & Dataset Crypto-Key Helpers
+// ---------------------------------------------------------------------------
+
+/// Decoded `dsl_dir_phys_t` fields relevant for traversing datasets & encryption keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DslDirPhys {
+    pub head_dataset_obj: u64,
+    pub parent_obj: u64,
+    pub child_dir_zapobj: u64,
+    pub props_zapobj: u64,
+}
+
+impl DslDirPhys {
+    pub fn parse(bonus: &[u8], endian: Endianness) -> Result<Self, ZfsError> {
+        if bonus.len() < 96 {
+            return Err(ZfsError::InvalidDmuObject("dsl_dir_phys_t bonus too short"));
+        }
+        Ok(Self {
+            head_dataset_obj: endian.read_u64(bonus[8..16].try_into().unwrap()),
+            parent_obj: endian.read_u64(bonus[16..24].try_into().unwrap()),
+            child_dir_zapobj: endian.read_u64(bonus[32..40].try_into().unwrap()),
+            props_zapobj: endian.read_u64(bonus[80..88].try_into().unwrap()),
+        })
+    }
+}
+
+/// Decoded `dsl_dataset_phys_t` fields (especially `ds_bp` pointing to the dataset's `objset_phys_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DslDatasetPhys {
+    pub dir_obj: u64,
+    pub guid: u64,
+    pub flags: u64,
+    pub bp: Blkptr,
+}
+
+impl DslDatasetPhys {
+    pub fn parse(bonus: &[u8], endian: Endianness) -> Result<Self, ZfsError> {
+        if bonus.len() < 128 + 128 {
+            return Err(ZfsError::InvalidDmuObject(
+                "dsl_dataset_phys_t bonus too short",
+            ));
+        }
+        let mut bp_raw = [0u8; BLKPTR_SIZE];
+        bp_raw.copy_from_slice(&bonus[128..128 + BLKPTR_SIZE]);
+        Ok(Self {
+            dir_obj: endian.read_u64(bonus[0..8].try_into().unwrap()),
+            guid: endian.read_u64(bonus[112..120].try_into().unwrap()),
+            flags: endian.read_u64(bonus[120..128].try_into().unwrap()),
+            bp: Blkptr::from_bytes(&bp_raw, endian),
+        })
+    }
+}
+
+/// Read the pool's optional 32-byte `org.illumos:checksum_salt` (for BLAKE3) and
+/// `root_dataset` object ID from the MOS Object Directory (object 1).
+pub fn read_mos_directory_info<D: BlockDevice>(
+    dev: &D,
+    mos: &ObjsetPhys,
+) -> Result<(u64, Option<[u8; 32]>), ZfsError> {
+    let ctx = ZioReadContext::default();
+    let dir_dn = read_dnode(dev, &mos.meta_dnode, DMU_POOL_DIRECTORY_OBJECT, &ctx)?;
+    let root_ds = zap_lookup(dev, &dir_dn, "root_dataset", &ctx)?.as_u64()?;
+    let salt = match zap_lookup(dev, &dir_dn, "org.illumos:checksum_salt", &ctx) {
+        Ok(entry) => {
+            let b = entry.as_bytes()?;
+            if b.len() == 32 {
+                let mut s = [0u8; 32];
+                s.copy_from_slice(b);
+                Some(s)
+            } else {
+                None
+            }
+        }
+        Err(ZfsError::ZapKeyNotFound) => None,
+        Err(e) => return Err(e),
+    };
+    Ok((root_ds, salt))
+}
+
+/// Read wrapped key parameters + optional PBKDF2 salt/iters from a `dsl_dir`'s
+/// `com.datto:crypto_key_obj` ZAP in the MOS.
+pub struct OnDiskCryptoKey {
+    pub dck_obj: u64,
+    pub keyformat: u64,
+    pub pbkdf2_salt: Option<u64>,
+    pub pbkdf2_iters: Option<u64>,
+    pub wrapped: WrappedKeyParams,
+}
+
+impl OnDiskCryptoKey {
+    /// Load wrapped encryption parameters for a `dsl_dir` object in `mos`.
+    pub fn load_for_dsl_dir<D: BlockDevice>(
+        dev: &D,
+        mos: &ObjsetPhys,
+        dsl_dir_obj: u64,
+        ctx: &ZioReadContext<'_>,
+    ) -> Result<Self, ZfsError> {
+        let dd_dn = read_dnode(dev, &mos.meta_dnode, dsl_dir_obj, ctx)?;
+        let dck_obj = zap_lookup(dev, &dd_dn, "com.datto:crypto_key_obj", ctx)?.as_u64()?;
+        let dck_dn = read_dnode(dev, &mos.meta_dnode, dck_obj, ctx)?;
+
+        let suite_raw = zap_lookup(dev, &dck_dn, "DSL_CRYPTO_SUITE", ctx)?.as_u64()?;
+        let suite = ZioCryptSuite::from_u64(suite_raw)?;
+        let guid = zap_lookup(dev, &dck_dn, "DSL_CRYPTO_GUID", ctx)?.as_u64()?;
+        let version = match zap_lookup(dev, &dck_dn, "DSL_CRYPTO_VERSION", ctx) {
+            Ok(e) => e.as_u64()?,
+            Err(ZfsError::ZapKeyNotFound) => 0,
+            Err(e) => return Err(e),
+        };
+
+        let master_entry = zap_lookup(dev, &dck_dn, "DSL_CRYPTO_MASTER_KEY_1", ctx)?;
+        let master_key_enc = master_entry.as_bytes()?.to_vec();
+
+        let hmac_entry = zap_lookup(dev, &dck_dn, "DSL_CRYPTO_HMAC_KEY_1", ctx)?;
+        let hmac_slice = hmac_entry.as_bytes()?;
+        if hmac_slice.len() != SHA512_HMAC_KEYLEN {
+            return Err(ZfsError::InvalidKeyLength {
+                expected: SHA512_HMAC_KEYLEN,
+                actual: hmac_slice.len(),
+            });
+        }
+        let mut hmac_key_enc = [0u8; SHA512_HMAC_KEYLEN];
+        hmac_key_enc.copy_from_slice(hmac_slice);
+
+        let iv_entry = zap_lookup(dev, &dck_dn, "DSL_CRYPTO_IV", ctx)?;
+        let iv_slice = iv_entry.as_bytes()?;
+        if iv_slice.len() != ZIO_DATA_IV_LEN {
+            return Err(ZfsError::InvalidKeyLength {
+                expected: ZIO_DATA_IV_LEN,
+                actual: iv_slice.len(),
+            });
+        }
+        let mut iv = [0u8; ZIO_DATA_IV_LEN];
+        iv.copy_from_slice(iv_slice);
+
+        let mac_entry = zap_lookup(dev, &dck_dn, "DSL_CRYPTO_MAC", ctx)?;
+        let mac_slice = mac_entry.as_bytes()?;
+        if mac_slice.len() != ZIO_DATA_MAC_LEN {
+            return Err(ZfsError::InvalidKeyLength {
+                expected: ZIO_DATA_MAC_LEN,
+                actual: mac_slice.len(),
+            });
+        }
+        let mut mac = [0u8; ZIO_DATA_MAC_LEN];
+        mac.copy_from_slice(mac_slice);
+
+        // `keyformat`, `pbkdf2salt`, and `pbkdf2iters` live in the encryption root's `dd_props_zapobj`
+        // (and/or in the dck ZAP). Check dck ZAP first, then fall back to `dd_props_zapobj`.
+        let dd_phys = DslDirPhys::parse(&dd_dn.bonus, dd_dn.endian)?;
+        let props_dn = read_dnode(dev, &mos.meta_dnode, dd_phys.props_zapobj, ctx)?;
+
+        let lookup_prop = |name: &str| -> Option<u64> {
+            zap_lookup(dev, &dck_dn, name, ctx)
+                .or_else(|_| zap_lookup(dev, &props_dn, name, ctx))
+                .ok()
+                .and_then(|e| e.as_u64().ok())
+        };
+
+        let keyformat = lookup_prop("keyformat").unwrap_or(1);
+        let pbkdf2_salt = lookup_prop("pbkdf2salt");
+        let pbkdf2_iters = lookup_prop("pbkdf2iters");
+
+        Ok(Self {
+            dck_obj,
+            keyformat,
+            pbkdf2_salt,
+            pbkdf2_iters,
+            wrapped: WrappedKeyParams {
+                suite,
+                version,
+                guid,
+                master_key_enc,
+                hmac_key_enc,
+                iv,
+                mac,
+            },
+        })
+    }
+
+    /// Unwrap using a 32-byte raw key (`keyformat=raw`).
+    pub fn unwrap_with_raw(&self, raw_key: &[u8]) -> Result<ZioCryptKey, ZfsError> {
+        let wkey = WrappingKey::from_raw_slice(raw_key)?;
+        ZioCryptKey::unwrap(&wkey, &self.wrapped)
+    }
+
+    /// Unwrap using a passphrase (`keyformat=passphrase`) with on-disk `pbkdf2salt` & `pbkdf2iters`.
+    pub fn unwrap_with_passphrase(&self, passphrase: &[u8]) -> Result<ZioCryptKey, ZfsError> {
+        let salt = self
+            .pbkdf2_salt
+            .ok_or(ZfsError::MissingConfigField("pbkdf2salt"))?;
+        let iters = self
+            .pbkdf2_iters
+            .ok_or(ZfsError::MissingConfigField("pbkdf2iters"))?;
+        let wkey = WrappingKey::from_passphrase(passphrase, salt, iters)?;
+        ZioCryptKey::unwrap(&wkey, &self.wrapped)
+    }
+}
