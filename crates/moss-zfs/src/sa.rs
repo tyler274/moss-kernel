@@ -103,6 +103,81 @@ const fn read_u32_e(bytes: [u8; 4], endian: Endianness) -> u32 {
     }
 }
 
+/// Zero-allocation SA buffer header parser shared by [`SaTable::parse_sa_buffer`]
+/// and Kani formal proofs. Returns `Ok(None)` for empty or all-zero SA headers,
+/// or `Ok(Some((layout_num, hdr_size)))` with `SA_HDR_MIN_SIZE <= hdr_size <= buf.len()`.
+pub(crate) fn parse_sa_header(
+    buf: &[u8],
+    endian: Endianness,
+) -> Result<Option<(u16, usize)>, ZfsError> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    if buf.len() < SA_HDR_MIN_SIZE {
+        return Err(ZfsError::InvalidSaHeader("buffer shorter than 8 bytes"));
+    }
+
+    let magic = read_u32_e([buf[0], buf[1], buf[2], buf[3]], endian);
+    let layout_info = read_u16_e([buf[4], buf[5]], endian);
+
+    // Newly created / fully spilled SA buffers may have an all-zero header.
+    if magic == 0 && layout_info == 0 {
+        return Ok(None);
+    }
+    if magic != SA_MAGIC {
+        return Err(ZfsError::InvalidSaHeader("bad SA_MAGIC"));
+    }
+
+    let raw_layout = layout_info & 0x03ff;
+    let layout_num = if raw_layout == 0 { 1 } else { raw_layout };
+    let hdr_size = usize::from((layout_info >> 10) & 0x3f) * 8;
+    if hdr_size < SA_HDR_MIN_SIZE || hdr_size > buf.len() {
+        return Err(ZfsError::InvalidSaHeader("SA header size out of bounds"));
+    }
+    Ok(Some((layout_num, hdr_size)))
+}
+
+/// Zero-allocation SA attribute stepper shared by [`SaTable::parse_sa_buffer`]
+/// and Kani formal proofs. Validates variable-length header offset and payload
+/// bounds, advances `*var_idx` and 8-byte-aligned `*off`, and returns the slice.
+pub(crate) fn step_sa_attr<'a>(
+    buf: &'a [u8],
+    endian: Endianness,
+    hdr_size: usize,
+    fixed_len: u16,
+    var_idx: &mut usize,
+    off: &mut usize,
+) -> Result<&'a [u8], ZfsError> {
+    let attr_len = if fixed_len != 0 {
+        usize::from(fixed_len)
+    } else {
+        let len_off = 6usize
+            .checked_add(var_idx.checked_mul(2).ok_or(ZfsError::InvalidSaHeader(
+                "SA variable length index overflow",
+            ))?)
+            .ok_or(ZfsError::InvalidSaHeader("SA length offset overflow"))?;
+        if len_off + 2 > hdr_size {
+            return Err(ZfsError::InvalidSaHeader(
+                "SA variable length exceeds header size",
+            ));
+        }
+        *var_idx += 1;
+        usize::from(read_u16_e([buf[len_off], buf[len_off + 1]], endian))
+    };
+
+    let start = *off;
+    let end = start
+        .checked_add(attr_len)
+        .ok_or(ZfsError::InvalidSaHeader("SA attribute offset overflow"))?;
+    if end > buf.len() {
+        return Err(ZfsError::InvalidSaHeader(
+            "SA attribute extends past buffer end",
+        ));
+    }
+    *off = align8(end).ok_or(ZfsError::InvalidSaHeader("SA alignment overflow"))?;
+    Ok(&buf[start..end])
+}
+
 impl SaTable {
     /// Create an empty `SaTable` (useful for unit tests and Kani proofs).
     #[must_use]
@@ -200,30 +275,9 @@ impl SaTable {
         endian: Endianness,
         out: &mut SaDecoded,
     ) -> Result<(), ZfsError> {
-        if buf.is_empty() {
+        let Some((layout_num, hdr_size)) = parse_sa_header(buf, endian)? else {
             return Ok(());
-        }
-        if buf.len() < SA_HDR_MIN_SIZE {
-            return Err(ZfsError::InvalidSaHeader("buffer shorter than 8 bytes"));
-        }
-
-        let magic = read_u32_e([buf[0], buf[1], buf[2], buf[3]], endian);
-        let layout_info = read_u16_e([buf[4], buf[5]], endian);
-
-        // Newly created / fully spilled SA buffers may have an all-zero header.
-        if magic == 0 && layout_info == 0 {
-            return Ok(());
-        }
-        if magic != SA_MAGIC {
-            return Err(ZfsError::InvalidSaHeader("bad SA_MAGIC"));
-        }
-
-        let raw_layout = layout_info & 0x03ff;
-        let layout_num = if raw_layout == 0 { 1 } else { raw_layout };
-        let hdr_size = usize::from((layout_info >> 10) & 0x3f) * 8;
-        if hdr_size < SA_HDR_MIN_SIZE || hdr_size > buf.len() {
-            return Err(ZfsError::InvalidSaHeader("SA header size out of bounds"));
-        }
+        };
 
         let Some(layout_attrs) = self.layouts.get(&layout_num) else {
             return Err(ZfsError::UnknownSaLayout(layout_num));
@@ -237,33 +291,8 @@ impl SaTable {
             let Some(def) = self.attrs_by_num.get(&attr_num) else {
                 return Err(ZfsError::InvalidSaHeader("unregistered SA attribute"));
             };
-            let attr_len = if def.length != 0 {
-                usize::from(def.length)
-            } else {
-                let len_off = 6usize
-                    .checked_add(var_idx.checked_mul(2).ok_or(ZfsError::InvalidSaHeader(
-                        "SA variable length index overflow",
-                    ))?)
-                    .ok_or(ZfsError::InvalidSaHeader("SA length offset overflow"))?;
-                if len_off + 2 > hdr_size {
-                    return Err(ZfsError::InvalidSaHeader(
-                        "SA variable length exceeds header size",
-                    ));
-                }
-                var_idx += 1;
-                usize::from(read_u16_e([buf[len_off], buf[len_off + 1]], endian))
-            };
-
-            let end = off
-                .checked_add(attr_len)
-                .ok_or(ZfsError::InvalidSaHeader("SA attribute offset overflow"))?;
-            if end > buf.len() {
-                return Err(ZfsError::InvalidSaHeader(
-                    "SA attribute extends past buffer end",
-                ));
-            }
-            out.values.insert(attr_num, buf[off..end].to_vec());
-            off = align8(end).ok_or(ZfsError::InvalidSaHeader("SA alignment overflow"))?;
+            let slice = step_sa_attr(buf, endian, hdr_size, def.length, &mut var_idx, &mut off)?;
+            out.values.insert(attr_num, slice.to_vec());
         }
 
         Ok(())

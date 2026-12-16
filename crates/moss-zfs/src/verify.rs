@@ -18,7 +18,7 @@ mod kani_proofs {
     use crate::crypto::ct_eq_16;
     use crate::error::ZfsError;
     use crate::nvlist::{parse_nvlist_stream_header, parse_nvpair_header};
-    use crate::sa::{SA_MAGIC, SaDecoded, SaTable};
+    use crate::sa::{SA_HDR_MIN_SIZE, SA_MAGIC, parse_sa_header, step_sa_attr};
     use crate::uberblock::{
         MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock, compare_uberblocks,
         elect_best_uberblock,
@@ -421,13 +421,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(28)]
     fn kani_sa_header_bounds_panic_free() {
-        let mut table = SaTable::new();
-        table.register_attr(0, 8, 0, "ZPL_MODE");
-        table.register_attr(1, 0, 3, "ZPL_SYMLINK");
-        table.register_layout(2, alloc::vec![0, 1]);
-
         let mut buf: [u8; 24] = kani::any();
         // Force SA_MAGIC in half the paths so the parser reaches layout & length stepping.
         let use_magic: bool = kani::any();
@@ -448,8 +442,25 @@ mod kani_proofs {
         }
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
-        let mut decoded = SaDecoded::default();
-        let _ = table.parse_sa_buffer(&buf[..len], endian, &mut decoded);
+        let slice = &buf[..len];
+        if let Ok(Some((layout_num, hdr_size))) = parse_sa_header(slice, endian) {
+            assert!(layout_num >= 1 && layout_num < 1024);
+            assert!(hdr_size >= SA_HDR_MIN_SIZE && hdr_size <= len);
+            assert_eq!(hdr_size % 8, 0);
+
+            let mut var_idx = 0usize;
+            let mut off = hdr_size;
+            if let Ok(fixed) = step_sa_attr(slice, endian, hdr_size, 8, &mut var_idx, &mut off) {
+                assert_eq!(fixed.len(), 8);
+                assert_eq!(var_idx, 0);
+                assert_eq!(off % 8, 0);
+                if let Ok(var) = step_sa_attr(slice, endian, hdr_size, 0, &mut var_idx, &mut off) {
+                    assert_eq!(var_idx, 1);
+                    assert!(var.len() <= len);
+                    assert_eq!(off % 8, 0);
+                }
+            }
+        }
     }
 }
 
