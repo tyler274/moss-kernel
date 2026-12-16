@@ -451,14 +451,13 @@ impl DrrStreamEncoder {
     }
 
     fn push_padded_payload(&mut self, data: &[u8]) {
+        let start = self.buf.len();
         self.buf.extend_from_slice(data);
-        fletcher4_incremental(&mut self.cksum, data);
         let rem = data.len() & 7;
         if rem != 0 {
             let pad = 8 - rem;
-            let zeros = [0u8; 8];
-            self.buf.extend_from_slice(&zeros[..pad]);
-            fletcher4_incremental(&mut self.cksum, &zeros[..pad]);
+            self.buf.extend_from_slice(&[0u8; 8][..pad]);
         }
+        fletcher4_incremental(&mut self.cksum, &self.buf[start..]);
     }
 }
