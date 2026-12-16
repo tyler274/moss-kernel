@@ -575,8 +575,9 @@ impl Filesystem for MossZfsFilesystem {
             .lock_save_irq()
             .writer
             .as_ref()
-            .map(|w| w.allocator().total_free_bytes() / CACHE_BLOCK_SIZE as u64)
-            .unwrap_or(0);
+            .map(|w| w.allocator().total_free_bytes() / CACHE_BLOCK_SIZE as u64);
+        let read_only = free_blocks.is_none();
+        let free_blocks = free_blocks.unwrap_or(0);
         Ok(FilesystemStats {
             magic: ZFS_SUPER_MAGIC,
             id: self.state.fs_id,
@@ -588,7 +589,7 @@ impl Filesystem for MossZfsFilesystem {
             files_free: 0,
             name_length: 255,
             fragment_size: CACHE_BLOCK_SIZE as u64,
-            flags: u64::from(self.state.rw.lock_save_irq().writer.is_none()), // ST_RDONLY
+            flags: u64::from(read_only), // ST_RDONLY
         })
     }
 

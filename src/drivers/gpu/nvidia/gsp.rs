@@ -128,15 +128,23 @@ impl GspRpcChannel {
             .map_err(|_| KernelError::InvalidValue)?;
         let off = self.cmdq_state.slot_byte_offset(slot);
         let frame = &mut self.cmdq_buf.as_mut_slice()[off..off + PAGE_SIZE];
-        let (header, payload) =
-            GspRpcHeader::parse_and_verify(frame).map_err(|_| KernelError::InvalidValue)?;
+        // Loop the frame back through the normal MSGQ consumer while both
+        // queues are host-owned. This is not a firmware acknowledgement.
+        self.statq_buf.as_mut_slice()[..PAGE_SIZE].copy_from_slice(frame);
+        frame.fill(0);
+        let (header, payload) = self
+            .poll_status(1)
+            .map_err(|_| KernelError::InvalidValue)?
+            .ok_or(KernelError::InvalidValue)?;
         if header.sequence != seq
             || header.function != GspEventCode::Nop.to_raw()
             || !payload.is_empty()
         {
             return Err(KernelError::InvalidValue);
         }
-        frame.fill(0);
+        self.statq_buf.as_mut_slice()[..PAGE_SIZE].fill(0);
+        self.statq_state = GspMsgQueueState::new(QUEUE_SLOT_COUNT, PAGE_SIZE as u32)
+            .ok_or(KernelError::InvalidValue)?;
         self.cmdq_state = GspMsgQueueState::new(QUEUE_SLOT_COUNT, PAGE_SIZE as u32)
             .ok_or(KernelError::InvalidValue)?;
         Ok(())
