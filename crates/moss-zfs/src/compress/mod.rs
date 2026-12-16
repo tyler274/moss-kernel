@@ -16,34 +16,41 @@ pub use self::zstd::{
     ZstdHeaderMeta, zfs_zstd_decompress, zfs_zstd_parse_header, zstd_decompress_frame,
 };
 
-/// Decompress an OpenZFS block payload (`src`) into an exact `lsize`-byte buffer
-/// according to `algo`.
-pub fn decompress(algo: CompressionAlgo, src: &[u8], lsize: usize) -> Result<Vec<u8>, ZfsError> {
+/// Decompress a non-ZSTD OpenZFS block payload (`src`) into caller-supplied `dst`
+/// without heap allocation.
+pub fn decompress_basic_into(
+    algo: CompressionAlgo,
+    src: &[u8],
+    dst: &mut [u8],
+) -> Result<(), ZfsError> {
     match algo {
         CompressionAlgo::Off | CompressionAlgo::Inherit | CompressionAlgo::On => {
-            if src.len() < lsize {
+            if src.len() < dst.len() {
                 return Err(ZfsError::DecompressionFailed(
                     "uncompressed source shorter than lsize",
                 ));
             }
-            Ok(src[..lsize].to_vec())
+            dst.copy_from_slice(&src[..dst.len()]);
+            Ok(())
         }
-        CompressionAlgo::Empty => Ok(vec![0u8; lsize]),
-        CompressionAlgo::Lz4 => {
-            let mut dst = vec![0u8; lsize];
-            zfs_lz4_decompress(src, &mut dst)?;
-            Ok(dst)
+        CompressionAlgo::Empty => {
+            dst.fill(0);
+            Ok(())
         }
-        CompressionAlgo::Zle => {
-            let mut dst = vec![0u8; lsize];
-            zfs_zle_decompress(src, &mut dst)?;
-            Ok(dst)
-        }
-        CompressionAlgo::Zstd => {
-            let mut dst = vec![0u8; lsize];
-            zfs_zstd_decompress(src, &mut dst)?;
-            Ok(dst)
-        }
+        CompressionAlgo::Lz4 => zfs_lz4_decompress(src, dst),
+        CompressionAlgo::Zle => zfs_zle_decompress(src, dst),
         other => Err(ZfsError::UnsupportedCompression(other as u8)),
     }
+}
+
+/// Decompress an OpenZFS block payload (`src`) into an exact `lsize`-byte buffer
+/// according to `algo`.
+pub fn decompress(algo: CompressionAlgo, src: &[u8], lsize: usize) -> Result<Vec<u8>, ZfsError> {
+    let mut dst = vec![0u8; lsize];
+    if algo == CompressionAlgo::Zstd {
+        zfs_zstd_decompress(src, &mut dst)?;
+    } else {
+        decompress_basic_into(algo, src, &mut dst)?;
+    }
+    Ok(dst)
 }

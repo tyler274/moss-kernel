@@ -13,7 +13,7 @@ use crate::checksum::{
     ChecksumAlgorithm, Endianness, ZIO_ECK_SIZE, ZioCksum, compute_block_checksum,
     verify_embedded_tail,
 };
-use crate::compress::decompress;
+use crate::compress::{decompress, decompress_basic_into};
 use crate::crypto::{ZioCryptKey, decode_bp_crypt_params, decode_bp_mac};
 use crate::error::ZfsError;
 
@@ -175,8 +175,9 @@ fn read_block_inner<D: BlockDevice>(
     })
 }
 
-/// Decode and decompress an embedded block pointer (`BP_IS_EMBEDDED`).
-pub fn read_embedded_bp(bp: &Blkptr) -> Result<ZioReadResult, ZfsError> {
+/// Zero-allocation helper to decode and decompress a non-ZSTD `BP_IS_EMBEDDED`
+/// `DATA` block pointer into `out`, returning the exact decoded `lsize`.
+pub(crate) fn read_embedded_bp_basic_into(bp: &Blkptr, out: &mut [u8]) -> Result<usize, ZfsError> {
     let etype = bp
         .embedded_type()
         .ok_or(ZfsError::DecompressionFailed("unknown embedded BP type"))?;
@@ -191,20 +192,50 @@ pub fn read_embedded_bp(bp: &Blkptr) -> Result<ZioReadResult, ZfsError> {
     let lsize =
         bp.embedded_lsize()
             .ok_or(ZfsError::DecompressionFailed("missing embedded BP lsize"))? as usize;
+    if lsize > out.len() {
+        return Err(ZfsError::InvalidBufferLength {
+            expected: lsize,
+            actual: out.len(),
+        });
+    }
+    let comp = bp
+        .compression()
+        .ok_or_else(|| ZfsError::UnsupportedCompression(bp.compression_raw()))?;
+    if comp == CompressionAlgo::Off && lsize != psize {
+        return Err(ZfsError::DecompressionFailed(
+            "uncompressed embedded BP lsize != psize",
+        ));
+    }
+    decompress_basic_into(comp, &raw_buf[..psize], &mut out[..lsize])?;
+    Ok(lsize)
+}
+
+/// Decode and decompress an embedded block pointer (`BP_IS_EMBEDDED`).
+pub fn read_embedded_bp(bp: &Blkptr) -> Result<ZioReadResult, ZfsError> {
+    let lsize =
+        bp.embedded_lsize()
+            .ok_or(ZfsError::DecompressionFailed("missing embedded BP lsize"))? as usize;
     let comp = bp
         .compression()
         .ok_or_else(|| ZfsError::UnsupportedCompression(bp.compression_raw()))?;
 
-    let data = if comp == CompressionAlgo::Off {
-        if lsize != psize {
+    let mut data = vec![0u8; lsize];
+    if comp == CompressionAlgo::Zstd {
+        let etype = bp
+            .embedded_type()
+            .ok_or(ZfsError::DecompressionFailed("unknown embedded BP type"))?;
+        if etype != EmbeddedType::Data {
             return Err(ZfsError::DecompressionFailed(
-                "uncompressed embedded BP lsize != psize",
+                "non-DATA embedded BP cannot be read as payload",
             ));
         }
-        raw_buf[..psize].to_vec()
+        let (raw_buf, psize) = bp.embedded_payload().ok_or(ZfsError::DecompressionFailed(
+            "invalid embedded BP payload size",
+        ))?;
+        data = decompress(comp, &raw_buf[..psize], lsize)?;
     } else {
-        decompress(comp, &raw_buf[..psize], lsize)?
-    };
+        read_embedded_bp_basic_into(bp, &mut data)?;
+    }
 
     Ok(ZioReadResult {
         data,

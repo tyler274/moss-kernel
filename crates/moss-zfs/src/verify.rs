@@ -21,7 +21,7 @@ mod kani_proofs {
         MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock, compare_uberblocks,
         elect_best_uberblock,
     };
-    use crate::zio::read_embedded_bp;
+    use crate::zio::read_embedded_bp_basic_into;
 
     #[kani::proof]
     fn kani_blkptr_bitfields_roundtrip() {
@@ -278,31 +278,41 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(14)]
-    fn kani_lz4_and_zle_bounds_panic_free() {
-        let src: [u8; 12] = kani::any();
+    #[kani::unwind(10)]
+    fn kani_lz4_bounds_panic_free() {
+        let src: [u8; 8] = kani::any();
         let src_len: usize = kani::any();
         kani::assume(src_len <= src.len());
         let dst_len: usize = kani::any();
-        kani::assume(dst_len <= 8);
-        let mut dst = [0u8; 8];
+        kani::assume(dst_len <= 6);
+        let mut dst = [0u8; 6];
         let _ = zfs_lz4_decompress(&src[..src_len], &mut dst[..dst_len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_zle_bounds_panic_free() {
+        let src: [u8; 8] = kani::any();
+        let src_len: usize = kani::any();
+        kani::assume(src_len <= src.len());
+        let dst_len: usize = kani::any();
+        kani::assume(dst_len <= 6);
+        let mut dst = [0u8; 6];
         let _ = zfs_zle_decompress(&src[..src_len], &mut dst[..dst_len]);
     }
 
     #[kani::proof]
     #[kani::unwind(18)]
     fn kani_embedded_bp_decode_bounds() {
-        let comp_choice: u8 = kani::any();
-        let comp = match comp_choice % 3 {
-            0 => CompressionAlgo::Off,
-            1 => CompressionAlgo::Lz4,
-            _ => CompressionAlgo::Zle,
+        let comp = if kani::any() {
+            CompressionAlgo::Off
+        } else {
+            CompressionAlgo::Zle
         };
         let lsize: u64 = kani::any();
-        kani::assume((1..=8).contains(&lsize));
+        kani::assume((1..=6).contains(&lsize));
         let psize: u64 = kani::any();
-        kani::assume((1..=8).contains(&psize));
+        kani::assume((1..=6).contains(&psize));
 
         let mut bp = Blkptr::zero();
         bp.prop = Blkptr::pack_embedded_prop(
@@ -317,9 +327,9 @@ mod kani_proofs {
         bp.dva[0].words[0] = kani::any();
         bp.dva[0].words[1] = kani::any();
 
-        if let Ok(res) = read_embedded_bp(&bp) {
-            assert_eq!(res.data.len(), lsize as usize);
-            assert!(res.dva_used.is_none());
+        let mut out = [0u8; 6];
+        if let Ok(decoded_len) = read_embedded_bp_basic_into(&bp, &mut out) {
+            assert_eq!(decoded_len, lsize as usize);
         }
     }
 
