@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use futures::future::{Either, select};
 use libkernel::driver::CharDevDescriptor;
-use libkernel::error::{FsError, KernelError, Result};
+use libkernel::error::{KernelError, Result};
 use libkernel::fs::OpenFlags;
 use libkernel::fs::attr::FilePermissions;
 use libkernel::memory::address::{TUA, UA};
@@ -105,21 +105,39 @@ unsafe impl UserCopyable for NtsyncWaitArgs {}
 
 #[derive(Clone, Copy)]
 enum NtsyncObjKind {
-    Sem { count: u32, max: u32 },
-    Mutex { owner: u32, count: u32 },
-    Event { manual: bool, signaled: bool },
+    Sem {
+        count: u32,
+        max: u32,
+    },
+    Mutex {
+        owner: u32,
+        count: u32,
+    },
+    Event {
+        manual: bool,
+        signaled: bool,
+        pulse_seq: u64,
+        active_waiters: usize,
+        pending_auto_pulses: usize,
+    },
 }
 
 impl NtsyncObjKind {
-    fn is_signaled(&self, req_owner: u32) -> bool {
+    fn is_signaled(&self, req_owner: u32, base_pulse_seq: u64) -> bool {
         match *self {
             Self::Sem { count, .. } => count > 0,
             Self::Mutex { owner, count } => owner == 0 || (owner == req_owner && count < u32::MAX),
-            Self::Event { signaled, .. } => signaled,
+            Self::Event {
+                manual,
+                signaled,
+                pulse_seq,
+                pending_auto_pulses,
+                ..
+            } => signaled || (pulse_seq > base_pulse_seq && (manual || pending_auto_pulses > 0)),
         }
     }
 
-    fn acquire(&mut self, req_owner: u32) {
+    fn acquire(&mut self, req_owner: u32, base_pulse_seq: u64) {
         match self {
             Self::Sem { count, .. } => {
                 *count = count.saturating_sub(1);
@@ -132,9 +150,19 @@ impl NtsyncObjKind {
                     *count += 1;
                 }
             }
-            Self::Event { manual, signaled } => {
-                if !*manual {
-                    *signaled = false;
+            Self::Event {
+                manual,
+                signaled,
+                pulse_seq,
+                pending_auto_pulses,
+                ..
+            } => {
+                if *signaled {
+                    if !*manual {
+                        *signaled = false;
+                    }
+                } else if *pulse_seq > base_pulse_seq && !*manual {
+                    *pending_auto_pulses = pending_auto_pulses.saturating_sub(1);
                 }
             }
         }
@@ -145,6 +173,94 @@ type ResolvedWaitObjs = (Vec<Arc<NtsyncObj>>, Option<Arc<NtsyncObj>>);
 
 struct NtsyncObj {
     kind: SpinLock<NtsyncObjKind>,
+}
+
+/// RAII guard registering an active waiter across every object in a wait call so
+/// `NTSYNC_IOC_EVENT_PULSE` wakes only waiters present when the pulse occurred.
+struct WaiterRegistration<'a> {
+    instance: &'a NtsyncInstance,
+    objs: &'a [Arc<NtsyncObj>],
+    alert: Option<&'a Arc<NtsyncObj>>,
+    obj_pulse_seqs: Vec<u64>,
+    alert_pulse_seq: u64,
+}
+
+impl<'a> WaiterRegistration<'a> {
+    fn new(
+        instance: &'a NtsyncInstance,
+        objs: &'a [Arc<NtsyncObj>],
+        alert: Option<&'a Arc<NtsyncObj>>,
+    ) -> Self {
+        let _guard = instance.op_lock.lock_save_irq();
+        let mut obj_pulse_seqs = Vec::with_capacity(objs.len());
+        for obj in objs {
+            let mut st = obj.kind.lock_save_irq();
+            if let NtsyncObjKind::Event {
+                pulse_seq,
+                active_waiters,
+                ..
+            } = &mut *st
+            {
+                *active_waiters += 1;
+                obj_pulse_seqs.push(*pulse_seq);
+            } else {
+                obj_pulse_seqs.push(0);
+            }
+        }
+        let alert_pulse_seq = if let Some(alert_obj) = alert {
+            let mut st = alert_obj.kind.lock_save_irq();
+            if let NtsyncObjKind::Event {
+                pulse_seq,
+                active_waiters,
+                ..
+            } = &mut *st
+            {
+                *active_waiters += 1;
+                *pulse_seq
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        Self {
+            instance,
+            objs,
+            alert,
+            obj_pulse_seqs,
+            alert_pulse_seq,
+        }
+    }
+}
+
+impl Drop for WaiterRegistration<'_> {
+    fn drop(&mut self) {
+        let _guard = self.instance.op_lock.lock_save_irq();
+        for obj in self.objs {
+            let mut st = obj.kind.lock_save_irq();
+            if let NtsyncObjKind::Event {
+                active_waiters,
+                pending_auto_pulses,
+                ..
+            } = &mut *st
+            {
+                *active_waiters = active_waiters.saturating_sub(1);
+                *pending_auto_pulses = (*pending_auto_pulses).min(*active_waiters);
+            }
+        }
+        if let Some(alert_obj) = self.alert {
+            let mut st = alert_obj.kind.lock_save_irq();
+            if let NtsyncObjKind::Event {
+                active_waiters,
+                pending_auto_pulses,
+                ..
+            } = &mut *st
+            {
+                *active_waiters = active_waiters.saturating_sub(1);
+                *pending_auto_pulses = (*pending_auto_pulses).min(*active_waiters);
+            }
+        }
+    }
 }
 
 struct NtsyncInstance {
@@ -264,54 +380,48 @@ impl NtsyncInstance {
         Ok((objs, alert_obj))
     }
 
-    fn try_wait_any(
-        &self,
-        objs: &[Arc<NtsyncObj>],
-        alert: Option<&Arc<NtsyncObj>>,
-        owner: u32,
-    ) -> Option<u32> {
+    fn try_wait_any(&self, reg: &WaiterRegistration<'_>, owner: u32) -> Option<u32> {
         let _guard = self.op_lock.lock_save_irq();
-        for (idx, obj) in objs.iter().enumerate() {
+        for (idx, obj) in reg.objs.iter().enumerate() {
+            let base = reg.obj_pulse_seqs[idx];
             let mut st = obj.kind.lock_save_irq();
-            if st.is_signaled(owner) {
-                st.acquire(owner);
+            if st.is_signaled(owner, base) {
+                st.acquire(owner, base);
                 return Some(idx as u32);
             }
         }
-        if let Some(alert_obj) = alert {
+        if let Some(alert_obj) = reg.alert {
             let mut st = alert_obj.kind.lock_save_irq();
-            if st.is_signaled(owner) {
-                st.acquire(owner);
-                return Some(objs.len() as u32);
+            if st.is_signaled(owner, reg.alert_pulse_seq) {
+                st.acquire(owner, reg.alert_pulse_seq);
+                return Some(reg.objs.len() as u32);
             }
         }
         None
     }
 
-    fn try_wait_all(
-        &self,
-        objs: &[Arc<NtsyncObj>],
-        alert: Option<&Arc<NtsyncObj>>,
-        owner: u32,
-    ) -> Option<u32> {
+    fn try_wait_all(&self, reg: &WaiterRegistration<'_>, owner: u32) -> Option<u32> {
         let _guard = self.op_lock.lock_save_irq();
-        if let Some(alert_obj) = alert {
+        if let Some(alert_obj) = reg.alert {
             let mut st = alert_obj.kind.lock_save_irq();
-            if st.is_signaled(owner) {
-                st.acquire(owner);
-                return Some(objs.len() as u32);
+            if st.is_signaled(owner, reg.alert_pulse_seq) {
+                st.acquire(owner, reg.alert_pulse_seq);
+                return Some(reg.objs.len() as u32);
             }
         }
-        if objs.is_empty() {
-            return None;
-        }
-        for obj in objs {
-            if !obj.kind.lock_save_irq().is_signaled(owner) {
+        for (idx, obj) in reg.objs.iter().enumerate() {
+            if !obj
+                .kind
+                .lock_save_irq()
+                .is_signaled(owner, reg.obj_pulse_seqs[idx])
+            {
                 return None;
             }
         }
-        for obj in objs {
-            obj.kind.lock_save_irq().acquire(owner);
+        for (idx, obj) in reg.objs.iter().enumerate() {
+            obj.kind
+                .lock_save_irq()
+                .acquire(owner, reg.obj_pulse_seqs[idx]);
         }
         Some(0)
     }
@@ -332,6 +442,7 @@ impl NtsyncInstance {
             Vec::new()
         };
         let (objs, alert_obj) = self.resolve_wait_objs(&fds, args.alert, wait_all)?;
+        let reg = WaiterRegistration::new(self, &objs, alert_obj.as_ref());
 
         let deadline = if args.timeout == u64::MAX {
             None
@@ -344,9 +455,9 @@ impl NtsyncInstance {
         loop {
             let gen_before = self.current_gen();
             let hit = if wait_all {
-                self.try_wait_all(&objs, alert_obj.as_ref(), args.owner)
+                self.try_wait_all(&reg, args.owner)
             } else {
-                self.try_wait_any(&objs, alert_obj.as_ref(), args.owner)
+                self.try_wait_any(&reg, args.owner)
             };
             if let Some(idx) = hit {
                 args.index = idx;
@@ -434,6 +545,9 @@ impl FileOps for NtsyncDevFileOps {
                 let fd = self.instance.create_obj_fd(NtsyncObjKind::Event {
                     manual: args.manual != 0,
                     signaled: args.signaled != 0,
+                    pulse_seq: 0,
+                    active_waiters: 0,
+                    pending_auto_pulses: 0,
                 })?;
                 Ok(fd.as_raw() as usize)
             }
@@ -448,6 +562,17 @@ struct NtsyncObjFileOps {
     instance: Arc<NtsyncInstance>,
     obj: Arc<NtsyncObj>,
     file_id: Arc<AtomicU64>,
+}
+
+impl Drop for NtsyncObjFileOps {
+    fn drop(&mut self) {
+        // Ensure process exit, `dup2` overwrite, and `O_CLOEXEC` `execve`
+        // cleanup remove the object handle even without an explicit `close()`.
+        let fid = self.file_id.load(Ordering::Acquire);
+        if fid != 0 {
+            self.instance.objects.lock_save_irq().remove(&fid);
+        }
+    }
 }
 
 #[async_trait]
@@ -598,19 +723,35 @@ impl FileOps for NtsyncObjFileOps {
                 Ok(0)
             }
             NTSYNC_IOC_EVENT_PULSE => {
-                let prev = {
+                let (prev, should_notify) = {
                     let _guard = self.instance.op_lock.lock_save_irq();
                     let mut st = self.obj.kind.lock_save_irq();
                     match &mut *st {
-                        NtsyncObjKind::Event { signaled, .. } => {
+                        NtsyncObjKind::Event {
+                            manual,
+                            signaled,
+                            pulse_seq,
+                            active_waiters,
+                            pending_auto_pulses,
+                        } => {
                             let prev = u32::from(*signaled);
                             *signaled = false;
-                            prev
+                            let wake = *active_waiters > 0;
+                            if wake {
+                                *pulse_seq = pulse_seq.wrapping_add(1);
+                                if !*manual {
+                                    *pending_auto_pulses =
+                                        pending_auto_pulses.saturating_add(1).min(*active_waiters);
+                                }
+                            }
+                            (prev, wake)
                         }
                         _ => return Err(KernelError::NotATty),
                     }
                 };
-                self.instance.notify_waiters();
+                if should_notify {
+                    self.instance.notify_waiters();
+                }
                 copy_to_user(TUA::<u32>::from_value(argp), prev).await?;
                 Ok(0)
             }
@@ -619,7 +760,9 @@ impl FileOps for NtsyncObjFileOps {
                     let _guard = self.instance.op_lock.lock_save_irq();
                     let st = self.obj.kind.lock_save_irq();
                     match *st {
-                        NtsyncObjKind::Event { manual, signaled } => NtsyncEventArgs {
+                        NtsyncObjKind::Event {
+                            manual, signaled, ..
+                        } => NtsyncEventArgs {
                             manual: u32::from(manual),
                             signaled: u32::from(signaled),
                         },
@@ -646,9 +789,6 @@ struct NtsyncDev;
 
 impl OpenableDevice for NtsyncDev {
     fn open(&self, flags: OpenFlags) -> Result<Arc<OpenFile>> {
-        if !flags.intersects(OpenFlags::O_RDWR | OpenFlags::O_WRONLY) {
-            return Err(FsError::PermissionDenied.into());
-        }
         Ok(Arc::new(OpenFile::new(
             Box::new(NtsyncDevFileOps {
                 instance: Arc::new(NtsyncInstance::new()),

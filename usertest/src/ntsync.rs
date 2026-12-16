@@ -11,6 +11,7 @@ const NTSYNC_IOC_MUTEX_UNLOCK: libc::c_ulong = 0xC008_4E85;
 const NTSYNC_IOC_CREATE_EVENT: libc::c_ulong = 0x4008_4E87;
 const NTSYNC_IOC_EVENT_SET: libc::c_ulong = 0x8004_4E88;
 const NTSYNC_IOC_EVENT_RESET: libc::c_ulong = 0x8004_4E89;
+const NTSYNC_IOC_EVENT_PULSE: libc::c_ulong = 0x8004_4E8A;
 const NTSYNC_IOC_SEM_READ: libc::c_ulong = 0x8008_4E8B;
 const NTSYNC_IOC_MUTEX_READ: libc::c_ulong = 0x8008_4E8C;
 const NTSYNC_IOC_EVENT_READ: libc::c_ulong = 0x8008_4E8D;
@@ -56,12 +57,33 @@ const _: () = {
 fn test_ntsync_primitives_and_waits() {
     unsafe {
         let path = CString::new("/dev/ntsync").unwrap();
+        let ro_dev = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        assert!(ro_dev >= 0, "open /dev/ntsync O_RDONLY should succeed");
+        libc::close(ro_dev);
+
         let dev = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         assert!(
             dev >= 0,
             "open /dev/ntsync failed: {:?}",
             std::io::Error::last_os_error()
         );
+
+        // WAIT_ALL(count=0) with infinite timeout returns 0 immediately (Linux parity)
+        let mut empty_wait = NtsyncWaitArgs {
+            timeout: u64::MAX,
+            objs: 0,
+            count: 0,
+            index: 99,
+            flags: 0,
+            owner: 7,
+            alert: 0,
+            pad: 0,
+        };
+        assert_eq!(
+            libc::ioctl(dev, NTSYNC_IOC_WAIT_ALL as _, &mut empty_wait),
+            0
+        );
+        assert_eq!(empty_wait.index, 0);
 
         // 1. Semaphore create, read, release, and wait
         let mut sem_args = NtsyncSemArgs { count: 1, max: 3 };
@@ -163,6 +185,36 @@ fn test_ntsync_primitives_and_waits() {
         assert_eq!(libc::ioctl(efd, NTSYNC_IOC_EVENT_READ as _, &mut eread), 0);
         assert_eq!(eread.signaled, 0);
 
+        // EVENT_PULSE wakes an active waiter while keeping signaled == 0
+        let pulse_waiter = std::thread::spawn(move || {
+            let any_objs = [efd as u32];
+            let mut w = NtsyncWaitArgs {
+                timeout: u64::MAX,
+                objs: any_objs.as_ptr() as u64,
+                count: 1,
+                index: 99,
+                flags: 0,
+                owner: 8,
+                alert: 0,
+                pad: 0,
+            };
+            assert_eq!(libc::ioctl(dev, NTSYNC_IOC_WAIT_ANY as _, &mut w), 0);
+            assert_eq!(w.index, 0);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut prev_pulse: u32 = 1;
+        assert_eq!(
+            libc::ioctl(efd, NTSYNC_IOC_EVENT_PULSE as _, &mut prev_pulse),
+            0
+        );
+        assert_eq!(prev_pulse, 0);
+        pulse_waiter.join().unwrap();
+        assert_eq!(libc::ioctl(efd, NTSYNC_IOC_EVENT_READ as _, &mut eread), 0);
+        assert_eq!(eread.signaled, 0);
+
+        // Overwriting an object FD via dup2 removes the stale handle cleanly
+        assert_eq!(libc::dup2(dev, sfd), sfd);
+
         libc::close(efd);
         libc::close(mfd);
         libc::close(sfd);
@@ -238,6 +290,12 @@ fn test_process_vm_writev_cross_proc() {
             libc::process_vm_writev(pid, &wliov, 1, &wriov, 1, 0),
             size_of::<u64>() as isize
         );
+
+        // Invalid flags != 0 and oversized iov counts must return EINVAL
+        assert_eq!(libc::process_vm_writev(pid, &wliov, 1, &wriov, 1, 1), -1);
+        assert_eq!(*libc::__errno_location(), libc::EINVAL);
+        assert_eq!(libc::process_vm_readv(pid, &liov, 2048, &riov, 1, 0), -1);
+        assert_eq!(*libc::__errno_location(), libc::EINVAL);
 
         let go = 1u8;
         assert_eq!(libc::write(p2c[1], (&raw const go).cast(), 1), 1);

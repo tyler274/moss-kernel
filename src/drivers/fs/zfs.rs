@@ -49,6 +49,8 @@ pub const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
 const CACHE_BLOCK_SIZE: usize = 4096;
 const CACHE_MAX_BLOCKS: usize = 256;
 const TRUNCATE_ZERO_CHUNK: usize = 64 * 1024;
+/// Maximum file bytes preserved on a shrinking `truncate`, bounded by `ZfsDatasetWriter::create_file`.
+const MAX_ZFS_TRUNCATE_KEEP_BYTES: usize = 384 * 1024;
 
 static MOUNTED_ZFS: SpinLock<Vec<Weak<ZfsMountState>>> = SpinLock::new(Vec::new());
 
@@ -517,9 +519,16 @@ impl Inode for MossZfsInode {
 
     async fn truncate(&self, size: u64) -> Result<()> {
         let ino = self.ino();
-        let st = self
-            .state
-            .with_zpl(|zpl| zpl.stat(ino).map_err(zfs_err_to_kernel))?;
+        let mut rw = self.state.rw.lock_save_irq();
+        // Flush any staged TXGs before inspecting committed size or performing a
+        // destructive unlink+recreate shrink so rollback has a clean on-disk anchor.
+        self.state.flush_locked(&mut rw)?;
+
+        let st = {
+            let zpl =
+                ZplFilesystem::open(&self.state.dev, &rw.dataset).map_err(zfs_err_to_kernel)?;
+            zpl.stat(ino).map_err(zfs_err_to_kernel)?
+        };
         if st.node_type != ZplNodeType::RegularFile {
             return Err(FsError::IsADirectory.into());
         }
@@ -527,18 +536,25 @@ impl Inode for MossZfsInode {
             return Ok(());
         }
         if size > st.size {
+            let add_bytes = size - st.size;
+            let writer = rw
+                .writer
+                .as_mut()
+                .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+            if add_bytes > writer.allocator().total_free_bytes() {
+                return Err(KernelError::NoMemory);
+            }
             let mut pos = st.size;
             let zeros = vec![0u8; TRUNCATE_ZERO_CHUNK];
-            return self.state.with_writer(|writer| {
-                while pos < size {
-                    let take = ((size - pos) as usize).min(TRUNCATE_ZERO_CHUNK);
-                    writer
-                        .write_file(ino, pos, &zeros[..take])
-                        .map_err(zfs_err_to_kernel)?;
-                    pos += take as u64;
-                }
-                Ok(())
-            });
+            while pos < size {
+                let take = ((size - pos) as usize).min(TRUNCATE_ZERO_CHUNK);
+                writer
+                    .write_file(ino, pos, &zeros[..take])
+                    .map_err(zfs_err_to_kernel)?;
+                pos += take as u64;
+            }
+            rw.dirty = true;
+            return Ok(());
         }
 
         // `ZfsDatasetWriter` does not shrink dnode size in place; replace the
@@ -548,39 +564,61 @@ impl Inode for MossZfsInode {
             return Err(KernelError::NotSupported);
         };
         let keep_len = usize::try_from(size).map_err(|_| KernelError::InvalidValue)?;
-        let mut kept = vec![0u8; keep_len];
-        if keep_len > 0 {
-            let mut read_off = 0usize;
-            self.state.with_zpl(|zpl| {
-                while read_off < keep_len {
-                    let n = zpl
-                        .read_file(ino, read_off as u64, &mut kept[read_off..])
-                        .map_err(zfs_err_to_kernel)?;
-                    if n == 0 {
-                        break;
-                    }
-                    read_off += n;
-                }
-                Ok(())
-            })?;
+        if keep_len > MAX_ZFS_TRUNCATE_KEEP_BYTES {
+            return Err(KernelError::NoMemory);
         }
-        let new_ino = self.state.with_writer(|writer| {
-            writer
-                .unlink(parent_ino, &name)
-                .map_err(zfs_err_to_kernel)?;
-            writer
-                .create_file(
-                    parent_ino,
-                    &name,
-                    st.mode & 0o7777,
-                    u64::from(st.uid),
-                    u64::from(st.gid),
-                    &kept,
-                )
-                .map_err(zfs_err_to_kernel)
-        })?;
-        self.ino.store(new_ino, Ordering::Release);
-        Ok(())
+
+        let mut kept = vec![0u8; keep_len];
+        {
+            let zpl =
+                ZplFilesystem::open(&self.state.dev, &rw.dataset).map_err(zfs_err_to_kernel)?;
+            // Guard against cached `(parent_ino, name)` becoming stale after a
+            // rename so `truncate` never unlinks an unrelated replacement entry.
+            let current = zpl.lookup(parent_ino, &name).map_err(zfs_err_to_kernel)?;
+            if current.ino != ino {
+                return Err(FsError::NotFound.into());
+            }
+            let mut read_off = 0usize;
+            while read_off < keep_len {
+                let n = zpl
+                    .read_file(ino, read_off as u64, &mut kept[read_off..])
+                    .map_err(zfs_err_to_kernel)?;
+                if n == 0 {
+                    break;
+                }
+                read_off += n;
+            }
+        }
+
+        let writer = rw
+            .writer
+            .as_mut()
+            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+        writer
+            .unlink(parent_ino, &name)
+            .map_err(zfs_err_to_kernel)?;
+        match writer.create_file(
+            parent_ino,
+            &name,
+            st.mode & 0o7777,
+            u64::from(st.uid),
+            u64::from(st.gid),
+            &kept,
+        ) {
+            Ok(new_ino) => {
+                rw.dirty = true;
+                self.ino.store(new_ino, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => {
+                // Roll back the staged `unlink` by reloading the writer from the
+                // last committed uberblock (`flush_locked` succeeded above).
+                rw.writer =
+                    ZfsDatasetWriter::open(self.state.dev.clone(), &self.state.pool_name).ok();
+                rw.dirty = false;
+                Err(zfs_err_to_kernel(err))
+            }
+        }
     }
 
     async fn getattr(&self) -> Result<FileAttr> {
@@ -683,20 +721,24 @@ impl Inode for MossZfsInode {
         }
         let old_parent_ino = old_zfs.ino();
         let new_parent_ino = self.ino();
+        let mut rw = self.state.rw.lock_save_irq();
+        self.state.flush_locked(&mut rw)?;
         if no_replace {
-            let exists = self
-                .state
-                .with_zpl(|zpl| Ok(zpl.lookup(new_parent_ino, new_name).is_ok()))?;
-            if exists {
+            let zpl =
+                ZplFilesystem::open(&self.state.dev, &rw.dataset).map_err(zfs_err_to_kernel)?;
+            if zpl.lookup(new_parent_ino, new_name).is_ok() {
                 return Err(FsError::AlreadyExists.into());
             }
         }
-        self.state.with_writer(|writer| {
-            writer
-                .rename(old_parent_ino, old_name, new_parent_ino, new_name)
-                .map(|_| ())
-                .map_err(zfs_err_to_kernel)
-        })
+        let writer = rw
+            .writer
+            .as_mut()
+            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+        writer
+            .rename(old_parent_ino, old_name, new_parent_ino, new_name)
+            .map_err(zfs_err_to_kernel)?;
+        rw.dirty = true;
+        Ok(())
     }
 
     async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
