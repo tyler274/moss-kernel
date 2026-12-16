@@ -1,0 +1,21 @@
+[package]
+name = "libkernel-proc-vm"
+version = "0.2.2"
+edition = "2024"
+description = "Process virtual-memory management (VMAs, memory maps, CoW, ELF loading)"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+libkernel-core = { workspace = true }
+libkernel-memory = { workspace = true, features = ["address_space"] }
+libkernel-vfs = { workspace = true }
+object = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+libkernel-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

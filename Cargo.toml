@@ -1,12 +1,51 @@
 [workspace]
-members = ["libkernel", "moss-macros", "uefi-stub", "usertest"]
+members = [
+    "crates/libkernel-core",
+    "crates/libkernel-cpu",
+    "crates/libkernel-pci",
+    "crates/libkernel-proc",
+    "crates/libkernel-sync",
+    "crates/libkernel-memory",
+    "crates/libkernel-arch",
+    "crates/libkernel-vfs",
+    "crates/libkernel-fs-ext4",
+    "crates/libkernel-fs-fat32",
+    "crates/libkernel-fs-squashfs",
+    "crates/libkernel-fs-tmpfs",
+    "crates/libkernel-proc-vm",
+    "libkernel",
+    "moss-macros",
+    "uefi-stub",
+    "usertest",
+]
 
 [workspace.dependencies]
 async-trait = "0.1.89"
 bitflags = "2.11"
+ext4plus = "0.1.0-rc.2"
+intrusive-collections = { version = "0.10.0", default-features = false }
 log = "0.4"
+object = { version = "0.39.0", default-features = false, features = ["core", "elf", "read_core"] }
 paste = "1.0.15"
 rand = { version = "0.10", default-features = false }
+ringbuf = { version = "0.4.8", default-features = false, features = ["alloc"] }
+thiserror = { version = "2.0.12", default-features = false }
+tock-registers = "0.10.1"
+tokio = { version = "1.47.1", features = ["full"] }
+
+libkernel-core = { path = "crates/libkernel-core" }
+libkernel-cpu = { path = "crates/libkernel-cpu" }
+libkernel-pci = { path = "crates/libkernel-pci" }
+libkernel-proc = { path = "crates/libkernel-proc" }
+libkernel-sync = { path = "crates/libkernel-sync" }
+libkernel-memory = { path = "crates/libkernel-memory" }
+libkernel-arch = { path = "crates/libkernel-arch" }
+libkernel-vfs = { path = "crates/libkernel-vfs" }
+libkernel-fs-ext4 = { path = "crates/libkernel-fs-ext4" }
+libkernel-fs-fat32 = { path = "crates/libkernel-fs-fat32" }
+libkernel-fs-squashfs = { path = "crates/libkernel-fs-squashfs" }
+libkernel-fs-tmpfs = { path = "crates/libkernel-fs-tmpfs" }
+libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

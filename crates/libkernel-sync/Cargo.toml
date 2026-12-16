@@ -1,0 +1,17 @@
+[package]
+name = "libkernel-sync"
+version = "0.2.2"
+edition = "2024"
+description = "Async-aware spinlocks, mutexes, rwlocks, condvars, channels, and per-CPU storage"
+license = "MIT"
+
+[dependencies]
+libkernel-core = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+libkernel-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

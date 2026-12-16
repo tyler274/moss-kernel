@@ -1,0 +1,13 @@
+[package]
+name = "libkernel-proc"
+version = "0.2.2"
+edition = "2024"
+description = "Process identity (UID/GID) and Linux-compatible capability sets"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+libkernel-core = { workspace = true }
+
+[lints]
+workspace = true

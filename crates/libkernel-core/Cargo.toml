@@ -1,0 +1,16 @@
+[package]
+name = "libkernel-core"
+version = "0.2.2"
+edition = "2024"
+description = "Core error, CPU, device descriptor, and Pod abstractions for libkernel"
+license = "MIT"
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

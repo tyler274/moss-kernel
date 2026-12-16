@@ -11,46 +11,42 @@ categories = ["no-std", "os", "embedded"]
 
 [features]
 default = []
-sync = ["dep:log"]
-alloc = ["sync", "dep:intrusive-collections"]
-paging = ["alloc", "dep:tock-registers", "dep:paste"]
-proc = ["dep:bitflags"]
-address_space = ["paging"]
-fs = ["proc", "sync", "dep:async-trait", "dep:ext4plus"]
-proc_vm = ["address_space", "fs", "dep:object"]
-kbuf = ["sync", "dep:ringbuf"]
+sync = ["dep:libkernel-sync"]
+alloc = ["sync", "libkernel-memory/alloc"]
+paging = ["alloc", "libkernel-memory/paging", "dep:libkernel-arch"]
+proc = ["dep:libkernel-proc"]
+address_space = ["paging", "libkernel-memory/address_space", "libkernel-vfs?/ramdisk"]
+fs = [
+    "proc",
+    "sync",
+    "dep:libkernel-vfs",
+    "dep:libkernel-fs-ext4",
+    "dep:libkernel-fs-fat32",
+    "dep:libkernel-fs-squashfs",
+    "dep:libkernel-fs-tmpfs",
+]
+proc_vm = ["address_space", "fs", "dep:libkernel-proc-vm"]
+kbuf = ["sync", "libkernel-memory/kbuf"]
 all = ["paging", "address_space", "fs", "proc_vm", "kbuf"]
 
 [dependencies]
-# Always-on dependencies
-thiserror = { version = "2.0.12", default-features = false }
+libkernel-core = { workspace = true }
+libkernel-cpu = { workspace = true }
+libkernel-memory = { workspace = true }
+libkernel-pci = { workspace = true }
 
-# sync
-log = { workspace = true, optional = true }
-
-# proc
-bitflags = { workspace = true, optional = true }
-
-# alloc
-intrusive-collections = { version = "0.10.0", default-features = false, optional = true }
-
-# paging
-paste = { workspace = true, optional = true }
-tock-registers = { version = "0.10.1", optional = true }
-
-# fs
-async-trait = { workspace = true, optional = true }
-ext4plus = { version = "0.1.0-rc.2", optional = true }
-
-# proc_vm
-object = { version = "0.39.0", default-features = false, features = ["core", "elf", "read_core"], optional = true }
-
-# kbuf
-ringbuf = { version = "0.4.8", default-features = false, features = ["alloc"], optional = true }
+libkernel-arch = { workspace = true, optional = true }
+libkernel-fs-ext4 = { workspace = true, optional = true }
+libkernel-fs-fat32 = { workspace = true, optional = true }
+libkernel-fs-squashfs = { workspace = true, optional = true }
+libkernel-fs-tmpfs = { workspace = true, optional = true }
+libkernel-proc = { workspace = true, optional = true }
+libkernel-proc-vm = { workspace = true, optional = true }
+libkernel-sync = { workspace = true, optional = true }
+libkernel-vfs = { workspace = true, optional = true }
 
 [dev-dependencies]
-rand = { workspace = true, features = ["default"] }
-tokio = { version = "1.47.1", features = ["full"] }
+libkernel-core = { workspace = true, features = ["test-utils"] }
 
 [lints]
 workspace = true

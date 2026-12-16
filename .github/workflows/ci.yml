@@ -42,18 +42,28 @@ jobs:
           cargo clippy -p moss-uefi --target x86_64-unknown-uefi -- -D warnings
           cargo clippy -p moss-uefi --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
-      - name: Run clippy for libkernel (all features, including tests)
+      - name: Run clippy for libkernel workspace crates (all features & targets)
         run: >
-          cargo clippy -p libkernel
+          cargo clippy
+          -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc
+          -p libkernel-sync -p libkernel-memory -p libkernel-arch
+          -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32
+          -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm
+          -p libkernel
           --target x86_64-unknown-linux-gnu
           --all-features --all-targets -- -D warnings
 
-      - name: Run libkernel & moss-uefi unit tests (arm64 + x86_64 paging, core & UEFI)
+      - name: Run libkernel workspace & moss-uefi unit tests (arm64 + x86_64 paging, core & UEFI)
         run: |
-          cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu
-          cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu arch::arm64
-          cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu arch::x86_64
-          cargo test -p moss-uefi --target x86_64-unknown-linux-gnu
+          cargo test \
+            -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc \
+            -p libkernel-sync -p libkernel-memory -p libkernel-arch \
+            -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32 \
+            -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm \
+            -p libkernel -p moss-uefi \
+            --all-features --target x86_64-unknown-linux-gnu
+          cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu arm64
+          cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu x86_64
 
       - name: Build and verify x86_64 bare-metal ELF and UEFI PE32+ UKI
         run: |
@@ -65,33 +75,54 @@ jobs:
           ./scripts/build-uefi-x86_64.sh --debug --kernel-elf target/x86_64-unknown-none/debug/moss --out build/moss-x86_64-debug.efi
           head -c 2 build/moss-x86_64-debug.efi | grep -q "MZ"
 
-  libkernel-features:
+  libkernel-crates:
+    name: Subcrate isolation — no_std checks, feature slices, and standalone crate tests
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      # Use the toolchain from rust-toolchain.toml
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
 
-      - name: Install cargo-hack
-        uses: taiki-e/install-action@cargo-hack
+      - name: Verify no_std builds across libkernel-* subcrates
+        run: |
+          for pkg in \
+            libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
+            libkernel-sync libkernel-memory libkernel-arch \
+            libkernel-vfs libkernel-fs-ext4 libkernel-fs-fat32 \
+            libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm
+          do
+            cargo check -p "$pkg" --no-default-features --target x86_64-unknown-none
+          done
+          cargo check -p libkernel-memory --all-features --target x86_64-unknown-none
+          cargo check -p libkernel-vfs --all-features --target x86_64-unknown-none
 
-      - name: Check libkernel for every feature combination
-        run: >
-          cargo hack check -p libkernel
-          --target x86_64-unknown-linux-gnu
-          --feature-powerset --no-dev-deps --keep-going
+      - name: Verify libkernel facade feature slices
+        run: |
+          cargo check -p libkernel --no-default-features --target x86_64-unknown-none
+          for feat in sync alloc paging proc address_space fs proc_vm kbuf all; do
+            cargo check -p libkernel --no-default-features --features "$feat" --target x86_64-unknown-none
+          done
 
-      - name: Test libkernel for every feature combination
-        run: >
-          cargo hack test -p libkernel
-          --target x86_64-unknown-linux-gnu
-          --feature-powerset --keep-going
+      - name: Verify standalone per-crate host tests
+        run: |
+          for pkg in \
+            libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
+            libkernel-sync libkernel-arch \
+            libkernel-fs-ext4 libkernel-fs-fat32 \
+            libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm \
+            libkernel
+          do
+            cargo test -p "$pkg" --target x86_64-unknown-linux-gnu
+          done
+          cargo test -p libkernel-memory --no-default-features --target x86_64-unknown-linux-gnu
+          cargo test -p libkernel-memory --all-features --target x86_64-unknown-linux-gnu
+          cargo test -p libkernel-vfs --all-features --target x86_64-unknown-linux-gnu
+          cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu
 
   tier1-x86_64-firecracker:
     name: Tier 1 — x86_64 usertest ext4 rootfs & Firecracker SMP boot
@@ -146,7 +177,12 @@ jobs:
           cargo install --locked --target x86_64-unknown-linux-gnu kani-verifier
           cargo kani setup
 
-      - name: Run libkernel Kani formal proofs
+      - name: Run libkernel workspace Kani formal proofs
         env:
           CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
-        run: cargo kani --package libkernel --all-features
+        run: |
+          cargo kani --package libkernel-cpu
+          cargo kani --package libkernel-pci
+          cargo kani --package libkernel-memory --all-features
+          cargo kani --package libkernel-arch
+          cargo kani --package libkernel-fs-squashfs

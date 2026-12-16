@@ -1,0 +1,20 @@
+[package]
+name = "libkernel-fs-squashfs"
+version = "0.2.2"
+edition = "2024"
+description = "SquashFS filesystem driver built on libkernel-vfs"
+license = "MIT"
+
+[dependencies]
+async-trait = { workspace = true }
+bitflags = { workspace = true }
+libkernel-core = { workspace = true }
+libkernel-proc = { workspace = true }
+libkernel-vfs = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

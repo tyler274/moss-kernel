@@ -1,0 +1,20 @@
+[package]
+name = "libkernel-arch"
+version = "0.2.2"
+edition = "2024"
+description = "Architecture-specific paging implementations for arm64 and x86_64"
+license = "MIT"
+
+[dependencies]
+libkernel-core = { workspace = true }
+libkernel-memory = { workspace = true, features = ["paging"] }
+log = { workspace = true }
+paste = { workspace = true }
+tock-registers = { workspace = true }
+
+[dev-dependencies]
+libkernel-core = { workspace = true, features = ["test-utils"] }
+libkernel-memory = { workspace = true, features = ["test-utils"] }
+
+[lints]
+workspace = true

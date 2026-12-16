@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-cpu"
+version = "0.2.2"
+edition = "2024"
+description = "CPU feature masks, FPU/XSAVE state invariants, and fault recovery tables"
+license = "MIT"
+
+[lints]
+workspace = true

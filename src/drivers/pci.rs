@@ -2,7 +2,7 @@
 //! 32/64-bit BAR decoding & assignment, PAT `WC`/`UC` MMIO mapping, and
 //! MSI/MSI-X interrupt wiring.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use libkernel::{
@@ -623,7 +623,6 @@ pub fn configure_msi_or_msix(dev: &PciDevice, handler: Option<fn(u8)>) -> PciInt
         return PciInterruptMode::Msi { vector: vec };
     }
 
-    let _ = Arc::<u8>::new;
     if dev.irq_line != 0xFF {
         PciInterruptMode::IntX { gsi: dev.irq_line }
     } else {

@@ -1,0 +1,30 @@
+[package]
+name = "libkernel-memory"
+version = "0.2.2"
+edition = "2024"
+description = "Typed addresses, regions, page allocators, paging traits, address spaces, and kbuf"
+license = "MIT"
+
+[features]
+default = []
+alloc = ["dep:libkernel-sync", "dep:intrusive-collections", "dep:log"]
+paging = ["alloc"]
+address_space = ["paging"]
+kbuf = ["dep:libkernel-sync", "dep:ringbuf"]
+all = ["alloc", "paging", "address_space", "kbuf"]
+test-utils = ["alloc", "paging", "libkernel-core/test-utils"]
+
+[dependencies]
+intrusive-collections = { workspace = true, optional = true }
+libkernel-core = { workspace = true }
+libkernel-sync = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+ringbuf = { workspace = true, optional = true }
+
+[dev-dependencies]
+libkernel-core = { workspace = true, features = ["test-utils"] }
+rand = { workspace = true, features = ["default"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

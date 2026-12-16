@@ -57,8 +57,7 @@ impl OwnedTask {
         user_ctx: UserCtx,
         code_map: VMArea,
     ) -> Self {
-        // SAFETY: The code page will have been mapped corresponding to the VMA.
-        let vm = unsafe { ProcessVM::from_vma_and_address_space(code_map, addr_space) };
+        let vm = ProcessVM::from_vma_and_address_space(code_map, addr_space);
 
         let thread_group_builder = ThreadGroupBuilder::new(Tgid::idle())
             .with_priority(i8::MIN)

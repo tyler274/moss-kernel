@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-pci"
+version = "0.2.2"
+edition = "2024"
+description = "Architecture-independent PCIe ECAM, BAR decoding, MSI/MSI-X, and NVMe queue helpers"
+license = "MIT"
+
+[dependencies]
+libkernel-core = { workspace = true }
+
+[lints]
+workspace = true

@@ -2,10 +2,7 @@
 
 Architecture-independent kernel building blocks for operating systems.
 
-`libkernel` provides the core abstractions that a kernel needs to manage memory,
-processes, filesystems, and synchronisation, agnostic of the an underlying CPU
-architecture. It is designed to run in a `no_std` environment and uses feature
-gates to keep the dependency footprint minimal.
+`libkernel` is a thin re-export facade over the composable `libkernel-*` workspace crates (`libkernel-core`, `libkernel-cpu`, `libkernel-pci`, `libkernel-proc`, `libkernel-sync`, `libkernel-memory`, `libkernel-arch`, `libkernel-vfs`, `libkernel-fs-{ext4,fat32,squashfs,tmpfs}`, `libkernel-proc-vm`), designed to run in a `no_std` environment and preserve backwards-compatible feature gates.
 
 ## Feature gates
 

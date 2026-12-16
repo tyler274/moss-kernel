@@ -1,0 +1,21 @@
+[package]
+name = "libkernel-fs-tmpfs"
+version = "0.2.2"
+edition = "2024"
+description = "In-memory temporary filesystem (tmpfs) built on libkernel-vfs and libkernel-memory"
+license = "MIT"
+
+[dependencies]
+async-trait = { workspace = true }
+libkernel-core = { workspace = true }
+libkernel-memory = { workspace = true, features = ["alloc"] }
+libkernel-sync = { workspace = true }
+libkernel-vfs = { workspace = true }
+
+[dev-dependencies]
+libkernel-core = { workspace = true, features = ["test-utils"] }
+libkernel-memory = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

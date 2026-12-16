@@ -384,6 +384,9 @@ impl NvmeDevice {
         let flbas = id_ns[26] & 0xF;
         let lbaf_off = 128 + (flbas as usize) * 4;
         let lbads = id_ns[lbaf_off + 2];
+        if !(9..=16).contains(&lbads) {
+            return Err(KernelError::InvalidValue);
+        }
         let lba_size = 1usize << (lbads as usize);
 
         // Admin Create I/O Completion Queue (opcode 0x05): QID=1, QSIZE=63, IV=0, IEN=1, PC=1.

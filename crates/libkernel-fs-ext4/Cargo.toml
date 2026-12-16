@@ -1,0 +1,22 @@
+[package]
+name = "libkernel-fs-ext4"
+version = "0.2.2"
+edition = "2024"
+description = "ext4 filesystem driver built on libkernel-vfs and ext4plus"
+license = "MIT"
+
+[dependencies]
+async-trait = { workspace = true }
+ext4plus = { workspace = true }
+libkernel-core = { workspace = true }
+libkernel-proc = { workspace = true }
+libkernel-sync = { workspace = true }
+libkernel-vfs = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+libkernel-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
