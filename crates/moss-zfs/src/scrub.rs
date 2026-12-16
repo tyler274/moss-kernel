@@ -54,14 +54,17 @@ pub struct ScrubReport {
     pub datasets_scanned: usize,
     /// Number of snapshots scanned.
     pub snapshots_scanned: usize,
+    /// Encrypted datasets and snapshots skipped because no key was supplied.
+    pub locked_objsets: usize,
 }
 
 impl ScrubReport {
-    /// Returns `true` if all 4 labels are valid, zero unrecoverable errors exist,
-    /// and any detected DVA errors were successfully repaired.
+    /// Returns `true` if all 4 labels are valid, no locked objsets were skipped,
+    /// and all detected errors were successfully repaired.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
         self.valid_labels == VDEV_LABELS
+            && self.locked_objsets == 0
             && self.unrecoverable_errors == 0
             && self.io_errors == 0
             && self.checksum_errors == self.repaired_dvas
@@ -245,24 +248,21 @@ fn scrub_pool_with_probe_and_report<D: BlockDeviceMut>(
         (ds_list, snaps)
     };
 
-    let key_for = |name: &str| -> DatasetKey<'_> {
-        let base = name.split('@').next().unwrap_or(name);
-        for &(kname, k) in keys {
-            if kname == name || kname == base {
-                return k;
-            }
+    let open_for_scrub = |device: &D, name: &str| {
+        let lookup = |spec: &str| keys.iter().find(|(n, _)| *n == spec).map(|(_, k)| *k);
+        let key = lookup(name)
+            .or_else(|| name.split_once('@').and_then(|(base, _)| lookup(base)))
+            .unwrap_or_default();
+        let pool = ZfsPool::open_with_probe(device, probe.clone())?;
+        match pool.open_dataset(name, key) {
+            Err(ZfsError::MissingEncryptionKey) if matches!(key, DatasetKey::None) => Ok(None),
+            result => result.map(Some),
         }
-        DatasetKey::None
     };
 
     for ds in &datasets {
-        report.datasets_scanned += 1;
-        let k = key_for(&ds.name);
-        let opened = {
-            let pool = ZfsPool::open_with_probe(&*dev, probe.clone())?;
-            pool.open_dataset(&ds.name, k)
-        };
-        if let Ok(opened) = opened {
+        if let Some(opened) = open_for_scrub(dev, &ds.name)? {
+            report.datasets_scanned += 1;
             let ds_ctx = opened.zio_context();
             let ds_bp = opened.dsl_dataset.bp;
             if let Some(ds_bytes) =
@@ -286,18 +286,15 @@ fn scrub_pool_with_probe_and_report<D: BlockDeviceMut>(
                     true,
                 )?;
             }
+        } else {
+            report.locked_objsets += 1;
         }
     }
 
     for (ds_name, snap_name) in &snap_specs {
-        report.snapshots_scanned += 1;
         let spec = alloc::format!("{ds_name}@{snap_name}");
-        let k = key_for(&spec);
-        let opened = {
-            let pool = ZfsPool::open_with_probe(&*dev, probe.clone())?;
-            pool.open_dataset(&spec, k)
-        };
-        if let Ok(opened) = opened {
+        if let Some(opened) = open_for_scrub(dev, &spec)? {
+            report.snapshots_scanned += 1;
             let ds_ctx = opened.zio_context();
             let ds_bp = opened.dsl_dataset.bp;
             if let Some(ds_bytes) =
@@ -314,6 +311,8 @@ fn scrub_pool_with_probe_and_report<D: BlockDeviceMut>(
                     true,
                 )?;
             }
+        } else {
+            report.locked_objsets += 1;
         }
     }
 

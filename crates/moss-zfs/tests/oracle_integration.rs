@@ -2463,6 +2463,39 @@ fn oracle_m5f_raidz1_and_raidz2_rw_cow_txg_and_telemetry() {
 }
 
 #[test]
+fn encrypted_raidz_scrub_checks_dataset_and_snapshot_keys() {
+    use moss_zfs::{
+        DatasetKey, RaidzParity, RaidzVdev, VecDevice, ZfsDatasetWriter, scrub_raidz_pool,
+    };
+
+    let key = DatasetKey::Raw(&[0x42; 32]);
+    let wrong = DatasetKey::Raw(&[0xee; 32]);
+    let disks = common::build_minimal_synthetic_encrypted_raidz_pool(RaidzParity::Raidz1, 3, key);
+    let rz = RaidzVdev::open(disks.into_iter().map(|d| Some(VecDevice::new(d))).collect()).unwrap();
+    let mut writer = ZfsDatasetWriter::open_with_key(rz, "testpool", key).unwrap();
+    writer.create_snapshot("boot").unwrap();
+    let mut rz = writer.into_device();
+
+    assert!(scrub_raidz_pool(&mut rz, false, &[("testpool", wrong)]).is_err());
+    for keys in [
+        [("testpool", key), ("testpool@boot", wrong)],
+        [("testpool@boot", wrong), ("testpool", key)],
+    ] {
+        assert!(scrub_raidz_pool(&mut rz, false, &keys).is_err());
+    }
+    let locked = scrub_raidz_pool(&mut rz, false, &[]).unwrap();
+    assert!(!locked.is_clean());
+    assert_eq!(locked.locked_objsets, 2);
+    assert_eq!((locked.datasets_scanned, locked.snapshots_scanned), (0, 0));
+    let unlocked = scrub_raidz_pool(&mut rz, false, &[("testpool", key)]).unwrap();
+    assert!(unlocked.is_clean());
+    assert_eq!(
+        (unlocked.datasets_scanned, unlocked.snapshots_scanned),
+        (1, 1)
+    );
+}
+
+#[test]
 fn oracle_m5h_encrypted_raidz1_and_raidz2_rw_cow_txg_clones_self_heal() {
     use moss_zfs::{
         DatasetKey, OnDiskCryptoKey, RaidzParity, RaidzVdev, VecDevice, ZfsDatasetWriter, ZfsPool,
