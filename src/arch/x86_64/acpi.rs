@@ -73,6 +73,9 @@ impl AcpiTables {
 }
 
 static ACPI_TABLES: SyncUnsafeCell<AcpiTables> = SyncUnsafeCell::new(AcpiTables::empty());
+const MAX_IVRS_BYTES: usize = 8192;
+static IVRS_DATA: SyncUnsafeCell<[u8; MAX_IVRS_BYTES]> = SyncUnsafeCell::new([0; MAX_IVRS_BYTES]);
+static IVRS_LEN: SyncUnsafeCell<usize> = SyncUnsafeCell::new(0);
 
 /// Returns the ACPI platform tables (`MCFG`, `FADT`, `IVRS`, `DMAR`) discovered
 /// during early boot.
@@ -80,6 +83,22 @@ static ACPI_TABLES: SyncUnsafeCell<AcpiTables> = SyncUnsafeCell::new(AcpiTables:
 pub fn tables() -> &'static AcpiTables {
     // SAFETY: `ACPI_TABLES` is written once during single-core early boot before APs start.
     unsafe { &*ACPI_TABLES.get() }
+}
+
+/// Returns the raw `IVRS` ACPI table bytes copied during early boot, if
+/// present and within `MAX_IVRS_BYTES`.
+#[inline]
+pub fn ivrs_bytes() -> Option<&'static [u8]> {
+    if !TOPOLOGY_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: `IVRS_DATA` and `IVRS_LEN` are written once on BSP before `TOPOLOGY_READY`.
+    let len = unsafe { *IVRS_LEN.get() };
+    if len == 0 || len > MAX_IVRS_BYTES {
+        return None;
+    }
+    // SAFETY: `len <= MAX_IVRS_BYTES` and `IVRS_DATA` is immutable after `TOPOLOGY_READY`.
+    Some(unsafe { &(&*IVRS_DATA.get())[..len] })
 }
 
 /// Upper bound of the early bootstrap 4 GiB identity mapping.
@@ -368,12 +387,21 @@ unsafe fn discover_platform_tables(rsdp_hint: usize) -> AcpiTables {
         }
     }
 
-    // Record AMD-Vi `IVRS` and Intel VT-d `DMAR` table locations for M6.4c IOMMU bringup.
+    // Record AMD-Vi `IVRS` and Intel VT-d `DMAR` table locations for IOMMU bringup,
+    // and snapshot raw `IVRS` bytes while the early identity map is still active.
     if let Some((ivrs_pa, ivrs_len)) = unsafe { find_acpi_table(rsdp_hint, b"IVRS", 48) } {
         out.ivrs = Some(AcpiTableSpan {
             phys_addr: ivrs_pa as u64,
             length: ivrs_len as u32,
         });
+        if ivrs_len <= MAX_IVRS_BYTES && range_in_early_identity(ivrs_pa, ivrs_len) {
+            // SAFETY: Single-core BSP early boot before `TOPOLOGY_READY` is published.
+            let buf = unsafe { &mut *IVRS_DATA.get() };
+            for (i, dst) in buf[..ivrs_len].iter_mut().enumerate() {
+                *dst = unsafe { read_u8(ivrs_pa + i) };
+            }
+            unsafe { *IVRS_LEN.get() = ivrs_len };
+        }
     }
     if let Some((dmar_pa, dmar_len)) = unsafe { find_acpi_table(rsdp_hint, b"DMAR", 48) } {
         out.dmar = Some(AcpiTableSpan {

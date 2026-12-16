@@ -8,6 +8,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod amd_vi;
+pub mod nvidia;
+
 use libkernel_core::PAGE_SIZE;
 
 /// Standard PCIe Extended Configuration Access Mechanism (ECAM) size per

@@ -525,12 +525,33 @@ async fn run_x86_64_nvme_gpu_smoke() {
         "Expected hardware MSI-X/MSI interrupts from NVMe completions"
     );
 
+    if acpi_tables.ivrs.is_some() {
+        let iommu_summary = drivers::iommu::amd_vi::summary()
+            .expect("ACPI IVRS present but AMD-Vi IOMMU failed to initialize");
+        assert!(iommu_summary.unit_count >= 1);
+        assert!(iommu_summary.cmd_completions >= 1);
+        assert_eq!(
+            iommu_summary.config_errors, 0,
+            "AMD-Vi reported IOMMU configuration errors during NVMe PRP DMA"
+        );
+        assert_eq!(
+            iommu_summary.total_events, 0,
+            "AMD-Vi reported unexpected fault events during NVMe PRP DMA"
+        );
+        drivers::iommu::amd_vi::run_domain_command_selftest()
+            .expect("AMD-Vi 4-level I/O page table & CompletionWait selftest failed");
+    }
+
+    let amd_vi_units = drivers::iommu::amd_vi::summary().map_or(0, |s| s.unit_count);
+    let nvidia_gpus = drivers::gpu::nvidia::chardev::attached_gpus().len();
     arch::x86_64::serial::write_fmt(format_args!(
-        "[nvme-gpu-smoke] PASS: ecam_segs={}, pcie_devs={}, fadt={}, ivrs={}, pat=0x{:x}, nvme=\"{}\" ({}x{}B), irq_mode={:?}, msi_irqs={}\n",
+        "[nvme-gpu-smoke] PASS: ecam_segs={}, pcie_devs={}, fadt={}, ivrs={}, amd_vi_units={}, nvidia_gpus={}, pat=0x{:x}, nvme=\"{}\" ({}x{}B), irq_mode={:?}, msi_irqs={}\n",
         acpi_tables.ecam_segments().len(),
         pci_devs.len(),
         acpi_tables.fadt.present,
         acpi_tables.ivrs.is_some(),
+        amd_vi_units,
+        nvidia_gpus,
         pat_msr,
         nvme.model(),
         nvme.block_count(),
@@ -655,8 +676,10 @@ pub fn kmain(args: String, ctx_frame: *mut UserCtx) {
         );
         arch::x86_64::boot::smp::run_elymalloc_smp_stress_test();
         drivers::pci::probe_all(&args);
+        drivers::iommu::probe_x86_64(&args);
         drivers::nvme::probe_pci_nvme();
         drivers::virtio::probe_x86_64(&args);
+        drivers::gpu::nvidia::probe_pci_nvidia();
 
         // Transition all CPUs into Moss's EEVDF scheduler and launch init from the
         // attached VirtIO block rootfs (or fall back to the embedded Ring-3 smoke

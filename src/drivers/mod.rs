@@ -26,8 +26,11 @@ pub mod display;
 pub mod dma;
 pub mod fdt_prober;
 pub mod fs;
+pub mod gpu;
 pub mod init;
 pub mod interrupts;
+#[cfg(target_arch = "x86_64")]
+pub mod iommu;
 #[cfg(target_arch = "x86_64")]
 pub mod nvme;
 #[cfg(target_arch = "x86_64")]
@@ -50,6 +53,7 @@ pub enum ReservedMajors {
     Fb = 6,
     Uart = 10,
     Input = 13,
+    Nvidia = 195,
     Drm = 226,
     Uinput = 227,
     Ntsync = 228,
