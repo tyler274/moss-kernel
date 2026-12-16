@@ -6,6 +6,10 @@ use crate::vmexit::VmExitReason;
 fn kani_vmcb_layout_and_validation_sound() {
     let mut vmcb = Vmcb::default();
     vmcb.control.guest_asid = kani::any();
+    vmcb.control.intercept_misc1 = kani::any();
+    vmcb.control.intercept_misc2 = kani::any();
+    vmcb.control.iopm_base_pa = kani::any();
+    vmcb.control.msrpm_base_pa = kani::any();
     vmcb.control.np_enable = kani::any();
     vmcb.control.ncr3 = kani::any();
     vmcb.save.efer = kani::any();
@@ -46,6 +50,7 @@ fn kani_npt_slot_containment_and_wx_enforced() {
             assert!(hpa + NPT_PAGE_SIZE <= slot.host_phys_base + slot.memory_size);
             if let Ok(pte) = encode_npt_leaf_pte(hpa, perm) {
                 assert!(perm.is_wx_safe());
+                assert_eq!(pte & 0x000F_FFFF_FFFF_F000, hpa);
                 let is_w = (pte & NPT_PTE_WRITE) != 0;
                 let is_x = (pte & NPT_PTE_NX) == 0;
                 assert!(!(is_w && is_x));

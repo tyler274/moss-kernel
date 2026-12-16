@@ -101,6 +101,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
+            space.add_slot(NptSlot {
+                slot_id: 1,
+                guest_phys_addr: 0x20_0000,
+                memory_size: NPT_PAGE_SIZE,
+                host_phys_base: 0x8000_0000,
+            }),
+            Err(VmmError::SlotConflict)
+        );
+        assert_eq!(
             space.map_page(
                 0x10_0000,
                 NptPerm {
@@ -117,8 +126,9 @@ mod tests {
         assert!(space.unmap_page(0x10_1000));
 
         let coord = VcpuRunCoordinator::new();
-        assert_eq!(coord.try_enter_guest(), Some(1));
-        coord.exit_guest(true);
+        let observed = coord.try_enter_guest().unwrap();
+        assert_eq!(observed, 1);
+        coord.exit_guest(true, observed);
         assert_eq!(coord.state(), VcpuState::Halted);
         assert_eq!(coord.bump_npt_and_kick(), 2);
         assert_eq!(coord.state(), VcpuState::Idle);

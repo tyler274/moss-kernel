@@ -9,6 +9,10 @@ use crate::VmmError;
 pub const NPT_PAGE_SIZE: u64 = 4096;
 /// Page-offset mask for 4 KiB alignment checks.
 pub const NPT_PAGE_MASK: u64 = NPT_PAGE_SIZE - 1;
+/// Exclusive 48-bit architectural guest-physical upper bound for 4-level NPT.
+pub const MAX_NPT_GPA_END: u64 = 1u64 << 48;
+/// Exclusive 52-bit architectural host-physical upper bound for x86_64 PTEs.
+pub const MAX_NPT_HPA_END: u64 = 1u64 << 52;
 
 /// NPT leaf PTE Present bit.
 pub const NPT_PTE_PRESENT: u64 = 1 << 0;
@@ -72,7 +76,7 @@ pub struct NptSlot {
 }
 
 impl NptSlot {
-    /// Validates alignment and overflow bounds for `NptSlot`.
+    /// Validates alignment and architectural bounds for `NptSlot`.
     pub fn validate(&self) -> Result<(), VmmError> {
         if self.memory_size == 0
             || (self.guest_phys_addr & NPT_PAGE_MASK) != 0
@@ -81,9 +85,13 @@ impl NptSlot {
         {
             return Err(VmmError::UnalignedOrEmpty);
         }
-        if self.guest_phys_addr.checked_add(self.memory_size).is_none()
-            || self.host_phys_base.checked_add(self.memory_size).is_none()
-        {
+        let Some(gpa_end) = self.guest_phys_addr.checked_add(self.memory_size) else {
+            return Err(VmmError::AddressOverflow);
+        };
+        let Some(hpa_end) = self.host_phys_base.checked_add(self.memory_size) else {
+            return Err(VmmError::AddressOverflow);
+        };
+        if gpa_end > MAX_NPT_GPA_END || hpa_end > MAX_NPT_HPA_END {
             return Err(VmmError::AddressOverflow);
         }
         Ok(())
@@ -95,6 +103,14 @@ impl NptSlot {
         let a_end = self.guest_phys_addr.saturating_add(self.memory_size);
         let b_end = other.guest_phys_addr.saturating_add(other.memory_size);
         self.guest_phys_addr < b_end && other.guest_phys_addr < a_end
+    }
+
+    /// Returns `true` if `[self.host_phys_base, +self.memory_size)` overlaps `other`.
+    #[inline]
+    pub fn overlaps_hpa(&self, other: &Self) -> bool {
+        let a_end = self.host_phys_base.saturating_add(self.memory_size);
+        let b_end = other.host_phys_base.saturating_add(other.memory_size);
+        self.host_phys_base < b_end && other.host_phys_base < a_end
     }
 
     /// Resolves a 4 KiB-aligned `gpa` inside this slot to its backing `hpa`.
@@ -123,10 +139,14 @@ pub const fn npt_indices(gpa: u64) -> (usize, usize, usize, usize) {
     )
 }
 
-/// Encodes a 4 KiB NPT leaf PTE for `hpa` and `perm`, enforcing `W^X`.
+/// Encodes a 4 KiB NPT leaf PTE for `hpa` and `perm`, enforcing `W^X` and
+/// 52-bit host-physical bounds.
 pub fn encode_npt_leaf_pte(hpa: u64, perm: NptPerm) -> Result<u64, VmmError> {
     if (hpa & NPT_PAGE_MASK) != 0 {
         return Err(VmmError::UnalignedOrEmpty);
+    }
+    if hpa >= MAX_NPT_HPA_END {
+        return Err(VmmError::AddressOverflow);
     }
     if !perm.is_wx_safe() {
         return Err(VmmError::WxViolation);
@@ -173,13 +193,13 @@ impl NptSpace {
         }
     }
 
-    /// Registers a non-overlapping guest-physical memory slot.
+    /// Registers a guest-physical memory slot with disjoint GPA and HPA ranges.
     pub fn add_slot(&mut self, slot: NptSlot) -> Result<(), VmmError> {
         slot.validate()?;
         if self
             .slots
             .iter()
-            .any(|s| s.slot_id == slot.slot_id || s.overlaps_gpa(&slot))
+            .any(|s| s.slot_id == slot.slot_id || s.overlaps_gpa(&slot) || s.overlaps_hpa(&slot))
         {
             return Err(VmmError::SlotConflict);
         }

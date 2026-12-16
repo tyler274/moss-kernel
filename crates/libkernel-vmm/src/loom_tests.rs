@@ -13,9 +13,9 @@ fn loom_vcpu_concurrent_enter_exclusion() {
         let c1 = Arc::clone(&coord);
         let w1 = Arc::clone(&winners);
         let t1 = thread::spawn(move || {
-            if c1.try_enter_guest().is_some() {
+            if let Some(g) = c1.try_enter_guest() {
                 w1.fetch_add(1, Ordering::AcqRel);
-                c1.exit_guest(false);
+                c1.exit_guest(false, g);
                 true
             } else {
                 false
@@ -25,9 +25,9 @@ fn loom_vcpu_concurrent_enter_exclusion() {
         let c2 = Arc::clone(&coord);
         let w2 = Arc::clone(&winners);
         let t2 = thread::spawn(move || {
-            if c2.try_enter_guest().is_some() {
+            if let Some(g) = c2.try_enter_guest() {
                 w2.fetch_add(1, Ordering::AcqRel);
-                c2.exit_guest(false);
+                c2.exit_guest(false, g);
                 true
             } else {
                 false
@@ -46,11 +46,12 @@ fn loom_vcpu_concurrent_enter_exclusion() {
 fn loom_vcpu_halt_vs_npt_kick_no_lost_wakeup() {
     loom::model(|| {
         let coord = Arc::new(VcpuRunCoordinator::new());
-        assert_eq!(coord.try_enter_guest(), Some(1));
+        let observed_gen = coord.try_enter_guest().unwrap();
+        assert_eq!(observed_gen, 1);
 
         let c_vcpu = Arc::clone(&coord);
         let vcpu = thread::spawn(move || {
-            c_vcpu.exit_guest(true);
+            c_vcpu.exit_guest(true, observed_gen);
         });
 
         let c_kick = Arc::clone(&coord);
@@ -60,6 +61,8 @@ fn loom_vcpu_halt_vs_npt_kick_no_lost_wakeup() {
         let new_gen = kicker.join().unwrap();
         assert_eq!(new_gen, 2);
         assert_eq!(coord.npt_generation(), 2);
-        assert!(matches!(coord.state(), VcpuState::Idle | VcpuState::Halted));
+        // Atomic (state, npt_gen) CAS ensures a concurrent NPT kick NEVER leaves
+        // the vCPU stranded in `Halted`.
+        assert_eq!(coord.state(), VcpuState::Idle);
     });
 }

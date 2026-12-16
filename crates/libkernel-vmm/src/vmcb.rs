@@ -18,14 +18,14 @@ pub const NP_ENABLE_BIT: u64 = 1 << 0;
 
 /// `intercept_misc1` bit 24 (`HLT`).
 pub const INTERCEPT_HLT: u32 = 1 << 24;
-/// `intercept_misc1` bit 30 (`IOIO_PROT`).
-pub const INTERCEPT_IOIO_PROT: u32 = 1 << 30;
-/// `intercept_misc1` bit 31 (`MSR_PROT`).
-pub const INTERCEPT_MSR_PROT: u32 = 1 << 31;
+/// `intercept_misc1` bit 27 (`IOIO_PROT`).
+pub const INTERCEPT_IOIO_PROT: u32 = 1 << 27;
+/// `intercept_misc1` bit 28 (`MSR_PROT`).
+pub const INTERCEPT_MSR_PROT: u32 = 1 << 28;
 /// `intercept_misc1` bit 18 (`CPUID`).
 pub const INTERCEPT_CPUID: u32 = 1 << 18;
-/// `intercept_misc1` bit 27 (`SHUTDOWN`).
-pub const INTERCEPT_SHUTDOWN: u32 = 1 << 27;
+/// `intercept_misc1` bit 31 (`SHUTDOWN`).
+pub const INTERCEPT_SHUTDOWN: u32 = 1 << 31;
 
 /// `intercept_misc2` bit 0 (`VMRUN`).
 pub const INTERCEPT_VMRUN: u32 = 1 << 0;
@@ -348,8 +348,27 @@ pub const fn is_canonical_va(addr: u64) -> bool {
 impl Vmcb {
     /// Validates `VMCB` architectural invariants prior to `VMRUN`.
     pub fn validate(&self) -> Result<(), VmmError> {
+        const MAX_PA_END: u64 = 1u64 << 52;
         if self.control.guest_asid == 0 {
             return Err(VmmError::InvalidVmcb("guest_asid must be non-zero"));
+        }
+        if (self.control.intercept_misc2 & INTERCEPT_VMRUN) == 0 {
+            return Err(VmmError::InvalidVmcb("INTERCEPT_VMRUN must be set"));
+        }
+        if (self.control.intercept_misc1 & INTERCEPT_IOIO_PROT) != 0
+            && ((self.control.iopm_base_pa & 0xFFF) != 0 || self.control.iopm_base_pa >= MAX_PA_END)
+        {
+            return Err(VmmError::InvalidVmcb(
+                "iopm_base_pa must be 4 KiB aligned < 2^52",
+            ));
+        }
+        if (self.control.intercept_misc1 & INTERCEPT_MSR_PROT) != 0
+            && ((self.control.msrpm_base_pa & 0xFFF) != 0
+                || self.control.msrpm_base_pa >= MAX_PA_END)
+        {
+            return Err(VmmError::InvalidVmcb(
+                "msrpm_base_pa must be 4 KiB aligned < 2^52",
+            ));
         }
         if (self.save.efer & EFER_SVME) == 0 {
             return Err(VmmError::InvalidVmcb("EFER.SVME must be set"));
@@ -357,8 +376,10 @@ impl Vmcb {
         if (self.save.cr0 & CR0_PG) != 0 && (self.save.cr0 & CR0_PE) == 0 {
             return Err(VmmError::InvalidVmcb("CR0.PG without CR0.PE is illegal"));
         }
-        if (self.control.np_enable & NP_ENABLE_BIT) != 0 && (self.control.ncr3 & 0xFFF) != 0 {
-            return Err(VmmError::InvalidVmcb("nCR3 must be 4 KiB aligned"));
+        if (self.control.np_enable & NP_ENABLE_BIT) != 0
+            && ((self.control.ncr3 & 0xFFF) != 0 || self.control.ncr3 >= MAX_PA_END)
+        {
+            return Err(VmmError::InvalidVmcb("nCR3 must be 4 KiB aligned < 2^52"));
         }
         if !is_canonical_va(self.save.rip) || !is_canonical_va(self.save.rsp) {
             return Err(VmmError::InvalidVmcb("non-canonical guest RIP or RSP"));
