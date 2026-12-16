@@ -298,6 +298,92 @@ impl SaTable {
         Ok(())
     }
 
+    /// Locate `attr_name` inside an existing `sa_hdr_phys_t` bonus buffer and overwrite
+    /// its fixed-width payload bytes in place. Returns `Ok(true)` if present and updated,
+    /// `Ok(false)` if the layout does not include `attr_name`.
+    pub fn patch_sa_attr_bytes(
+        &self,
+        buf: &mut [u8],
+        endian: Endianness,
+        attr_name: &str,
+        new_bytes: &[u8],
+    ) -> Result<bool, ZfsError> {
+        let Some(&target_num) = self.num_by_name.get(attr_name) else {
+            return Ok(false);
+        };
+        let Some((layout_num, hdr_size)) = parse_sa_header(buf, endian)? else {
+            return Ok(false);
+        };
+        let layout_attrs = self
+            .layouts
+            .get(&layout_num)
+            .ok_or(ZfsError::UnknownSaLayout(layout_num))?;
+
+        let mut var_idx = 0usize;
+        let mut off = hdr_size;
+        let mut found: Option<(usize, usize)> = None;
+
+        for &attr_num in layout_attrs {
+            let Some(def) = self.attrs_by_num.get(&attr_num) else {
+                return Err(ZfsError::InvalidSaHeader("unregistered SA attribute"));
+            };
+            let start = off;
+            let slice = step_sa_attr(buf, endian, hdr_size, def.length, &mut var_idx, &mut off)?;
+            if attr_num == target_num {
+                found = Some((start, slice.len()));
+                break;
+            }
+        }
+
+        if let Some((start, len)) = found {
+            if len != new_bytes.len() {
+                return Err(ZfsError::InvalidBufferLength {
+                    expected: len,
+                    actual: new_bytes.len(),
+                });
+            }
+            buf[start..start + len].copy_from_slice(new_bytes);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Patch standard POSIX ZPL fields (`mode`, `size`, `links`, `uid`, `gid`, `parent`,
+    /// `gen`, `atime`, `mtime`, `ctime`, `crtime`) in place inside an existing `DMU_OT_SA`
+    /// bonus buffer.
+    pub fn patch_zpl_bonus(
+        &self,
+        buf: &mut [u8],
+        endian: Endianness,
+        attrs: &ZplSaAttrs,
+    ) -> Result<(), ZfsError> {
+        let pairs: [(&str, u64); 7] = [
+            ("ZPL_MODE", attrs.mode),
+            ("ZPL_SIZE", attrs.size),
+            ("ZPL_LINKS", attrs.links),
+            ("ZPL_UID", attrs.uid),
+            ("ZPL_GID", attrs.gid),
+            ("ZPL_PARENT", attrs.parent),
+            ("ZPL_GEN", attrs.generation),
+        ];
+        for (name, val) in pairs {
+            let _ = self.patch_sa_attr_bytes(buf, endian, name, &endian.write_u64(val))?;
+        }
+        let times: [(&str, [u64; 2]); 4] = [
+            ("ZPL_ATIME", attrs.atime),
+            ("ZPL_MTIME", attrs.mtime),
+            ("ZPL_CTIME", attrs.ctime),
+            ("ZPL_CRTIME", attrs.crtime),
+        ];
+        for (name, ts) in times {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&endian.write_u64(ts[0]));
+            raw[8..16].copy_from_slice(&endian.write_u64(ts[1]));
+            let _ = self.patch_sa_attr_bytes(buf, endian, name, &raw)?;
+        }
+        Ok(())
+    }
+
     /// Decode all SA attributes (from both bonus buffer and optional spill block)
     /// for a ZPL dnode into structured [`ZplSaAttrs`].
     pub fn decode_dnode_zpl_attrs<D: BlockDevice>(

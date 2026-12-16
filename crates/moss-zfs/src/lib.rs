@@ -28,8 +28,11 @@ pub mod label;
 pub mod nvlist;
 pub mod pool;
 pub mod sa;
+pub mod spacemap;
+pub mod txg;
 pub mod uberblock;
 pub mod verify;
+pub mod zil;
 pub mod zio;
 pub mod zpl;
 
@@ -69,10 +72,22 @@ pub use sa::{
     DMU_OT_SA, DMU_OT_ZNODE, SA_HDR_MIN_SIZE, SA_MAGIC, SaAttrDef, SaDecoded, SaTable, ZplSaAttrs,
     decode_sa_dxattrs,
 };
+pub use spacemap::{
+    Extent, ExtentTree, MetaslabAllocator, MetaslabState, PendingSpaceOp, SPACE_MAP_HISTOGRAM_SIZE,
+    SpaceMapEntry, SpaceMapOp, SpaceMapPhys, decode_spacemap_stream, decode_spacemap_word_pair,
+    encode_sm_debug, encode_sm1, encode_sm2,
+};
+pub use txg::{TxgCommitSummary, ZfsDatasetWriter};
 pub use uberblock::{
     ElectedUberblock, MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock,
     compare_uberblocks, elect_best_uberblock, uberblock_count_for_ashift,
     uberblock_shift_for_ashift, uberblock_size_for_ashift,
+};
+pub use zil::{
+    OBJSET_ZIL_HEADER_OFFSET, TX_COMMIT, TX_CREATE, TX_LINK, TX_MKDIR, TX_MKXATTR, TX_REMOVE,
+    TX_RENAME, TX_RMDIR, TX_SETATTR, TX_SYMLINK, TX_TRUNCATE, TX_WRITE, ZIL_CHAIN_SIZE,
+    ZIL_CLAIM_LR_SEQ_VALID, ZIL_HEADER_SIZE, ZIL_LR_HEADER_SIZE, ZilHeader, ZilIntent, ZilRecord,
+    ZilRecordHeader, format_zil_block, parse_and_verify_zil_block, scan_zil_chain,
 };
 pub use zio::{
     MAX_GANG_DEPTH, ZioReadContext, ZioReadResult, format_gang_header, read_block,
@@ -94,6 +109,137 @@ pub trait BlockDevice {
 
     /// Read exactly `buf.len()` bytes starting at byte `offset`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError>;
+}
+
+impl<D: BlockDevice + ?Sized> BlockDevice for &D {
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        (**self).read_at(offset, buf)
+    }
+}
+
+/// Mutable random-access block device abstraction for Copy-on-Write TXG commits.
+pub trait BlockDeviceMut: BlockDevice {
+    /// Write `data` starting at byte `offset`.
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError>;
+
+    /// Flush / persist all previously written bytes to stable storage before uberblock commit.
+    fn flush(&mut self) -> Result<(), ZfsError> {
+        Ok(())
+    }
+}
+
+/// In-memory mutable [`BlockDeviceMut`] backed by a `&mut [u8]` slice (`no_std`).
+#[derive(Debug)]
+pub struct SliceDeviceMut<'a> {
+    data: &'a mut [u8],
+}
+
+impl<'a> SliceDeviceMut<'a> {
+    /// Wrap a mutable byte slice as a [`BlockDeviceMut`].
+    #[must_use]
+    pub fn new(data: &'a mut [u8]) -> Self {
+        Self { data }
+    }
+
+    /// Borrow the underlying byte slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl BlockDevice for SliceDeviceMut<'_> {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        let device_size = self.size();
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(ZfsError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                device_size,
+            })?;
+        if end > device_size {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                device_size,
+            });
+        }
+        buf.copy_from_slice(&self.data[offset as usize..end as usize]);
+        Ok(())
+    }
+}
+
+impl BlockDeviceMut for SliceDeviceMut<'_> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        let device_size = self.size();
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size,
+            })?;
+        if end > device_size {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size,
+            });
+        }
+        self.data[offset as usize..end as usize].copy_from_slice(data);
+        Ok(())
+    }
+}
+
+/// Owned in-memory mutable [`BlockDeviceMut`] backed by `alloc::vec::Vec<u8>` (`no_std` + `alloc`).
+#[derive(Debug, Clone)]
+pub struct VecDevice {
+    data: alloc::vec::Vec<u8>,
+}
+
+impl VecDevice {
+    /// Wrap an owned byte buffer as a mutable [`BlockDeviceMut`].
+    #[must_use]
+    pub const fn new(data: alloc::vec::Vec<u8>) -> Self {
+        Self { data }
+    }
+
+    /// Borrow the underlying bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Consume and return the underlying byte buffer.
+    #[must_use]
+    pub fn into_inner(self) -> alloc::vec::Vec<u8> {
+        self.data
+    }
+}
+
+impl BlockDevice for VecDevice {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        SliceDevice::new(&self.data).read_at(offset, buf)
+    }
+}
+
+impl BlockDeviceMut for VecDevice {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        SliceDeviceMut::new(&mut self.data).write_at(offset, data)
+    }
 }
 
 /// In-memory [`BlockDevice`] backed by a byte slice (`no_std`).
@@ -190,6 +336,89 @@ impl BlockDevice for FileDevice {
         }
         self.file
             .read_exact_at(buf, offset)
+            .map_err(|e| ZfsError::IoError(e.raw_os_error().unwrap_or(-1)))
+    }
+}
+
+/// Host read-write file-backed [`BlockDeviceMut`] (available with the `std` feature).
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct FileDeviceMut {
+    file: std::fs::File,
+    len: u64,
+}
+
+#[cfg(feature = "std")]
+impl FileDeviceMut {
+    /// Open an existing file read-write as a [`BlockDeviceMut`].
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, ZfsError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| ZfsError::IoError(e.raw_os_error().unwrap_or(-1)))?;
+        let len = file
+            .metadata()
+            .map_err(|e| ZfsError::IoError(e.raw_os_error().unwrap_or(-1)))?
+            .len();
+        Ok(Self { file, len })
+    }
+}
+
+#[cfg(feature = "std")]
+impl BlockDevice for FileDeviceMut {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        use std::os::unix::fs::FileExt;
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(ZfsError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                device_size: self.len,
+            })?;
+        if end > self.len {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                device_size: self.len,
+            });
+        }
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(|e| ZfsError::IoError(e.raw_os_error().unwrap_or(-1)))
+    }
+}
+
+#[cfg(feature = "std")]
+impl BlockDeviceMut for FileDeviceMut {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        use std::os::unix::fs::FileExt;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size: self.len,
+            })?;
+        if end > self.len {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size: self.len,
+            });
+        }
+        self.file
+            .write_all_at(data, offset)
+            .map_err(|e| ZfsError::IoError(e.raw_os_error().unwrap_or(-1)))
+    }
+
+    fn flush(&mut self) -> Result<(), ZfsError> {
+        self.file
+            .sync_all()
             .map_err(|e| ZfsError::IoError(e.raw_os_error().unwrap_or(-1)))
     }
 }

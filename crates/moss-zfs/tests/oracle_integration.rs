@@ -993,3 +993,162 @@ fn oracle_m3a_full_pool_datasets_snapshots_and_zpl_posix() {
         );
     }
 }
+
+#[test]
+fn oracle_m4a_cow_txg_writer_and_zil_roundtrip() {
+    use moss_zfs::{DatasetKey, ZfsPool, ZplFilesystem};
+
+    let Some(dir) = oracle_dir() else {
+        return;
+    };
+    let src_path = dir.join("plain.img");
+    let raw = std::fs::read(&src_path).expect("read plain.img");
+    let orig_pool = ZfsPool::open(moss_zfs::SliceDevice::new(&raw)).unwrap();
+    let orig_txg = orig_pool.probe().active_uberblock.uberblock.txg;
+    let orig_guid = orig_pool.pool_guid();
+    drop(orig_pool);
+
+    // 1. Open mutable copy of real OpenZFS 2.4.5 `plain.img` and run 2 CoW TXGs:
+    //    TXG N+1: create_file, write_file (append/extend), create_dir, nested create_file, ephemeral file
+    //    TXG N+2: rename across dirs + unlink ephemeral file
+    let dev = moss_zfs::VecDevice::new(raw);
+    let mut writer = moss_zfs::ZfsDatasetWriter::open(dev, "plain").unwrap();
+    let root = writer.root_ino();
+
+    let created_ino = writer
+        .create_file(
+            root,
+            "moss_m4a.txt",
+            0o644,
+            0,
+            0,
+            b"Hello from Moss-ZFS M4a CoW TXG writer!\n",
+        )
+        .unwrap();
+    writer
+        .write_file(created_ino, 40, b"Appended atomically in TXG N+1.\n")
+        .unwrap();
+    let subdir_ino = writer.create_dir(root, "moss_dir", 0o755, 0, 0).unwrap();
+    let nested_payload = vec![0x5au8; 8192];
+    let _nested_ino = writer
+        .create_file(subdir_ino, "nested.bin", 0o600, 0, 0, &nested_payload)
+        .unwrap();
+    let _ephem_ino = writer
+        .create_file(root, "ephemeral.tmp", 0o644, 0, 0, b"temporary data")
+        .unwrap();
+
+    let s1 = writer.commit_txg().unwrap();
+    assert_eq!(s1.committed_txg, orig_txg + 1);
+
+    writer
+        .rename(root, "moss_m4a.txt", subdir_ino, "renamed_m4a.txt")
+        .unwrap();
+    writer.unlink(root, "ephemeral.tmp").unwrap();
+
+    let s2 = writer.commit_txg().unwrap();
+    assert_eq!(s2.committed_txg, orig_txg + 2);
+
+    let modified_bytes = writer.into_device().into_inner();
+
+    // 2. Re-open with moss-zfs read path at latest TXG (N+2) and verify all mutations!
+    let pool_new = ZfsPool::open(moss_zfs::SliceDevice::new(&modified_bytes)).unwrap();
+    assert_eq!(
+        pool_new.probe().active_uberblock.uberblock.txg,
+        orig_txg + 2
+    );
+    let ds_new = pool_new.open_dataset("plain", DatasetKey::None).unwrap();
+    let fs_new = ZplFilesystem::open(pool_new.device(), &ds_new).unwrap();
+
+    // Old name and unlinked ephemeral file must be gone
+    assert_eq!(
+        fs_new.resolve_path("/moss_m4a.txt", true).err(),
+        Some(ZfsError::PathNotFound)
+    );
+    assert_eq!(
+        fs_new.resolve_path("/ephemeral.tmp", true).err(),
+        Some(ZfsError::PathNotFound)
+    );
+
+    // Renamed file in new subdir must have exact concatenated contents
+    let ren_ino = fs_new
+        .resolve_path("/moss_dir/renamed_m4a.txt", true)
+        .unwrap();
+    assert_eq!(ren_ino, created_ino);
+    assert_eq!(
+        fs_new.read_file_all(ren_ino).unwrap(),
+        b"Hello from Moss-ZFS M4a CoW TXG writer!\nAppended atomically in TXG N+1.\n"
+    );
+
+    // Nested 8 KiB file must match byte-for-byte
+    let n_ino = fs_new.resolve_path("/moss_dir/nested.bin", true).unwrap();
+    assert_eq!(fs_new.read_file_all(n_ino).unwrap(), nested_payload);
+
+    // Existing OpenZFS files must remain completely intact
+    let hello_ino = fs_new.resolve_path("/hello.txt", true).unwrap();
+    let hello_bytes = fs_new.read_file_all(hello_ino).unwrap();
+    assert!(!hello_bytes.is_empty());
+
+    // 3. CoW crash-consistency proof: opening at `orig_txg` MUST still see the untouched pre-write tree!
+    let pool_old =
+        ZfsPool::open_at_txg(moss_zfs::SliceDevice::new(&modified_bytes), orig_txg).unwrap();
+    assert_eq!(pool_old.probe().active_uberblock.uberblock.txg, orig_txg);
+    let ds_old = pool_old.open_dataset("plain", DatasetKey::None).unwrap();
+    let fs_old = ZplFilesystem::open(pool_old.device(), &ds_old).unwrap();
+    assert_eq!(
+        fs_old.resolve_path("/moss_dir", true).err(),
+        Some(ZfsError::PathNotFound)
+    );
+
+    // 4. Reload MetaslabAllocator on the committed image (verifies space map + log_spacemap parity!)
+    let alloc_reloaded =
+        moss_zfs::MetaslabAllocator::load(pool_new.device(), pool_new.probe(), pool_new.mos())
+            .unwrap();
+    assert_eq!(
+        alloc_reloaded.total_allocated_bytes(),
+        s2.total_allocated_bytes
+    );
+
+    // 5. ZIL block format & verify roundtrip (ZIO_CHECKSUM_ZILOG2 + ZilRecord encode/decode)
+    let zil_recs = vec![
+        moss_zfs::ZilRecord {
+            txg: orig_txg + 3,
+            seq: 1,
+            intent: moss_zfs::ZilIntent::CreateFile {
+                parent_ino: root,
+                ino: created_ino,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                name: String::from("zil_sync.txt"),
+            },
+        },
+        moss_zfs::ZilRecord {
+            txg: orig_txg + 3,
+            seq: 2,
+            intent: moss_zfs::ZilIntent::Write {
+                ino: created_ino,
+                offset: 0,
+                data: b"synchronous ZIL payload".to_vec(),
+            },
+        },
+    ];
+    let zil_verifier = moss_zfs::ZioCksum::new([orig_guid, 1, 0, 0]);
+    let zil_blk = moss_zfs::format_zil_block(
+        &zil_recs,
+        moss_zfs::Blkptr::zero(),
+        4096,
+        zil_verifier,
+        moss_zfs::Endianness::Little,
+    )
+    .unwrap();
+    let (next_bp, decoded_recs) =
+        moss_zfs::parse_and_verify_zil_block(&zil_blk, zil_verifier, moss_zfs::Endianness::Little)
+            .unwrap();
+    assert!(next_bp.is_hole());
+    assert_eq!(decoded_recs, zil_recs);
+
+    // Optional live export for external `curie-zfs-oracle verify` when MOSS_ZFS_M4A_OUT is set.
+    if let Ok(out_path) = std::env::var("MOSS_ZFS_M4A_OUT") {
+        std::fs::write(&out_path, &modified_bytes).expect("write MOSS_ZFS_M4A_OUT");
+    }
+}

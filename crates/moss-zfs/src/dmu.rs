@@ -159,6 +159,66 @@ impl DnodePhys {
             1usize << (self.dn_indblkshift - 7)
         }
     }
+
+    /// Serialize this `DnodePhys` into `out` (`>= (dn_extra_slots + 1) * 512` bytes),
+    /// preserving any untouched padding bytes outside core/blkptr/bonus/spill regions.
+    pub fn write_to(&self, out: &mut [u8]) -> Result<(), ZfsError> {
+        let total_size = (self.dn_extra_slots as usize + 1) * DNODE_SIZE;
+        if out.len() < total_size {
+            return Err(ZfsError::InvalidDmuObject("dnode output buffer too short"));
+        }
+        let nblkptr = self.dn_nblkptr as usize;
+        let bp_end = DNODE_CORE_SIZE + nblkptr * BLKPTR_SIZE;
+        let has_spill = (self.dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0;
+        let spill_bytes = if has_spill { BLKPTR_SIZE } else { 0 };
+        if bp_end + spill_bytes > total_size || self.blkptrs.len() < nblkptr {
+            return Err(ZfsError::InvalidDmuObject("dnode nblkptr out of bounds"));
+        }
+        let max_bonus = total_size - bp_end - spill_bytes;
+        if self.bonus.len() > max_bonus {
+            return Err(ZfsError::InvalidDmuObject(
+                "dnode bonus exceeds slot capacity",
+            ));
+        }
+
+        out[0] = self.dn_type;
+        out[1] = self.dn_indblkshift;
+        out[2] = self.dn_nlevels;
+        out[3] = self.dn_nblkptr;
+        out[4] = self.dn_bonustype;
+        out[5] = self.dn_checksum;
+        out[6] = self.dn_compress;
+        out[7] = self.dn_flags;
+
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            let b = match self.endian {
+                Endianness::Little => v.to_le_bytes(),
+                Endianness::Big => v.to_be_bytes(),
+            };
+            buf[off..off + 2].copy_from_slice(&b);
+        };
+        write_u16(out, 8, self.dn_datablkszsec);
+        write_u16(out, 10, self.dn_bonuslen);
+        out[12] = self.dn_extra_slots;
+        out[16..24].copy_from_slice(&self.endian.write_u64(self.dn_maxblkid));
+        out[24..32].copy_from_slice(&self.endian.write_u64(self.dn_used));
+
+        for i in 0..nblkptr {
+            let off = DNODE_CORE_SIZE + i * BLKPTR_SIZE;
+            out[off..off + BLKPTR_SIZE].copy_from_slice(&self.blkptrs[i].to_bytes(self.endian));
+        }
+
+        if !self.bonus.is_empty() {
+            out[bp_end..bp_end + self.bonus.len()].copy_from_slice(&self.bonus);
+        }
+
+        if let Some(spill) = self.spill_bp
+            && has_spill
+        {
+            out[total_size - BLKPTR_SIZE..total_size].copy_from_slice(&spill.to_bytes(self.endian));
+        }
+        Ok(())
+    }
 }
 
 /// Decoded on-disk `objset_phys_t`.
@@ -436,6 +496,44 @@ pub fn zap_lookup<D: BlockDevice>(
         .into_iter()
         .find(|e| e.name == key)
         .ok_or(ZfsError::ZapKeyNotFound)
+}
+
+/// Encode `(name, u64_value)` pairs into an OpenZFS microZAP block (`ZBT_MICRO`).
+///
+/// `block_size` must be a multiple of 512 bytes (`512..=16384`). Each entry name
+/// must be `1..=49` bytes (fits in the 50-byte NUL-terminated `mze_name` field).
+pub fn encode_micro_zap(
+    entries: &[(&str, u64)],
+    salt: u64,
+    block_size: usize,
+    endian: Endianness,
+) -> Result<Vec<u8>, ZfsError> {
+    if block_size < 512 || !block_size.is_multiple_of(512) || block_size > 16384 {
+        return Err(ZfsError::InvalidDmuObject("invalid microZAP block size"));
+    }
+    let max_entries = (block_size - 64) / 64;
+    if entries.len() > max_entries {
+        return Err(ZfsError::InvalidDmuObject(
+            "too many entries for microZAP block size",
+        ));
+    }
+    let mut blk = alloc::vec![0u8; block_size];
+    blk[0..8].copy_from_slice(&endian.write_u64(ZBT_MICRO));
+    blk[8..16].copy_from_slice(&endian.write_u64(salt));
+
+    for (idx, &(name, value)) in entries.iter().enumerate() {
+        let nb = name.as_bytes();
+        if nb.is_empty() || nb.len() >= 50 {
+            return Err(ZfsError::InvalidDmuObject(
+                "microZAP entry name must be 1..=49 bytes",
+            ));
+        }
+        let off = 64 + idx * 64;
+        blk[off..off + 8].copy_from_slice(&endian.write_u64(value));
+        blk[off + 14..off + 14 + nb.len()].copy_from_slice(nb);
+        blk[off + 14 + nb.len()] = 0;
+    }
+    Ok(blk)
 }
 
 /// Parse all entries from a microZAP block (`ZBT_MICRO`).

@@ -96,6 +96,18 @@ pub enum ZfsError {
     InvalidSaHeader(&'static str),
     /// Referenced SA layout number was not present in the dataset's `LAYOUTS` ZAP.
     UnknownSaLayout(u16),
+    /// No free space remaining in the pool's metaslabs for the requested allocation.
+    NoSpace,
+    /// Attempted to mutate a read-only dataset (such as a snapshot) or unsupported feature set.
+    ReadOnlyDataset,
+    /// Target directory entry already exists.
+    AlreadyExists,
+    /// Attempted to remove a non-empty directory.
+    DirectoryNotEmpty,
+    /// Malformed or inconsistent OpenZFS space map (`space_map_phys_t` or entry stream).
+    InvalidSpaceMap(&'static str),
+    /// Malformed or invalid OpenZFS ZIL header, chain block, or log record.
+    InvalidZil(&'static str),
 }
 
 impl fmt::Display for ZfsError {
@@ -196,6 +208,12 @@ impl fmt::Display for ZfsError {
             Self::SymlinkLoop => write!(f, "too many levels of symbolic links"),
             Self::InvalidSaHeader(msg) => write!(f, "invalid System Attributes header: {msg}"),
             Self::UnknownSaLayout(id) => write!(f, "unknown System Attributes layout id: {id}"),
+            Self::NoSpace => write!(f, "no free space remaining in pool metaslabs"),
+            Self::ReadOnlyDataset => write!(f, "cannot mutate read-only dataset"),
+            Self::AlreadyExists => write!(f, "directory entry already exists"),
+            Self::DirectoryNotEmpty => write!(f, "directory is not empty"),
+            Self::InvalidSpaceMap(msg) => write!(f, "invalid OpenZFS space map: {msg}"),
+            Self::InvalidZil(msg) => write!(f, "invalid OpenZFS ZIL: {msg}"),
         }
     }
 }

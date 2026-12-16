@@ -19,10 +19,16 @@ mod kani_proofs {
     use crate::error::ZfsError;
     use crate::nvlist::{parse_nvlist_stream_header, parse_nvpair_header};
     use crate::sa::{SA_HDR_MIN_SIZE, SA_MAGIC, parse_sa_header, step_sa_attr};
+    use crate::spacemap::{
+        BoundedExtentSet, SM1_MAX_OFFSET_UNITS, SM1_MAX_RUN_UNITS, SM2_MAX_OFFSET_UNITS,
+        SM2_MAX_RUN_UNITS, SpaceMapEntry, SpaceMapOp, decode_spacemap_word_pair, encode_sm_debug,
+        encode_sm1, encode_sm2,
+    };
     use crate::uberblock::{
         MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock, compare_uberblocks,
         elect_best_uberblock,
     };
+    use crate::zil::{ZIL_LR_HEADER_SIZE, ZilHeader, ZilRecordHeader};
     use crate::zpl::{
         DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, S_IFBLK, S_IFCHR, S_IFDIR,
         S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK, ZplNodeType, decode_zpl_dirent, encode_zpl_dirent,
@@ -461,6 +467,136 @@ mod kani_proofs {
                 }
             }
         }
+    }
+
+    #[kani::proof]
+    fn kani_spacemap_sm1_and_sm2_roundtrip() {
+        let op = if kani::any() {
+            SpaceMapOp::Alloc
+        } else {
+            SpaceMapOp::Free
+        };
+        let off1: u64 = kani::any();
+        kani::assume(off1 <= SM1_MAX_OFFSET_UNITS);
+        let run1: u64 = kani::any();
+        kani::assume(run1 >= 1 && run1 <= SM1_MAX_RUN_UNITS);
+        let w1 = encode_sm1(op, off1, run1).unwrap();
+        let (dec1, consumed1) = decode_spacemap_word_pair(w1, None).unwrap();
+        assert_eq!(consumed1, 1);
+        assert_eq!(
+            dec1,
+            SpaceMapEntry::OneWord {
+                op,
+                offset_units: off1,
+                run_units: run1,
+            }
+        );
+
+        let vdev: u32 = kani::any();
+        kani::assume(vdev <= 0x00ff_ffff);
+        let off2: u64 = kani::any();
+        kani::assume(off2 <= SM2_MAX_OFFSET_UNITS);
+        let run2: u64 = kani::any();
+        kani::assume(run2 >= 1 && run2 <= SM2_MAX_RUN_UNITS);
+        let [s0, s1] = encode_sm2(vdev, op, off2, run2).unwrap();
+        let (dec2, consumed2) = decode_spacemap_word_pair(s0, Some(s1)).unwrap();
+        assert_eq!(consumed2, 2);
+        assert_eq!(
+            dec2,
+            SpaceMapEntry::TwoWord {
+                vdev_id: vdev,
+                op,
+                offset_units: off2,
+                run_units: run2,
+            }
+        );
+
+        let action: u8 = kani::any();
+        kani::assume(action < 4);
+        let pass: u16 = kani::any();
+        kani::assume(pass < 1024);
+        let txg: u64 = kani::any();
+        kani::assume(txg < (1u64 << 50));
+        let dw = encode_sm_debug(action, pass, txg);
+        let (decd, consumed_d) = decode_spacemap_word_pair(dw, None).unwrap();
+        assert_eq!(consumed_d, 1);
+        assert_eq!(
+            decd,
+            SpaceMapEntry::Debug {
+                action,
+                sync_pass: pass,
+                txg,
+            }
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_bounded_extent_set_alloc_free_coalesce() {
+        let total = 64 * 4096u64;
+        let mut set = BoundedExtentSet::<4>::new_single(0, total);
+        let s1_pages: u64 = kani::any();
+        kani::assume((1..=8).contains(&s1_pages));
+        let s2_pages: u64 = kani::any();
+        kani::assume((1..=8).contains(&s2_pages));
+
+        let a1 = set.alloc_aligned(s1_pages * 4096, 4096).unwrap();
+        let a2 = set.alloc_aligned(s2_pages * 4096, 4096).unwrap();
+        assert_eq!(a1 % 4096, 0);
+        assert_eq!(a2 % 4096, 0);
+        // Allocated extents must be strictly disjoint
+        assert!(a1 + s1_pages * 4096 <= a2 || a2 + s2_pages * 4096 <= a1);
+        assert_eq!(set.total_bytes, total - (s1_pages + s2_pages) * 4096);
+
+        // Free in either order -> must coalesce back to single full segment
+        if kani::any() {
+            set.free_and_coalesce(a1, s1_pages * 4096).unwrap();
+            set.free_and_coalesce(a2, s2_pages * 4096).unwrap();
+        } else {
+            set.free_and_coalesce(a2, s2_pages * 4096).unwrap();
+            set.free_and_coalesce(a1, s1_pages * 4096).unwrap();
+        }
+        assert_eq!(set.total_bytes, total);
+        assert_eq!(set.count, 1);
+        assert_eq!(set.slots[0].start, 0);
+        assert_eq!(set.slots[0].len, total);
+    }
+
+    #[kani::proof]
+    fn kani_zil_record_header_parse_bounded() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let endian = if kani::any() {
+            Endianness::Little
+        } else {
+            Endianness::Big
+        };
+        if let Ok(hdr) = ZilRecordHeader::parse_bounded(&buf[..len], endian) {
+            assert!(hdr.reclen as usize >= ZIL_LR_HEADER_SIZE);
+            assert_eq!(hdr.reclen % 8, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_zil_header_roundtrip() {
+        let endian = if kani::any() {
+            Endianness::Little
+        } else {
+            Endianness::Big
+        };
+        let hdr = ZilHeader {
+            claim_txg: kani::any(),
+            replay_seq: kani::any(),
+            log: Blkptr::zero(),
+            claim_blk_seq: kani::any(),
+            flags: kani::any(),
+            claim_lr_seq: kani::any(),
+            pad: [0; 3],
+        };
+        let raw = hdr.to_bytes(endian);
+        let parsed = ZilHeader::parse(&raw, endian).unwrap();
+        assert_eq!(parsed, hdr);
     }
 }
 
@@ -1397,5 +1533,109 @@ mod host_twins {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "ROOT");
         assert_eq!(entries[0].as_u64().unwrap(), 42);
+    }
+
+    // ---- Twin 9: Space Map SM1/SM2, ExtentTree Coalescing, and ZIL Block Tamper Rejection ----
+
+    #[test]
+    fn twin_spacemap_extent_tree_and_zil_roundtrip() {
+        use crate::spacemap::{
+            BoundedExtentSet, ExtentTree, SpaceMapEntry, SpaceMapOp, SpaceMapPhys,
+            decode_spacemap_stream, encode_sm_debug, encode_sm1, encode_sm2,
+        };
+        use crate::zil::{
+            ZilHeader, ZilIntent, ZilRecord, format_zil_block, parse_and_verify_zil_block,
+        };
+
+        // SpaceMap stream encode/decode roundtrip (SM_DEBUG + SM1 + SM2)
+        let w_dbg = encode_sm_debug(0, 1, 42);
+        let w_sm1 = encode_sm1(SpaceMapOp::Alloc, 16, 4).unwrap();
+        let [w_sm2_0, w_sm2_1] = encode_sm2(0, SpaceMapOp::Free, 16, 4).unwrap();
+        let mut raw = Vec::new();
+        for w in [w_dbg, w_sm1, w_sm2_0, w_sm2_1] {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        let stream = decode_spacemap_stream(&raw, Endianness::Little).unwrap();
+        assert_eq!(stream.len(), 3);
+        assert_eq!(
+            stream[0],
+            SpaceMapEntry::Debug {
+                action: 0,
+                sync_pass: 1,
+                txg: 42
+            }
+        );
+
+        // SpaceMapPhys parse/serialize roundtrip
+        let smp = SpaceMapPhys {
+            smp_object: 75,
+            smp_length: 1024,
+            smp_alloc: 65536,
+            smp_pad: [0; 5],
+            smp_histogram: [0; 32],
+            raw_len: 320,
+        };
+        let ser = smp.serialize(Endianness::Little);
+        assert_eq!(SpaceMapPhys::parse(&ser, Endianness::Little).unwrap(), smp);
+
+        // ExtentTree add/remove/coalesce/histogram + double-free rejection
+        let mut tree = ExtentTree::new();
+        tree.add(0, 16 * 4096).unwrap();
+        let a = tree.alloc_aligned(4 * 4096, 4096).unwrap();
+        let b = tree.alloc_aligned(4 * 4096, 4096).unwrap();
+        assert_eq!(a, 0);
+        assert_eq!(b, 4 * 4096);
+        assert_eq!(tree.total_bytes(), 8 * 4096);
+        tree.add(b, 4 * 4096).unwrap();
+        tree.add(a, 4 * 4096).unwrap();
+        assert_eq!(tree.total_bytes(), 16 * 4096);
+        assert!(tree.add(0, 4096).is_err());
+
+        // BoundedExtentSet host twin matching Kani proof
+        let mut bset = BoundedExtentSet::<4>::new_single(0, 64 * 4096);
+        let ba = bset.alloc_aligned(4 * 4096, 4096).unwrap();
+        let bb = bset.alloc_aligned(8 * 4096, 4096).unwrap();
+        assert_eq!(bset.total_bytes, 52 * 4096);
+        bset.free_and_coalesce(bb, 8 * 4096).unwrap();
+        bset.free_and_coalesce(ba, 4 * 4096).unwrap();
+        assert_eq!(bset.total_bytes, 64 * 4096);
+        assert_eq!(bset.count, 1);
+        assert!(bset.free_and_coalesce(0, 4096).is_err());
+
+        // ZIL header & block roundtrip + 1-bit tamper rejection
+        let hdr = ZilHeader::empty();
+        assert!(!hdr.has_active_log());
+        let hbytes = hdr.to_bytes(Endianness::Little);
+        assert_eq!(ZilHeader::parse(&hbytes, Endianness::Little).unwrap(), hdr);
+
+        let recs = vec![
+            ZilRecord {
+                txg: 44,
+                seq: 1,
+                intent: ZilIntent::Mkdir {
+                    parent_ino: 34,
+                    ino: 99,
+                    mode: 0o40755,
+                    uid: 0,
+                    gid: 0,
+                    name: String::from("zil_dir"),
+                },
+            },
+            ZilRecord {
+                txg: 44,
+                seq: 2,
+                intent: ZilIntent::Commit,
+            },
+        ];
+        let verifier = ZioCksum::new([0x1234, 1, 0, 0]);
+        let mut zblk =
+            format_zil_block(&recs, Blkptr::zero(), 4096, verifier, Endianness::Little).unwrap();
+        let (next, dec) = parse_and_verify_zil_block(&zblk, verifier, Endianness::Little).unwrap();
+        assert!(next.is_hole());
+        assert_eq!(dec, recs);
+
+        // Flip 1 bit -> ZIO_CHECKSUM_ZILOG2 zio_eck_t rejects it!
+        zblk[200] ^= 0x01;
+        assert!(parse_and_verify_zil_block(&zblk, verifier, Endianness::Little).is_err());
     }
 }
