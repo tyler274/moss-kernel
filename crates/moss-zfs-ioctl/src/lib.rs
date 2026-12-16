@@ -102,6 +102,8 @@ pub const ZFS_IOC_POOL_LABELCLEAR: u32 = ZFS_IOC_BASE + 0xFF;
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZfsIoctlCmd {
+    /// `ZFS_IOC_POOL_CREATE`
+    PoolCreate = ZFS_IOC_POOL_CREATE,
     /// `ZFS_IOC_POOL_IMPORT`
     PoolImport = ZFS_IOC_POOL_IMPORT,
     /// `ZFS_IOC_POOL_EXPORT`
@@ -160,6 +162,7 @@ impl ZfsIoctlCmd {
     /// Decodes a raw `u32` ioctl number, failing closed on unknown commands.
     pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
         match raw {
+            ZFS_IOC_POOL_CREATE => Ok(Self::PoolCreate),
             ZFS_IOC_POOL_IMPORT => Ok(Self::PoolImport),
             ZFS_IOC_POOL_EXPORT => Ok(Self::PoolExport),
             ZFS_IOC_POOL_STATS => Ok(Self::PoolStats),
@@ -520,6 +523,47 @@ impl Drop for KeyLoadReq {
 /// Alias for [`KeyLoadReq`] matching OpenZFS `load_key` naming.
 pub type LoadKeyReq = KeyLoadReq;
 
+/// Request payload for `ZFS_IOC_POOL_CREATE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolCreateReq {
+    /// Pool name.
+    pub pool_name: String,
+    /// Pool `ashift` (`9..=16`, typically `12`).
+    pub ashift: u8,
+    /// Parity level (`0` = single/stripe, `1` = raidz1, `2` = raidz2).
+    pub nparity: u8,
+    /// Per-disk byte size (must be `>= 8 MiB`).
+    pub disk_size: u64,
+    /// Child vdev GUIDs (non-empty, unique, `> nparity`, `<= 64`).
+    pub child_guids: Vec<u64>,
+}
+
+impl PoolCreateReq {
+    /// Validates pool creation invariants, failing closed on zero-size, oversized,
+    /// invalid ashift/parity, or duplicate/zero child GUIDs.
+    pub fn validate(&self) -> Result<(), IoctlError> {
+        validate_zfs_name(&self.pool_name)?;
+        if !(9..=16).contains(&self.ashift) || self.nparity > 2 {
+            return Err(IoctlError::InvalidStatus);
+        }
+        if self.disk_size < 8 * 1024 * 1024 {
+            return Err(IoctlError::InvalidStatus);
+        }
+        if self.child_guids.is_empty()
+            || self.child_guids.len() > 64
+            || self.child_guids.len() <= self.nparity as usize
+        {
+            return Err(IoctlError::InvalidStatus);
+        }
+        for (idx, &g) in self.child_guids.iter().enumerate() {
+            if g == 0 || self.child_guids[..idx].contains(&g) {
+                return Err(IoctlError::InvalidStatus);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Request payload for `ZFS_IOC_MOUNT`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountReq {
@@ -575,6 +619,8 @@ pub struct PoolTrimReq {
 /// Typed `/dev/zfs` ioctl request envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZfsIoctlRequest {
+    /// `ZFS_IOC_POOL_CREATE`
+    PoolCreate(PoolCreateReq),
     /// `ZFS_IOC_POOL_IMPORT`
     PoolImport(PoolImportReq),
     /// `ZFS_IOC_POOL_STATS`
@@ -633,6 +679,7 @@ impl ZfsIoctlRequest {
     /// Returns the matching `ZfsIoctlCmd`.
     pub const fn cmd(&self) -> ZfsIoctlCmd {
         match self {
+            Self::PoolCreate(_) => ZfsIoctlCmd::PoolCreate,
             Self::PoolImport(_) => ZfsIoctlCmd::PoolImport,
             Self::PoolStats(_) => ZfsIoctlCmd::PoolStats,
             Self::PoolScan(_) => ZfsIoctlCmd::PoolScan,
@@ -666,6 +713,17 @@ impl ZfsIoctlRequest {
     pub fn encode(&self, seq: u32, flags: u32) -> Result<Vec<u8>, IoctlError> {
         let mut payload = Vec::new();
         match self {
+            Self::PoolCreate(r) => {
+                r.validate()?;
+                push_str(&mut payload, &r.pool_name)?;
+                payload.push(r.ashift);
+                payload.push(r.nparity);
+                payload.extend_from_slice(&r.disk_size.to_le_bytes());
+                payload.extend_from_slice(&(r.child_guids.len() as u16).to_le_bytes());
+                for &g in &r.child_guids {
+                    payload.extend_from_slice(&g.to_le_bytes());
+                }
+            }
             Self::PoolImport(r) => {
                 validate_zfs_name(&r.pool_name)?;
                 push_str(&mut payload, &r.pool_name)?;
@@ -865,6 +923,29 @@ impl ZfsIoctlRequest {
         }
         let mut cursor = &buf[ZFS_IOCTL_HEADER_SIZE..expected_len];
         let req = match hdr.cmd {
+            ZfsIoctlCmd::PoolCreate => {
+                let pool_name = take_str(&mut cursor)?;
+                let ashift = take_u8(&mut cursor)?;
+                let nparity = take_u8(&mut cursor)?;
+                let disk_size = take_u64(&mut cursor)?;
+                let count = take_u16(&mut cursor)? as usize;
+                if count == 0 || count > 64 {
+                    return Err(IoctlError::InvalidStatus);
+                }
+                let mut child_guids = Vec::with_capacity(count);
+                for _ in 0..count {
+                    child_guids.push(take_u64(&mut cursor)?);
+                }
+                let req = PoolCreateReq {
+                    pool_name,
+                    ashift,
+                    nparity,
+                    disk_size,
+                    child_guids,
+                };
+                req.validate()?;
+                Self::PoolCreate(req)
+            }
             ZfsIoctlCmd::PoolImport => {
                 let pool_name = take_str(&mut cursor)?;
                 validate_zfs_name(&pool_name)?;

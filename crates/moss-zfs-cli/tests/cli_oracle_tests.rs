@@ -386,7 +386,7 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
 
     let rt_json = run_cli(&["redteam-audit", "--json"]).unwrap();
     assert!(rt_json.contains("\"status\":\"PASS\""));
-    assert!(rt_json.contains("\"checks_passed\":8"));
+    assert!(rt_json.contains("\"checks_passed\":10"));
 
     // 13. ZFS-M6g: zpool iostat, zpool trim, zfs send -i + live OpenZFS zstream dump -v validation
     let iostat_hp = run_cli(&["zpool", "iostat", "-H", "-p", plain_str]).unwrap();
@@ -550,6 +550,122 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     let mount_json = run_cli(&["zfs", "mount", "-a", "--dry-run", "--json", plain_str]).unwrap();
     assert!(mount_json.contains("\"dry_run\":true"));
     assert!(mount_json.contains("\"dataset\":\"plain\""));
+
+    // 15. ZFS-M6i: zpool create (single-disk + raidz1), zpool status -D, and live OpenZFS 2.4.5 zdb -bbcc
+    let m6i_dir = std::env::temp_dir().join(format!(
+        "moss-zfs-m6i-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&m6i_dir);
+    std::fs::create_dir_all(&m6i_dir).unwrap();
+    let d0 = m6i_dir.join("disk0.img");
+    let d0_str = d0.to_str().unwrap();
+    let cr_single = run_cli(&[
+        "zpool",
+        "create",
+        "-f",
+        "-o",
+        "ashift=12",
+        "m6ipool",
+        d0_str,
+    ])
+    .unwrap();
+    assert!(cr_single.contains("created pool `m6ipool`"));
+
+    let st_dedup = run_cli(&["zpool", "status", "-D", d0_str]).unwrap();
+    assert!(st_dedup.contains("dedup: no DDT entries"));
+    assert!(st_dedup.contains("errors: No known data errors"));
+
+    let rz0 = m6i_dir.join("rz0.img");
+    let rz1 = m6i_dir.join("rz1.img");
+    let rz2 = m6i_dir.join("rz2.img");
+    let cr_rz = run_cli(&[
+        "zpool",
+        "create",
+        "-f",
+        "-o",
+        "ashift=12",
+        "m6iraidz",
+        "raidz1",
+        rz0.to_str().unwrap(),
+        rz1.to_str().unwrap(),
+        rz2.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(cr_rz.contains("created pool `m6iraidz`"));
+    assert!(cr_rz.contains("nparity=1"));
+
+    let m6i_imp = run_cli(&[
+        "zpool",
+        "import",
+        "-a",
+        "-d",
+        m6i_dir.to_str().unwrap(),
+        "-N",
+        "--json",
+    ])
+    .unwrap();
+    assert!(m6i_imp.contains("\"name\":\"m6ipool\""));
+    assert!(m6i_imp.contains("\"name\":\"m6iraidz\""));
+    assert!(m6i_imp.contains("\"state\":\"ONLINE\""));
+
+    let z2_0 = m6i_dir.join("z2_0.img");
+    let z2_1 = m6i_dir.join("z2_1.img");
+    let z2_2 = m6i_dir.join("z2_2.img");
+    let z2_3 = m6i_dir.join("z2_3.img");
+    let cr_z2 = run_cli(&[
+        "zpool",
+        "create",
+        "-f",
+        "-o",
+        "ashift=12",
+        "m6iraidz2",
+        "raidz2",
+        z2_0.to_str().unwrap(),
+        z2_1.to_str().unwrap(),
+        z2_2.to_str().unwrap(),
+        z2_3.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(cr_z2.contains("created pool `m6iraidz2`"));
+    assert!(cr_z2.contains("nparity=2"));
+
+    for pool_name in ["m6ipool", "m6iraidz", "m6iraidz2"] {
+        if let Ok(zdb_out) = std::process::Command::new("zdb")
+            .args(["-e", "-p", m6i_dir.to_str().unwrap(), "-bbcc", pool_name])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_out.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_out.stderr);
+            assert!(
+                zdb_out.status.success(),
+                "OpenZFS zdb -e -bbcc {pool_name} failed ({}): stdout={stdout} stderr={stderr}",
+                zdb_out.status
+            );
+            assert!(
+                !stderr.contains("ASSERT") && !stdout.contains("checksum error"),
+                "OpenZFS zdb -e -bbcc {pool_name} error: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.contains("No leaks (block sum matches space maps exactly)"),
+                "OpenZFS zdb leak check failed for {pool_name}: stdout={stdout} stderr={stderr}"
+            );
+        }
+        if let Ok(zdb_d_out) = std::process::Command::new("zdb")
+            .args(["-e", "-p", m6i_dir.to_str().unwrap(), "-d", pool_name])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_d_out.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_d_out.stderr);
+            assert!(
+                zdb_d_out.status.success(),
+                "OpenZFS zdb -e -d {pool_name} failed ({}): stdout={stdout} stderr={stderr}",
+                zdb_d_out.status
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&m6i_dir);
 
     let lc_ok = run_cli(&["zpool", "labelclear", "-f", tmp_img_str]).unwrap();
     assert!(lc_ok.contains("cleared 4 vdev label(s)"));

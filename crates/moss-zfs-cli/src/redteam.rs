@@ -16,8 +16,9 @@ use moss_zfs_ioctl::drr::{
     DRR_RECORD_SIZE, DrrError, DrrStreamEncoder, DrrType, MAX_DRR_PAYLOAD_LEN, validate_drr_stream,
 };
 use moss_zfs_ioctl::{
-    DevZfsTransportCodec, PoolTrimReq, TrimCmd, ZFS_IOCTL_ABI_VERSION, ZFS_IOCTL_HEADER_SIZE,
-    ZFS_IOCTL_MAGIC, ZFS_IOCTL_MAX_PAYLOAD, ZfsIoctlRequest,
+    DevZfsTransportCodec, KeyFormat, LoadKeyReq, PoolCreateReq, PoolTrimReq, TrimCmd,
+    ZFS_IOCTL_ABI_VERSION, ZFS_IOCTL_HEADER_SIZE, ZFS_IOCTL_MAGIC, ZFS_IOCTL_MAX_PAYLOAD,
+    ZfsIoctlRequest,
 };
 
 struct MemBuf(Vec<u8>);
@@ -63,7 +64,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
     }
 
-    let checks: [(&str, Result<(), String>); 8] = [
+    let checks: [(&str, Result<(), String>); 10] = [
         ("nvlist_depth_and_count_bomb", check_nvlist_bomb()),
         ("truncated_zap_dnode_blkptr", check_truncated_dnode_blkptr()),
         ("malicious_lz4_zstd_overflow", check_lz4_zstd_overflow()),
@@ -80,6 +81,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         (
             "truncated_and_oversized_drr_frames",
             check_truncated_oversized_drr_frames(),
+        ),
+        (
+            "malformed_pool_create_ioctl_rejected",
+            check_malformed_pool_create(),
+        ),
+        (
+            "malformed_load_key_ioctl_bomb_rejected",
+            check_malformed_load_key(),
         ),
     ];
 
@@ -460,6 +469,100 @@ fn check_truncated_oversized_drr_frames() -> Result<(), String> {
     // Equal non-zero fromguid/toguid rejected.
     if DrrStreamEncoder::begin("tank/ds@s2", 0x9999, 0x9999, 1_700_000_000).is_ok() {
         return Err(String::from("equal non-zero fromguid/toguid accepted"));
+    }
+    Ok(())
+}
+
+fn check_malformed_pool_create() -> Result<(), String> {
+    // 1. Zero-size disk rejected.
+    let zero_sz = PoolCreateReq {
+        pool_name: String::from("tank"),
+        ashift: 12,
+        nparity: 0,
+        disk_size: 0,
+        child_guids: vec![1],
+    };
+    if DevZfsTransportCodec::encode_request(&ZfsIoctlRequest::PoolCreate(zero_sz), 0, 0).is_ok() {
+        return Err(String::from("zero-size PoolCreateReq accepted"));
+    }
+
+    // 2. Duplicate child GUIDs rejected.
+    let dup_guid = PoolCreateReq {
+        pool_name: String::from("tank"),
+        ashift: 12,
+        nparity: 1,
+        disk_size: 16 * 1024 * 1024,
+        child_guids: vec![42, 42, 43],
+    };
+    if DevZfsTransportCodec::encode_request(&ZfsIoctlRequest::PoolCreate(dup_guid), 0, 0).is_ok() {
+        return Err(String::from("duplicate child_guid PoolCreateReq accepted"));
+    }
+
+    // 3. Oversized child_guids (> 64) rejected.
+    let oversized = PoolCreateReq {
+        pool_name: String::from("tank"),
+        ashift: 12,
+        nparity: 1,
+        disk_size: 16 * 1024 * 1024,
+        child_guids: (1..=65).collect(),
+    };
+    if DevZfsTransportCodec::encode_request(&ZfsIoctlRequest::PoolCreate(oversized), 0, 0).is_ok() {
+        return Err(String::from("oversized child_guids PoolCreateReq accepted"));
+    }
+
+    // 4. Too few disks for parity (1 disk for raidz1) rejected.
+    let bad_parity = PoolCreateReq {
+        pool_name: String::from("tank"),
+        ashift: 12,
+        nparity: 1,
+        disk_size: 16 * 1024 * 1024,
+        child_guids: vec![1],
+    };
+    if DevZfsTransportCodec::encode_request(&ZfsIoctlRequest::PoolCreate(bad_parity), 0, 0).is_ok()
+    {
+        return Err(String::from("1-disk raidz1 PoolCreateReq accepted"));
+    }
+    Ok(())
+}
+
+fn check_malformed_load_key() -> Result<(), String> {
+    // 1. Wrong Raw32 key length (31 bytes).
+    if LoadKeyReq::new(String::from("tank/enc"), KeyFormat::Raw32, vec![0xAA; 31]).is_ok() {
+        return Err(String::from("31-byte Raw32 LoadKeyReq accepted"));
+    }
+    // 2. Empty and >512B passphrase rejected.
+    if LoadKeyReq::new(String::from("tank/enc"), KeyFormat::Passphrase, Vec::new()).is_ok() {
+        return Err(String::from("empty passphrase LoadKeyReq accepted"));
+    }
+    if LoadKeyReq::new(
+        String::from("tank/enc"),
+        KeyFormat::Passphrase,
+        vec![b'a'; 513],
+    )
+    .is_ok()
+    {
+        return Err(String::from("513-byte passphrase LoadKeyReq accepted"));
+    }
+    // 3. Dataset name containing NUL byte rejected.
+    if LoadKeyReq::new(
+        String::from("tank/enc\0bad"),
+        KeyFormat::Raw32,
+        vec![0xBB; 32],
+    )
+    .is_ok()
+    {
+        return Err(String::from("NUL-byte dataset name LoadKeyReq accepted"));
+    }
+    // 4. Wire frame with invalid KeyFormat byte (99) rejected on decode.
+    let valid = LoadKeyReq::new(String::from("tank/enc"), KeyFormat::Raw32, vec![0xCC; 32])
+        .map_err(|e| format!("valid LoadKeyReq: {e:?}"))?;
+    let mut wire = DevZfsTransportCodec::encode_request(&ZfsIoctlRequest::LoadKey(valid), 0, 0)
+        .map_err(|e| format!("encode LoadKey: {e:?}"))?;
+    // payload starts at ZFS_IOCTL_HEADER_SIZE: 2B name_len + 8B "tank/enc" -> format byte at +10
+    let fmt_off = ZFS_IOCTL_HEADER_SIZE + 2 + "tank/enc".len();
+    wire[fmt_off] = 99;
+    if DevZfsTransportCodec::decode_request(&wire).is_ok() {
+        return Err(String::from("invalid KeyFormat wire LoadKeyReq decoded"));
     }
     Ok(())
 }

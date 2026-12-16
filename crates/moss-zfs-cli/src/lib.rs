@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod format;
 pub mod key;
 pub mod redteam;
 pub mod zdb;

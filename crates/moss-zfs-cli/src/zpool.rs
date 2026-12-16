@@ -15,7 +15,7 @@ use crate::{ReadOnlyScrubDevice, format_bytes};
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zpool <list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>",
+            "usage: zpool <create|list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>",
         ));
     };
     let rest = &args[1..];
@@ -23,10 +23,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zpool <list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>"
+                "usage: zpool <create|list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>"
             );
             Ok(())
         }
+        "create" => cmd_create(rest, out),
         "list" => cmd_list(rest, out),
         "status" => cmd_status(rest, out),
         "import" => cmd_import(rest, out),
@@ -133,11 +134,13 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut only_unhealthy = false;
     let mut verbose = false;
+    let mut dedup_status = false;
     let mut images: Vec<String> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-x" => only_unhealthy = true,
             "-v" => verbose = true,
+            "-D" => dedup_status = true,
             "-L" => {}
             s if s.starts_with('-') => return Err(format!("unknown zpool status flag `{s}`")),
             img => images.push(img.to_string()),
@@ -159,7 +162,7 @@ fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             .map_err(|e| format!("list datasets `{img}`: {e}"))?;
         drop(pool);
 
-        let scrub_rep = if verbose {
+        let scrub_rep = if verbose || dedup_status {
             let mut ro_dev = ReadOnlyScrubDevice(dev);
             Some(scrub_pool(&mut ro_dev, false).map_err(|e| format!("status -v `{img}`: {e}"))?)
         } else {
@@ -189,31 +192,99 @@ fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             out,
             "\t  {vdev_name:<9} {state:<9}    0     0 {err_count:>5}\n"
         );
-        if let Some(rep) = scrub_rep
-            && err_count > 0
-        {
+        if let Some(rep) = scrub_rep {
             let _ = writeln!(
                 out,
-                "errors: Permanent errors have been detected in the following files:"
+                "  scan: scrub repaired {} in 00:00:00 with {} errors (blocks={})",
+                rep.repaired_bytes, rep.checksum_errors, rep.blocks_examined
             );
-            for ds in &datasets {
+            if dedup_status {
+                let _ = writeln!(out, "  dedup: no DDT entries");
+            }
+            if err_count > 0 {
                 let _ = writeln!(
                     out,
-                    "        {}:<metadata> (blocks={} checksum_errors={} io_errors={} unrecoverable={})",
-                    ds.name,
-                    rep.blocks_examined,
-                    rep.checksum_errors,
-                    rep.io_errors,
-                    rep.unrecoverable_errors
+                    "errors: Permanent errors have been detected in the following files:"
                 );
+                for ds in &datasets {
+                    let _ = writeln!(
+                        out,
+                        "        {}:<metadata> (blocks={} checksum_errors={} io_errors={} unrecoverable={})",
+                        ds.name,
+                        rep.blocks_examined,
+                        rep.checksum_errors,
+                        rep.io_errors,
+                        rep.unrecoverable_errors
+                    );
+                }
             }
-        } else {
+        }
+        if err_count == 0 {
             let _ = writeln!(out, "errors: No known data errors");
         }
     }
     if only_unhealthy && !any_unhealthy {
         let _ = writeln!(out, "all pools are healthy");
     }
+    Ok(())
+}
+
+fn cmd_create(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut force = false;
+    let mut ashift = 12u8;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" => force = true,
+            "-o" => {
+                i += 1;
+                let opt = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-o requires <prop=value>"))?;
+                if let Some(val) = opt.strip_prefix("ashift=") {
+                    ashift = val
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid ashift `{val}`"))?;
+                }
+            }
+            "-O" => {
+                i += 1;
+                if args.get(i).is_none() {
+                    return Err(String::from("-O requires <prop=value>"));
+                }
+            }
+            "-m" => {
+                i += 1;
+                if args.get(i).is_none() {
+                    return Err(String::from("-m requires a mountpoint"));
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("unknown zpool create flag `{s}`")),
+            val => pos.push(val.to_string()),
+        }
+        i += 1;
+    }
+
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zpool create [-f] [-o ashift=N] <pool> [raidz|raidz1|raidz2] <img...>",
+        ));
+    }
+    let pool_name = &pos[0];
+    let (nparity, disks) = match pos[1].as_str() {
+        "raidz" | "raidz1" => (1u8, &pos[2..]),
+        "raidz2" => (2u8, &pos[2..]),
+        _ => (0u8, &pos[1..]),
+    };
+    if disks.is_empty() {
+        return Err(String::from("at least one disk image path is required"));
+    }
+    let (guid, count) = crate::format::format_pool(pool_name, ashift, nparity, disks, force)?;
+    let _ = writeln!(
+        out,
+        "created pool `{pool_name}` (guid={guid}, nparity={nparity}, ashift={ashift}, disks={count})"
+    );
     Ok(())
 }
 

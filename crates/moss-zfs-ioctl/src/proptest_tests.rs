@@ -119,6 +119,13 @@ fn key_load_and_snapshot_validation_rules() {
 
     // Verify all 14 ZfsIoctlCmd variants encode/decode round-trip cleanly.
     let all_reqs = [
+        ZfsIoctlRequest::PoolCreate(crate::PoolCreateReq {
+            pool_name: "tank".into(),
+            ashift: 12,
+            nparity: 1,
+            disk_size: 64 * 1024 * 1024,
+            child_guids: vec![101, 102, 103],
+        }),
         ZfsIoctlRequest::PoolImport(PoolImportReq {
             pool_name: "tank".into(),
             pool_guid: 99,
