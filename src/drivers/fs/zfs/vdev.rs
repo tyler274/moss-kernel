@@ -4,6 +4,9 @@ extern crate alloc;
 
 use alloc::{sync::Arc, vec::Vec};
 use moss_zfs::{BlockDevice, Dva, RaidzVdev, ZfsError, ZfsPool};
+use moss_zfs_ioctl::{ReplyStatus, ScanMode};
+
+type ScanReply = (ReplyStatus, u64, u64, u64);
 
 pub(super) enum SharedDev<D: BlockDevice> {
     Leaf(Arc<D>),
@@ -42,6 +45,40 @@ impl<D: BlockDevice> SharedDev<D> {
             });
         }
         RaidzVdev::open(disks).map(|v| Self::Raidz(Arc::new(v)))
+    }
+
+    /// Scans are synchronous. Neither backend has a live scan to cancel or pause.
+    pub(super) fn scan(
+        &self,
+        mode: ScanMode,
+        scrub_leaf: impl FnOnce(bool) -> ScanReply,
+    ) -> ScanReply {
+        match (self, mode) {
+            (_, ScanMode::None | ScanMode::ScrubPause) => (ReplyStatus::InvalidArg, 0, 0, 0),
+            (Self::Leaf(_), ScanMode::ScrubVerify) => scrub_leaf(false),
+            (Self::Leaf(_), ScanMode::ScrubRepair) => scrub_leaf(true),
+            (Self::Raidz(v), ScanMode::ScrubRepair) => (
+                ReplyStatus::ReadOnly,
+                v.leaf_probe().active_uberblock.uberblock.txg,
+                0,
+                0,
+            ),
+            (Self::Raidz(v), ScanMode::ScrubVerify) => {
+                let txg = v.leaf_probe().active_uberblock.uberblock.txg;
+                match v.verify_all_leaves_parity() {
+                    Ok(rep) => {
+                        let errors = rep.checksum_errors.saturating_add(rep.parity_mismatches);
+                        let status = if rep.is_clean() {
+                            ReplyStatus::Ok
+                        } else {
+                            ReplyStatus::IoChecksum
+                        };
+                        (status, txg, errors, 0)
+                    }
+                    Err(_) => (ReplyStatus::IoChecksum, txg, 1, 0),
+                }
+            }
+        }
     }
 
     pub(super) fn open_pool(&self) -> Result<ZfsPool<Self>, ZfsError> {

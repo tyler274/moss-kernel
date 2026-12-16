@@ -90,9 +90,7 @@ fn find_mount_for_name<'a>(
 /// Dispatches one packed `/dev/zfs` `DevZfsTransportCodec` frame against live
 /// mounted `Moss-ZFS` instances and returns `(encoded_reply, reply)`.
 pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl::ZfsIoctlReply)> {
-    use moss_zfs_ioctl::{
-        DevZfsTransportCodec, ReplyStatus, ScanMode, ZfsIoctlReply, ZfsIoctlRequest,
-    };
+    use moss_zfs_ioctl::{DevZfsTransportCodec, ReplyStatus, ZfsIoctlReply, ZfsIoctlRequest};
 
     let (hdr, req) =
         DevZfsTransportCodec::decode_request(raw).map_err(|_| KernelError::InvalidValue)?;
@@ -132,31 +130,9 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         }
         ZfsIoctlRequest::PoolScan(r) | ZfsIoctlRequest::PoolScrub(r) => {
             if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
-                let _ = m.flush_if_dirty();
-                let mut dev = m.dev.clone();
-                let repair = matches!(r.mode, ScanMode::ScrubRepair);
-                if let SharedZfsDev::Raidz(v) = &dev {
-                    // Single-vdev label scrub is never valid for a RAIDZ leaf set.
-                    let txg = v.leaf_probe().active_uberblock.uberblock.txg;
-                    if repair {
-                        (ReplyStatus::ReadOnly, txg, 0, 0)
-                    } else {
-                        match v.verify_all_leaves_parity() {
-                            Ok(rep) => {
-                                let errors =
-                                    rep.checksum_errors.saturating_add(rep.parity_mismatches);
-                                let status = if rep.is_clean() {
-                                    ReplyStatus::Ok
-                                } else {
-                                    ReplyStatus::IoChecksum
-                                };
-                                (status, txg, errors, 0)
-                            }
-                            Err(_) => (ReplyStatus::IoChecksum, txg, 1, 0),
-                        }
-                    }
-                } else {
-                    match moss_zfs::scrub_pool(&mut dev, repair) {
+                m.dev.scan(r.mode, |repair| {
+                    let _ = m.flush_if_dirty();
+                    match moss_zfs::scrub_pool(&mut m.dev.clone(), repair) {
                         Ok(rep) => {
                             let st = if rep.checksum_errors > 0 {
                                 ReplyStatus::IoChecksum
@@ -172,7 +148,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
                         }
                         Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
                     }
-                }
+                })
             } else {
                 (ReplyStatus::NotFound, 0, 0, 0)
             }

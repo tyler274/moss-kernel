@@ -1,11 +1,82 @@
-//! Run with `rustc --edition=2024 --test usertest/raidz_host.rs --extern moss_zfs=...`.
+//! Build with `rustc --edition=2024 --test usertest/raidz_host.rs` and pass
+//! `--extern moss_zfs=... --extern moss_zfs_ioctl=...` for the two host rlibs.
 //! Set MOSS_ZFS_M5B_ORACLE_DIR to the directory containing the RAIDZ1 oracle images.
 
 #[path = "../src/drivers/fs/zfs/vdev.rs"]
 mod vdev;
 
 use moss_zfs::{DatasetKey, SliceDevice, ZplFilesystem, checksum::sha256_digest};
+use moss_zfs_ioctl::{DevZfsTransportCodec, PoolScanReq, ReplyStatus, ScanMode, ZfsIoctlRequest};
+use std::cell::Cell;
 use vdev::SharedDev;
+
+struct CountedDisk<'a> {
+    disk: SliceDevice<'a>,
+    reads: &'a Cell<usize>,
+}
+
+impl moss_zfs::BlockDevice for CountedDisk<'_> {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), moss_zfs::ZfsError> {
+        self.reads.set(self.reads.get() + 1);
+        self.disk.read_at(offset, buf)
+    }
+}
+
+#[test]
+fn scan_modes_reject_unsupported_operations_before_io() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MOSS_ZFS_M5B_ORACLE_DIR").unwrap());
+    let disks = [0, 1, 2].map(|i| std::fs::read(dir.join(format!("raidz1-d{i}.img"))).unwrap());
+    let reads = Cell::new(0);
+    let raidz = SharedDev::open_raidz("raidz:0:1:2", |name| {
+        Some(CountedDisk {
+            disk: SliceDevice::new(&disks[name.parse::<usize>().unwrap()]),
+            reads: &reads,
+        })
+    })
+    .unwrap();
+    let leaf = SharedDev::Leaf(std::sync::Arc::new(SliceDevice::new(b"")));
+    for cmd in [ZfsIoctlRequest::PoolScan, ZfsIoctlRequest::PoolScrub] {
+        for (mode, leaf_repair, raidz_status) in [
+            (ScanMode::None, None, ReplyStatus::InvalidArg),
+            (ScanMode::ScrubPause, None, ReplyStatus::InvalidArg),
+            (ScanMode::ScrubRepair, Some(true), ReplyStatus::ReadOnly),
+            (ScanMode::ScrubVerify, Some(false), ReplyStatus::Ok),
+        ] {
+            let req = cmd(PoolScanReq {
+                pool_name: "m5b_raidz1".into(),
+                mode,
+            });
+            let raw = DevZfsTransportCodec::encode_request(&req, 1, 0).unwrap();
+            let (_, decoded) = DevZfsTransportCodec::decode_request(&raw).unwrap();
+            assert_eq!(decoded, req);
+            let (ZfsIoctlRequest::PoolScan(r) | ZfsIoctlRequest::PoolScrub(r)) = decoded else {
+                unreachable!()
+            };
+            let mut called = None;
+            let result = leaf.scan(r.mode, |repair| {
+                called = Some(repair);
+                (ReplyStatus::Ok, 1, 0, 42)
+            });
+            assert_eq!(called, leaf_repair);
+            assert_eq!(
+                result.0,
+                if leaf_repair.is_some() {
+                    ReplyStatus::Ok
+                } else {
+                    ReplyStatus::InvalidArg
+                }
+            );
+            reads.set(0);
+            let result = raidz.scan(r.mode, |_| panic!("RAIDZ must not use leaf scrub"));
+            assert_eq!(result.0, raidz_status);
+            assert_eq!(reads.get() > 0, mode == ScanMode::ScrubVerify);
+        }
+    }
+}
 
 #[test]
 fn single_leaf_keeps_direct_access() {
