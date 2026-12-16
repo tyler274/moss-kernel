@@ -512,6 +512,41 @@ impl BlockDevice for NvmeDevice {
     fn block_size(&self) -> usize {
         self.lba_size
     }
+
+    fn size_bytes(&self) -> Option<u64> {
+        Some(self.num_lbas * self.lba_size as u64)
+    }
+}
+
+/// `BlockDevice` handle wrapping a shared `NvmeDevice`.
+pub struct NvmeBlockHandle(pub Arc<NvmeDevice>);
+
+#[async_trait]
+impl BlockDevice for NvmeBlockHandle {
+    async fn read(&self, block_id: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read(block_id, buf).await
+    }
+
+    async fn write(&self, block_id: u64, buf: &[u8]) -> Result<()> {
+        self.0.write(block_id, buf).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.0.sync().await
+    }
+
+    fn block_size(&self) -> usize {
+        self.0.block_size()
+    }
+
+    fn size_bytes(&self) -> Option<u64> {
+        self.0.size_bytes()
+    }
+}
+
+/// Returns the first attached NVMe namespace as a boxed VFS `BlockDevice`.
+pub fn primary_nvme_block_device() -> Option<Box<dyn BlockDevice>> {
+    primary_nvme_device().map(|dev| Box::new(NvmeBlockHandle(dev)) as Box<dyn BlockDevice>)
 }
 
 /// Probes all discovered PCIe devices for NVM Express controllers (`01:08:02`)

@@ -1,4 +1,8 @@
 [workspace]
+exclude = [
+    "crates/moss-zfs",
+    "crates/moss-zfs-simd",
+]
 members = [
     "crates/libkernel-core",
     "crates/libkernel-cpu",
@@ -67,6 +71,7 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 moss-macros = { path = "moss-macros" }
+moss-zfs = { path = "crates/moss-zfs" }
 elymalloc-core = { git = "https://github.com/tyler274/ElyMalloc.git", branch = "main3", default-features = false, features = ["kernel"] }
 
 async-trait = { workspace = true }

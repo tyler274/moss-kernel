@@ -220,6 +220,36 @@ async fn launch_init(mut ctx: ProcessCtx, mut opts: KOptions) {
         .expect("Could not launch init process");
 }
 
+/// Scan VirtIO (excluding `skip_virtio_idx`) and NVMe block devices, mounting
+/// the first valid OpenZFS pool at `mount_point`.
+#[cfg(target_arch = "x86_64")]
+async fn mount_first_zfs_block_device(
+    mount_point: alloc::sync::Arc<dyn libkernel::fs::Inode>,
+    skip_virtio_idx: Option<usize>,
+    target_path: &str,
+) -> bool {
+    let mut scan_idx = 0usize;
+    while let Some(extra_blk) = drivers::virtio::block_device(scan_idx) {
+        if skip_virtio_idx != Some(scan_idx)
+            && VFS
+                .mount(mount_point.clone(), "zfs", Some(extra_blk))
+                .await
+                .is_ok()
+        {
+            log::info!("Mounted ZFS pool at {target_path} from virtio-blk disk #{scan_idx}");
+            return true;
+        }
+        scan_idx += 1;
+    }
+    if let Some(nvme_blk) = drivers::nvme::primary_nvme_block_device()
+        && VFS.mount(mount_point, "zfs", Some(nvme_blk)).await.is_ok()
+    {
+        log::info!("Mounted ZFS pool at {target_path} from NVMe device");
+        return true;
+    }
+    false
+}
+
 #[cfg(target_arch = "x86_64")]
 async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
     let init = opts.init.unwrap_or_else(|| PathBuf::from("/bin/usertest"));
@@ -287,15 +317,30 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
                     panic!("Could not find automount path: {}. {e}", path.as_str())
                 });
 
-            let blk = if fs_name == "squashfs" {
-                drivers::virtio::block_device(mounted_root_idx + 1)
+            if fs_name == "zfs" {
+                let mounted = mount_first_zfs_block_device(
+                    mount_point,
+                    Some(mounted_root_idx),
+                    path.as_str(),
+                )
+                .await;
+                if !mounted {
+                    panic!(
+                        "Automount failed: no valid OpenZFS pool found for {}",
+                        path.as_str()
+                    );
+                }
             } else {
-                None
-            };
+                let blk = if fs_name == "squashfs" {
+                    drivers::virtio::block_device(mounted_root_idx + 1)
+                } else {
+                    None
+                };
 
-            VFS.mount(mount_point, fs_name, blk)
-                .await
-                .unwrap_or_else(|e| panic!("Automount failed: {e}"));
+                VFS.mount(mount_point, fs_name, blk)
+                    .await
+                    .unwrap_or_else(|e| panic!("Automount failed: {e}"));
+            }
         }
     }
 
@@ -333,6 +378,16 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             }
             scan_idx += 1;
         }
+    }
+
+    // If `/zfs` exists on rootfs without an explicit `zfs` automount, scan extra
+    // VirtIO/NVMe block devices and mount the first valid OpenZFS pool.
+    if !opts.automounts.iter().any(|(_, fs)| fs == "zfs")
+        && let Ok(zfs_mp) = VFS
+            .resolve_path_absolute(Path::new("/zfs"), VFS.root_inode())
+            .await
+    {
+        let _ = mount_first_zfs_block_device(zfs_mp, Some(mounted_root_idx), "/zfs").await;
     }
 
     let inode = VFS

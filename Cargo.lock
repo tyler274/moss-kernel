@@ -767,6 +767,7 @@ dependencies = [
  "libkernel",
  "log",
  "moss-macros",
+ "moss-zfs",
  "object",
  "paste",
  "rand",
@@ -790,6 +791,10 @@ dependencies = [
 
 [[package]]
 name = "moss-uefi"
+version = "0.1.0"
+
+[[package]]
+name = "moss-zfs"
 version = "0.1.0"
 
 [[package]]

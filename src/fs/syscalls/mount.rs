@@ -94,7 +94,16 @@ pub async fn sys_mount(
     };
 
     #[cfg(target_arch = "x86_64")]
-    let blkdev = dev_name.and_then(crate::drivers::virtio::block_device_by_name);
+    let blkdev = dev_name.and_then(|name| {
+        crate::drivers::virtio::block_device_by_name(name).or_else(|| {
+            let short = name.strip_prefix("/dev/").unwrap_or(name);
+            if short == "nvme0n1" {
+                crate::drivers::nvme::primary_nvme_block_device()
+            } else {
+                None
+            }
+        })
+    });
     #[cfg(not(target_arch = "x86_64"))]
     let blkdev = None;
     VFS.mount(mount_point, fs_name, blkdev).await?;

@@ -265,6 +265,10 @@ impl BlockDevice for VirtioBlkHandle {
         BLOCK_SIZE
     }
 
+    fn size_bytes(&self) -> Option<u64> {
+        Some(self.0.num_blocks * BLOCK_SIZE as u64)
+    }
+
     async fn sync(&self) -> Result<()> {
         self.0.flush_sync()
     }

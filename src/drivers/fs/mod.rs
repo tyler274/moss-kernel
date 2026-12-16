@@ -7,6 +7,7 @@ use proc::ProcFsDriver;
 use squashfs::SquashFsDriver;
 use sys::SysFsDriver;
 use tmpfs::TmpFsDriver;
+use zfs::ZfsDriver;
 
 use super::DM;
 
@@ -19,6 +20,7 @@ pub mod proc;
 pub mod squashfs;
 pub mod sys;
 pub mod tmpfs;
+pub mod zfs;
 
 pub fn register_fs_drivers() {
     let mut dm = DM.lock_save_irq();
@@ -31,4 +33,5 @@ pub fn register_fs_drivers() {
     dm.insert_driver(Arc::new(SysFsDriver::new()));
     dm.insert_driver(Arc::new(TmpFsDriver::new()));
     dm.insert_driver(Arc::new(CgroupFsDriver::new()));
+    dm.insert_driver(Arc::new(ZfsDriver::new()));
 }

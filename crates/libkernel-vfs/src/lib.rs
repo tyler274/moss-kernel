@@ -218,6 +218,11 @@ pub trait BlockDevice: Send + Sync {
     /// The size of a single block in bytes.
     fn block_size(&self) -> usize;
 
+    /// Total capacity of the block device in bytes, if known.
+    fn size_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Flushes any caches to the underlying device.
     async fn sync(&self) -> Result<()>;
 }

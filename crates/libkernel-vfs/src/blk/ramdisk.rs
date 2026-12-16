@@ -107,6 +107,10 @@ impl BlockDevice for RamdiskBlkDev {
         BLOCK_SIZE
     }
 
+    fn size_bytes(&self) -> Option<u64> {
+        Some(self.num_blocks * BLOCK_SIZE as u64)
+    }
+
     /// Flushes any caches to the underlying device.
     async fn sync(&self) -> Result<()> {
         Ok(())
