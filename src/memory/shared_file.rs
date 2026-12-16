@@ -46,6 +46,12 @@ pub struct SharedFileBacking {
 }
 
 impl SharedFileBacking {
+    /// Returns the owning filesystem ID for `MS_NOEXEC` enforcement.
+    #[inline]
+    pub fn fs_id(&self) -> u64 {
+        self.inode.id().fs_id()
+    }
+
     /// Returns an owned `Arc<Self>` handle to this backing.
     pub fn arc_self(&self) -> Arc<Self> {
         self.weak_self

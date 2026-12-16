@@ -29,6 +29,7 @@ bitflags! {
     struct SigAltStackFlags: i32 {
         const SS_ONSTACK = 1;
         const SS_DISABLE = 2;
+        const SS_AUTODISARM = i32::MIN;
     }
 }
 
@@ -46,7 +47,7 @@ impl From<UserSigAltStack> for Option<AltSigStack> {
     }
 }
 
-const MIN_STACK_SZ: usize = 128;
+const MIN_STACK_SZ: usize = 2048;
 
 impl From<Option<AltSigStack>> for UserSigAltStack {
     fn from(value: Option<AltSigStack>) -> Self {
@@ -90,6 +91,16 @@ pub async fn sys_sigaltstack(
         let old_ss_value = signals.alt_stack.clone();
 
         if let Some(ss) = ss {
+            let raw_flags = ss.ss_flags.bits();
+            let allowed_flags =
+                SigAltStackFlags::SS_DISABLE.bits() | SigAltStackFlags::SS_AUTODISARM.bits();
+            if (raw_flags & !allowed_flags) != 0
+                || (ss.ss_flags.contains(SigAltStackFlags::SS_DISABLE)
+                    && ss.ss_flags.contains(SigAltStackFlags::SS_AUTODISARM))
+            {
+                Err(KernelError::InvalidValue)?;
+            }
+
             // Disabling ignores ss_sp/ss_size, including the zero-sized
             // disabled state returned when no alternate stack is installed.
             if !ss.ss_flags.contains(SigAltStackFlags::SS_DISABLE) && ss.ss_size < MIN_STACK_SZ {

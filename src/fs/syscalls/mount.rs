@@ -152,8 +152,15 @@ pub async fn sys_mount(
     });
     #[cfg(not(target_arch = "x86_64"))]
     let blkdev = None;
-    VFS.mount_with_options(mount_point, fs_name, blkdev, mount_options, ctx.shared())
-        .await?;
+    VFS.mount_with_options_and_flags(
+        mount_point,
+        fs_name,
+        blkdev,
+        mount_options,
+        flags.contains(MountFlags::MS_NOEXEC),
+        ctx.shared(),
+    )
+    .await?;
     Ok(0)
 }
 

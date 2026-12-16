@@ -189,6 +189,9 @@ pub async fn sys_mmap(
                     return Err(KernelError::NotPermitted);
                 }
                 let inode = file_inode.ok_or(KernelError::BadFd)?;
+                if (prot & PROT_EXEC) != 0 && crate::fs::VFS.is_noexec_fs(inode.id().fs_id()) {
+                    return Err(KernelError::NotPermitted);
+                }
                 if matches!(
                     inode.getattr().await?.file_type,
                     libkernel::fs::FileType::CharDevice(_)
@@ -213,6 +216,9 @@ pub async fn sys_mmap(
                 return Err(KernelError::InvalidValue);
             }
             let inode = file.inode().ok_or(KernelError::BadFd)?;
+            if (prot & PROT_EXEC) != 0 && crate::fs::VFS.is_noexec_fs(inode.id().fs_id()) {
+                return Err(KernelError::NotPermitted);
+            }
             if matches!(
                 inode.getattr().await?.file_type,
                 libkernel::fs::FileType::CharDevice(_)
@@ -428,7 +434,27 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
     let region = VirtMemoryRegion::new(addr, len);
 
     let proc_vm = ctx.shared().vm.shared_vm();
-    proc_vm.lock_save_irq().mm_mut().mprotect(region, perms)?;
+    let mut vm_guard = proc_vm.lock_save_irq();
+    if perms.execute && len > 0 {
+        for vma in vm_guard.mm().iter_vmas() {
+            if !vma.region().overlaps(region) {
+                continue;
+            }
+            let is_noexec = match vma.kind() {
+                VMAreaKind::File(fm) => crate::fs::VFS.is_noexec_fs(fm.file().id().fs_id()),
+                VMAreaKind::SharedAnon(shared) => shared
+                    .backing()
+                    .as_any()
+                    .and_then(|any| any.downcast_ref::<SharedFileBacking>())
+                    .is_some_and(|backing| crate::fs::VFS.is_noexec_fs(backing.fs_id())),
+                VMAreaKind::Anon => false,
+            };
+            if is_noexec {
+                return Err(KernelError::NotPermitted);
+            }
+        }
+    }
+    vm_guard.mm_mut().mprotect(region, perms)?;
 
     Ok(0)
 }

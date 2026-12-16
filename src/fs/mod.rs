@@ -7,7 +7,13 @@ use crate::{
     },
     sync::SpinLock,
 };
-use alloc::{borrow::ToOwned, boxed::Box, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::ToOwned,
+    boxed::Box,
+    collections::{btree_map::BTreeMap, btree_set::BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
 use async_trait::async_trait;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -87,6 +93,8 @@ struct VfsState {
     mounts: BTreeMap<InodeId, Mount>,
     /// A map from a filesystem ID to the corresponding filesystem instance.
     filesystems: BTreeMap<u64, Arc<dyn Filesystem>>,
+    /// Filesystem IDs mounted with `MS_NOEXEC`.
+    noexec_fs_ids: BTreeSet<u64>,
 }
 
 impl VfsState {
@@ -95,6 +103,7 @@ impl VfsState {
         Self {
             mounts: BTreeMap::new(),
             filesystems: BTreeMap::new(),
+            noexec_fs_ids: BTreeSet::new(),
         }
     }
 
@@ -268,14 +277,16 @@ impl VFS {
         Ok(())
     }
 
-    /// Mounts a filesystem with optional mount options inside `task`'s active
-    /// mount namespace (or the global mount table if `task` has not unshared `CLONE_NEWNS`).
-    pub async fn mount_with_options(
+    /// Mounts a filesystem with optional mount options and `MS_NOEXEC` enforcement
+    /// inside `task`'s active mount namespace (or the global mount table if
+    /// `task` has not unshared `CLONE_NEWNS`).
+    pub async fn mount_with_options_and_flags(
         &self,
         mount_point: Arc<dyn Inode>,
         driver_name: &str,
         blkdev: Option<Box<dyn BlockDevice>>,
         options: Option<&str>,
+        noexec: bool,
         task: &Arc<Task>,
     ) -> Result<()> {
         if mount_point.getattr().await?.file_type != FileType::Directory {
@@ -285,12 +296,17 @@ impl VFS {
         let fs = self
             .create_fs_instance_with_options(driver_name, blkdev, options)
             .await?;
+        let fs_id = fs.id();
         let mount_point_id = mount_point.id();
         let root_inode = fs.root_inode().await?;
 
+        if noexec {
+            self.state.lock_save_irq().noexec_fs_ids.insert(fs_id);
+        }
+
         let ns_opt = task.mount_ns.lock_save_irq().as_ref().cloned();
         if let Some(ns) = ns_opt {
-            self.state.lock_save_irq().filesystems.insert(fs.id(), fs);
+            self.state.lock_save_irq().filesystems.insert(fs_id, fs);
             ns.lock_save_irq().insert(mount_point_id, root_inode);
         } else {
             let new_mount = Mount {
@@ -304,6 +320,12 @@ impl VFS {
         }
 
         Ok(())
+    }
+
+    /// Returns `true` if `fs_id` was mounted with `MS_NOEXEC`.
+    #[inline]
+    pub fn is_noexec_fs(&self, fs_id: u64) -> bool {
+        self.state.lock_save_irq().noexec_fs_ids.contains(&fs_id)
     }
 
     /// Creates a bind mount (`MS_BIND`) from `target_inode` onto `mount_point`.
