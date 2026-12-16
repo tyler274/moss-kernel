@@ -155,3 +155,22 @@ pub fn probe_pci_nvidia() -> usize {
     chardev::set_attached_gpus(summaries);
     count
 }
+
+/// Dispatches an `NV_ESC_RM_CONTROL` request over the attached GPU's
+/// `GspRpcChannel`. Fails closed with `FsError::NoDevice` when dormant.
+pub fn submit_rm_control(gpu_idx: usize, cmd: u32, params: &[u8]) -> libkernel::error::Result<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut gpus = NVIDIA_GPUS.lock_save_irq();
+        let Some(gpu) = gpus.get_mut(gpu_idx) else {
+            return Err(libkernel::error::FsError::NoDevice.into());
+        };
+        let _bar0 = gpu.mmio.bar1_va();
+        gpu.gsp.submit_rm_control(cmd, params)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (gpu_idx, cmd, params);
+        Err(libkernel::error::FsError::NoDevice.into())
+    }
+}

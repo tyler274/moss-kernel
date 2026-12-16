@@ -118,6 +118,13 @@ impl GspRpcChannel {
         Ok((seq, self.cmdq_state.write_ptr))
     }
 
+    /// Stages one `NV_ESC_RM_CONTROL` request envelope onto `CMDQ` for GSP-RM
+    /// execution and returns the RPC sequence number.
+    pub fn submit_rm_control(&mut self, cmd: u32, params: &[u8]) -> Result<u32> {
+        let (seq, _write_ptr) = self.enqueue_command(GspEventCode::Unknown(cmd), params)?;
+        Ok(seq)
+    }
+
     /// Consumes one status RPC packet from `MSGQ` once GSP updates `hw_write_ptr`.
     pub fn poll_status(
         &mut self,

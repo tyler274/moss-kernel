@@ -4,7 +4,9 @@ use crate::drivers::fs::proc::kallsyms::ProcKallsymsInode;
 use crate::drivers::fs::proc::kdebug::ProcKdebugInode;
 use crate::drivers::fs::proc::kmsg::ProcKmsgInode;
 use crate::drivers::fs::proc::meminfo::ProcMeminfoInode;
-use crate::drivers::fs::proc::moss_trace::{ProcMossPerfInode, ProcMossTraceInode};
+use crate::drivers::fs::proc::moss_trace::{
+    ProcMossPerfInode, ProcMossTraceInode, ProcMossWireInode,
+};
 use crate::drivers::fs::proc::stat::ProcStatInode;
 use crate::drivers::fs::proc::task::ProcTaskInode;
 use crate::process::thread_group::pid::PidT;
@@ -84,6 +86,10 @@ impl Inode for ProcRootInode {
         } else if name == "moss_perf" {
             return Ok(Arc::new(ProcMossPerfInode::new(
                 InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_perf"])),
+            )));
+        } else if name == "moss_wire" {
+            return Ok(Arc::new(ProcMossWireInode::new(
+                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_wire"])),
             )));
         } else {
             let pid: PidT = name.parse().map_err(|_| FsError::NotFound)?;
@@ -191,6 +197,12 @@ impl Inode for ProcRootInode {
         entries.push(Dirent::new(
             "moss_perf".to_string(),
             InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&["moss_perf"])),
+            FileType::File,
+            (entries.len() + 1) as u64,
+        ));
+        entries.push(Dirent::new(
+            "moss_wire".to_string(),
+            InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&["moss_wire"])),
             FileType::File,
             (entries.len() + 1) as u64,
         ));

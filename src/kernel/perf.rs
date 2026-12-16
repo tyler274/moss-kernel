@@ -28,7 +28,10 @@ use libkernel_perf::{
     pmu::{IbsCapabilities, PerfMonV2Capabilities},
     ring::PerfRingBuf,
 };
-use libkernel_ttd::trace::{TRACE_MAGIC, TRACE_RECORD_LEN, TraceEventKind, TraceRecord};
+use libkernel_ttd::{
+    trace::{TRACE_MAGIC, TRACE_RECORD_LEN, TraceEventKind, TraceRecord},
+    wire::{MAX_PAYLOAD_LEN, WireChannel, encode_frame_alloc},
+};
 
 use crate::{
     drivers::timer::uptime,
@@ -145,6 +148,29 @@ pub fn export_moss_trace_bytes() -> Vec<u8> {
     for rec in &snapshot {
         rec.encode_le(&mut enc);
         out.extend_from_slice(&enc);
+    }
+    out
+}
+
+/// Encodes buffered `MOSSTRC1` trace (`Ch1`) and `libkernel-perf` telemetry
+/// (`Ch2`) into a concatenated `moss-wire` COBS + CRC32 stream for `/proc/moss_wire`.
+pub fn export_moss_wire_bytes() -> Vec<u8> {
+    let trace = export_moss_trace_bytes();
+    let perf_txt = export_moss_perf_text();
+    let mut out = Vec::new();
+    let mut seq = 1u32;
+
+    for chunk in trace.chunks(MAX_PAYLOAD_LEN) {
+        if let Ok(frame) = encode_frame_alloc(WireChannel::Telemetry, 0, seq, chunk) {
+            out.extend_from_slice(&frame);
+            seq = seq.wrapping_add(1);
+        }
+    }
+    for chunk in perf_txt.as_bytes().chunks(MAX_PAYLOAD_LEN) {
+        if let Ok(frame) = encode_frame_alloc(WireChannel::GdbRsp, 0, seq, chunk) {
+            out.extend_from_slice(&frame);
+            seq = seq.wrapping_add(1);
+        }
     }
     out
 }

@@ -4,6 +4,7 @@
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use async_trait::async_trait;
+use core::mem::{align_of, size_of};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,7 +12,11 @@ use libkernel::driver::CharDevDescriptor;
 use libkernel::error::{FsError, KernelError, Result};
 use libkernel::fs::OpenFlags;
 use libkernel::fs::attr::FilePermissions;
-use libkernel::memory::address::UA;
+use libkernel::memory::address::{TUA, UA};
+use libkernel_security::{
+    SecurityError,
+    toctou::{CopyOnceSlice, SingleFetchGuard},
+};
 
 use crate::drivers::fs::dev::devfs;
 use crate::drivers::init::PlatformBus;
@@ -19,8 +24,74 @@ use crate::drivers::{CharDriver, DriverManager, OpenableDevice, ReservedMajors};
 use crate::fs::fops::FileOps;
 use crate::fs::open_file::{FileCtx, OpenFile};
 use crate::kernel_driver;
-use crate::memory::uaccess::copy_to_user_slice;
+use crate::memory::uaccess::{
+    UserCopyable, copy_from_user, copy_from_user_slice, copy_to_user, copy_to_user_slice,
+    validate_user_buf,
+};
 use crate::sync::SpinLock;
+
+const NV_IOCTL_MAGIC: usize = b'F' as usize;
+const NV_ESC_RM_FREE: usize = 0x29;
+const NV_ESC_RM_CONTROL: usize = 0x2A;
+const NV_ESC_RM_ALLOC: usize = 0x2B;
+const NV_ESC_CARD_INFO: usize = 200;
+const NV_ESC_REGISTER_FD: usize = 201;
+const NV_ESC_ALLOC_OS_EVENT: usize = 206;
+const NV_ESC_CHECK_VERSION_STR: usize = 210;
+const MAX_RM_CTRL_PARAMS: usize = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvIoctlCardInfo {
+    valid: u32,
+    domain: u32,
+    bus: u8,
+    slot: u8,
+    function: u8,
+    _pad0: u8,
+    vendor_id: u16,
+    device_id: u16,
+    gpu_id: u32,
+    interrupt_line: u32,
+    reg_address: u64,
+    reg_size: u64,
+    fb_address: u64,
+    fb_size: u64,
+    minor_number: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvRmApiVersion {
+    cmd: u32,
+    reply: u32,
+    version_string: [u8; 64],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvOs54ControlParams {
+    h_client: u32,
+    h_object: u32,
+    cmd: u32,
+    flags: u32,
+    params: u64,
+    params_size: u32,
+    status: u32,
+}
+
+const _: () = {
+    assert!(size_of::<NvIoctlCardInfo>() == 64);
+    assert!(align_of::<NvIoctlCardInfo>() == 8);
+    assert!(size_of::<NvRmApiVersion>() == 72);
+    assert!(size_of::<NvOs54ControlParams>() == 32);
+};
+
+// SAFETY: All NVIDIA escape UAPI structures above are `#[repr(C)]` plain POD data.
+unsafe impl UserCopyable for NvIoctlCardInfo {}
+unsafe impl UserCopyable for NvRmApiVersion {}
+unsafe impl UserCopyable for NvOs54ControlParams {}
 
 /// Linux NVIDIA character-device minor for `/dev/nvidiactl`.
 pub const NVIDIA_CTL_MINOR: u64 = 255;
@@ -143,11 +214,121 @@ impl FileOps for NvidiaFileOps {
         Box::pin(async { Ok(()) })
     }
 
-    async fn ioctl(&mut self, _ctx: &mut FileCtx, _request: usize, _argp: usize) -> Result<usize> {
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
         if self.minor == NVIDIA_GPU0_MINOR && attached_gpus().is_empty() {
             return Err(FsError::NotFound.into());
         }
-        Err(KernelError::NotATty)
+        let ioc_type = (request >> 8) & 0xFF;
+        let ioc_nr = request & 0xFF;
+        let ioc_size = (request >> 16) & 0x3FFF;
+        if ioc_type != NV_IOCTL_MAGIC {
+            return Err(KernelError::NotATty);
+        }
+
+        match ioc_nr {
+            NV_ESC_CARD_INFO => {
+                if ioc_size < size_of::<NvIoctlCardInfo>() {
+                    return Err(KernelError::InvalidValue);
+                }
+                let gpus = attached_gpus();
+                let slots = (ioc_size / size_of::<NvIoctlCardInfo>()).min(32);
+                validate_user_buf(UA::from_value(argp), slots * size_of::<NvIoctlCardInfo>())?;
+                for i in 0..slots {
+                    let info = if let Some(g) = gpus.get(i) {
+                        NvIoctlCardInfo {
+                            valid: 1,
+                            domain: 0,
+                            bus: g.bus,
+                            slot: g.device,
+                            function: g.function,
+                            _pad0: 0,
+                            vendor_id: g.vendor_id,
+                            device_id: g.device_id,
+                            gpu_id: u32::from(g.chip_id),
+                            interrupt_line: 0,
+                            reg_address: 0,
+                            reg_size: g.bar0_size,
+                            fb_address: 0,
+                            fb_size: g.bar1_size,
+                            minor_number: i as u32,
+                            _pad1: 0,
+                        }
+                    } else {
+                        NvIoctlCardInfo::default()
+                    };
+                    let off = argp
+                        .checked_add(i * size_of::<NvIoctlCardInfo>())
+                        .ok_or(KernelError::Fault)?;
+                    copy_to_user(TUA::<NvIoctlCardInfo>::from_value(off), info).await?;
+                }
+                Ok(0)
+            }
+            NV_ESC_CHECK_VERSION_STR => {
+                if ioc_size != size_of::<NvRmApiVersion>() {
+                    return Err(KernelError::InvalidValue);
+                }
+                let mut ver = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NvRmApiVersion>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                ver.reply = 1;
+                ver.version_string = [0; 64];
+                let tag = b"570.00.00";
+                ver.version_string[..tag.len()].copy_from_slice(tag);
+                copy_to_user(TUA::<NvRmApiVersion>::from_value(argp), ver).await?;
+                Ok(0)
+            }
+            NV_ESC_REGISTER_FD | NV_ESC_ALLOC_OS_EVENT => {
+                if ioc_size < size_of::<u32>() {
+                    return Err(KernelError::InvalidValue);
+                }
+                let _val = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<u32>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                Ok(0)
+            }
+            NV_ESC_RM_CONTROL => {
+                if ioc_size != size_of::<NvOs54ControlParams>() {
+                    return Err(KernelError::InvalidValue);
+                }
+                let req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NvOs54ControlParams>::from_value(argp)).await?,
+                )
+                .validate(|p| {
+                    if (p.params_size as usize) > MAX_RM_CTRL_PARAMS {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let mut kbuf = alloc::vec![0u8; req.params_size as usize];
+                if !kbuf.is_empty() {
+                    let p_ua = UA::from_value(req.params as usize);
+                    validate_user_buf(p_ua, kbuf.len())?;
+                    copy_from_user_slice(p_ua, &mut kbuf).await?;
+                }
+                let mut snap = CopyOnceSlice::from_kernel_snapshot(&kbuf);
+                let params_bytes = snap
+                    .take_bytes(req.params_size as usize)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                let _seq = super::submit_rm_control(0, req.cmd, params_bytes)?;
+                Ok(0)
+            }
+            NV_ESC_RM_ALLOC | NV_ESC_RM_FREE => {
+                if attached_gpus().is_empty() {
+                    return Err(FsError::NoDevice.into());
+                }
+                Err(KernelError::NotSupported)
+            }
+            _ => Err(KernelError::NotATty),
+        }
     }
 }
 

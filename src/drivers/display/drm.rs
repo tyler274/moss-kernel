@@ -18,10 +18,16 @@ use crate::fs::fops::FileOps;
 use crate::fs::open_file::{FileCtx, OpenFile};
 use crate::kernel_driver;
 use crate::memory::shared_anon::SharedAnon;
-use crate::memory::uaccess::{UserCopyable, copy_from_user, copy_to_user, copy_to_user_slice};
+use crate::memory::uaccess::{
+    UserCopyable, copy_from_user, copy_to_user, copy_to_user_slice, validate_user_buf,
+};
 use crate::sync::SpinLock;
+use libkernel_security::{SecurityError, toctou::SingleFetchGuard};
 
 const DRM_IOCTL_VERSION: usize = 0xC040_6400;
+const DRM_IOCTL_GEM_CLOSE: usize = 0x4008_6409;
+const DRM_IOCTL_GEM_FLINK: usize = 0xC008_640A;
+const DRM_IOCTL_GEM_OPEN: usize = 0xC010_640B;
 const DRM_IOCTL_GET_CAP: usize = 0xC010_640C;
 const DRM_IOCTL_SET_CLIENT_CAP: usize = 0x4010_640D;
 const DRM_IOCTL_MODE_GETRESOURCES: usize = 0xC040_64A0;
@@ -105,6 +111,28 @@ struct DrmModeDestroyDumb {
     handle: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmGemClose {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmGemFlink {
+    handle: u32,
+    name: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmGemOpen {
+    name: u32,
+    handle: u32,
+    size: u64,
+}
+
 const _: () = {
     assert!(size_of::<DrmVersion>() == 64);
     assert!(align_of::<DrmVersion>() == 8);
@@ -113,6 +141,9 @@ const _: () = {
     assert!(size_of::<DrmModeCreateDumb>() == 32);
     assert!(size_of::<DrmModeMapDumb>() == 16);
     assert!(size_of::<DrmModeDestroyDumb>() == 4);
+    assert!(size_of::<DrmGemClose>() == 8);
+    assert!(size_of::<DrmGemFlink>() == 8);
+    assert!(size_of::<DrmGemOpen>() == 16);
 };
 
 // SAFETY: Every DRM ABI struct above is `#[repr(C)]`, `Copy`, and plain data.
@@ -122,6 +153,9 @@ unsafe impl UserCopyable for DrmModeCardRes {}
 unsafe impl UserCopyable for DrmModeCreateDumb {}
 unsafe impl UserCopyable for DrmModeMapDumb {}
 unsafe impl UserCopyable for DrmModeDestroyDumb {}
+unsafe impl UserCopyable for DrmGemClose {}
+unsafe impl UserCopyable for DrmGemFlink {}
+unsafe impl UserCopyable for DrmGemOpen {}
 
 struct DumbBuffer {
     map_offset: u64,
@@ -148,6 +182,7 @@ async fn copy_drm_string(ptr: usize, len_field: &mut usize, value: &[u8]) -> Res
     *len_field = value.len();
     if ptr != 0 && user_cap > 0 {
         let to_copy = user_cap.min(value.len());
+        validate_user_buf(UA::from_value(ptr), to_copy)?;
         copy_to_user_slice(&value[..to_copy], UA::from_value(ptr)).await?;
         if user_cap > to_copy {
             let nul_addr = ptr.checked_add(to_copy).ok_or(KernelError::Fault)?;
@@ -196,23 +231,42 @@ impl FileOps for DrmFileOps {
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
         match request {
             DRM_IOCTL_VERSION => {
-                let mut ver = copy_from_user(TUA::<DrmVersion>::from_value(argp)).await?;
+                let mut ver = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmVersion>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 ver.version_major = 1;
                 ver.version_minor = 0;
                 ver.version_patchlevel = 0;
-                let driver_name = if system_display().is_some() {
-                    b"virtio_gpu".as_slice()
+                let has_nvidia = !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty();
+                let (driver_name, desc) = if has_nvidia {
+                    (
+                        b"nvidia-drm".as_slice(),
+                        b"NVIDIA DRM kernel mode setting".as_slice(),
+                    )
+                } else if system_display().is_some() {
+                    (b"virtio_gpu".as_slice(), b"Moss VirtIO-GPU DRM".as_slice())
                 } else {
-                    b"moss_drm".as_slice()
+                    (
+                        b"moss_drm".as_slice(),
+                        b"Moss DRM Display Driver".as_slice(),
+                    )
                 };
                 copy_drm_string(ver.name, &mut ver.name_len, driver_name).await?;
-                copy_drm_string(ver.date, &mut ver.date_len, b"20261215").await?;
-                copy_drm_string(ver.desc, &mut ver.desc_len, b"Moss VirtIO-GPU DRM").await?;
+                copy_drm_string(ver.date, &mut ver.date_len, b"20261216").await?;
+                copy_drm_string(ver.desc, &mut ver.desc_len, desc).await?;
                 copy_to_user(TUA::<DrmVersion>::from_value(argp), ver).await?;
                 Ok(0)
             }
             DRM_IOCTL_GET_CAP => {
-                let mut cap = copy_from_user(TUA::<DrmGetCap>::from_value(argp)).await?;
+                let mut cap = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmGetCap>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 cap.value = match cap.capability {
                     DRM_CAP_DUMB_BUFFER | DRM_CAP_TIMESTAMP_MONOTONIC => 1,
                     _ => 0,
@@ -221,8 +275,80 @@ impl FileOps for DrmFileOps {
                 Ok(0)
             }
             DRM_IOCTL_SET_CLIENT_CAP => Ok(0),
+            DRM_IOCTL_GEM_CLOSE => {
+                let req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmGemClose>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.handle == 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                if self
+                    .dumb_buffers
+                    .lock_save_irq()
+                    .remove(&req.handle)
+                    .is_none()
+                {
+                    return Err(KernelError::InvalidValue);
+                }
+                Ok(0)
+            }
+            DRM_IOCTL_GEM_FLINK => {
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmGemFlink>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.handle == 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                if !self.dumb_buffers.lock_save_irq().contains_key(&req.handle) {
+                    return Err(KernelError::InvalidValue);
+                }
+                req.name = req.handle;
+                copy_to_user(TUA::<DrmGemFlink>::from_value(argp), req).await?;
+                Ok(0)
+            }
+            DRM_IOCTL_GEM_OPEN => {
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmGemOpen>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.name == 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let size = self
+                    .dumb_buffers
+                    .lock_save_irq()
+                    .get(&req.name)
+                    .map(|b| b.size)
+                    .ok_or(FsError::NotFound)?;
+                req.handle = req.name;
+                req.size = size;
+                copy_to_user(TUA::<DrmGemOpen>::from_value(argp), req).await?;
+                Ok(0)
+            }
             DRM_IOCTL_MODE_GETRESOURCES => {
-                let mut res = copy_from_user(TUA::<DrmModeCardRes>::from_value(argp)).await?;
+                let mut res = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeCardRes>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 if res.crtc_id_ptr != 0 && res.count_crtcs >= 1 {
                     copy_to_user(
                         TUA::<u32>::from_value(res.crtc_id_ptr as usize),
@@ -256,15 +382,23 @@ impl FileOps for DrmFileOps {
                 Ok(0)
             }
             DRM_IOCTL_MODE_CREATE_DUMB => {
-                let mut req = copy_from_user(TUA::<DrmModeCreateDumb>::from_value(argp)).await?;
-                if req.width == 0
-                    || req.height == 0
-                    || req.bpp == 0
-                    || req.bpp > 64
-                    || !req.bpp.is_multiple_of(8)
-                {
-                    return Err(KernelError::InvalidValue);
-                }
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeCreateDumb>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.width == 0
+                        || r.height == 0
+                        || r.bpp == 0
+                        || r.bpp > 64
+                        || !r.bpp.is_multiple_of(8)
+                    {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let bytes_per_px = req.bpp / 8;
                 let raw_pitch = req
                     .width
@@ -330,7 +464,12 @@ impl FileOps for DrmFileOps {
                 Ok(0)
             }
             DRM_IOCTL_MODE_MAP_DUMB => {
-                let mut req = copy_from_user(TUA::<DrmModeMapDumb>::from_value(argp)).await?;
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeMapDumb>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let offset = {
                     let buffers = self.dumb_buffers.lock_save_irq();
                     buffers
@@ -343,7 +482,12 @@ impl FileOps for DrmFileOps {
                 Ok(0)
             }
             DRM_IOCTL_MODE_DESTROY_DUMB => {
-                let req = copy_from_user(TUA::<DrmModeDestroyDumb>::from_value(argp)).await?;
+                let req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeDestroyDumb>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let removed = self.dumb_buffers.lock_save_irq().remove(&req.handle);
                 if removed.is_none() {
                     return Err(KernelError::InvalidValue);
@@ -359,7 +503,9 @@ struct DrmDev;
 
 impl OpenableDevice for DrmDev {
     fn open(&self, flags: OpenFlags) -> Result<Arc<OpenFile>> {
-        if system_display().is_none() {
+        if system_display().is_none()
+            && crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty()
+        {
             return Err(FsError::NotFound.into());
         }
         Ok(Arc::new(OpenFile::new(Box::new(DrmFileOps::new()), flags)))
