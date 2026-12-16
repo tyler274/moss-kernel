@@ -186,6 +186,7 @@ jobs:
           cargo kani --package libkernel-memory --all-features
           cargo kani --package libkernel-arch
           cargo kani --package libkernel-fs-squashfs
+          cargo kani --package libkernel-vmm
 
   tier2-loom-verification:
     name: Tier 2 — TCB Audit, Loom & Miri Tree Borrows (all libkernel crates)
@@ -212,13 +213,14 @@ jobs:
           RUSTFLAGS: "--cfg loom"
           LOOM_MAX_PREEMPTIONS: "2"
         run: |
-          cargo test --target x86_64-unknown-linux-gnu --release -p libkernel-sync -p libkernel-cpu -p libkernel-memory --all-features -p libkernel-proc-vm -p libkernel-arch --lib loom_tests
+          cargo test --target x86_64-unknown-linux-gnu --release -p libkernel-sync -p libkernel-cpu -p libkernel-memory --all-features -p libkernel-proc-vm -p libkernel-arch -p libkernel-vmm --lib loom_tests
 
-      - name: Run Miri Tree Borrows checks (sync, cpu, proc-vm, memory, arch, pci, vfs, fs)
+      - name: Run Miri Tree Borrows checks (sync, cpu, proc-vm, memory, arch, vmm, pci, vfs, fs)
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
         run: |
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm -p libkernel-pci -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-vmm -- --skip proptest_tests
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-arch
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-memory --all-features -- --skip allocators::phys::tests --skip allocators::slab::
 

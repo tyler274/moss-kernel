@@ -1,0 +1,17 @@
+[package]
+name = "libkernel-vmm"
+version = "0.2.2"
+edition = "2024"
+description = "Pure-safe AMD SVM (VMCB, VMEXIT, NPT) and KVM ABI primitives for Moss"
+license = "MIT"
+
+[dependencies]
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = { workspace = true }
+
+[lints]
+workspace = true

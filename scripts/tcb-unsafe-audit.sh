@@ -13,6 +13,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-pci"
     "crates/libkernel-proc"
     "crates/libkernel-proc-vm"
+    "crates/libkernel-vmm"
     "crates/moss-zfs"
 )
 
