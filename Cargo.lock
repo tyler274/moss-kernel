@@ -783,6 +783,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-security"
+version = "0.2.2"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "libkernel-sync"
 version = "0.2.2"
 dependencies = [

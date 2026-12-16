@@ -49,7 +49,7 @@ jobs:
           -p libkernel-sync -p libkernel-memory -p libkernel-arch
           -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32
           -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm
-          -p libkernel-perf -p libkernel-ttd -p moss-ttd -p libkernel
+          -p libkernel-perf -p libkernel-security -p libkernel-ttd -p moss-ttd -p libkernel
           --target x86_64-unknown-linux-gnu
           --all-features --all-targets -- -D warnings
 
@@ -62,7 +62,7 @@ jobs:
             -p libkernel-sync -p libkernel-memory -p libkernel-arch \
             -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32 \
             -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm \
-            -p libkernel-perf -p libkernel-ttd -p moss-ttd -p libkernel -p moss-uefi \
+            -p libkernel-perf -p libkernel-security -p libkernel-ttd -p moss-ttd -p libkernel -p moss-uefi \
             --all-features --target x86_64-unknown-linux-gnu
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu arm64
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu x86_64
@@ -100,7 +100,7 @@ jobs:
             libkernel-sync libkernel-memory libkernel-arch \
             libkernel-vfs libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf \
-            libkernel-ttd
+            libkernel-security libkernel-ttd
           do
             cargo check -p "$pkg" --no-default-features --target x86_64-unknown-none
           done
@@ -121,7 +121,7 @@ jobs:
             libkernel-sync libkernel-arch \
             libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf \
-            libkernel-ttd moss-ttd libkernel
+            libkernel-security libkernel-ttd moss-ttd libkernel
           do
             cargo test -p "$pkg" --target x86_64-unknown-linux-gnu
           done
@@ -195,6 +195,7 @@ jobs:
           cargo kani --package libkernel-vmm
           cargo kani --package libkernel-perf
           cargo kani --package libkernel-ttd
+          cargo kani --package libkernel-security
 
   tier2-loom-verification:
     name: Tier 2 — TCB Audit, Loom & Miri Tree Borrows (all libkernel crates)
@@ -227,7 +228,7 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
         run: |
-          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm -p libkernel-pci -p libkernel-ttd -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-perf
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm -p libkernel-pci -p libkernel-security -p libkernel-ttd -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-perf
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-vmm -- --skip proptest_tests
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-arch
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-memory --all-features -- --skip allocators::phys::tests --skip allocators::slab::
