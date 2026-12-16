@@ -1,9 +1,11 @@
 #![allow(clippy::module_name_repetitions)]
 
 mod cmdline;
+mod kallsyms;
 mod kdebug;
 mod kmsg;
 mod meminfo;
+mod moss_trace;
 mod root;
 mod stat;
 mod task;

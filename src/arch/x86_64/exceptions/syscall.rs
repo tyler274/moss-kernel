@@ -234,6 +234,7 @@ fn sys_dup2(ctx: &ProcessCtx, oldfd: Fd, newfd: Fd) -> Result<usize> {
 
 /// Asynchronous Linux `x86_64` syscall dispatcher.
 pub async fn handle_syscall(mut ctx: ProcessCtx) {
+    let sc_start = crate::drivers::timer::uptime();
     ctx.task_mut().update_accounting(None);
     ctx.task_mut().in_syscall = true;
     ptrace_stop(&ctx, TracePoint::SyscallEntry).await;
@@ -721,6 +722,15 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         }
         // --- Credentials & sessions ---
         102 => sys_getuid(&ctx).map_err(|e| match e {}),
+        103 => {
+            crate::kernel::kmsg::sys_syslog(
+                &ctx,
+                arg1 as _,
+                libkernel::memory::address::UA::from_value(arg2 as _),
+                arg3 as _,
+            )
+            .await
+        }
         104 => sys_getgid(&ctx).map_err(|e| match e {}),
         105 => sys_setuid(&ctx, arg1 as _),
         106 => sys_setgid(&ctx, arg1 as _),
@@ -1150,6 +1160,17 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        298 => {
+            crate::kernel::perf::sys_perf_event_open(
+                &ctx,
+                TUA::from_value(arg1 as _),
+                arg2 as _,
+                arg3 as _,
+                arg4 as _,
+                arg5 as _,
+            )
+            .await
+        }
         302 => {
             sys_prlimit64(
                 &ctx,
@@ -1356,6 +1377,8 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
     }
 
     ctx.task_mut().ctx.user_mut().rax = ret_val.cast_unsigned() as u64;
+    let sc_elapsed = crate::drivers::timer::uptime().saturating_sub(sc_start);
+    crate::kernel::perf::record_syscall_latency_ns(sc_elapsed.as_nanos() as u64);
     ptrace_stop(&ctx, TracePoint::SyscallExit).await;
     ctx.task_mut().update_accounting(None);
     ctx.task_mut().in_syscall = false;

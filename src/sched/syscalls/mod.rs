@@ -318,7 +318,12 @@ pub async fn sys_sched_yield(ctx: &ProcessCtx) -> libkernel::error::Result<usize
 
     // The dispatcher is still polling this task's syscall future. Switching
     // here would leave its ProcessCtx pointing at the previous task.
+    let t0 = crate::drivers::timer::uptime();
     request_yield();
+    let elapsed_ns = crate::drivers::timer::uptime()
+        .saturating_sub(t0)
+        .as_nanos() as u64;
+    crate::kernel::perf::record_sched_latency_ns(elapsed_ns, task.tid.value());
     Ok(0)
 }
 

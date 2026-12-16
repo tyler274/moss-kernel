@@ -138,6 +138,7 @@ use libkernel::{
 use crate::sched::syscall_ctx::ProcessCtx;
 
 pub async fn handle_syscall(mut ctx: ProcessCtx) {
+    let sc_start = crate::drivers::timer::uptime();
     ctx.task_mut().update_accounting(None);
     ctx.task_mut().in_syscall = true;
     ptrace_stop(&ctx, TracePoint::SyscallEntry).await;
@@ -629,6 +630,10 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        0x74 => {
+            crate::kernel::kmsg::sys_syslog(&ctx, arg1 as _, UA::from_value(arg2 as _), arg3 as _)
+                .await
+        }
         0x75 => {
             sys_ptrace(
                 &ctx,
@@ -847,6 +852,17 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         0xe3 => sys_msync(&ctx, VA::from_value(arg1 as _), arg2 as _, arg3).await,
         0xe8 => sys_mincore(&ctx, arg1, arg2 as _, TUA::from_value(arg3 as _)).await,
         0xe9 => sys_madvise(&ctx, VA::from_value(arg1 as _), arg2 as _, arg3 as _).await,
+        0xf1 => {
+            crate::kernel::perf::sys_perf_event_open(
+                &ctx,
+                TUA::from_value(arg1 as _),
+                arg2 as _,
+                arg3 as _,
+                arg4 as _,
+                arg5 as _,
+            )
+            .await
+        }
         0xf2 => {
             sys_accept4(
                 &ctx,
@@ -1059,6 +1075,8 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
     };
 
     ctx.task_mut().ctx.user_mut().x[0] = ret_val.cast_unsigned() as u64;
+    let sc_elapsed = crate::drivers::timer::uptime().saturating_sub(sc_start);
+    crate::kernel::perf::record_syscall_latency_ns(sc_elapsed.as_nanos() as u64);
     ptrace_stop(&ctx, TracePoint::SyscallExit).await;
     ctx.task_mut().update_accounting(None);
     ctx.task_mut().in_syscall = false;
