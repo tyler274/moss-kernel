@@ -212,10 +212,10 @@ pub async fn sys_sched_setattr(
                 && let Some(dl) = *other.deadline_params.lock_save_irq()
                 && dl.period_ns > 0
             {
-                used_bw += (dl.runtime_ns as u128 * 1024) / dl.period_ns as u128;
+                used_bw += (dl.runtime_ns as u128 * 1024).div_ceil(dl.period_ns as u128);
             }
         }
-        let new_bw = (runtime_ns as u128 * 1024) / period_ns as u128;
+        let new_bw = (runtime_ns as u128 * 1024).div_ceil(period_ns as u128);
         let cap_bw = (ArchImpl::cpu_count().max(1) as u128) * 950;
         if used_bw.saturating_add(new_bw) > cap_bw {
             return Err(KernelError::InUse);
@@ -286,8 +286,14 @@ pub async fn sys_sched_yield(ctx: &ProcessCtx) -> libkernel::error::Result<usize
             if let (Some(state), Some(now_inst)) = (dl.as_mut(), now) {
                 let period = Duration::from_nanos(state.period_ns);
                 let mut next = state.next_period.unwrap_or(now_inst + period);
-                while next <= now_inst {
-                    next = next + period;
+                if next <= now_inst && state.period_ns > 0 {
+                    let behind_ns = (now_inst - next).as_nanos();
+                    let periods = u64::try_from((behind_ns / state.period_ns as u128) + 1)
+                        .unwrap_or(u64::MAX);
+                    next = next + Duration::from_nanos(periods.saturating_mul(state.period_ns));
+                    if next <= now_inst {
+                        next = now_inst + period;
+                    }
                 }
                 state.next_period = Some(next);
                 Some(next)

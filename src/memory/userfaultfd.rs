@@ -4,7 +4,6 @@ use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},
-    vec,
     vec::Vec,
 };
 use async_trait::async_trait;
@@ -430,6 +429,10 @@ impl FileOps for UffdFileOps {
     }
 
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        if request != UFFDIO_API && !self.0.api_initialized.load(Ordering::Acquire) {
+            return Err(KernelError::InvalidValue);
+        }
+
         match request {
             UFFDIO_API => {
                 let mut uapi = copy_from_user(TUA::<UffdioApi>::from_value(argp)).await?;
@@ -443,9 +446,6 @@ impl FileOps for UffdFileOps {
                 Ok(0)
             }
             UFFDIO_REGISTER => {
-                if !self.0.api_initialized.load(Ordering::Acquire) {
-                    return Err(KernelError::InvalidValue);
-                }
                 let mut ureg = copy_from_user(TUA::<UffdioRegister>::from_value(argp)).await?;
                 if ureg.mode != UFFDIO_REGISTER_MODE_MISSING {
                     return Err(KernelError::InvalidValue);
@@ -490,41 +490,32 @@ impl FileOps for UffdFileOps {
                 let (dst_start, dst_end) = validate_page_range(uc.dst, uc.len)?;
                 let len = dst_end - dst_start;
                 let src_start = usize::try_from(uc.src).map_err(|_| KernelError::InvalidValue)?;
-
-                let mut buf = vec![0u8; len];
-                copy_from_user_slice(UA::from_value(src_start), &mut buf).await?;
+                if src_start.checked_add(len).is_none() {
+                    return Err(KernelError::InvalidValue);
+                }
 
                 let proc_vm = self.0.proc_vm.upgrade().ok_or(KernelError::InvalidValue)?;
                 let num_pages = len / PAGE_SIZE;
 
-                {
-                    let mut vm = proc_vm.lock_save_irq();
-                    for page_idx in 0..num_pages {
-                        let page_va = VA::from_value(dst_start + page_idx * PAGE_SIZE);
-                        let vma = vm
-                            .mm()
-                            .find_vma(page_va)
-                            .cloned()
-                            .ok_or(KernelError::Fault)?;
-                        let perms = PtePermissions::from(vma.permissions());
-                        let mut page = ClaimedPage::alloc_zeroed()?;
-                        let off = page_idx * PAGE_SIZE;
-                        page.as_slice_mut()
-                            .copy_from_slice(&buf[off..off + PAGE_SIZE]);
-                        match vm.mm_mut().address_space_mut().map_page(
-                            page.pa().to_pfn(),
-                            page_va,
-                            perms,
-                        ) {
-                            Ok(()) => {
-                                page.leak();
-                            }
-                            Err(KernelError::MappingError(MapError::AlreadyMapped)) => {
-                                return Err(FsError::AlreadyExists.into());
-                            }
-                            Err(e) => return Err(e),
+                for page_idx in 0..num_pages {
+                    let page_va = VA::from_value(dst_start + page_idx * PAGE_SIZE);
+                    let page_src = src_start + page_idx * PAGE_SIZE;
+
+                    // Validate destination VMA before allocating/copying, then re-verify
+                    // under proc_vm lock after copy_from_user_slice finishes so OOM cannot
+                    // be triggered with a huge uc.len and no lock is held across .await.
+                    {
+                        let vm = proc_vm.lock_save_irq();
+                        if vm.mm().find_vma(page_va).is_none() {
+                            return Err(KernelError::Fault);
                         }
                     }
+
+                    let mut page = ClaimedPage::alloc_zeroed()?;
+                    copy_from_user_slice(UA::from_value(page_src), page.as_slice_mut()).await?;
+
+                    let mut vm = proc_vm.lock_save_irq();
+                    map_uffd_page(&mut vm, page, page_va)?;
                 }
 
                 uc.copy = len as i64;
@@ -550,26 +541,8 @@ impl FileOps for UffdFileOps {
                     let mut vm = proc_vm.lock_save_irq();
                     for page_idx in 0..num_pages {
                         let page_va = VA::from_value(start + page_idx * PAGE_SIZE);
-                        let vma = vm
-                            .mm()
-                            .find_vma(page_va)
-                            .cloned()
-                            .ok_or(KernelError::Fault)?;
-                        let perms = PtePermissions::from(vma.permissions());
                         let page = ClaimedPage::alloc_zeroed()?;
-                        match vm.mm_mut().address_space_mut().map_page(
-                            page.pa().to_pfn(),
-                            page_va,
-                            perms,
-                        ) {
-                            Ok(()) => {
-                                page.leak();
-                            }
-                            Err(KernelError::MappingError(MapError::AlreadyMapped)) => {
-                                return Err(FsError::AlreadyExists.into());
-                            }
-                            Err(e) => return Err(e),
-                        }
+                        map_uffd_page(&mut vm, page, page_va)?;
                     }
                 }
 
@@ -583,6 +556,27 @@ impl FileOps for UffdFileOps {
             }
             _ => Err(KernelError::InvalidValue),
         }
+    }
+}
+
+fn map_uffd_page(vm: &mut ProcVM, page: ClaimedPage, page_va: VA) -> Result<()> {
+    let perms = {
+        let vma = vm.mm().find_vma(page_va).ok_or(KernelError::Fault)?;
+        PtePermissions::from(vma.permissions())
+    };
+    match vm
+        .mm_mut()
+        .address_space_mut()
+        .map_page(page.pa().to_pfn(), page_va, perms)
+    {
+        Ok(()) => {
+            page.leak();
+            Ok(())
+        }
+        Err(KernelError::MappingError(MapError::AlreadyMapped)) => {
+            Err(FsError::AlreadyExists.into())
+        }
+        Err(e) => Err(e),
     }
 }
 
