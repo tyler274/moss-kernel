@@ -22,6 +22,7 @@ use crate::blkptr::{
     SPA_MINBLOCKSIZE, dmu_ot_is_encrypted,
 };
 use crate::checksum::{ChecksumAlgorithm, Endianness, ZioCksum, compute_block_checksum_with_accel};
+use crate::concurrent::{MetaslabTxgGuard, TxgCoordinator};
 use crate::crypto::{
     IvNonceGenerator, WrappingKey, ZIO_DATA_MAC_LEN, ZioCryptKey, encode_bp_crypt_params,
     encode_bp_mac,
@@ -1663,6 +1664,44 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
     pub fn commit_txg(&mut self) -> Result<TxgCommitSummary, ZfsError> {
         let (txg_summary, _, _) = self.commit_txg_with_action(CommitAction::Normal)?;
         Ok(txg_summary)
+    }
+
+    /// Execute an atomic CoW TXG commit while driving [`TxgCoordinator`] through its
+    /// 3-phase `Open -> Quiescing -> Syncing -> Committed` rollover and promoting any
+    /// deferred-free extents in `metaslab_guard` after uberblock persistence succeeds.
+    pub fn commit_txg_coordinated(
+        &mut self,
+        coord: &TxgCoordinator,
+        metaslab_guard: Option<&MetaslabTxgGuard>,
+        dirty_ops: u64,
+        dirty_bytes: u64,
+    ) -> Result<TxgCommitSummary, ZfsError> {
+        let ticket = coord.assign_tx()?;
+        if ticket.txg() != self.next_txg {
+            let _ = coord.finish_tx(ticket, 0, 0);
+            return Err(ZfsError::InvalidConcurrencyState(
+                "TxgCoordinator open TXG does not match ZfsDatasetWriter next_txg",
+            ));
+        }
+        coord.finish_tx(ticket, dirty_ops, dirty_bytes)?;
+        let q_txg = coord.begin_quiesce()?;
+        if !coord.try_start_sync(q_txg)? {
+            return Err(ZfsError::InvalidConcurrencyState(
+                "TxgCoordinator sync blocked by active writers",
+            ));
+        }
+        let summary = match self.commit_txg() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = coord.abort_sync(q_txg);
+                return Err(e);
+            }
+        };
+        let _sync_rec = coord.complete_sync(q_txg)?;
+        if let Some(guard) = metaslab_guard {
+            guard.promote_committed_txg(summary.committed_txg)?;
+        }
+        Ok(summary)
     }
 
     /// Write an on-disk `DMU_OT_INTENT_LOG` ZIL block linked from `os_zil_header.zh_log`

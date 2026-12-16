@@ -252,6 +252,43 @@ impl TxgCoordinator {
         })
     }
 
+    /// Roll back a failed `Syncing` TXG (`q_txg`) so [`TxgCoordinator`] does not stay
+    /// wedged in `Syncing` when persistence fails. Restores `open_txg` to `q_txg` if
+    /// `q_txg + 1` has no active or dirty writers yet; otherwise frees `q_txg` to `Idle`.
+    pub fn abort_sync(&self, q_txg: u64) -> Result<(), ZfsError> {
+        let _g = self.coord_gate.lock();
+        let slot = &self.slots[(q_txg as usize) & (TXG_RING_SLOTS - 1)];
+        if slot.txg.load(Ordering::Acquire) != q_txg
+            || slot.phase.load(Ordering::Acquire) != TxgPhase::Syncing as usize
+        {
+            return Err(ZfsError::InvalidConcurrencyState(
+                "TXG not in Syncing phase",
+            ));
+        }
+        let next_txg = q_txg.saturating_add(1);
+        let next_slot = &self.slots[(next_txg as usize) & (TXG_RING_SLOTS - 1)];
+        if self.open_txg.load(Ordering::Acquire) == next_txg
+            && next_slot.txg.load(Ordering::Acquire) == next_txg
+            && next_slot.phase.load(Ordering::Acquire) == TxgPhase::Open as usize
+            && next_slot.active_writers.load(Ordering::Acquire) == 0
+            && next_slot.dirty_count.load(Ordering::Acquire) == 0
+        {
+            next_slot
+                .phase
+                .store(TxgPhase::Idle as usize, Ordering::Release);
+            next_slot.txg.store(0, Ordering::Release);
+            slot.dirty_count.store(0, Ordering::Release);
+            slot.dirty_bytes.store(0, Ordering::Release);
+            slot.phase.store(TxgPhase::Open as usize, Ordering::Release);
+            self.open_txg.store(q_txg, Ordering::Release);
+        } else {
+            slot.dirty_count.store(0, Ordering::Release);
+            slot.dirty_bytes.store(0, Ordering::Release);
+            slot.phase.store(TxgPhase::Idle as usize, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Current open TXG.
     #[must_use]
     pub fn open_txg(&self) -> u64 {
@@ -501,6 +538,12 @@ impl ArcPinGuard<'_> {
     #[must_use]
     pub const fn key(&self) -> u64 {
         self.key
+    }
+
+    /// Physical ARC slot index (`0..arc.capacity()`) currently pinned by this guard.
+    #[must_use]
+    pub const fn slot_idx(&self) -> usize {
+        self.slot_idx
     }
 }
 
@@ -808,6 +851,12 @@ impl ZfsArc {
                 key,
             },
         ))
+    }
+
+    /// Configured capacity of this ARC instance in resident block slots.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Observe consistent cache residency and unique-key invariants across all lists.
@@ -1224,5 +1273,23 @@ mod tests {
         assert_eq!(guard.promote_committed_txg(11).unwrap(), 0);
         guard.defer_free(e, 12).unwrap();
         assert_eq!(guard.promote_committed_txg(12).unwrap(), 1);
+
+        // 5. TxgCoordinator::abort_sync recovers cleanly after a transient Syncing failure.
+        let coord2 = TxgCoordinator::new(20).unwrap();
+        let tk = coord2.assign_tx().unwrap();
+        assert_eq!(coord2.finish_tx(tk, 1, 64).unwrap(), 21);
+        assert_eq!(coord2.begin_quiesce().unwrap(), 21);
+        assert!(coord2.try_start_sync(21).unwrap());
+        coord2.abort_sync(21).unwrap();
+        assert_eq!(coord2.open_txg(), 21);
+        assert_eq!(coord2.committed_txg(), 20);
+        let tk2 = coord2.assign_tx().unwrap();
+        assert_eq!(tk2.txg(), 21);
+        coord2.finish_tx(tk2, 2, 128).unwrap();
+        assert_eq!(coord2.begin_quiesce().unwrap(), 21);
+        assert!(coord2.try_start_sync(21).unwrap());
+        let rec2 = coord2.complete_sync(21).unwrap();
+        assert_eq!(rec2.dirty_count, 2);
+        assert_eq!(coord2.committed_txg(), 21);
     }
 }

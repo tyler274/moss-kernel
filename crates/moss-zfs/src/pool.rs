@@ -17,6 +17,7 @@ use crate::dmu::{
 };
 use crate::error::ZfsError;
 use crate::label::{VdevProbe, probe_vdev, probe_vdev_with_max_txg};
+use crate::raidz::RaidzVdev;
 use crate::zio::{ZioReadContext, read_block};
 
 /// Key material supplied when opening an encrypted dataset or snapshot.
@@ -119,6 +120,11 @@ impl<D: BlockDevice> ZfsPool<D> {
     /// Probe the vdev and open the pool at or below `max_txg` (historical TXG rewind).
     pub fn open_at_txg(dev: D, max_txg: u64) -> Result<Self, ZfsError> {
         let probe = probe_vdev_with_max_txg(&dev, Some(max_txg))?;
+        Self::from_probe(dev, probe)
+    }
+
+    /// Open a pool directly from an already-elected [`VdevProbe`] (used for multi-disk RAIDZ pools).
+    pub fn open_with_probe(dev: D, probe: VdevProbe) -> Result<Self, ZfsError> {
         Self::from_probe(dev, probe)
     }
 
@@ -436,5 +442,21 @@ impl<D: BlockDevice> ZfsPool<D> {
             checksum_salt: self.checksum_salt,
             crypt_key,
         })
+    }
+}
+
+impl<D: BlockDevice> ZfsPool<RaidzVdev<D>> {
+    /// Open a multi-disk RAIDZ1/RAIDZ2 pool from child leaf disks (`None` indicates an absent disk).
+    pub fn open_raidz(disks: Vec<Option<D>>) -> Result<Self, ZfsError> {
+        let raidz = RaidzVdev::open(disks)?;
+        let probe = raidz.leaf_probe().clone();
+        Self::from_probe(raidz, probe)
+    }
+
+    /// Open a multi-disk RAIDZ1/RAIDZ2 pool capped at `max_txg` (historical TXG rewind).
+    pub fn open_raidz_at_txg(disks: Vec<Option<D>>, max_txg: u64) -> Result<Self, ZfsError> {
+        let raidz = RaidzVdev::open_at_txg(disks, Some(max_txg))?;
+        let probe = raidz.leaf_probe().clone();
+        Self::from_probe(raidz, probe)
     }
 }

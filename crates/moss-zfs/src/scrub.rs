@@ -22,6 +22,7 @@ use crate::label::{
     format_vdev_phys, probe_vdev, read_vdev_label, vdev_label_offset,
 };
 use crate::pool::{DatasetKey, ZfsPool};
+use crate::raidz::RaidzVdev;
 use crate::uberblock::{Uberblock, uberblock_size_for_ashift};
 use crate::zil::{ZIL_HEADER_SIZE, ZilHeader};
 use crate::zio::{ZioReadContext, verify_bp_checksum};
@@ -153,15 +154,55 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
     keys: &[(&str, DatasetKey<'_>)],
 ) -> Result<ScrubReport, ZfsError> {
     let probe: VdevProbe = probe_vdev(dev)?;
+    scrub_pool_with_probe(dev, &probe, repair, keys)
+}
+
+/// Scrub an already-opened [`RaidzVdev`] pool, verifying labels per-leaf (preserving each
+/// leaf's canonical child GUID on repair) and auditing/self-healing all data & parity stripes.
+pub fn scrub_raidz_pool<D: BlockDeviceMut>(
+    raidz: &mut RaidzVdev<D>,
+    repair: bool,
+    keys: &[(&str, DatasetKey<'_>)],
+) -> Result<ScrubReport, ZfsError> {
+    let probe = raidz.leaf_probe().clone();
+    let (valid_labels, repaired_labels, repaired_label_bytes) =
+        raidz.scrub_and_repair_labels(repair)?;
+    let mut report = ScrubReport {
+        valid_labels,
+        repaired_labels,
+        repaired_bytes: repaired_label_bytes,
+        ..ScrubReport::default()
+    };
+    scrub_pool_with_probe_and_report(raidz, &probe, repair, false, keys, &mut report)?;
+    Ok(report)
+}
+
+/// Scrub a pool using a pre-elected [`VdevProbe`] (used for single-vdev and multi-disk RAIDZ pools).
+pub fn scrub_pool_with_probe<D: BlockDeviceMut>(
+    dev: &mut D,
+    probe: &VdevProbe,
+    repair: bool,
+    keys: &[(&str, DatasetKey<'_>)],
+) -> Result<ScrubReport, ZfsError> {
     let mut report = ScrubReport {
         valid_labels: probe.valid_label_count(),
         ..ScrubReport::default()
     };
+    scrub_pool_with_probe_and_report(dev, probe, repair, true, keys, &mut report)?;
+    Ok(report)
+}
 
-    // 0. Optionally self-heal any corrupted vdev labels (L0..L3) and missing/corrupt
-    //    active uberblock slots from the best verified label + elected uberblock.
-    if repair {
-        heal_vdev_labels(dev, &probe, &mut report)?;
+fn scrub_pool_with_probe_and_report<D: BlockDeviceMut>(
+    dev: &mut D,
+    probe: &VdevProbe,
+    repair: bool,
+    heal_labels_via_dev: bool,
+    keys: &[(&str, DatasetKey<'_>)],
+    report: &mut ScrubReport,
+) -> Result<(), ZfsError> {
+    // 0. Optionally self-heal single-vdev labels (RAIDZ pools heal per-leaf prior to this call).
+    if repair && heal_labels_via_dev {
+        heal_vdev_labels(dev, probe, report)?;
     }
 
     let mut visited: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
@@ -170,9 +211,9 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
     // 1. Scrub MOS rootbp and MOS meta_dnode tree.
     let mut mos_ctx = ZioReadContext::default();
     let Some(mos_bytes) =
-        scrub_and_decode_bp(dev, &rootbp, &mos_ctx, repair, &mut visited, &mut report)?
+        scrub_and_decode_bp(dev, &rootbp, &mos_ctx, repair, &mut visited, report)?
     else {
-        return Ok(report);
+        return Ok(());
     };
     let mos = ObjsetPhys::parse(&mos_bytes, rootbp.byte_order())?;
 
@@ -187,13 +228,13 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
         &mos_ctx,
         repair,
         &mut visited,
-        &mut report,
+        report,
         true,
     )?;
 
     // 2. Discover datasets and snapshots via ZfsPool, then scrub each objset tree.
     let (datasets, snap_specs) = {
-        let pool = ZfsPool::open(&*dev)?;
+        let pool = ZfsPool::open_with_probe(&*dev, probe.clone())?;
         let ds_list = pool.list_datasets()?;
         let mut snaps = Vec::new();
         for ds in &ds_list {
@@ -218,14 +259,14 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
         report.datasets_scanned += 1;
         let k = key_for(&ds.name);
         let opened = {
-            let pool = ZfsPool::open(&*dev)?;
+            let pool = ZfsPool::open_with_probe(&*dev, probe.clone())?;
             pool.open_dataset(&ds.name, k)
         };
         if let Ok(opened) = opened {
             let ds_ctx = opened.zio_context();
             let ds_bp = opened.dsl_dataset.bp;
             if let Some(ds_bytes) =
-                scrub_and_decode_bp(dev, &ds_bp, &ds_ctx, repair, &mut visited, &mut report)?
+                scrub_and_decode_bp(dev, &ds_bp, &ds_ctx, repair, &mut visited, report)?
             {
                 let objset = ObjsetPhys::parse(&ds_bytes, ds_bp.byte_order())?;
                 if ds_bytes.len() >= 512 + ZIL_HEADER_SIZE
@@ -233,7 +274,7 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
                         ZilHeader::parse(&ds_bytes[512..512 + ZIL_HEADER_SIZE], ds_bp.byte_order())
                     && zh.has_active_log()
                 {
-                    let _ = scrub_zil_chain(dev, &zh, repair, &mut visited, &mut report);
+                    let _ = scrub_zil_chain(dev, &zh, repair, &mut visited, report);
                 }
                 scrub_dnode_tree(
                     dev,
@@ -241,7 +282,7 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
                     &ds_ctx,
                     repair,
                     &mut visited,
-                    &mut report,
+                    report,
                     true,
                 )?;
             }
@@ -253,14 +294,14 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
         let spec = alloc::format!("{ds_name}@{snap_name}");
         let k = key_for(&spec);
         let opened = {
-            let pool = ZfsPool::open(&*dev)?;
+            let pool = ZfsPool::open_with_probe(&*dev, probe.clone())?;
             pool.open_dataset(&spec, k)
         };
         if let Ok(opened) = opened {
             let ds_ctx = opened.zio_context();
             let ds_bp = opened.dsl_dataset.bp;
             if let Some(ds_bytes) =
-                scrub_and_decode_bp(dev, &ds_bp, &ds_ctx, repair, &mut visited, &mut report)?
+                scrub_and_decode_bp(dev, &ds_bp, &ds_ctx, repair, &mut visited, report)?
             {
                 let objset = ObjsetPhys::parse(&ds_bytes, ds_bp.byte_order())?;
                 scrub_dnode_tree(
@@ -269,7 +310,7 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
                     &ds_ctx,
                     repair,
                     &mut visited,
-                    &mut report,
+                    report,
                     true,
                 )?;
             }
@@ -280,7 +321,7 @@ pub fn scrub_pool_with_keys<D: BlockDeviceMut>(
         dev.flush()?;
     }
 
-    Ok(report)
+    Ok(())
 }
 
 /// Repair any invalid `vl_vdev_phys` label (`L0..L3`) and any missing/corrupt active
@@ -531,12 +572,37 @@ fn scrub_raw_bp_dvas<D: BlockDeviceMut>(
     let mut valid_mask = 0u8;
     let mut good_mask = 0u8;
 
+    let mut used_compound_scrub = false;
+    let mut compound_checksum_errors = 0u64;
+    let mut compound_repaired = 0u64;
     for dva_idx in 0..max_dvas {
         let dva = bp.dva[dva_idx];
         if !dva.is_valid() {
             continue;
         }
         valid_mask |= 1u8 << dva_idx;
+        if let Some(res) = dev.scrub_dva_bytes(&dva, psize, repair, &mut |cand| {
+            verify_bp_checksum(bp, cksum_algo, cand, ctx.checksum_salt.as_ref()).is_ok()
+        }) {
+            used_compound_scrub = true;
+            match res {
+                Ok(out) => {
+                    good_mask |= 1u8 << dva_idx;
+                    report.io_errors += out.io_errors;
+                    compound_checksum_errors += out.checksum_errors;
+                    compound_repaired += out.repaired_cols;
+                    report.repaired_bytes += out.repaired_bytes;
+                    if good_phys.is_none() {
+                        good_phys = Some(out.payload);
+                    }
+                }
+                Err(_) => {
+                    compound_checksum_errors += 1;
+                    bad_dvas.push(dva);
+                }
+            }
+            continue;
+        }
         let Some(phys) = dva.physical_offset() else {
             report.io_errors += 1;
             bad_dvas.push(dva);
@@ -559,13 +625,17 @@ fn scrub_raw_bp_dvas<D: BlockDeviceMut>(
     }
 
     // Track checksum/unrecoverable counts via the pure outcome evaluator.
-    // Note: IO errors were already counted separately; subtract io-failed DVAs from checksum_errors if any.
     let (checked, bad_cnt, _rep_est, unrec) =
         evaluate_bp_scrub_outcome(valid_mask, good_mask, false);
     report.blocks_examined += 1;
     report.bytes_examined += bp.lsize();
     report.dvas_checked += checked;
-    report.checksum_errors += bad_cnt;
+    if used_compound_scrub {
+        report.checksum_errors += compound_checksum_errors;
+        report.repaired_dvas += compound_repaired;
+    } else {
+        report.checksum_errors += bad_cnt;
+    }
     report.unrecoverable_errors += unrec;
 
     if repair
@@ -580,10 +650,21 @@ fn scrub_raw_bp_dvas<D: BlockDeviceMut>(
                 && dev.write_at(phys, healthy).is_ok()
             {
                 let mut verify_buf = vec![0u8; psize];
-                if dev.read_at(phys, &mut verify_buf).is_ok()
-                    && verify_bp_checksum(bp, cksum_algo, &verify_buf, ctx.checksum_salt.as_ref())
+                let verified = if let Some(res) = dev.read_dva_validated(&bad, psize, &mut |cand| {
+                    verify_bp_checksum(bp, cksum_algo, cand, ctx.checksum_salt.as_ref()).is_ok()
+                }) {
+                    res.is_ok()
+                } else {
+                    dev.read_at(phys, &mut verify_buf).is_ok()
+                        && verify_bp_checksum(
+                            bp,
+                            cksum_algo,
+                            &verify_buf,
+                            ctx.checksum_salt.as_ref(),
+                        )
                         .is_ok()
-                {
+                };
+                if verified {
                     report.repaired_dvas += 1;
                     report.repaired_bytes += psize as u64;
                 }

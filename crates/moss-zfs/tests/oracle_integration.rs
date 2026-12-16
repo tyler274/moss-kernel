@@ -1840,3 +1840,453 @@ fn oracle_m5b_encrypted_cow_txg_snapshots_clones_and_raidz() {
         }
     }
 }
+
+fn m5b_raidz_oracle_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MOSS_ZFS_M5B_ORACLE_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.join("raidz1-d0.img").is_file() {
+            return Some(pb);
+        }
+    }
+    for candidate in [
+        "/tmp/curie-zfs-oracle-m5b",
+        "/tmp/curie-zfs-oracle-fixtures-v2",
+        "/tmp/curie-zfs-oracle-fixtures",
+    ] {
+        let pb = PathBuf::from(candidate);
+        if pb.join("raidz1-d0.img").is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+fn raidz_probe_clone(img: &[u8]) -> moss_zfs::VdevProbe {
+    probe_vdev(&SliceDevice::new(img)).unwrap()
+}
+
+#[test]
+fn oracle_m5d_live_raidz1_degraded_reconstruction_and_scrub() {
+    use moss_zfs::{DatasetKey, RaidzParity, RaidzVdev, ZfsPool, ZplFilesystem, scrub_raidz_pool};
+
+    let Some(dir) = m5b_raidz_oracle_dir() else {
+        eprintln!(
+            "SKIP oracle_m5d_live_raidz1_degraded_reconstruction_and_scrub (no m5b RAIDZ1 fixtures)"
+        );
+        return;
+    };
+
+    let d0_bytes = std::fs::read(dir.join("raidz1-d0.img")).unwrap();
+    let d1_bytes = std::fs::read(dir.join("raidz1-d1.img")).unwrap();
+    let d2_bytes = std::fs::read(dir.join("raidz1-d2.img")).unwrap();
+    let raw_disks = [&d0_bytes, &d1_bytes, &d2_bytes];
+
+    let expected_hello_sha = "1e718452b242991c3ef7a71ea8bd1e53f69757bdb4751d08fac9b9ba17d67f01";
+    let expected_pattern_sha = "a8f1cabe40297c09275e2e91851ba89479e3799f8e787ff82578f0496d59eb4a";
+
+    // 1. Healthy 3-disk RAIDZ1 pool (including shuffled disk input order to verify GUID matching).
+    {
+        let raidz = RaidzVdev::open(vec![
+            Some(SliceDevice::new(&d2_bytes)),
+            Some(SliceDevice::new(&d0_bytes)),
+            Some(SliceDevice::new(&d1_bytes)),
+        ])
+        .unwrap();
+        assert_eq!(raidz.parity(), RaidzParity::Raidz1);
+        assert_eq!(raidz.dcols(), 3);
+        assert_eq!(raidz.ashift(), 12);
+        assert_eq!(raidz.degraded_mask(), 0);
+
+        let pool = ZfsPool::open_with_probe(raidz, raidz_probe_clone(&d0_bytes)).unwrap();
+        assert_eq!(pool.name(), "m5b_raidz1");
+        let ds = pool.open_dataset("m5b_raidz1", DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        let hello = fs
+            .read_file_all(fs.resolve_path("/hello.txt", true).unwrap())
+            .unwrap();
+        assert_eq!(hex_lower(&sha256_digest(&hello)), expected_hello_sha);
+        let pattern = fs
+            .read_file_all(fs.resolve_path("/sub/pattern.bin", true).unwrap())
+            .unwrap();
+        assert_eq!(pattern.len(), 16384);
+        assert_eq!(hex_lower(&sha256_digest(&pattern)), expected_pattern_sha);
+    }
+
+    // 2. Degraded 1-disk-missing reconstruction for each of disks 0, 1, 2 in three failure modes:
+    //    (a) absent disk (None), (b) completely zeroed disk, (c) label-intact data-corrupted disk.
+    for failed_col in 0..3usize {
+        // 2a: Absent disk (`None`) + scrub.
+        {
+            let inputs = (0..3)
+                .map(|idx| {
+                    if idx == failed_col {
+                        None
+                    } else {
+                        Some(moss_zfs::VecDevice::new(raw_disks[idx].to_vec()))
+                    }
+                })
+                .collect();
+            let mut raidz = RaidzVdev::open(inputs).unwrap();
+            assert_eq!(raidz.degraded_mask(), 1u32 << failed_col);
+            let scrub = scrub_raidz_pool(&mut raidz, false, &[]).unwrap();
+            assert_eq!(scrub.valid_labels, 0);
+            assert_eq!(scrub.unrecoverable_errors, 0);
+            assert!(
+                scrub.io_errors > 0,
+                "degraded None col {failed_col} must report io_errors: {scrub:?}"
+            );
+            assert!(!scrub.is_clean());
+
+            let pool = ZfsPool::open_raidz(
+                (0..3)
+                    .map(|idx| {
+                        if idx == failed_col {
+                            None
+                        } else {
+                            Some(SliceDevice::new(raw_disks[idx]))
+                        }
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let ds = pool.open_dataset("m5b_raidz1", DatasetKey::None).unwrap();
+            let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+            let hello = fs
+                .read_file_all(fs.resolve_path("/hello.txt", true).unwrap())
+                .unwrap();
+            assert_eq!(hex_lower(&sha256_digest(&hello)), expected_hello_sha);
+            let pattern = fs
+                .read_file_all(fs.resolve_path("/sub/pattern.bin", true).unwrap())
+                .unwrap();
+            assert_eq!(hex_lower(&sha256_digest(&pattern)), expected_pattern_sha);
+        }
+
+        // 2b: Completely zeroed disk image still passed as Some(...) -> audit detects errors,
+        //     repair=true heals all 4 labels (with per-leaf GUID) + damaged data/parity stripes.
+        {
+            let zeroed = vec![0u8; raw_disks[failed_col].len()];
+            let mut raidz = RaidzVdev::open(
+                (0..3)
+                    .map(|idx| {
+                        let buf = if idx == failed_col {
+                            zeroed.clone()
+                        } else {
+                            raw_disks[idx].to_vec()
+                        };
+                        Some(moss_zfs::VecDevice::new(buf))
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let audit = scrub_raidz_pool(&mut raidz, false, &[]).unwrap();
+            assert_eq!(audit.valid_labels, 0);
+            assert!(
+                audit.checksum_errors > 0,
+                "zeroed col {failed_col} audit must detect checksum_errors: {audit:?}"
+            );
+            assert_eq!(audit.repaired_dvas, 0);
+            assert_eq!(audit.unrecoverable_errors, 0);
+            assert!(!audit.is_clean());
+
+            let heal = scrub_raidz_pool(&mut raidz, true, &[]).unwrap();
+            assert_eq!(heal.repaired_labels, 4);
+            assert_eq!(heal.valid_labels, 4);
+            assert!(heal.repaired_dvas > 0);
+            assert_eq!(heal.checksum_errors, heal.repaired_dvas);
+            assert!(heal.repaired_bytes > 0);
+            assert!(heal.is_clean(), "zeroed col {failed_col} heal: {heal:?}");
+
+            // Follow-up read-only scrub must now be 100% clean.
+            let verify_clean = scrub_raidz_pool(&mut raidz, false, &[]).unwrap();
+            assert!(
+                verify_clean.is_clean(),
+                "post-repair verify scrub failed: {verify_clean:?}"
+            );
+            assert_eq!(verify_clean.checksum_errors, 0);
+
+            // Prove repaired disk actually holds valid data + parity by dropping a sibling disk!
+            let sibling_drop = (failed_col + 1) % 3;
+            let repaired_slice = raidz.disk(failed_col).unwrap().as_slice().to_vec();
+            let reopened = ZfsPool::open_raidz(
+                (0..3)
+                    .map(|idx| {
+                        if idx == sibling_drop {
+                            None
+                        } else if idx == failed_col {
+                            Some(SliceDevice::new(&repaired_slice))
+                        } else {
+                            Some(SliceDevice::new(raw_disks[idx]))
+                        }
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let ds = reopened
+                .open_dataset("m5b_raidz1", DatasetKey::None)
+                .unwrap();
+            let fs = ZplFilesystem::open(reopened.device(), &ds).unwrap();
+            let hello = fs
+                .read_file_all(fs.resolve_path("/hello.txt", true).unwrap())
+                .unwrap();
+            assert_eq!(hex_lower(&sha256_digest(&hello)), expected_hello_sha);
+            let pattern = fs
+                .read_file_all(fs.resolve_path("/sub/pattern.bin", true).unwrap())
+                .unwrap();
+            assert_eq!(hex_lower(&sha256_digest(&pattern)), expected_pattern_sha);
+
+            // Export repaired set for col 2 if requested for live OpenZFS `curie-zfs-oracle verify`.
+            if failed_col == 2
+                && let Ok(out_dir) = std::env::var("MOSS_ZFS_M5D_REPAIRED_DIR")
+            {
+                let out = std::path::Path::new(&out_dir);
+                std::fs::create_dir_all(out).unwrap();
+                for idx in 0..3 {
+                    std::fs::write(
+                        out.join(format!("raidz1-d{idx}.img")),
+                        raidz.disk(idx).unwrap().as_slice(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        // 2c: Label-intact disk whose data region (`>= 4 MiB`) is corrupted with 0x5A.
+        {
+            let mut corrupted = raw_disks[failed_col].to_vec();
+            let start = moss_zfs::VDEV_LABEL_START_SIZE as usize;
+            let end = corrupted.len() - (moss_zfs::VDEV_LABEL_END_SIZE as usize);
+            corrupted[start..end].fill(0x5A);
+
+            let mut raidz = RaidzVdev::open(
+                (0..3)
+                    .map(|idx| {
+                        let buf = if idx == failed_col {
+                            corrupted.clone()
+                        } else {
+                            raw_disks[idx].to_vec()
+                        };
+                        Some(moss_zfs::VecDevice::new(buf))
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let audit = scrub_raidz_pool(&mut raidz, false, &[]).unwrap();
+            assert_eq!(audit.valid_labels, 4);
+            assert!(audit.checksum_errors > 0);
+            assert!(!audit.is_clean());
+
+            let heal = scrub_raidz_pool(&mut raidz, true, &[]).unwrap();
+            assert!(
+                heal.is_clean(),
+                "silent-corrupt col {failed_col} heal: {heal:?}"
+            );
+
+            let pool = ZfsPool::open_raidz(
+                (0..3)
+                    .map(|idx| {
+                        if idx == failed_col {
+                            Some(SliceDevice::new(&corrupted))
+                        } else {
+                            Some(SliceDevice::new(raw_disks[idx]))
+                        }
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let ds = pool.open_dataset("m5b_raidz1", DatasetKey::None).unwrap();
+            let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+            let hello = fs
+                .read_file_all(fs.resolve_path("/hello.txt", true).unwrap())
+                .unwrap();
+            assert_eq!(hex_lower(&sha256_digest(&hello)), expected_hello_sha);
+            let pattern = fs
+                .read_file_all(fs.resolve_path("/sub/pattern.bin", true).unwrap())
+                .unwrap();
+            assert_eq!(hex_lower(&sha256_digest(&pattern)), expected_pattern_sha);
+        }
+    }
+
+    // 3. Per-leaf L0 corruption + repair preserves distinct child GUIDs across all 3 leaves.
+    {
+        let mut d0_bad_l0 = d0_bytes.clone();
+        d0_bad_l0[0x4000 + 64] ^= 0xFF;
+        let mut raidz = RaidzVdev::open(vec![
+            Some(moss_zfs::VecDevice::new(d0_bad_l0)),
+            Some(moss_zfs::VecDevice::new(d1_bytes.clone())),
+            Some(moss_zfs::VecDevice::new(d2_bytes.clone())),
+        ])
+        .unwrap();
+        let pre = scrub_raidz_pool(&mut raidz, false, &[]).unwrap();
+        assert_eq!(pre.valid_labels, 3);
+        assert!(!pre.is_clean());
+
+        let repaired = scrub_raidz_pool(&mut raidz, true, &[]).unwrap();
+        assert_eq!(repaired.repaired_labels, 1);
+        assert!(repaired.is_clean(), "L0 repair failed: {repaired:?}");
+
+        let guids: Vec<u64> = (0..3)
+            .map(|c| {
+                read_vdev_label(raidz.disk(c).unwrap(), 0)
+                    .unwrap()
+                    .config
+                    .guid
+            })
+            .collect();
+        assert_ne!(guids[0], guids[1]);
+        assert_ne!(guids[1], guids[2]);
+        assert_ne!(guids[0], guids[2]);
+
+        // Re-opening the repaired 3-disk set must succeed with zero duplicate-GUID errors.
+        let d0_r = raidz.disk(0).unwrap().as_slice().to_vec();
+        let d1_r = raidz.disk(1).unwrap().as_slice().to_vec();
+        let d2_r = raidz.disk(2).unwrap().as_slice().to_vec();
+        let reopened = ZfsPool::open_raidz(vec![
+            Some(SliceDevice::new(&d0_r)),
+            Some(SliceDevice::new(&d1_r)),
+            Some(SliceDevice::new(&d2_r)),
+        ])
+        .unwrap();
+        assert_eq!(reopened.name(), "m5b_raidz1");
+    }
+
+    // 4. Foreign pool / non-member disk must be rejected fail-closed.
+    let plain_bytes = std::fs::read(dir.join("plain.img")).unwrap();
+    let foreign = ZfsPool::open_raidz(vec![
+        Some(SliceDevice::new(&d0_bytes)),
+        Some(SliceDevice::new(&d1_bytes)),
+        Some(SliceDevice::new(&plain_bytes)),
+    ]);
+    assert!(matches!(foreign, Err(ZfsError::InvalidRaidz(_))));
+
+    // 5. Double failure on RAIDZ1 (`2` absent disks) must fail closed.
+    let two_missing = ZfsPool::open_raidz(vec![None, None, Some(SliceDevice::new(&d2_bytes))]);
+    assert!(matches!(
+        two_missing,
+        Err(ZfsError::RaidzReconstructionFailed)
+    ));
+}
+
+#[test]
+fn oracle_m5d_arc_cache_and_txg_coordinator_integration() {
+    use moss_zfs::{
+        ConcurrentZfsArcCache, DatasetKey, MetaslabTxgGuard, TxgCoordinator, ZfsDatasetWriter,
+        ZfsPool, ZplFilesystem, resolve_dnode_blkptr, scrub_pool,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSlice<'a> {
+        inner: SliceDevice<'a>,
+        reads: AtomicUsize,
+    }
+
+    impl BlockDevice for CountingSlice<'_> {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    let Some(dir) = oracle_dir() else {
+        eprintln!("SKIP oracle_m5d_arc_cache_and_txg_coordinator_integration (no fixture dir)");
+        return;
+    };
+
+    // Part A: Concurrent ZfsArc block caching over real OpenZFS `plain.img`.
+    let plain_bytes = std::fs::read(dir.join("plain.img")).unwrap();
+    {
+        let dev = CountingSlice {
+            inner: SliceDevice::new(&plain_bytes),
+            reads: AtomicUsize::new(0),
+        };
+        let pool = ZfsPool::open(&dev).unwrap();
+        let ds = pool.open_dataset("plain", DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(&dev, &ds).unwrap();
+        let ino = fs
+            .resolve_path("/large_comp.bin", true)
+            .unwrap_or_else(|_| fs.resolve_path("/hello.txt", true).unwrap());
+        let dnode = read_dnode(&dev, &ds.objset.meta_dnode, ino, &ds.zio_context()).unwrap();
+        let bp0 = resolve_dnode_blkptr(&dev, &dnode, 0, &ds.zio_context()).unwrap();
+
+        let meta_bp = ds.dsl_dataset.bp;
+        let ctx = ds.zio_context();
+        let cache = ConcurrentZfsArcCache::new(2).unwrap();
+
+        // Warm miss, then concurrent hits across 4 threads without further physical I/O.
+        let first = cache.read_block_cached(&dev, &bp0, &ctx).unwrap();
+        assert!(!first.cache_hit);
+        let reads_after_warm = dev.reads.load(Ordering::Relaxed);
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..6 {
+                        let got = cache.read_block_cached(&dev, &bp0, &ctx).unwrap();
+                        assert!(got.cache_hit);
+                        assert_eq!(got.data, first.data);
+                    }
+                });
+            }
+        });
+        assert_eq!(dev.reads.load(Ordering::Relaxed), reads_after_warm);
+
+        // Touch two more distinct blocks (`meta_bp` and MOS `rootbp`) to exercise eviction.
+        let root_bp = pool.probe().active_uberblock.uberblock.rootbp;
+        let _ = cache.read_block_cached(&dev, &meta_bp, &ctx).unwrap();
+        let _ = cache
+            .read_block_cached(&dev, &root_bp, &ZioReadContext::default())
+            .unwrap();
+        let st = cache.stats();
+        assert!(st.hits >= 24);
+        assert!(st.evictions >= 1);
+        assert_eq!(st.pinned_slots, 0);
+        assert!(st.unique_resident_keys <= 2);
+    }
+
+    // Part B: TxgCoordinator + MetaslabTxgGuard driven by ZfsDatasetWriter::commit_txg_coordinated.
+    {
+        let mut mut_dev = moss_zfs::VecDevice::new(plain_bytes);
+        let mut writer = ZfsDatasetWriter::open(mut_dev, "plain").unwrap();
+        let committed_before = writer.next_txg() - 1;
+        let coord = TxgCoordinator::new(committed_before).unwrap();
+        let ms_guard = MetaslabTxgGuard::new(4, committed_before).unwrap();
+        let ext0 = ms_guard.alloc_extent(committed_before + 1).unwrap();
+        ms_guard.defer_free(ext0, committed_before + 1).unwrap();
+        assert!(ms_guard.is_deferred(ext0));
+
+        let root_ino = writer.root_ino();
+        writer
+            .create_file(
+                root_ino,
+                "arc_txg.txt",
+                0o644,
+                0,
+                0,
+                b"TXG coordinated write\n",
+            )
+            .unwrap();
+        let summary = writer
+            .commit_txg_coordinated(&coord, Some(&ms_guard), 1, 22)
+            .unwrap();
+        assert_eq!(summary.committed_txg, committed_before + 1);
+        assert_eq!(coord.committed_txg(), summary.committed_txg);
+        assert!(!ms_guard.is_deferred(ext0));
+        assert_eq!(ms_guard.stats().free_count, 4);
+
+        mut_dev = writer.into_device();
+        let scrub = scrub_pool(&mut mut_dev, false).unwrap();
+        assert!(scrub.is_clean(), "coordinated TXG scrub failed: {scrub:?}");
+
+        let pool = ZfsPool::open(SliceDevice::new(mut_dev.as_slice())).unwrap();
+        let ds = pool.open_dataset("plain", DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        let new_ino = fs.resolve_path("/arc_txg.txt", true).unwrap();
+        assert_eq!(
+            fs.read_file_all(new_ino).unwrap(),
+            b"TXG coordinated write\n"
+        );
+    }
+}

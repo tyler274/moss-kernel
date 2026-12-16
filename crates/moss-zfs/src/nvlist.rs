@@ -745,7 +745,7 @@ fn nvpair_decoded_size(name: &str, value: &NvValue) -> i32 {
             nv_align8(sum)
         }
         NvValue::NvList(_) => NVLIST_STRUCT_SIZE,
-        NvValue::NvListArray(a) => nv_align8(a.len() * 8),
+        NvValue::NvListArray(a) => nv_align8(a.len() * (8 + NVLIST_STRUCT_SIZE)),
     };
     (NVPAIR_HDR_SIZE + name_sz + val_sz) as i32
 }
@@ -949,6 +949,7 @@ pub struct VdevTreeConfig {
     pub path: Option<String>,
     pub ashift: Option<u64>,
     pub asize: Option<u64>,
+    pub nparity: Option<u64>,
     pub metaslab_array: Option<u64>,
     pub metaslab_shift: Option<u64>,
     pub is_log: bool,
@@ -990,6 +991,7 @@ impl VdevTreeConfig {
             path: nvl.get_str("path").map(String::from),
             ashift,
             asize: nvl.get_u64("asize"),
+            nparity: nvl.get_u64("nparity"),
             metaslab_array: nvl.get_u64("metaslab_array"),
             metaslab_shift: nvl.get_u64("metaslab_shift"),
             is_log: nvl.get_u64("is_log").unwrap_or(0) != 0,

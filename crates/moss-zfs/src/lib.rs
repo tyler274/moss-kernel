@@ -89,7 +89,7 @@ pub use nvlist::{
 pub use pool::{DatasetInfo, DatasetKey, OpenedDataset, SnapshotInfo, ZfsPool};
 pub use raidz::{
     MAX_RAIDZ_DATA_COLS, RaidzCol, RaidzFailurePattern, RaidzGeometry, RaidzMap, RaidzParity,
-    gf256_inv, gf256_mul, gf256_mul2, gf256_pow2, raidz_generate_byte_parity,
+    RaidzVdev, gf256_inv, gf256_mul, gf256_mul2, gf256_pow2, raidz_generate_byte_parity,
     raidz_generate_parity, raidz_map_geometry, raidz_reconstruct_byte_stripe,
     raidz_reconstruct_slices, vdev_raidz_map_alloc,
 };
@@ -97,7 +97,10 @@ pub use sa::{
     DMU_OT_SA, DMU_OT_ZNODE, SA_HDR_MIN_SIZE, SA_MAGIC, SaAttrDef, SaDecoded, SaTable, ZplSaAttrs,
     decode_sa_dxattrs,
 };
-pub use scrub::{ScrubReport, evaluate_bp_scrub_outcome, scrub_pool, scrub_pool_with_keys};
+pub use scrub::{
+    ScrubReport, evaluate_bp_scrub_outcome, scrub_pool, scrub_pool_with_keys,
+    scrub_pool_with_probe, scrub_raidz_pool,
+};
 pub use spacemap::{
     BoundedCowAllocator, BoundedExtentSet, Extent, ExtentTree, MetaslabAllocator, MetaslabState,
     PendingSpaceOp, SPACE_MAP_HISTOGRAM_SIZE, SpaceMapEntry, SpaceMapOp, SpaceMapPhys,
@@ -118,9 +121,12 @@ pub use zil::{
     ZIL_CLAIM_LR_SEQ_VALID, ZIL_HEADER_SIZE, ZIL_LR_HEADER_SIZE, ZilHeader, ZilIntent, ZilRecord,
     ZilRecordHeader, format_zil_block, parse_and_verify_zil_block, scan_zil_chain,
 };
+#[cfg(feature = "std")]
+pub use zio::ConcurrentZfsArcCache;
 pub use zio::{
-    MAX_GANG_DEPTH, ZioReadContext, ZioReadResult, format_gang_header, read_block,
-    read_block_with_accel, read_embedded_bp, verify_bp_checksum, verify_bp_checksum_with_accel,
+    ArcCachedRead, MAX_GANG_DEPTH, ZfsArcCache, ZioReadContext, ZioReadResult, blkptr_cache_key,
+    format_gang_header, read_block, read_block_with_accel, read_embedded_bp, verify_bp_checksum,
+    verify_bp_checksum_with_accel,
 };
 pub use zpl::{
     DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN, MAX_SYMLINK_DEPTH,
@@ -138,6 +144,20 @@ pub trait BlockDevice {
 
     /// Read exactly `buf.len()` bytes starting at byte `offset`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError>;
+
+    /// Optional checksum-validated DVA read hook for compound vdevs (such as RAIDZ1/RAIDZ2)
+    /// that can reconstruct missing or silently corrupted columns via parity.
+    ///
+    /// Returning `None` uses the standard [`BlockDevice::read_at`] path at `dva.physical_offset()`.
+    fn read_dva_validated(
+        &self,
+        dva: &Dva,
+        psize: usize,
+        verify: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<Result<alloc::vec::Vec<u8>, ZfsError>> {
+        let _ = (dva, psize, verify);
+        None
+    }
 }
 
 impl<D: BlockDevice + ?Sized> BlockDevice for &D {
@@ -148,6 +168,31 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &D {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
         (**self).read_at(offset, buf)
     }
+
+    fn read_dva_validated(
+        &self,
+        dva: &Dva,
+        psize: usize,
+        verify: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<Result<alloc::vec::Vec<u8>, ZfsError>> {
+        (**self).read_dva_validated(dva, psize, verify)
+    }
+}
+
+/// Per-DVA column-level scrub & repair telemetry returned by compound vdevs
+/// (such as [`RaidzVdev`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DvaScrubOutcome {
+    /// Reconstructed and verified raw physical payload for this DVA.
+    pub payload: alloc::vec::Vec<u8>,
+    /// Number of column I/O failures (absent/faulted/unreadable leaf columns).
+    pub io_errors: u64,
+    /// Number of column data/parity mismatches detected on readable leaf columns.
+    pub checksum_errors: u64,
+    /// Number of mismatched columns successfully written back and read-back verified.
+    pub repaired_cols: u64,
+    /// Physical bytes written across repaired leaf columns.
+    pub repaired_bytes: u64,
 }
 
 /// Mutable random-access block device abstraction for Copy-on-Write TXG commits.
@@ -158,6 +203,19 @@ pub trait BlockDeviceMut: BlockDevice {
     /// Flush / persist all previously written bytes to stable storage before uberblock commit.
     fn flush(&mut self) -> Result<(), ZfsError> {
         Ok(())
+    }
+
+    /// Optional column-level scrub and self-healing repair hook for compound vdevs
+    /// (such as [`RaidzVdev`]). Returning `None` uses the standard single-vdev path.
+    fn scrub_dva_bytes(
+        &mut self,
+        dva: &Dva,
+        psize: usize,
+        repair: bool,
+        verify: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<Result<DvaScrubOutcome, ZfsError>> {
+        let _ = (dva, psize, repair, verify);
+        None
     }
 }
 

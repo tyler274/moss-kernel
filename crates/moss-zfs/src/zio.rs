@@ -1,6 +1,7 @@
 //! OpenZFS ZIO block-read pipeline: multi-DVA failover, gang blocks, embedded
 //! block pointers, checksum verification, AES-256-GCM decryption, and decompression.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -15,6 +16,7 @@ use crate::checksum::{
     verify_embedded_tail,
 };
 use crate::compress::{decompress, decompress_basic_into};
+use crate::concurrent::{ArcStats, ZfsArc};
 use crate::crypto::{ZioCryptKey, decode_bp_crypt_params, decode_bp_mac};
 use crate::error::ZfsError;
 
@@ -118,8 +120,15 @@ fn read_block_inner<D: BlockDevice, A: ZfsAccel + ?Sized>(
             continue;
         }
 
+        let mut validated_ok = false;
         let attempt = if dva.is_gang() {
             read_gang_dva(dev, bp, &dva, gang_depth)
+        } else if let Some(res) = dev.read_dva_validated(&dva, psize, &mut |cand| {
+            verify_bp_checksum_with_accel(bp, cksum_algo, cand, ctx.checksum_salt.as_ref(), accel)
+                .is_ok()
+        }) {
+            validated_ok = true;
+            res.map(|buf| (buf, 0usize))
         } else {
             read_direct_dva(dev, &dva, psize).map(|buf| (buf, 0usize))
         };
@@ -133,13 +142,15 @@ fn read_block_inner<D: BlockDevice, A: ZfsAccel + ?Sized>(
             }
         };
 
-        if let Err(e) = verify_bp_checksum_with_accel(
-            bp,
-            cksum_algo,
-            &raw_phys,
-            ctx.checksum_salt.as_ref(),
-            accel,
-        ) {
+        if !validated_ok
+            && let Err(e) = verify_bp_checksum_with_accel(
+                bp,
+                cksum_algo,
+                &raw_phys,
+                ctx.checksum_salt.as_ref(),
+                accel,
+            )
+        {
             failover_count += 1;
             last_err = Some(e);
             continue;
@@ -280,6 +291,9 @@ pub fn read_embedded_bp(bp: &Blkptr) -> Result<ZioReadResult, ZfsError> {
 }
 
 fn read_direct_dva<D: BlockDevice>(dev: &D, dva: &Dva, psize: usize) -> Result<Vec<u8>, ZfsError> {
+    if let Some(res) = dev.read_dva_validated(dva, psize, &mut |_| true) {
+        return res;
+    }
     let phys = dva.physical_offset().ok_or(ZfsError::OutOfBounds {
         offset: dva.offset(),
         len: psize,
@@ -303,17 +317,8 @@ fn read_gang_dva<D: BlockDevice>(
         });
     }
 
-    let phys = dva.physical_offset().ok_or(ZfsError::OutOfBounds {
-        offset: dva.offset(),
-        len: SPA_MINBLOCKSIZE as usize,
-        device_size: dev.size(),
-    })?;
-
     // OpenZFS legacy gang header is 512 bytes (3 child BPs + 88B pad + 40B zio_eck_t).
     let gbh_size = SPA_MINBLOCKSIZE as usize;
-    let mut gbh = vec![0u8; gbh_size];
-    dev.read_at(phys, &mut gbh)?;
-
     // Exact OpenZFS `zio_checksum_gang_verifier`: [vdev, offset, physical_birth, 0].
     let verifier = ZioCksum::new([
         u64::from(dva.vdev()),
@@ -321,6 +326,21 @@ fn read_gang_dva<D: BlockDevice>(
         parent_bp.physical_birth(),
         0,
     ]);
+    let gbh = if let Some(res) = dev.read_dva_validated(dva, gbh_size, &mut |cand| {
+        verify_embedded_tail(cand, ChecksumAlgorithm::GangHeader, verifier).is_ok()
+    }) {
+        res?
+    } else {
+        let phys = dva.physical_offset().ok_or(ZfsError::OutOfBounds {
+            offset: dva.offset(),
+            len: gbh_size,
+            device_size: dev.size(),
+        })?;
+        let mut buf = vec![0u8; gbh_size];
+        dev.read_at(phys, &mut buf)?;
+        buf
+    };
+
     let (_eck, endian) = verify_embedded_tail(&gbh, ChecksumAlgorithm::GangHeader, verifier)?;
 
     let max_children = (gbh_size - ZIO_ECK_SIZE) / BLKPTR_SIZE;
@@ -437,4 +457,361 @@ pub fn format_gang_header(
         endian,
     )?;
     Ok(buf)
+}
+
+/// Compute a stable cache key for a non-hole, non-embedded [`Blkptr`].
+#[must_use]
+pub const fn blkptr_cache_key(bp: &Blkptr) -> u64 {
+    let mut x = bp.dva[0].words[0] ^ bp.dva[0].words[1].rotate_left(19);
+    x ^= bp.prop.rotate_left(31);
+    x ^= bp.birth_word[0].rotate_left(7) ^ bp.birth_word[1].rotate_left(43);
+    x ^= bp.cksum.words[0];
+    // SplitMix64 finalizer for ghost-ring hash distribution.
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Outcome of a cached ZIO block read through [`ZfsArcCache`] or [`ConcurrentZfsArcCache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArcCachedRead {
+    /// Decoded logical block data.
+    pub data: Vec<u8>,
+    /// `true` when served directly from resident ARC storage without device I/O.
+    pub cache_hit: bool,
+    /// `true` when an MRU hit promoted the entry into MFU.
+    pub promoted_from_mru: bool,
+}
+
+/// `#![no_std]` + `alloc` [`ZfsArc`]-backed ZIO block cache (`&mut self`).
+pub struct ZfsArcCache {
+    arc: ZfsArc,
+    payloads: Box<[Vec<u8>]>,
+    tags: Box<[u64]>,
+    next_tag: u64,
+}
+
+impl ZfsArcCache {
+    /// Construct a `ZfsArcCache` with `capacity >= 1` resident block slots.
+    pub fn new(capacity: usize) -> Result<Self, ZfsError> {
+        let arc = ZfsArc::new(capacity)?;
+        let payloads = vec![Vec::new(); capacity].into_boxed_slice();
+        let tags = vec![0u64; capacity].into_boxed_slice();
+        Ok(Self {
+            arc,
+            payloads,
+            tags,
+            next_tag: 1,
+        })
+    }
+
+    /// Reference to the underlying [`ZfsArc`] metadata controller.
+    #[must_use]
+    pub const fn arc(&self) -> &ZfsArc {
+        &self.arc
+    }
+
+    /// Snapshot of current ARC residency, hits, misses, and evictions.
+    #[must_use]
+    pub fn stats(&self) -> ArcStats {
+        self.arc.stats()
+    }
+
+    /// Read `bp`, serving from ARC on hit or fetching via [`read_block_with_accel`] on miss.
+    pub fn read_block_cached<D: BlockDevice>(
+        &mut self,
+        dev: &D,
+        bp: &Blkptr,
+        ctx: &ZioReadContext<'_>,
+    ) -> Result<ArcCachedRead, ZfsError> {
+        self.read_block_cached_with_accel(dev, bp, ctx, &ScalarAccel)
+    }
+
+    /// Read `bp` with a caller-supplied [`ZfsAccel`], caching verified logical blocks in [`ZfsArc`].
+    pub fn read_block_cached_with_accel<D: BlockDevice, A: ZfsAccel + ?Sized>(
+        &mut self,
+        dev: &D,
+        bp: &Blkptr,
+        ctx: &ZioReadContext<'_>,
+        accel: &A,
+    ) -> Result<ArcCachedRead, ZfsError> {
+        if bp.is_hole() || bp.is_embedded() {
+            let res = read_block_with_accel(dev, bp, ctx, accel)?;
+            return Ok(ArcCachedRead {
+                data: res.data,
+                cache_hit: false,
+                promoted_from_mru: false,
+            });
+        }
+        let key = blkptr_cache_key(bp);
+        if let Some((lu, guard)) = self.arc.lookup_and_pin(key) {
+            let slot_idx = guard.slot_idx();
+            let valid = self.tags[slot_idx] == lu.tag;
+            let data = if valid {
+                Some(self.payloads[slot_idx].clone())
+            } else {
+                None
+            };
+            drop(guard);
+            if let Some(data) = data {
+                return Ok(ArcCachedRead {
+                    data,
+                    cache_hit: true,
+                    promoted_from_mru: lu.promoted_from_mru,
+                });
+            }
+        }
+
+        let res = read_block_with_accel(dev, bp, ctx, accel)?;
+        let tag = self.next_tag;
+        self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        if let Ok((outcome, guard)) = self.arc.insert_miss_and_pin(key, tag) {
+            let slot_idx = guard.slot_idx();
+            if outcome == crate::concurrent::ArcInsertOutcome::InsertedMru {
+                self.payloads[slot_idx] = res.data.clone();
+                self.tags[slot_idx] = tag;
+            }
+            drop(guard);
+        }
+        Ok(ArcCachedRead {
+            data: res.data,
+            cache_hit: false,
+            promoted_from_mru: false,
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+struct ConcurrentArcSlot {
+    tag: u64,
+    data: Vec<u8>,
+}
+
+/// Thread-safe concurrent [`ZfsArc`]-backed ZIO block cache (`std` feature, zero `unsafe`).
+#[cfg(feature = "std")]
+pub struct ConcurrentZfsArcCache {
+    arc: ZfsArc,
+    slots: Box<[std::sync::RwLock<ConcurrentArcSlot>]>,
+    next_tag: core::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "std")]
+impl ConcurrentZfsArcCache {
+    /// Construct a concurrent `ConcurrentZfsArcCache` with `capacity >= 1` resident block slots.
+    pub fn new(capacity: usize) -> Result<Self, ZfsError> {
+        let arc = ZfsArc::new(capacity)?;
+        let mut slots = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            slots.push(std::sync::RwLock::new(ConcurrentArcSlot {
+                tag: 0,
+                data: Vec::new(),
+            }));
+        }
+        Ok(Self {
+            arc,
+            slots: slots.into_boxed_slice(),
+            next_tag: core::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    /// Reference to the underlying [`ZfsArc`] metadata controller.
+    #[must_use]
+    pub const fn arc(&self) -> &ZfsArc {
+        &self.arc
+    }
+
+    /// Snapshot of current ARC residency, hits, misses, and evictions.
+    #[must_use]
+    pub fn stats(&self) -> ArcStats {
+        self.arc.stats()
+    }
+
+    /// Read `bp` concurrently (`&self`), serving from ARC when resident or fetching via `dev`.
+    pub fn read_block_cached<D: BlockDevice>(
+        &self,
+        dev: &D,
+        bp: &Blkptr,
+        ctx: &ZioReadContext<'_>,
+    ) -> Result<ArcCachedRead, ZfsError> {
+        self.read_block_cached_with_accel(dev, bp, ctx, &ScalarAccel)
+    }
+
+    /// Read `bp` concurrently with a custom [`ZfsAccel`] backend.
+    pub fn read_block_cached_with_accel<D: BlockDevice, A: ZfsAccel + ?Sized>(
+        &self,
+        dev: &D,
+        bp: &Blkptr,
+        ctx: &ZioReadContext<'_>,
+        accel: &A,
+    ) -> Result<ArcCachedRead, ZfsError> {
+        use crate::concurrent::ArcInsertOutcome;
+        use core::sync::atomic::Ordering;
+
+        if bp.is_hole() || bp.is_embedded() {
+            let res = read_block_with_accel(dev, bp, ctx, accel)?;
+            return Ok(ArcCachedRead {
+                data: res.data,
+                cache_hit: false,
+                promoted_from_mru: false,
+            });
+        }
+
+        let key = blkptr_cache_key(bp);
+        if let Some((lu, guard)) = self.arc.lookup_and_pin(key) {
+            let slot_idx = guard.slot_idx();
+            let hit_data = {
+                let r = self.slots[slot_idx]
+                    .read()
+                    .map_err(|_| ZfsError::InvalidConcurrencyState("ARC slot lock poisoned"))?;
+                if r.tag == lu.tag {
+                    Some(r.data.clone())
+                } else {
+                    None
+                }
+            };
+            drop(guard);
+            if let Some(data) = hit_data {
+                return Ok(ArcCachedRead {
+                    data,
+                    cache_hit: true,
+                    promoted_from_mru: lu.promoted_from_mru,
+                });
+            }
+        }
+
+        let res = read_block_with_accel(dev, bp, ctx, accel)?;
+        let tag = self.next_tag.fetch_add(1, Ordering::AcqRel);
+        if let Ok((outcome, guard)) = self.arc.insert_miss_and_pin(key, tag) {
+            let slot_idx = guard.slot_idx();
+            if outcome == ArcInsertOutcome::InsertedMru {
+                let mut w = self.slots[slot_idx]
+                    .write()
+                    .map_err(|_| ZfsError::InvalidConcurrencyState("ARC slot lock poisoned"))?;
+                *w = ConcurrentArcSlot {
+                    tag,
+                    data: res.data.clone(),
+                };
+            }
+            drop(guard);
+        }
+        Ok(ArcCachedRead {
+            data: res.data,
+            cache_hit: false,
+            promoted_from_mru: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::label::VDEV_LABEL_START_SIZE;
+    use crate::{SliceDevice, ZfsError};
+
+    struct CountingDevice<'a> {
+        inner: SliceDevice<'a>,
+        reads: AtomicUsize,
+    }
+
+    impl BlockDevice for CountingDevice<'_> {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    fn make_bp(disk: &mut [u8], slot_idx: usize, seed: u8) -> Blkptr {
+        let base = VDEV_LABEL_START_SIZE as usize;
+        let off = 0x1000 * (slot_idx + 1);
+        let mut payload = [0u8; 512];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i & 0xff) as u8);
+        }
+        disk[base + off..base + off + 512].copy_from_slice(&payload);
+        let cksum = compute_block_checksum_with_accel(
+            ChecksumAlgorithm::Fletcher4,
+            Endianness::Little,
+            &payload,
+            None,
+            &ScalarAccel,
+        )
+        .unwrap();
+        let mut bp = Blkptr::zero();
+        bp.dva[0] = Dva::from_fields(0, off as u64, 512, false);
+        bp.prop = Blkptr::pack_prop(
+            512,
+            512,
+            CompressionAlgo::Off,
+            ChecksumAlgorithm::Fletcher4,
+            19,
+            0,
+            false,
+            false,
+            Endianness::Little,
+        );
+        bp.birth_word = [0, (slot_idx as u64) + 1];
+        bp.cksum = cksum;
+        bp
+    }
+
+    #[test]
+    fn zfs_arc_cache_hits_evictions_and_concurrent_reads() {
+        let mut disk = vec![0u8; VDEV_LABEL_START_SIZE as usize + 0x1_0000];
+        let bps: Vec<Blkptr> = (0..4)
+            .map(|i| make_bp(&mut disk, i, (i as u8) * 17))
+            .collect();
+        let dev = CountingDevice {
+            inner: SliceDevice::new(&disk),
+            reads: AtomicUsize::new(0),
+        };
+        let ctx = ZioReadContext::default();
+
+        // Single-threaded no_std ZfsArcCache: capacity 2, 4 blocks -> hits, MFU promotion, evictions.
+        let mut cache = ZfsArcCache::new(2).unwrap();
+        let r0 = cache.read_block_cached(&dev, &bps[0], &ctx).unwrap();
+        assert!(!r0.cache_hit);
+        assert_eq!(dev.reads.load(Ordering::Relaxed), 1);
+
+        let r0_hit = cache.read_block_cached(&dev, &bps[0], &ctx).unwrap();
+        assert!(r0_hit.cache_hit);
+        assert!(r0_hit.promoted_from_mru);
+        assert_eq!(r0_hit.data, r0.data);
+        assert_eq!(dev.reads.load(Ordering::Relaxed), 1);
+
+        let _ = cache.read_block_cached(&dev, &bps[1], &ctx).unwrap();
+        let _ = cache.read_block_cached(&dev, &bps[2], &ctx).unwrap();
+        let st = cache.stats();
+        assert_eq!(st.evictions, 1);
+        assert_eq!(st.pinned_slots, 0);
+
+        // ConcurrentZfsArcCache across 4 threads.
+        #[cfg(feature = "std")]
+        {
+            let conc = ConcurrentZfsArcCache::new(2).unwrap();
+            std::thread::scope(|s| {
+                for tid in 0..4usize {
+                    let c = &conc;
+                    let d = &dev;
+                    let bps_ref = &bps;
+                    s.spawn(move || {
+                        for iter in 0..8usize {
+                            let bp = &bps_ref[(tid + iter) % 2];
+                            let got = c.read_block_cached(d, bp, &ctx).unwrap();
+                            assert_eq!(got.data.len(), 512);
+                        }
+                    });
+                }
+            });
+            let cst = conc.stats();
+            assert_eq!(cst.pinned_slots, 0);
+            assert!(cst.hits > 0);
+            assert!(cst.unique_resident_keys <= 2);
+        }
+    }
 }

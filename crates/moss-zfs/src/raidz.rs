@@ -10,9 +10,20 @@
 //!   and 2-disk (RAIDZ2) failure patterns including `(Data, Data)`, `(Data, P)`,
 //!   `(Data, Q)`, and `(P, Q)`.
 
+use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
+use crate::blkptr::Dva;
 use crate::error::ZfsError;
+use crate::label::{
+    VDEV_LABEL_END_SIZE, VDEV_LABEL_SIZE, VDEV_LABEL_START_SIZE, VDEV_LABELS, VDEV_PHYS_OFFSET,
+    VDEV_PHYS_SIZE, VDEV_UBERBLOCK_RING_OFFSET, VdevProbe, aligned_vdev_size, format_vdev_phys,
+    probe_vdev_with_max_txg, read_vdev_label, vdev_label_offset,
+};
+use crate::nvlist::{NvValue, VdevTreeConfig};
+use crate::uberblock::{Uberblock, compare_uberblocks, uberblock_size_for_ashift};
+use crate::{BlockDevice, BlockDeviceMut, DvaScrubOutcome};
 
 /// Maximum data columns supported by `GF(2^8)` (`2` has multiplicative order `255`).
 pub const MAX_RAIDZ_DATA_COLS: usize = 254;
@@ -696,4 +707,1376 @@ fn recover_data_from_p(
         stripes[target_col][b_idx] = val;
     }
     Ok(())
+}
+
+type VerifyFn<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
+
+/// Multi-disk OpenZFS RAIDZ1 / RAIDZ2 virtual block device implementing [`BlockDevice`]
+/// and [`BlockDeviceMut`] with checksum-guided parity reconstruction and degraded read/scrub
+/// tolerance across up to `nparity` missing or silently corrupted leaf disks.
+pub struct RaidzVdev<D: BlockDevice> {
+    disks: Vec<Option<D>>,
+    faulted_mask: u32,
+    leaf_size: u64,
+    leaf_probe: VdevProbe,
+    parity: RaidzParity,
+    ashift: u32,
+    dcols: usize,
+    pool_guid: u64,
+    vdev_guid: u64,
+    child_guids: Vec<u64>,
+}
+
+impl<D: BlockDevice> RaidzVdev<D> {
+    /// Open a RAIDZ1/RAIDZ2 vdev from leaf child disks (where `None` denotes an absent/offline
+    /// disk) matching `vdev_tree.children` GUIDs from healthy leaf vdev labels.
+    pub fn open(disks: Vec<Option<D>>) -> Result<Self, ZfsError> {
+        Self::open_at_txg(disks, None)
+    }
+
+    /// Open a RAIDZ1/RAIDZ2 vdev capped at `max_txg` (historical TXG rewind).
+    pub fn open_at_txg(disks: Vec<Option<D>>, max_txg: Option<u64>) -> Result<Self, ZfsError> {
+        if disks.is_empty() || disks.len() > 32 {
+            return Err(ZfsError::InvalidRaidz(
+                "RAIDZ vdev requires 1..=32 leaf child slots",
+            ));
+        }
+
+        let mut probes: Vec<Option<Result<VdevProbe, ZfsError>>> = Vec::with_capacity(disks.len());
+        let mut best_idx: Option<usize> = None;
+        let mut first_err: Option<ZfsError> = None;
+
+        for (idx, disk_opt) in disks.iter().enumerate() {
+            match disk_opt {
+                Some(disk) => match probe_vdev_with_max_txg(disk, max_txg) {
+                    Ok(probe) => {
+                        let take = match best_idx {
+                            None => true,
+                            Some(prev_idx) => {
+                                let prev = probes[prev_idx]
+                                    .as_ref()
+                                    .and_then(|r| r.as_ref().ok())
+                                    .expect("best_idx points to valid probe");
+                                match compare_uberblocks(
+                                    &prev.active_uberblock.uberblock,
+                                    &probe.active_uberblock.uberblock,
+                                ) {
+                                    Ordering::Less => true,
+                                    Ordering::Equal => {
+                                        probe.valid_label_count() > prev.valid_label_count()
+                                    }
+                                    Ordering::Greater => false,
+                                }
+                            }
+                        };
+                        if take {
+                            best_idx = Some(idx);
+                        }
+                        probes.push(Some(Ok(probe)));
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.clone());
+                        }
+                        probes.push(Some(Err(e)));
+                    }
+                },
+                None => probes.push(None),
+            }
+        }
+
+        let best_probe = best_idx
+            .and_then(|i| probes[i].as_ref().and_then(|r| r.as_ref().ok()))
+            .cloned()
+            .ok_or(first_err.unwrap_or(ZfsError::NoValidLabel))?;
+
+        let best_cfg = &best_probe.best_label().config;
+        let pool_guid = best_cfg.pool_guid;
+        let raidz_node = extract_raidz_tree(&best_cfg.vdev_tree)?;
+        let nparity = raidz_node.nparity.unwrap_or(1) as usize;
+        let parity = RaidzParity::from_nparity(nparity)?;
+        let dcols = raidz_node.children.len();
+        if dcols == 0 || dcols > 32 || dcols != disks.len() {
+            return Err(ZfsError::InvalidRaidz(
+                "RAIDZ child count does not match provided disks",
+            ));
+        }
+        let ashift_u64 = raidz_node
+            .ashift
+            .or_else(|| best_cfg.ashift())
+            .unwrap_or(best_probe.ashift);
+        if !(9..=16).contains(&ashift_u64) {
+            return Err(ZfsError::InvalidAshift(ashift_u64));
+        }
+        let ashift = ashift_u64 as u32;
+        let vdev_guid = raidz_node.guid;
+        let child_guids: Vec<u64> = raidz_node.children.iter().map(|c| c.guid).collect();
+
+        // Place each valid-label disk into its exact canonical child column by GUID,
+        // reject foreign-pool or non-member labeled disks fail-closed, and assign only
+        // genuinely unlabelled/corrupt `Some` disks into remaining unoccupied slots.
+        let mut ordered_disks: Vec<Option<D>> = Vec::with_capacity(dcols);
+        for _ in 0..dcols {
+            ordered_disks.push(None);
+        }
+        let mut unmatched: Vec<D> = Vec::new();
+        let mut leaf_size: Option<u64> = None;
+
+        for (disk_opt, probe_opt) in disks.into_iter().zip(probes) {
+            let Some(disk) = disk_opt else {
+                continue;
+            };
+            leaf_size = Some(match leaf_size {
+                Some(prev) => prev.min(disk.size()),
+                None => disk.size(),
+            });
+            if let Some(Ok(probe)) = probe_opt {
+                let cfg = &probe.best_label().config;
+                if cfg.pool_guid != pool_guid {
+                    return Err(ZfsError::InvalidRaidz(
+                        "foreign pool_guid in RAIDZ disk set",
+                    ));
+                }
+                let col_idx = child_guids.iter().position(|&g| g == cfg.guid).ok_or(
+                    ZfsError::InvalidRaidz("disk GUID is not a member of this RAIDZ vdev"),
+                )?;
+                if ordered_disks[col_idx].is_some() {
+                    return Err(ZfsError::InvalidRaidz("duplicate RAIDZ child vdev GUID"));
+                }
+                ordered_disks[col_idx] = Some(disk);
+                continue;
+            }
+            // Probe failed (e.g. uberblock ring corrupt); inspect raw labels L0..L3 so a
+            // labeled foreign disk cannot slip into `unmatched` silently.
+            let mut matched_col: Option<usize> = None;
+            for l_idx in 0..VDEV_LABELS {
+                if let Ok(lbl) = read_vdev_label(&disk, l_idx) {
+                    if lbl.config.pool_guid != pool_guid {
+                        return Err(ZfsError::InvalidRaidz(
+                            "foreign pool_guid in RAIDZ disk set",
+                        ));
+                    }
+                    let col_idx = child_guids
+                        .iter()
+                        .position(|&g| g == lbl.config.guid)
+                        .ok_or(ZfsError::InvalidRaidz(
+                            "disk GUID is not a member of this RAIDZ vdev",
+                        ))?;
+                    matched_col = Some(col_idx);
+                    break;
+                }
+            }
+            if let Some(col_idx) = matched_col {
+                if ordered_disks[col_idx].is_some() {
+                    return Err(ZfsError::InvalidRaidz("duplicate RAIDZ child vdev GUID"));
+                }
+                ordered_disks[col_idx] = Some(disk);
+            } else {
+                unmatched.push(disk);
+            }
+        }
+
+        for disk in unmatched {
+            let empty_slot = ordered_disks
+                .iter_mut()
+                .find(|s| s.is_none())
+                .ok_or(ZfsError::InvalidRaidz("extra disk beyond RAIDZ width"))?;
+            *empty_slot = Some(disk);
+        }
+
+        let missing_count = ordered_disks.iter().filter(|d| d.is_none()).count();
+        if missing_count > parity.nparity() {
+            return Err(ZfsError::RaidzReconstructionFailed);
+        }
+
+        let leaf_size = leaf_size.ok_or(ZfsError::NoValidLabel)?;
+
+        Ok(Self {
+            disks: ordered_disks,
+            faulted_mask: 0,
+            leaf_size,
+            leaf_probe: best_probe,
+            parity,
+            ashift,
+            dcols,
+            pool_guid,
+            vdev_guid,
+            child_guids,
+        })
+    }
+
+    /// Reference to the elected leaf [`VdevProbe`] (labels + highest-TXG uberblock).
+    #[must_use]
+    pub const fn leaf_probe(&self) -> &VdevProbe {
+        &self.leaf_probe
+    }
+
+    /// Configured RAIDZ redundancy level (`Raidz1` or `Raidz2`).
+    #[must_use]
+    pub const fn parity(&self) -> RaidzParity {
+        self.parity
+    }
+
+    /// Number of leaf child columns (`dcols`).
+    #[must_use]
+    pub const fn dcols(&self) -> usize {
+        self.dcols
+    }
+
+    /// Sector shift (`ashift`, `9..=16`).
+    #[must_use]
+    pub const fn ashift(&self) -> u32 {
+        self.ashift
+    }
+
+    /// Pool GUID observed on the RAIDZ leaf labels.
+    #[must_use]
+    pub const fn pool_guid(&self) -> u64 {
+        self.pool_guid
+    }
+
+    /// Top-level RAIDZ vdev GUID.
+    #[must_use]
+    pub const fn vdev_guid(&self) -> u64 {
+        self.vdev_guid
+    }
+
+    /// Mark or clear explicit fault state for canonical column `col_idx` (`0..dcols`).
+    pub fn set_col_faulted(&mut self, col_idx: usize, faulted: bool) -> Result<(), ZfsError> {
+        if col_idx >= self.dcols {
+            return Err(ZfsError::InvalidRaidz("RAIDZ column index out of bounds"));
+        }
+        let bit = 1u32 << col_idx;
+        if faulted {
+            self.faulted_mask |= bit;
+        } else {
+            self.faulted_mask &= !bit;
+        }
+        Ok(())
+    }
+
+    /// Bitmask of absent (`None`) or explicitly faulted columns.
+    #[must_use]
+    pub fn degraded_mask(&self) -> u32 {
+        let mut mask = self.faulted_mask;
+        for (idx, disk) in self.disks.iter().enumerate() {
+            if disk.is_none() {
+                mask |= 1u32 << idx;
+            }
+        }
+        mask
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn from_parts_for_test(
+        disks: Vec<Option<D>>,
+        leaf_size: u64,
+        leaf_probe: VdevProbe,
+        parity: RaidzParity,
+        ashift: u32,
+    ) -> Self {
+        let dcols = disks.len();
+        Self {
+            disks,
+            faulted_mask: 0,
+            leaf_size,
+            leaf_probe,
+            parity,
+            ashift,
+            dcols,
+            pool_guid: 0x5555,
+            vdev_guid: 0x9999,
+            child_guids: (0..dcols).map(|i| 0x1000 + i as u64).collect(),
+        }
+    }
+
+    /// Access underlying leaf disk at canonical column `col_idx` (if present).
+    #[must_use]
+    pub fn disk(&self, col_idx: usize) -> Option<&D> {
+        self.disks.get(col_idx).and_then(|d| d.as_ref())
+    }
+
+    /// Mutably access underlying leaf disk at canonical column `col_idx` (if present).
+    pub fn disk_mut(&mut self, col_idx: usize) -> Option<&mut D> {
+        self.disks.get_mut(col_idx).and_then(|d| d.as_mut())
+    }
+
+    fn is_label_range(&self, offset: u64, len: usize) -> bool {
+        let Some(end) = offset.checked_add(len as u64) else {
+            return false;
+        };
+        end <= VDEV_LABEL_START_SIZE
+            || (self.leaf_size >= VDEV_LABEL_END_SIZE
+                && offset >= self.leaf_size - VDEV_LABEL_END_SIZE
+                && end <= self.leaf_size)
+    }
+
+    fn read_raidz_logical(
+        &self,
+        dva_offset: u64,
+        psize: usize,
+        mut verify: Option<VerifyFn<'_>>,
+    ) -> Result<Vec<u8>, ZfsError> {
+        if psize == 0 {
+            return Ok(Vec::new());
+        }
+        let sector_size = 1usize << self.ashift;
+        let aligned_size = psize
+            .div_ceil(sector_size)
+            .checked_mul(sector_size)
+            .ok_or(ZfsError::InvalidRaidz("RAIDZ read size overflow"))?;
+        let map = vdev_raidz_map_alloc(
+            dva_offset,
+            aligned_size as u64,
+            self.ashift,
+            self.dcols,
+            self.parity,
+        )?;
+
+        let mut col_bufs: Vec<Vec<u8>> = Vec::with_capacity(map.cols.len());
+        let mut io_failed_cols: Vec<usize> = Vec::new();
+        for (c_idx, col) in map.cols.iter().enumerate() {
+            let col_len = col.size as usize;
+            let mut buf = vec![0u8; col_len];
+            let failed = match &self.disks[col.devidx] {
+                Some(disk) if (self.faulted_mask & (1u32 << col.devidx)) == 0 => {
+                    match VDEV_LABEL_START_SIZE.checked_add(col.offset) {
+                        Some(phys) => disk.read_at(phys, &mut buf).is_err(),
+                        None => true,
+                    }
+                }
+                _ => true,
+            };
+            if failed {
+                io_failed_cols.push(c_idx);
+            }
+            col_bufs.push(buf);
+        }
+
+        if io_failed_cols.len() > self.parity.nparity() {
+            return Err(ZfsError::RaidzReconstructionFailed);
+        }
+
+        if io_failed_cols.is_empty() {
+            let raw = assemble_raidz_data(&col_bufs, map.firstdatacol, psize);
+            let Some(check) = verify.as_mut() else {
+                return Ok(raw);
+            };
+            if check(&raw) {
+                return Ok(raw);
+            }
+
+            // Silent data corruption or wiped/zeroed column with intact device handle:
+            // search single-column and (for RAIDZ2) double-column erasures against checksum.
+            let scols = map.cols.len();
+            for f in map.firstdatacol..scols {
+                let mut cand_cols = col_bufs.clone();
+                let mut slices: Vec<&mut [u8]> =
+                    cand_cols.iter_mut().map(Vec::as_mut_slice).collect();
+                if raidz_reconstruct_slices(self.parity, &mut slices, &[f]).is_ok() {
+                    let cand = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
+                    if check(&cand) {
+                        return Ok(cand);
+                    }
+                }
+            }
+            if matches!(self.parity, RaidzParity::Raidz2) {
+                for f1 in 0..scols {
+                    for f2 in (f1 + 1)..scols {
+                        if f1 < map.firstdatacol && f2 < map.firstdatacol {
+                            continue;
+                        }
+                        let mut cand_cols = col_bufs.clone();
+                        let mut slices: Vec<&mut [u8]> =
+                            cand_cols.iter_mut().map(Vec::as_mut_slice).collect();
+                        if raidz_reconstruct_slices(self.parity, &mut slices, &[f1, f2]).is_ok() {
+                            let cand = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
+                            if check(&cand) {
+                                return Ok(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(ZfsError::RaidzReconstructionFailed);
+        }
+
+        // At least one column was absent or returned an I/O error (`1..=nparity`).
+        let mut reconstructed = col_bufs.clone();
+        {
+            let mut slices: Vec<&mut [u8]> =
+                reconstructed.iter_mut().map(Vec::as_mut_slice).collect();
+            raidz_reconstruct_slices(self.parity, &mut slices, &io_failed_cols)?;
+        }
+        let cand = assemble_raidz_data(&reconstructed, map.firstdatacol, psize);
+        let Some(check) = verify.as_mut() else {
+            return Ok(cand);
+        };
+        if check(&cand) {
+            return Ok(cand);
+        }
+        // Under RAIDZ2 with 1 missing disk + 1 silently corrupted disk, test pairs.
+        if matches!(self.parity, RaidzParity::Raidz2) && io_failed_cols.len() == 1 {
+            let f1 = io_failed_cols[0];
+            for f2 in 0..map.cols.len() {
+                if f2 == f1 || (f1 < map.firstdatacol && f2 < map.firstdatacol) {
+                    continue;
+                }
+                let (lo, hi) = if f1 < f2 { (f1, f2) } else { (f2, f1) };
+                let mut cand_cols = col_bufs.clone();
+                let mut slices: Vec<&mut [u8]> =
+                    cand_cols.iter_mut().map(Vec::as_mut_slice).collect();
+                if raidz_reconstruct_slices(self.parity, &mut slices, &[lo, hi]).is_ok() {
+                    let cand2 = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
+                    if check(&cand2) {
+                        return Ok(cand2);
+                    }
+                }
+            }
+        }
+        Err(ZfsError::RaidzReconstructionFailed)
+    }
+}
+
+fn extract_raidz_tree(vt: &VdevTreeConfig) -> Result<&VdevTreeConfig, ZfsError> {
+    if vt.vdev_type == "raidz" {
+        return Ok(vt);
+    }
+    if vt.vdev_type == "root"
+        && let Some(child) = vt.children.iter().find(|c| c.vdev_type == "raidz")
+    {
+        return Ok(child);
+    }
+    Err(ZfsError::InvalidRaidz("vdev_tree is not a RAIDZ topology"))
+}
+
+fn assemble_raidz_data(cols: &[Vec<u8>], firstdatacol: usize, psize: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(psize);
+    for col in cols.iter().skip(firstdatacol) {
+        if out.len() >= psize {
+            break;
+        }
+        let take = (psize - out.len()).min(col.len());
+        out.extend_from_slice(&col[..take]);
+    }
+    out
+}
+
+impl<D: BlockDevice> BlockDevice for RaidzVdev<D> {
+    fn size(&self) -> u64 {
+        self.leaf_size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if self.is_label_range(offset, buf.len()) {
+            let best_col = self.leaf_probe.best_label().config.guid;
+            // Prefer healthy leaf disks, starting from any matching label disk.
+            if let Some(pos) = self
+                .leaf_probe
+                .best_label()
+                .config
+                .vdev_tree
+                .children
+                .iter()
+                .position(|c| c.guid == best_col)
+                && (self.faulted_mask & (1u32 << pos)) == 0
+                && let Some(ref d) = self.disks[pos]
+                && d.read_at(offset, buf).is_ok()
+            {
+                return Ok(());
+            }
+            let mut last_err = ZfsError::NoValidLabel;
+            for (idx, disk_opt) in self.disks.iter().enumerate() {
+                if (self.faulted_mask & (1u32 << idx)) != 0 {
+                    continue;
+                }
+                if let Some(disk) = disk_opt {
+                    match disk.read_at(offset, buf) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+            return Err(last_err);
+        }
+
+        if offset < VDEV_LABEL_START_SIZE {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                device_size: self.leaf_size,
+            });
+        }
+        let dva_offset = offset - VDEV_LABEL_START_SIZE;
+        let data = self.read_raidz_logical(dva_offset, buf.len(), None)?;
+        buf.copy_from_slice(&data);
+        Ok(())
+    }
+
+    fn read_dva_validated(
+        &self,
+        dva: &Dva,
+        psize: usize,
+        verify: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<Result<Vec<u8>, ZfsError>> {
+        Some(self.read_raidz_logical(dva.offset(), psize, Some(verify)))
+    }
+}
+
+impl<D: BlockDeviceMut> RaidzVdev<D> {
+    fn write_repaired_col(&mut self, col: &RaidzCol, expected: &[u8]) -> Result<bool, ZfsError> {
+        if (self.faulted_mask & (1u32 << col.devidx)) != 0 {
+            return Ok(false);
+        }
+        let Some(ref mut disk) = self.disks[col.devidx] else {
+            return Ok(false);
+        };
+        let phys = VDEV_LABEL_START_SIZE
+            .checked_add(col.offset)
+            .ok_or(ZfsError::InvalidRaidz("RAIDZ repair offset overflow"))?;
+        if disk.write_at(phys, expected).is_err() {
+            return Ok(false);
+        }
+        let mut rb = vec![0u8; expected.len()];
+        Ok(disk.read_at(phys, &mut rb).is_ok() && rb == expected)
+    }
+
+    /// Inspect all 4 labels (`L0..L3`) and active uberblock slots across every leaf disk,
+    /// returning `(min_valid_labels_per_leaf, repaired_labels, repaired_bytes)` and preserving
+    /// each leaf's canonical child `guid` during repair.
+    pub(crate) fn scrub_and_repair_labels(
+        &mut self,
+        repair: bool,
+    ) -> Result<(usize, usize, u64), ZfsError> {
+        let best = self.leaf_probe.best_label().clone();
+        let ub = self.leaf_probe.active_uberblock.uberblock;
+        let ub_endian = self.leaf_probe.active_uberblock.endian;
+        let ub_slot_idx = self.leaf_probe.active_uberblock.slot_index;
+        let ub_size = uberblock_size_for_ashift(self.leaf_probe.ashift);
+        let pool_guid = self.pool_guid;
+        let dcols = self.dcols;
+        let faulted_mask = self.faulted_mask;
+
+        let mut min_valid_per_leaf = VDEV_LABELS;
+        let mut total_repaired_labels = 0usize;
+        let mut total_repaired_bytes = 0u64;
+
+        for col_idx in 0..dcols {
+            let expected_guid = self.child_guids[col_idx];
+            if (faulted_mask & (1u32 << col_idx)) != 0 {
+                min_valid_per_leaf = 0;
+                continue;
+            }
+            let Some(ref mut disk) = self.disks[col_idx] else {
+                min_valid_per_leaf = 0;
+                continue;
+            };
+            let aligned = match aligned_vdev_size(disk.size()) {
+                Ok(v) => v,
+                Err(_) => {
+                    min_valid_per_leaf = 0;
+                    continue;
+                }
+            };
+
+            let mut leaf_labels: [Result<_, ZfsError>; VDEV_LABELS] = [
+                read_vdev_label(disk, 0),
+                read_vdev_label(disk, 1),
+                read_vdev_label(disk, 2),
+                read_vdev_label(disk, 3),
+            ];
+            let mut healthy_nvl = None;
+            let mut healthy_endian = best.endian;
+            for l in &leaf_labels {
+                if let Ok(parsed) = l
+                    && parsed.config.pool_guid == pool_guid
+                    && parsed.config.guid == expected_guid
+                {
+                    healthy_nvl = Some(parsed.raw_nvlist.clone());
+                    healthy_endian = parsed.endian;
+                    break;
+                }
+            }
+            let template_nvl = match healthy_nvl {
+                Some(nvl) => nvl,
+                None => {
+                    let mut cloned = best.raw_nvlist.clone();
+                    if let Some(pair) = cloned.pairs.iter_mut().find(|p| p.name == "guid") {
+                        pair.value = NvValue::Uint64(expected_guid);
+                    } else {
+                        cloned.insert("guid", NvValue::Uint64(expected_guid));
+                    }
+                    cloned
+                }
+            };
+
+            let mut leaf_valid = 0usize;
+            for (l_idx, l_res) in leaf_labels.iter_mut().enumerate() {
+                let phys_ok = matches!(
+                    l_res,
+                    Ok(parsed)
+                        if parsed.config.pool_guid == pool_guid
+                            && parsed.config.guid == expected_guid
+                );
+                let mut label_healed = false;
+                if !phys_ok && repair {
+                    let phys_off = vdev_label_offset(aligned, l_idx, VDEV_PHYS_OFFSET as u64)?;
+                    let phys_bytes = format_vdev_phys(&template_nvl, phys_off, healthy_endian)?;
+                    if disk.write_at(phys_off, &phys_bytes).is_ok()
+                        && let Ok(re_read) = read_vdev_label(disk, l_idx)
+                        && re_read.config.pool_guid == pool_guid
+                        && re_read.config.guid == expected_guid
+                    {
+                        *l_res = Ok(re_read);
+                        label_healed = true;
+                        total_repaired_labels += 1;
+                        total_repaired_bytes += VDEV_PHYS_SIZE as u64;
+                    }
+                }
+
+                let slot_inner = (VDEV_UBERBLOCK_RING_OFFSET + ub_slot_idx * ub_size) as u64;
+                let slot_off = vdev_label_offset(aligned, l_idx, slot_inner)?;
+                let mut cur_slot = vec![0u8; ub_size];
+                let ub_ok = disk.read_at(slot_off, &mut cur_slot).is_ok()
+                    && matches!(
+                        Uberblock::parse_and_verify_slot(&cur_slot, slot_off),
+                        Ok((parsed, _, _)) if parsed.txg >= ub.txg && parsed.rootbp == ub.rootbp
+                    );
+                if (!ub_ok || label_healed) && repair {
+                    let mut new_slot = vec![0u8; ub_size];
+                    ub.write_slot(&mut new_slot, slot_off, ub_endian)?;
+                    if disk.write_at(slot_off, &new_slot).is_ok() {
+                        total_repaired_bytes += ub_size as u64;
+                    }
+                }
+
+                let phys_final_ok = matches!(
+                    l_res,
+                    Ok(parsed)
+                        if parsed.config.pool_guid == pool_guid
+                            && parsed.config.guid == expected_guid
+                );
+                if phys_final_ok && (ub_ok || repair) {
+                    leaf_valid += 1;
+                }
+            }
+            min_valid_per_leaf = min_valid_per_leaf.min(leaf_valid);
+        }
+
+        if total_repaired_labels > 0 {
+            self.flush()?;
+        }
+
+        Ok((
+            min_valid_per_leaf,
+            total_repaired_labels,
+            total_repaired_bytes,
+        ))
+    }
+}
+
+fn is_uberblock_ring_range(offset: u64, len: usize, leaf_size: u64) -> bool {
+    let Some(end) = offset.checked_add(len as u64) else {
+        return false;
+    };
+    let label_size = VDEV_LABEL_SIZE as u64;
+    let ub_start = VDEV_UBERBLOCK_RING_OFFSET as u64;
+    let in_l0 = offset >= ub_start && end <= label_size;
+    let in_l1 = offset >= label_size + ub_start && end <= 2 * label_size;
+    let tail_base = leaf_size.saturating_sub(VDEV_LABEL_END_SIZE);
+    let in_l2 = leaf_size >= VDEV_LABEL_END_SIZE
+        && offset >= tail_base + ub_start
+        && end <= tail_base + label_size;
+    let in_l3 = leaf_size >= VDEV_LABEL_END_SIZE
+        && offset >= tail_base + label_size + ub_start
+        && end <= tail_base + 2 * label_size;
+    in_l0 || in_l1 || in_l2 || in_l3
+}
+
+impl<D: BlockDeviceMut> BlockDeviceMut for RaidzVdev<D> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.is_label_range(offset, data.len()) {
+            // Only leaf-identical uberblock ring writes may broadcast across leaves;
+            // raw `vl_vdev_phys` carries per-leaf `guid` and must never be broadcast verbatim.
+            if !is_uberblock_ring_range(offset, data.len(), self.leaf_size) {
+                return Err(ZfsError::InvalidRaidz(
+                    "vl_vdev_phys labels differ per leaf and cannot be broadcast verbatim",
+                ));
+            }
+            let mut wrote_any = false;
+            let mut last_err = ZfsError::NoValidLabel;
+            for (idx, disk_opt) in self.disks.iter_mut().enumerate() {
+                if (self.faulted_mask & (1u32 << idx)) != 0 {
+                    continue;
+                }
+                if let Some(disk) = disk_opt {
+                    match disk.write_at(offset, data) {
+                        Ok(()) => wrote_any = true,
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+            return if wrote_any { Ok(()) } else { Err(last_err) };
+        }
+
+        if offset < VDEV_LABEL_START_SIZE {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size: self.leaf_size,
+            });
+        }
+        let nparity = self.parity.nparity();
+        if (self.degraded_mask().count_ones() as usize) > nparity {
+            return Err(ZfsError::RaidzReconstructionFailed);
+        }
+
+        let dva_offset = offset - VDEV_LABEL_START_SIZE;
+        let sector_size = 1usize << self.ashift;
+        let aligned_size = data
+            .len()
+            .div_ceil(sector_size)
+            .checked_mul(sector_size)
+            .ok_or(ZfsError::InvalidRaidz("RAIDZ write size overflow"))?;
+        let map = vdev_raidz_map_alloc(
+            dva_offset,
+            aligned_size as u64,
+            self.ashift,
+            self.dcols,
+            self.parity,
+        )?;
+        let stripe_len = map.cols[0].size as usize;
+
+        let degraded_in_map = map
+            .cols
+            .iter()
+            .filter(|c| {
+                (self.faulted_mask & (1u32 << c.devidx)) != 0 || self.disks[c.devidx].is_none()
+            })
+            .count();
+        if degraded_in_map > nparity {
+            return Err(ZfsError::RaidzReconstructionFailed);
+        }
+
+        let mut data_cols: Vec<Vec<u8>> = Vec::with_capacity(map.cols.len() - map.firstdatacol);
+        let mut cursor = 0usize;
+        for col in map.cols.iter().skip(map.firstdatacol) {
+            let len = col.size as usize;
+            let mut col_buf = vec![0u8; len];
+            if cursor < data.len() {
+                let take = (data.len() - cursor).min(len);
+                col_buf[..take].copy_from_slice(&data[cursor..cursor + take]);
+                cursor += take;
+            }
+            data_cols.push(col_buf);
+        }
+        let data_refs: Vec<&[u8]> = data_cols.iter().map(Vec::as_slice).collect();
+        let mut p_buf = vec![0u8; stripe_len];
+        let mut q_buf = if nparity == 2 {
+            Some(vec![0u8; stripe_len])
+        } else {
+            None
+        };
+        raidz_generate_parity(self.parity, &data_refs, &mut p_buf, q_buf.as_deref_mut())?;
+
+        let mut failed_writes = 0usize;
+        for (c_idx, col) in map.cols.iter().enumerate() {
+            if (self.faulted_mask & (1u32 << col.devidx)) != 0 {
+                failed_writes += 1;
+                continue;
+            }
+            let Some(ref mut disk) = self.disks[col.devidx] else {
+                failed_writes += 1;
+                continue;
+            };
+            let phys = VDEV_LABEL_START_SIZE
+                .checked_add(col.offset)
+                .ok_or(ZfsError::InvalidRaidz("RAIDZ write offset overflow"))?;
+            let bytes: &[u8] = if c_idx == 0 {
+                &p_buf
+            } else if nparity == 2 && c_idx == 1 {
+                q_buf.as_deref().expect("q_buf present for RAIDZ2")
+            } else {
+                &data_cols[c_idx - map.firstdatacol]
+            };
+            if disk.write_at(phys, bytes).is_err() {
+                failed_writes += 1;
+            }
+        }
+        if failed_writes > nparity {
+            return Err(ZfsError::RaidzReconstructionFailed);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), ZfsError> {
+        for (idx, disk_opt) in self.disks.iter_mut().enumerate() {
+            if (self.faulted_mask & (1u32 << idx)) != 0 {
+                continue;
+            }
+            if let Some(disk) = disk_opt {
+                disk.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scrub_dva_bytes(
+        &mut self,
+        dva: &Dva,
+        psize: usize,
+        repair: bool,
+        verify: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<Result<DvaScrubOutcome, ZfsError>> {
+        if psize == 0 {
+            return Some(Ok(DvaScrubOutcome {
+                payload: Vec::new(),
+                io_errors: 0,
+                checksum_errors: 0,
+                repaired_cols: 0,
+                repaired_bytes: 0,
+            }));
+        }
+        let sector_size = 1usize << self.ashift;
+        let aligned_size = match psize.div_ceil(sector_size).checked_mul(sector_size) {
+            Some(v) => v,
+            None => return Some(Err(ZfsError::InvalidRaidz("RAIDZ scrub size overflow"))),
+        };
+        let map = match vdev_raidz_map_alloc(
+            dva.offset(),
+            aligned_size as u64,
+            self.ashift,
+            self.dcols,
+            self.parity,
+        ) {
+            Ok(m) => m,
+            Err(e) => return Some(Err(e)),
+        };
+
+        let mut col_bufs: Vec<Vec<u8>> = Vec::with_capacity(map.cols.len());
+        let mut io_failed_cols: Vec<usize> = Vec::new();
+        for (c_idx, col) in map.cols.iter().enumerate() {
+            let mut buf = vec![0u8; col.size as usize];
+            let failed = match &self.disks[col.devidx] {
+                Some(disk) if (self.faulted_mask & (1u32 << col.devidx)) == 0 => {
+                    match VDEV_LABEL_START_SIZE.checked_add(col.offset) {
+                        Some(phys) => disk.read_at(phys, &mut buf).is_err(),
+                        None => true,
+                    }
+                }
+                _ => true,
+            };
+            if failed {
+                io_failed_cols.push(c_idx);
+            }
+            col_bufs.push(buf);
+        }
+
+        let nparity = self.parity.nparity();
+        if io_failed_cols.len() > nparity {
+            return Some(Err(ZfsError::RaidzReconstructionFailed));
+        }
+
+        let scols = map.cols.len();
+        let stripe_len = map.cols[0].size as usize;
+
+        if io_failed_cols.is_empty() {
+            let raw = assemble_raidz_data(&col_bufs, map.firstdatacol, psize);
+            if verify(&raw) {
+                // Data verified clean; also verify parity column(s) against data so a wiped
+                // or corrupted parity column is detected and repaired.
+                let data_refs: Vec<&[u8]> = col_bufs[map.firstdatacol..]
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect();
+                let mut exp_p = vec![0u8; stripe_len];
+                let mut exp_q = if nparity == 2 {
+                    Some(vec![0u8; stripe_len])
+                } else {
+                    None
+                };
+                if let Err(e) =
+                    raidz_generate_parity(self.parity, &data_refs, &mut exp_p, exp_q.as_deref_mut())
+                {
+                    return Some(Err(e));
+                }
+                let mut bad_par: Vec<(usize, &[u8])> = Vec::new();
+                if col_bufs[0] != exp_p {
+                    bad_par.push((0, &exp_p));
+                }
+                if let Some(ref eq) = exp_q
+                    && col_bufs[1] != *eq
+                {
+                    bad_par.push((1, eq));
+                }
+                let checksum_errors = bad_par.len() as u64;
+                let mut repaired_cols = 0u64;
+                let mut repaired_bytes = 0u64;
+                if repair {
+                    for (p_idx, expected) in bad_par {
+                        match self.write_repaired_col(&map.cols[p_idx], expected) {
+                            Ok(true) => {
+                                repaired_cols += 1;
+                                repaired_bytes += expected.len() as u64;
+                            }
+                            Ok(false) => {}
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                }
+                return Some(Ok(DvaScrubOutcome {
+                    payload: raw,
+                    io_errors: 0,
+                    checksum_errors,
+                    repaired_cols,
+                    repaired_bytes,
+                }));
+            }
+
+            // Data checksum failed with all disks readable: search 1-column and (RAIDZ2)
+            // 2-column recoveries until block checksum passes.
+            struct RecoveredStripe {
+                cols: Vec<Vec<u8>>,
+                bad_cols: Vec<usize>,
+                payload: Vec<u8>,
+            }
+            let mut recovered: Option<RecoveredStripe> = None;
+            for f in map.firstdatacol..scols {
+                let mut cand_cols = col_bufs.clone();
+                let mut slices: Vec<&mut [u8]> =
+                    cand_cols.iter_mut().map(Vec::as_mut_slice).collect();
+                if raidz_reconstruct_slices(self.parity, &mut slices, &[f]).is_ok() {
+                    let cand = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
+                    if verify(&cand) {
+                        let mut bad_cols = vec![f];
+                        // In RAIDZ2, verify Q parity didn't also get wiped alongside data col `f`.
+                        if nparity == 2 {
+                            let data_refs: Vec<&[u8]> = cand_cols[map.firstdatacol..]
+                                .iter()
+                                .map(Vec::as_slice)
+                                .collect();
+                            let mut exp_p = vec![0u8; stripe_len];
+                            let mut exp_q = vec![0u8; stripe_len];
+                            if raidz_generate_parity(
+                                RaidzParity::Raidz2,
+                                &data_refs,
+                                &mut exp_p,
+                                Some(&mut exp_q),
+                            )
+                            .is_ok()
+                                && cand_cols[1] != exp_q
+                            {
+                                cand_cols[1] = exp_q;
+                                bad_cols.push(1);
+                            }
+                        }
+                        recovered = Some(RecoveredStripe {
+                            cols: cand_cols,
+                            bad_cols,
+                            payload: cand,
+                        });
+                        break;
+                    }
+                }
+            }
+            if recovered.is_none() && matches!(self.parity, RaidzParity::Raidz2) {
+                'pairs: for f1 in 0..scols {
+                    for f2 in (f1 + 1)..scols {
+                        if f1 < map.firstdatacol && f2 < map.firstdatacol {
+                            continue;
+                        }
+                        let mut cand_cols = col_bufs.clone();
+                        let mut slices: Vec<&mut [u8]> =
+                            cand_cols.iter_mut().map(Vec::as_mut_slice).collect();
+                        if raidz_reconstruct_slices(self.parity, &mut slices, &[f1, f2]).is_ok() {
+                            let cand = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
+                            if verify(&cand) {
+                                recovered = Some(RecoveredStripe {
+                                    cols: cand_cols,
+                                    bad_cols: vec![f1, f2],
+                                    payload: cand,
+                                });
+                                break 'pairs;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(RecoveredStripe {
+                cols: cand_cols,
+                bad_cols,
+                payload,
+            }) = recovered
+            else {
+                return Some(Err(ZfsError::RaidzReconstructionFailed));
+            };
+            let checksum_errors = bad_cols.len() as u64;
+            let mut repaired_cols = 0u64;
+            let mut repaired_bytes = 0u64;
+            if repair {
+                for &c_idx in &bad_cols {
+                    match self.write_repaired_col(&map.cols[c_idx], &cand_cols[c_idx]) {
+                        Ok(true) => {
+                            repaired_cols += 1;
+                            repaired_bytes += cand_cols[c_idx].len() as u64;
+                        }
+                        Ok(false) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+            return Some(Ok(DvaScrubOutcome {
+                payload,
+                io_errors: 0,
+                checksum_errors,
+                repaired_cols,
+                repaired_bytes,
+            }));
+        }
+
+        // `1..=nparity` columns were absent/faulted; reconstruct from remaining parity/data.
+        let mut reconstructed = col_bufs.clone();
+        {
+            let mut slices: Vec<&mut [u8]> =
+                reconstructed.iter_mut().map(Vec::as_mut_slice).collect();
+            if let Err(e) = raidz_reconstruct_slices(self.parity, &mut slices, &io_failed_cols) {
+                return Some(Err(e));
+            }
+        }
+        let cand = assemble_raidz_data(&reconstructed, map.firstdatacol, psize);
+        let io_errors = io_failed_cols.len() as u64;
+        if verify(&cand) {
+            return Some(Ok(DvaScrubOutcome {
+                payload: cand,
+                io_errors,
+                checksum_errors: 0,
+                repaired_cols: 0,
+                repaired_bytes: 0,
+            }));
+        }
+
+        if matches!(self.parity, RaidzParity::Raidz2) && io_failed_cols.len() == 1 {
+            let f1 = io_failed_cols[0];
+            for f2 in 0..scols {
+                if f2 == f1 || (f1 < map.firstdatacol && f2 < map.firstdatacol) {
+                    continue;
+                }
+                let (lo, hi) = if f1 < f2 { (f1, f2) } else { (f2, f1) };
+                let mut cand_cols = col_bufs.clone();
+                let mut slices: Vec<&mut [u8]> =
+                    cand_cols.iter_mut().map(Vec::as_mut_slice).collect();
+                if raidz_reconstruct_slices(self.parity, &mut slices, &[lo, hi]).is_ok() {
+                    let cand2 = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
+                    if verify(&cand2) {
+                        let mut repaired_cols = 0u64;
+                        let mut repaired_bytes = 0u64;
+                        if repair {
+                            match self.write_repaired_col(&map.cols[f2], &cand_cols[f2]) {
+                                Ok(true) => {
+                                    repaired_cols = 1;
+                                    repaired_bytes = cand_cols[f2].len() as u64;
+                                }
+                                Ok(false) => {}
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+                        return Some(Ok(DvaScrubOutcome {
+                            payload: cand2,
+                            io_errors,
+                            checksum_errors: 1,
+                            repaired_cols,
+                            repaired_bytes,
+                        }));
+                    }
+                }
+            }
+        }
+
+        Some(Err(ZfsError::RaidzReconstructionFailed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VecDevice;
+    use crate::checksum::{ChecksumAlgorithm, Endianness, compute_block_checksum};
+    #[cfg(not(miri))]
+    use crate::label::format_vdev_phys;
+    use crate::label::{VDEV_PHYS_OFFSET, VDEV_UBERBLOCK_RING_OFFSET};
+    use crate::nvlist::{NvList, NvValue};
+    use crate::uberblock::{MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock};
+
+    #[cfg(not(miri))]
+    fn build_synth_raidz2_disks(dcols: usize, dev_size: usize, ashift: u64) -> Vec<Vec<u8>> {
+        let mut children_nv = Vec::with_capacity(dcols);
+        let child_guids: Vec<u64> = (0..dcols).map(|i| 0x1000 + i as u64).collect();
+        for (i, &g) in child_guids.iter().enumerate() {
+            let mut c = NvList::new();
+            c.insert("type", NvValue::String(alloc::string::String::from("file")));
+            c.insert("id", NvValue::Uint64(i as u64));
+            c.insert("guid", NvValue::Uint64(g));
+            c.insert("ashift", NvValue::Uint64(ashift));
+            children_nv.push(c);
+        }
+
+        let ub = Uberblock {
+            magic: UBERBLOCK_MAGIC,
+            version: SPA_VERSION_FEATURES,
+            txg: 5,
+            guid_sum: 0xdead_beef,
+            timestamp: 1_700_000_005,
+            rootbp: crate::blkptr::Blkptr::zero(),
+            software_version: SPA_VERSION_FEATURES,
+            mmp_magic: MMP_MAGIC,
+            mmp_delay: 0,
+            mmp_config: 0,
+            checkpoint_txg: 0,
+            raidz_reflow_info: 0,
+        };
+
+        let mut disks = Vec::with_capacity(dcols);
+        for (idx, &g) in child_guids.iter().enumerate() {
+            let mut img = vec![0u8; dev_size];
+            // Under Miri debug interpreter, stamp L0+UB only on disk 0 (saving 3x 112 KiB
+            // SHA-256 passes while still testing RaidzVdev open, GUID mapping & parity I/O).
+            if cfg!(miri) && idx > 0 {
+                disks.push(img);
+                continue;
+            }
+            let mut vdev_tree = NvList::new();
+            vdev_tree.insert(
+                "type",
+                NvValue::String(alloc::string::String::from("raidz")),
+            );
+            vdev_tree.insert("id", NvValue::Uint64(0));
+            vdev_tree.insert("guid", NvValue::Uint64(0x9999));
+            vdev_tree.insert("ashift", NvValue::Uint64(ashift));
+            vdev_tree.insert("nparity", NvValue::Uint64(2));
+            vdev_tree.insert("children", NvValue::NvListArray(children_nv.clone()));
+
+            let mut cfg = NvList::new();
+            cfg.insert("version", NvValue::Uint64(5000));
+            cfg.insert(
+                "name",
+                NvValue::String(alloc::string::String::from("synth_rz2")),
+            );
+            cfg.insert("state", NvValue::Uint64(0));
+            cfg.insert("txg", NvValue::Uint64(5));
+            cfg.insert("pool_guid", NvValue::Uint64(0x5555));
+            cfg.insert("top_guid", NvValue::Uint64(0x9999));
+            cfg.insert("guid", NvValue::Uint64(g));
+            cfg.insert("vdev_tree", NvValue::NvList(vdev_tree));
+
+            let phys_off = VDEV_PHYS_OFFSET as u64;
+            let phys = format_vdev_phys(&cfg, phys_off, Endianness::Little).unwrap();
+            img[VDEV_PHYS_OFFSET..VDEV_PHYS_OFFSET + phys.len()].copy_from_slice(&phys);
+
+            let ub_off = VDEV_UBERBLOCK_RING_OFFSET as u64;
+            let ub_sz = crate::uberblock::uberblock_size_for_ashift(ashift);
+            let mut ub_buf = vec![0u8; ub_sz];
+            ub.write_slot(&mut ub_buf, ub_off, Endianness::Little)
+                .unwrap();
+            img[VDEV_UBERBLOCK_RING_OFFSET..VDEV_UBERBLOCK_RING_OFFSET + ub_sz]
+                .copy_from_slice(&ub_buf);
+
+            disks.push(img);
+        }
+        disks
+    }
+
+    #[cfg(miri)]
+    fn build_miri_synth_probe(dev_size: u64, ashift: u64) -> VdevProbe {
+        use crate::checksum::{ZEC_MAGIC, ZioCksum, ZioEck};
+        use crate::label::{ParsedVdevLabel, UberblockScanStats};
+        use crate::nvlist::VdevLabelConfig;
+        use crate::uberblock::ElectedUberblock;
+
+        let mut cfg = NvList::new();
+        cfg.insert("version", NvValue::Uint64(5000));
+        cfg.insert(
+            "name",
+            NvValue::String(alloc::string::String::from("synth_rz2")),
+        );
+        cfg.insert("state", NvValue::Uint64(0));
+        cfg.insert("txg", NvValue::Uint64(5));
+        cfg.insert("pool_guid", NvValue::Uint64(0x5555));
+        cfg.insert("top_guid", NvValue::Uint64(0x9999));
+        cfg.insert("guid", NvValue::Uint64(0x1000));
+        let mut vt = NvList::new();
+        vt.insert(
+            "type",
+            NvValue::String(alloc::string::String::from("raidz")),
+        );
+        vt.insert("id", NvValue::Uint64(0));
+        vt.insert("guid", NvValue::Uint64(0x9999));
+        cfg.insert("vdev_tree", NvValue::NvList(vt));
+        let parsed = ParsedVdevLabel {
+            label_index: 0,
+            phys_offset: VDEV_PHYS_OFFSET as u64,
+            endian: Endianness::Little,
+            eck: ZioEck {
+                magic: ZEC_MAGIC,
+                cksum: ZioCksum::default(),
+            },
+            config: VdevLabelConfig::from_nvlist(&cfg).unwrap(),
+            raw_nvlist: cfg,
+        };
+        VdevProbe {
+            aligned_psize: dev_size,
+            label_results: [
+                Ok(parsed),
+                Err(ZfsError::NoValidLabel),
+                Err(ZfsError::NoValidLabel),
+                Err(ZfsError::NoValidLabel),
+            ],
+            best_label_index: 0,
+            ashift,
+            scan_stats: UberblockScanStats::default(),
+            active_uberblock: ElectedUberblock {
+                label_index: 0,
+                slot_index: 0,
+                physical_offset: VDEV_UBERBLOCK_RING_OFFSET as u64,
+                endian: Endianness::Little,
+                uberblock: Uberblock {
+                    magic: UBERBLOCK_MAGIC,
+                    version: SPA_VERSION_FEATURES,
+                    txg: 5,
+                    guid_sum: 0xdead_beef,
+                    timestamp: 1_700_000_005,
+                    rootbp: crate::blkptr::Blkptr::zero(),
+                    software_version: SPA_VERSION_FEATURES,
+                    mmp_magic: MMP_MAGIC,
+                    mmp_delay: 0,
+                    mmp_config: 0,
+                    checkpoint_txg: 0,
+                    raidz_reflow_info: 0,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn raidz_vdev_raidz2_write_and_two_disk_recovery() {
+        let dev_size = (VDEV_LABEL_START_SIZE as usize) + (1usize << 20) + 64 * 1024;
+        #[cfg(miri)]
+        let (ashift, payload_len) = (9u64, 1536usize);
+        #[cfg(not(miri))]
+        let (ashift, payload_len) = (12u64, 12_288usize);
+
+        #[cfg(miri)]
+        let mut raidz = RaidzVdev::from_parts_for_test(
+            (0..4)
+                .map(|_| Some(VecDevice::new(vec![0u8; dev_size])))
+                .collect(),
+            dev_size as u64,
+            build_miri_synth_probe(dev_size as u64, ashift),
+            RaidzParity::Raidz2,
+            ashift as u32,
+        );
+        #[cfg(not(miri))]
+        let mut raidz = {
+            let disks = build_synth_raidz2_disks(4, dev_size, ashift);
+            RaidzVdev::open(disks.into_iter().map(|b| Some(VecDevice::new(b))).collect()).unwrap()
+        };
+        assert_eq!(raidz.parity(), RaidzParity::Raidz2);
+        assert_eq!(raidz.dcols(), 4);
+
+        // Write 3 sectors across 2 data cols => partial second row.
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 29 + 3) & 0xff) as u8)
+            .collect();
+        let dva_off = 0x4000u64;
+        raidz
+            .write_at(VDEV_LABEL_START_SIZE + dva_off, &payload)
+            .unwrap();
+        let expected_cksum = compute_block_checksum(
+            ChecksumAlgorithm::Fletcher4,
+            Endianness::Little,
+            &payload,
+            None,
+        )
+        .unwrap();
+
+        let dva = Dva::from_fields(0, dva_off, payload_len as u64, false);
+        let mut bp = crate::blkptr::Blkptr::zero();
+        bp.dva[0] = dva;
+        bp.prop = crate::blkptr::Blkptr::pack_prop(
+            payload_len as u64,
+            payload_len as u64,
+            crate::blkptr::CompressionAlgo::Off,
+            ChecksumAlgorithm::Fletcher4,
+            19,
+            0,
+            false,
+            false,
+            Endianness::Little,
+        );
+        bp.cksum = expected_cksum;
+
+        // Healthy read succeeds.
+        let healthy = crate::zio::read_block(&raidz, &bp, &crate::ZioReadContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(healthy, payload);
+
+        // Double fault via explicit set_col_faulted on (f1, f2) pairs succeeds cleanly.
+        let pairs: &[(usize, usize)] = if cfg!(miri) {
+            &[(2, 3), (0, 2)]
+        } else {
+            &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+        };
+        for &(f1, f2) in pairs {
+            raidz.set_col_faulted(f1, true).unwrap();
+            raidz.set_col_faulted(f2, true).unwrap();
+            let got = crate::zio::read_block(&raidz, &bp, &crate::ZioReadContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(got, payload, "explicit double-fault ({f1},{f2}) failed");
+            raidz.set_col_faulted(f1, false).unwrap();
+            raidz.set_col_faulted(f2, false).unwrap();
+        }
+
+        // Silent corruption on 2 disks (with 0 fault flags) recovers via checksum-guided Q+P solver.
+        let corrupt_off = VDEV_LABEL_START_SIZE + 0x1000;
+        raidz
+            .disk_mut(0)
+            .unwrap()
+            .write_at(corrupt_off, &[0xAA; 16])
+            .unwrap();
+        raidz
+            .disk_mut(2)
+            .unwrap()
+            .write_at(corrupt_off, &[0x55; 16])
+            .unwrap();
+        let healed = crate::zio::read_block(&raidz, &bp, &crate::ZioReadContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(healed, payload);
+
+        // Broadcasting raw `vl_vdev_phys` across leaves must fail closed.
+        assert!(matches!(
+            raidz.write_at(VDEV_PHYS_OFFSET as u64, &[0u8; 512]),
+            Err(ZfsError::InvalidRaidz(_))
+        ));
+
+        // Writing when > nparity (3 > 2) columns are faulted must fail closed.
+        for col in 0..3 {
+            raidz.set_col_faulted(col, true).unwrap();
+        }
+        assert_eq!(
+            raidz.write_at(VDEV_LABEL_START_SIZE + dva_off, &payload),
+            Err(ZfsError::RaidzReconstructionFailed)
+        );
+        for col in 0..3 {
+            raidz.set_col_faulted(col, false).unwrap();
+        }
+    }
 }
