@@ -16,7 +16,10 @@ use libkernel::{
 
 use crate::{
     arch::x86_64::exceptions::X86_64ExceptionFrame,
-    memory::fault::{FaultResolution, handle_demand_fault_with_mode, handle_protection_fault},
+    memory::fault::{
+        BUS_ADRERR, FaultResolution, deliver_sync_fault_signal, handle_demand_fault_with_mode,
+        handle_protection_fault,
+    },
     process::{ProcVM, thread_group::signal::SigId},
     sched::{current_work, spawn_kernel_work, syscall_ctx::ProcessCtx},
     sync::SpinLock,
@@ -163,24 +166,7 @@ fn deliver_sync_sigsegv(ctx: &ProcessCtx, fault_addr: VA, error_code: u64) {
         SEGV_MAPERR
     };
 
-    let blocked = task
-        .sig_mask
-        .load()
-        .contains(crate::process::thread_group::signal::SigSet::SIGSEGV);
-    let ignored = task
-        .process
-        .signals
-        .lock_save_irq()
-        .is_ignored(SigId::SIGSEGV);
-
-    if (blocked || ignored) && !task.process.tgid.is_init() {
-        crate::process::exit::kernel_exit_with_signal(task.clone(), SigId::SIGSEGV, true);
-        return;
-    }
-
-    *task.last_fault_info.lock_save_irq() =
-        Some((SigId::SIGSEGV, si_code, fault_addr.value() as u64));
-    task.raise_task_signal(SigId::SIGSEGV);
+    deliver_sync_fault_signal(task, SigId::SIGSEGV, si_code, fault_addr);
 }
 
 /// Handles a Ring-3 `#PF` on `fault_addr`, resolving demand/CoW faults,
@@ -204,11 +190,14 @@ pub fn handle_user_page_fault(ctx: &mut ProcessCtx, fault_addr: VA, error_code: 
             }
             deliver_sync_sigsegv(ctx, fault_addr, error_code);
         }
-        Ok(FaultResolution::Deferred(fut)) => spawn_kernel_work(ctx, async {
-            if Box::into_pin(fut).await.is_err() {
-                panic!("Deferred x86_64 page fault failed (SIGBUS)");
-            }
-        }),
+        Ok(FaultResolution::Deferred(fut)) => {
+            let task = ctx.shared().clone();
+            spawn_kernel_work(ctx, async move {
+                if Box::into_pin(fut).await.is_err() {
+                    deliver_sync_fault_signal(&task, SigId::SIGBUS, BUS_ADRERR, fault_addr);
+                }
+            });
+        }
         Err(err) => {
             if crate::arch::x86_64::debug::debug_faults_enabled() {
                 log::warn!(

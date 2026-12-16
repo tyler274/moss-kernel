@@ -10,9 +10,9 @@ use crate::sched::syscall_ctx::ProcessCtx;
 pub async fn sys_copy_file_range(
     ctx: &ProcessCtx,
     fd_in: Fd,
-    off_in: TUA<i32>,
+    off_in: TUA<i64>,
     fd_out: Fd,
-    off_out: TUA<i32>,
+    off_out: TUA<i64>,
     size: usize,
     flags: u32,
 ) -> libkernel::error::Result<usize> {
@@ -27,7 +27,7 @@ pub async fn sys_copy_file_range(
     let mut in_off: u64 = if off_in.is_null() {
         0
     } else {
-        let v = copy_from_user(off_in).await? as i64;
+        let v = copy_from_user(off_in).await?;
         if v < 0 {
             return Err(KernelError::InvalidValue);
         }
@@ -37,7 +37,7 @@ pub async fn sys_copy_file_range(
     let mut out_off: u64 = if off_out.is_null() {
         0
     } else {
-        let v = copy_from_user(off_out).await? as i64;
+        let v = copy_from_user(off_out).await?;
         if v < 0 {
             return Err(KernelError::InvalidValue);
         }
@@ -58,9 +58,9 @@ pub async fn sys_copy_file_range(
         return Err(KernelError::InvalidValue);
     }
 
-    // Fast path: both offsets are NULL, so we can splice using each file's
-    // internal cursor.
-    if in_off == 0 && out_off == 0 {
+    // Fast path: both offset pointers are NULL, so we splice using each
+    // file's internal cursor without updating user offset pointers.
+    if off_in.is_null() && off_out.is_null() {
         let kbuf = KPipe::new()?;
 
         let (reader_ops, reader_ctx) = &mut *reader.lock().await;
@@ -232,14 +232,14 @@ pub async fn sys_copy_file_range(
 
         // Update user offsets if provided.
         if !off_in.is_null() {
-            copy_to_user(off_in, in_off as i32).await?;
+            copy_to_user(off_in, in_off as i64).await?;
         } else {
             // Track cursor for correctness if we modified it (we didn't), but keep in_off in sync.
             in_off = reader_ctx.pos;
         }
 
         if !off_out.is_null() {
-            copy_to_user(off_out, out_off as i32).await?;
+            copy_to_user(off_out, out_off as i64).await?;
         } else {
             out_off = writer_ctx.pos;
         }

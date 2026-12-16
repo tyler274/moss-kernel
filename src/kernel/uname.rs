@@ -1,4 +1,6 @@
+#[cfg(test)]
 use crate::kernel::hostname::hostname;
+use crate::sched::syscall_ctx::ProcessCtx;
 use crate::{
     arch::{Arch, ArchImpl},
     memory::uaccess::{UserCopyable, copy_to_user},
@@ -58,12 +60,18 @@ fn copy_str_to_c_char_arr(dest: &mut [c_char], src: &[u8]) {
 
 /// Build an `OldUtsname` struct with the current system information, without involving the
 /// kernel. This makes it easier to test.
+#[cfg(test)]
 fn build_utsname() -> OldUtsname {
+    let nodename = hostname().lock_save_irq().clone();
+    build_utsname_for(&nodename)
+}
+
+fn build_utsname_for(nodename: &str) -> OldUtsname {
     let mut uts = OldUtsname::default();
 
     copy_str_to_c_char_arr(&mut uts.sysname, SYSNAME.to_bytes_with_nul());
 
-    let nodename = CString::from_str(&hostname().lock_save_irq()).unwrap();
+    let nodename = CString::from_str(nodename).unwrap();
     copy_str_to_c_char_arr(&mut uts.nodename, nodename.as_c_str().to_bytes_with_nul());
 
     copy_str_to_c_char_arr(&mut uts.release, RELEASE.to_bytes_with_nul());
@@ -79,8 +87,14 @@ fn build_utsname() -> OldUtsname {
 }
 
 /// Implement the uname syscall, returning 0 for success
-pub async fn sys_uname(uts_ptr: TUA<OldUtsname>) -> Result<usize> {
-    let uts = build_utsname();
+pub async fn sys_uname(ctx: &ProcessCtx, uts_ptr: TUA<OldUtsname>) -> Result<usize> {
+    let nodename = ctx
+        .shared()
+        .uts_hostname
+        .lock_save_irq()
+        .lock_save_irq()
+        .clone();
+    let uts = build_utsname_for(&nodename);
     copy_to_user(uts_ptr, uts).await?;
     Ok(0)
 }

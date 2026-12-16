@@ -1,7 +1,12 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
-    memory::shared_anon::SharedAnon, process::fd_table::Fd, sched::syscall_ctx::ProcessCtx,
+    memory::{
+        shared_anon::SharedAnon,
+        shared_file::{SharedFileBacking, get_or_create_shared_file_backing},
+    },
+    process::fd_table::Fd,
+    sched::syscall_ctx::ProcessCtx,
 };
 use alloc::{
     string::{String, ToString},
@@ -120,21 +125,55 @@ pub async fn sys_mmap(
             .ok_or(KernelError::BadFd)?;
 
         if is_shared {
-            let mut guard = file.lock().await;
-            let memfd = guard.0.as_memfd().ok_or(KernelError::NotSupported)?;
-            let seals = memfd.get_seals();
-            if (prot & PROT_WRITE) != 0
-                && (seals
-                    & (crate::fs::memfd::F_SEAL_WRITE | crate::fs::memfd::F_SEAL_FUTURE_WRITE))
-                    != 0
-            {
-                return Err(KernelError::NotPermitted);
+            let (memfd_backing, open_flags, file_inode, file_path) = {
+                let mut guard = file.lock().await;
+                let open_flags = guard.1.flags;
+                let memfd_backing = guard.0.as_memfd().map(|memfd| {
+                    let seals = memfd.get_seals();
+                    let deny_write = (prot & PROT_WRITE) != 0
+                        && (seals
+                            & (crate::fs::memfd::F_SEAL_WRITE
+                                | crate::fs::memfd::F_SEAL_FUTURE_WRITE))
+                            != 0;
+                    (memfd.backing(), deny_write)
+                });
+                (
+                    memfd_backing,
+                    open_flags,
+                    file.inode(),
+                    file.path().map(|x| x.as_str().to_string()),
+                )
+            };
+
+            if let Some((backing, deny_write)) = memfd_backing {
+                if deny_write {
+                    return Err(KernelError::NotPermitted);
+                }
+                (
+                    VMAreaKind::SharedAnon(VMSharedMapping::new_at_offset(
+                        backing,
+                        offset as usize,
+                    )),
+                    String::from("/memfd:anon"),
+                )
+            } else {
+                if (prot & PROT_WRITE) != 0
+                    && !open_flags.intersects(
+                        libkernel::fs::OpenFlags::O_RDWR | libkernel::fs::OpenFlags::O_WRONLY,
+                    )
+                {
+                    return Err(KernelError::NotPermitted);
+                }
+                let inode = file_inode.ok_or(KernelError::BadFd)?;
+                let backing = get_or_create_shared_file_backing(inode);
+                (
+                    VMAreaKind::SharedAnon(VMSharedMapping::new_at_offset(
+                        backing,
+                        offset as usize,
+                    )),
+                    file_path.unwrap_or_default(),
+                )
             }
-            let backing = memfd.backing();
-            (
-                VMAreaKind::SharedAnon(VMSharedMapping::new_at_offset(backing, offset as usize)),
-                String::from("/memfd:anon"),
-            )
         } else {
             let inode = file.inode().ok_or(KernelError::BadFd)?;
             let name = file
@@ -206,9 +245,67 @@ pub async fn sys_munmap(ctx: &ProcessCtx, addr: VA, len: usize) -> Result<usize>
     {
         super::userfaultfd::unregister_range(Arc::as_ptr(&proc_vm) as usize, addr.value(), end);
     }
+    sync_shared_file_vmas(&proc_vm, region).await?;
     let pages = proc_vm.lock_save_irq().mm_mut().munmap(region)?;
     free_unmapped_pages(pages)?;
     Ok(0)
+}
+
+const MS_ASYNC: u64 = 1;
+const MS_INVALIDATE: u64 = 2;
+const MS_SYNC: u64 = 4;
+
+pub async fn sys_msync(ctx: &ProcessCtx, addr: VA, len: usize, flags: u64) -> Result<usize> {
+    if !addr.is_page_aligned() || (flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) != 0 {
+        return Err(KernelError::InvalidValue);
+    }
+    if (flags & MS_ASYNC) != 0 && (flags & MS_SYNC) != 0 {
+        return Err(KernelError::InvalidValue);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let region = VirtMemoryRegion::new(addr, len);
+    let proc_vm = ctx.shared().vm.shared_vm();
+    sync_shared_file_vmas(&proc_vm, region).await?;
+    Ok(0)
+}
+
+async fn sync_shared_file_vmas(
+    proc_vm: &Arc<crate::sync::SpinLock<crate::process::ProcVM>>,
+    region: VirtMemoryRegion,
+) -> Result<()> {
+    let targets: Vec<(Arc<SharedFileBacking>, usize, usize)> = {
+        let vm = proc_vm.lock_save_irq();
+        let req_start = region.start_address().value();
+        let req_end = region.end_address().value();
+        vm.mm()
+            .iter_vmas()
+            .filter_map(|vma| {
+                let VMAreaKind::SharedAnon(mapping) = vma.kind() else {
+                    return None;
+                };
+                let sf = mapping
+                    .backing()
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<SharedFileBacking>())?;
+                let vma_start = vma.region.start_address().value();
+                let vma_end = vma.region.end_address().value();
+                let ov_start = req_start.max(vma_start);
+                let ov_end = req_end.min(vma_end);
+                if ov_start >= ov_end {
+                    return None;
+                }
+                let file_start = mapping.offset().saturating_add(ov_start - vma_start);
+                Some((sf.arc_self(), file_start, ov_end - ov_start))
+            })
+            .collect()
+    };
+
+    for (backing, start_off, len) in targets {
+        backing.sync_range(start_off, len).await?;
+    }
+    Ok(())
 }
 
 pub async fn sys_mremap(

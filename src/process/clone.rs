@@ -222,6 +222,17 @@ pub async fn sys_clone(
                 ),
                 pi_boost_priority: core::sync::atomic::AtomicU8::new(0),
                 deadline_params: SpinLock::new(None),
+                robust_list: SpinLock::new(None),
+                seccomp_mode: core::sync::atomic::AtomicU8::new(
+                    current_task
+                        .seccomp_mode
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
+                seccomp_filters: SpinLock::new(
+                    current_task.seccomp_filters.lock_save_irq().clone(),
+                ),
+                uts_hostname: SpinLock::new(current_task.uts_hostname.lock_save_irq().clone()),
+                mount_ns: SpinLock::new(current_task.mount_ns.lock_save_irq().clone()),
             }),
             in_syscall: false,
         }

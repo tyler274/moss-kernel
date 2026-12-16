@@ -24,7 +24,7 @@ use crate::{
     },
     clock::{
         syscalls::{
-            gettime::sys_clock_gettime,
+            gettime::{sys_clock_getres, sys_clock_gettime},
             itimer::{sys_alarm, sys_getitimer, sys_setitimer},
             settime::sys_clock_settime,
             timeofday::{sys_gettimeofday, sys_settimeofday},
@@ -63,7 +63,7 @@ use crate::{
             ioctl::sys_ioctl,
             iov::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2, sys_readv, sys_writev},
             listxattr::{sys_flistxattr, sys_listxattr, sys_llistxattr},
-            mount::sys_mount,
+            mount::{sys_mount, sys_umount2},
             removexattr::{sys_fremovexattr, sys_lremovexattr, sys_removexattr},
             rw::{sys_pread64, sys_pwrite64, sys_read, sys_write},
             seek::sys_lseek,
@@ -82,7 +82,7 @@ use crate::{
     memory::{
         brk::sys_brk,
         mincore::sys_mincore,
-        mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap},
+        mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munmap},
         process_vm::sys_process_vm_readv,
         uaccess::copy_to_user,
         userfaultfd::sys_userfaultfd,
@@ -107,7 +107,7 @@ use crate::{
             sys_gettid, sys_getuid, sys_setfsgid, sys_setfsuid, sys_setgid, sys_setregid,
             sys_setresgid, sys_setresuid, sys_setreuid, sys_setsid, sys_setuid,
         },
-        epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait},
+        epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2},
         exec::sys_execve,
         exit::{sys_exit, sys_exit_group},
         fd_table::{
@@ -117,9 +117,11 @@ use crate::{
             select::{sys_poll, sys_ppoll, sys_pselect6},
         },
         inotify::{sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch},
+        ns::sys_unshare,
         pidfd::{sys_pidfd_open, sys_pidfd_send_signal},
         prctl::sys_prctl,
         ptrace::{TracePoint, ptrace_stop, sys_ptrace},
+        seccomp::{SeccompData, SeccompVerdict, evaluate as evaluate_seccomp, sys_seccomp},
         sleep::{sys_clock_nanosleep, sys_nanosleep},
         thread_group::{
             Pgid,
@@ -139,7 +141,7 @@ use crate::{
         threading::{
             futex::futex2::{sys_futex_requeue, sys_futex_wait, sys_futex_waitv, sys_futex_wake},
             futex::sys_futex,
-            sys_set_robust_list, sys_set_tid_address,
+            sys_get_robust_list, sys_set_robust_list, sys_set_tid_address,
         },
     },
     sched::{
@@ -236,10 +238,11 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
     ctx.task_mut().in_syscall = true;
     ptrace_stop(&ctx, TracePoint::SyscallEntry).await;
 
-    let (nr, arg1, arg2, arg3, arg4, arg5, arg6) = {
+    let (nr, ip, arg1, arg2, arg3, arg4, arg5, arg6) = {
         let state = ctx.task().ctx.user();
         (
             state.orig_rax,
+            state.rip,
             state.rdi,
             state.rsi,
             state.rdx,
@@ -248,6 +251,49 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             state.r9,
         )
     };
+
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+    let verdict = evaluate_seccomp(
+        &ctx,
+        SeccompData {
+            nr: nr as i32,
+            arch: AUDIT_ARCH_X86_64,
+            ip,
+            args: [arg1, arg2, arg3, arg4, arg5, arg6],
+        },
+    );
+    match verdict {
+        SeccompVerdict::Allow => {}
+        SeccompVerdict::Errno(e) => {
+            let ret_val = -(e as isize);
+            ctx.task_mut().ctx.user_mut().rax = ret_val.cast_unsigned() as u64;
+            ptrace_stop(&ctx, TracePoint::SyscallExit).await;
+            ctx.task_mut().update_accounting(None);
+            ctx.task_mut().in_syscall = false;
+            return;
+        }
+        SeccompVerdict::Trap => {
+            ctx.task()
+                .process
+                .deliver_signal(crate::process::thread_group::signal::SigId::SIGSYS);
+            let ret_val = kern_err_to_syscall(KernelError::NotPermitted);
+            ctx.task_mut().ctx.user_mut().rax = ret_val.cast_unsigned() as u64;
+            ptrace_stop(&ctx, TracePoint::SyscallExit).await;
+            ctx.task_mut().update_accounting(None);
+            ctx.task_mut().in_syscall = false;
+            return;
+        }
+        SeccompVerdict::KillThread | SeccompVerdict::KillProcess => {
+            crate::process::exit::kernel_exit_with_signal(
+                ctx.shared().clone(),
+                crate::process::thread_group::signal::SigId::SIGSYS,
+                true,
+            );
+            ctx.task_mut().update_accounting(None);
+            ctx.task_mut().in_syscall = false;
+            return;
+        }
+    }
 
     let res = match nr {
         // --- Core file I/O & descriptors ---
@@ -378,6 +424,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        26 => sys_msync(&ctx, VA::from_value(arg1 as _), arg2 as _, arg3).await,
         27 => sys_mincore(&ctx, arg1, arg2 as _, TUA::from_value(arg3 as _)).await,
         28 => sys_madvise(&ctx, VA::from_value(arg1 as _), arg2 as _, arg3 as _).await,
         32 => sys_dup(&ctx, arg1.into()),
@@ -544,7 +591,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             .await
         }
         62 => sys_kill(&ctx, arg1 as _, arg2.into()),
-        63 => sys_uname(TUA::from_value(arg1 as _)).await,
+        63 => sys_uname(&ctx, TUA::from_value(arg1 as _)).await,
         // --- Filesystem & metadata ---
         72 => sys_fcntl(&ctx, arg1.into(), arg2 as _, arg3 as _).await,
         73 => sys_flock(&ctx, arg1.into(), arg2 as _).await,
@@ -736,6 +783,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        166 => sys_umount2(&ctx, TUA::from_value(arg1 as _), arg2 as _).await,
         169 => sys_reboot(&ctx, arg1 as _, arg2 as _, arg3 as _, arg4 as _).await,
         170 => sys_sethostname(&ctx, TUA::from_value(arg1 as _), arg2 as _).await,
         186 => sys_gettid(&ctx).map_err(|e| match e {}),
@@ -847,6 +895,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         221 => Ok(0), // fadvise64 no-op
         227 => sys_clock_settime(arg1 as _, TUA::from_value(arg2 as _)).await,
         228 => sys_clock_gettime(&ctx, arg1 as _, TUA::from_value(arg2 as _)).await,
+        229 => sys_clock_getres(arg1 as _, TUA::from_value(arg2 as _)).await,
         230 => {
             sys_clock_nanosleep(
                 arg1 as _,
@@ -1010,7 +1059,17 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        272 => sys_unshare(&ctx, arg1 as _).await,
         273 => sys_set_robust_list(&mut ctx, TUA::from_value(arg1 as _), arg2 as _).await,
+        274 => {
+            sys_get_robust_list(
+                &ctx,
+                arg1 as _,
+                TUA::from_value(arg2 as _),
+                TUA::from_value(arg3 as _),
+            )
+            .await
+        }
         280 => {
             sys_utimensat(
                 &ctx,
@@ -1137,6 +1196,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        317 => sys_seccomp(&ctx, arg1 as _, arg2 as _, arg3 as _).await,
         318 => sys_getrandom(TUA::from_value(arg1 as _), arg2 as _, arg3 as _).await,
         319 => sys_memfd_create(&ctx, TUA::from_value(arg1 as _), arg2 as _).await,
         323 => sys_userfaultfd(&ctx, arg1 as _),
@@ -1210,6 +1270,18 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             .await
         }
         440 => Ok(0), // process_madvise no-op
+        441 => {
+            sys_epoll_pwait2(
+                &ctx,
+                arg1.into(),
+                TUA::from_value(arg2 as _),
+                arg3 as _,
+                TUA::from_value(arg4 as _),
+                TUA::from_value(arg5 as _),
+                arg6 as _,
+            )
+            .await
+        }
         449 => {
             sys_futex_waitv(
                 &ctx,

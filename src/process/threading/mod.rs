@@ -1,7 +1,11 @@
 use core::ffi::c_long;
 use core::mem::size_of;
 
-use crate::sched::syscall_ctx::ProcessCtx;
+use crate::{
+    memory::uaccess::copy_to_user,
+    process::{Tid, find_task_by_tid, thread_group::pid::PidT},
+    sched::syscall_ctx::ProcessCtx,
+};
 use libkernel::{
     error::{KernelError, Result},
     memory::address::TUA,
@@ -42,6 +46,33 @@ pub async fn sys_set_robust_list(
 
     let task = ctx.task_mut();
     task.robust_list.replace(head);
+    *task.t_shared.robust_list.lock_save_irq() = Some(head.value() as u64);
 
+    Ok(0)
+}
+
+pub async fn sys_get_robust_list(
+    ctx: &ProcessCtx,
+    pid: PidT,
+    head_ptr: TUA<u64>,
+    len_ptr: TUA<usize>,
+) -> Result<usize> {
+    if pid < 0 {
+        return Err(KernelError::InvalidValue);
+    }
+
+    let target = if pid == 0 {
+        ctx.shared().clone()
+    } else {
+        find_task_by_tid(Tid::from_pid_t(pid))
+            .ok_or(KernelError::NoProcess)?
+            .task
+            .t_shared
+            .clone()
+    };
+
+    let head = target.robust_list.lock_save_irq().unwrap_or(0);
+    copy_to_user(head_ptr, head).await?;
+    copy_to_user(len_ptr, size_of::<RobustListHead>()).await?;
     Ok(0)
 }

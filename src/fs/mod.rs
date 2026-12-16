@@ -47,10 +47,14 @@ impl Inode for DummyInode {
     }
 }
 
+/// Per-task private mount namespace (`mount_point InodeId -> target root Inode`).
+pub type MountNamespace = BTreeMap<InodeId, Arc<dyn Inode>>;
+
 /// Represents a mounted filesystem.
 struct Mount {
     fs: Arc<dyn Filesystem>,
     root_inode: Arc<dyn Inode>,
+    is_bind: bool,
 }
 
 /// This trait represents a type of filesystem, like "ext4" or "tmpfs". It acts
@@ -62,6 +66,15 @@ pub trait FilesystemDriver: Driver + Send + Sync {
         fs_id: u64,
         blk_dev: Option<Box<dyn BlockDevice>>,
     ) -> Result<Arc<dyn Filesystem>>;
+
+    async fn construct_with_options(
+        &self,
+        fs_id: u64,
+        blk_dev: Option<Box<dyn BlockDevice>>,
+        _options: Option<&str>,
+    ) -> Result<Arc<dyn Filesystem>> {
+        self.construct(fs_id, blk_dev).await
+    }
 }
 
 /// The internal state of the VFS.
@@ -90,10 +103,25 @@ impl VfsState {
         self.mounts.insert(mount_point_id, mount);
     }
 
-    /// Removes a mount point by its inode ID.
-    fn remove_mount(&mut self, mount_point_id: &InodeId) -> Option<()> {
-        let mount = self.mounts.remove(mount_point_id)?;
-        self.filesystems.remove(&mount.fs.id())?;
+    /// Removes a mount by mount-point `InodeId` or mounted `root_inode` `InodeId`.
+    fn remove_mount_by_target(&mut self, target_id: InodeId) -> Option<()> {
+        let key = if self.mounts.contains_key(&target_id) {
+            target_id
+        } else {
+            *self
+                .mounts
+                .iter()
+                .find(|(_, m)| m.root_inode.id() == target_id)
+                .map(|(k, _)| k)?
+        };
+        let mount = self.mounts.remove(&key)?;
+        if !mount.is_bind {
+            let fs_id = mount.fs.id();
+            let still_used = self.mounts.values().any(|m| m.fs.id() == fs_id);
+            if !still_used {
+                self.filesystems.remove(&fs_id);
+            }
+        }
         Some(())
     }
 
@@ -136,10 +164,11 @@ impl VFS {
     ///
     /// This does not mount the filesystem, but prepares an instance that can
     /// then be attached to a mount point.
-    async fn create_fs_instance(
+    async fn create_fs_instance_with_options(
         &self,
         driver_name: &str,
         blkdev: Option<Box<dyn BlockDevice>>,
+        options: Option<&str>,
     ) -> Result<Arc<dyn Filesystem>> {
         let driver = DM
             .lock_save_irq()
@@ -150,7 +179,16 @@ impl VFS {
 
         let id = self.next_fs_id.fetch_add(1, Ordering::SeqCst);
 
-        driver.construct(id, blkdev).await
+        driver.construct_with_options(id, blkdev, options).await
+    }
+
+    async fn create_fs_instance(
+        &self,
+        driver_name: &str,
+        blkdev: Option<Box<dyn BlockDevice>>,
+    ) -> Result<Arc<dyn Filesystem>> {
+        self.create_fs_instance_with_options(driver_name, blkdev, None)
+            .await
     }
 
     /// Mounts the root filesystem.
@@ -165,6 +203,7 @@ impl VFS {
         let mount = Mount {
             fs,
             root_inode: root_inode.clone(),
+            is_bind: false,
         };
 
         // Lock the state to add the new mount and filesystem.
@@ -174,6 +213,29 @@ impl VFS {
         *self.root_inode.lock_save_irq() = Some(root_inode);
 
         Ok(())
+    }
+
+    /// Snapshots all currently active global mounts into a `MountNamespace`.
+    pub fn snapshot_mounts(&self) -> MountNamespace {
+        self.state
+            .lock_save_irq()
+            .mounts
+            .iter()
+            .map(|(&k, m)| (k, m.root_inode.clone()))
+            .collect()
+    }
+
+    fn lookup_mount_root(
+        &self,
+        inode_id: &InodeId,
+        task: Option<&Arc<Task>>,
+    ) -> Option<Arc<dyn Inode>> {
+        if let Some(task) = task
+            && let Some(ns) = task.mount_ns.lock_save_irq().as_ref().cloned()
+        {
+            return ns.lock_save_irq().get(inode_id).cloned();
+        }
+        self.state.lock_save_irq().get_mount_root(inode_id)
     }
 
     /// Mounts a filesystem at a given directory (mount point).
@@ -191,7 +253,11 @@ impl VFS {
         let mount_point_id = mount_point.id();
         let root_inode = fs.root_inode().await?;
 
-        let new_mount = Mount { fs, root_inode };
+        let new_mount = Mount {
+            fs,
+            root_inode,
+            is_bind: false,
+        };
 
         // Lock the state and insert the new mount.
         self.state
@@ -201,14 +267,93 @@ impl VFS {
         Ok(())
     }
 
-    #[expect(unused)]
-    pub async fn unmount(&self, mount_point: Arc<dyn Inode>) -> Result<()> {
-        let mount_point_id = mount_point.id();
+    /// Mounts a filesystem with optional mount options inside `task`'s active
+    /// mount namespace (or the global mount table if `task` has not unshared `CLONE_NEWNS`).
+    pub async fn mount_with_options(
+        &self,
+        mount_point: Arc<dyn Inode>,
+        driver_name: &str,
+        blkdev: Option<Box<dyn BlockDevice>>,
+        options: Option<&str>,
+        task: &Arc<Task>,
+    ) -> Result<()> {
+        if mount_point.getattr().await?.file_type != FileType::Directory {
+            return Err(FsError::NotADirectory.into());
+        }
 
-        // Lock the state and remove the mount.
+        let fs = self
+            .create_fs_instance_with_options(driver_name, blkdev, options)
+            .await?;
+        let mount_point_id = mount_point.id();
+        let root_inode = fs.root_inode().await?;
+
+        let ns_opt = task.mount_ns.lock_save_irq().as_ref().cloned();
+        if let Some(ns) = ns_opt {
+            self.state.lock_save_irq().filesystems.insert(fs.id(), fs);
+            ns.lock_save_irq().insert(mount_point_id, root_inode);
+        } else {
+            let new_mount = Mount {
+                fs,
+                root_inode,
+                is_bind: false,
+            };
+            self.state
+                .lock_save_irq()
+                .add_mount(mount_point_id, new_mount);
+        }
+
+        Ok(())
+    }
+
+    /// Creates a bind mount (`MS_BIND`) from `target_inode` onto `mount_point`.
+    pub async fn bind_mount(
+        &self,
+        mount_point: Arc<dyn Inode>,
+        target_inode: Arc<dyn Inode>,
+        task: &Arc<Task>,
+    ) -> Result<()> {
+        let mount_point_id = mount_point.id();
+        let ns_opt = task.mount_ns.lock_save_irq().as_ref().cloned();
+        if let Some(ns) = ns_opt {
+            ns.lock_save_irq().insert(mount_point_id, target_inode);
+            return Ok(());
+        }
+        let fs = self.get_fs(target_inode.clone()).await?;
+        let mount = Mount {
+            fs,
+            root_inode: target_inode,
+            is_bind: true,
+        };
         self.state
             .lock_save_irq()
-            .remove_mount(&mount_point_id)
+            .mounts
+            .insert(mount_point_id, mount);
+        Ok(())
+    }
+
+    /// Unmounts a filesystem or bind mount matching `target_inode`.
+    pub async fn unmount(&self, target_inode: Arc<dyn Inode>, task: &Arc<Task>) -> Result<()> {
+        let target_id = target_inode.id();
+        let ns_opt = task.mount_ns.lock_save_irq().as_ref().cloned();
+        if let Some(ns) = ns_opt {
+            let mut ns_guard = ns.lock_save_irq();
+            if ns_guard.remove(&target_id).is_some() {
+                return Ok(());
+            }
+            if let Some(key) = ns_guard
+                .iter()
+                .find(|(_, root)| root.id() == target_id)
+                .map(|(k, _)| *k)
+            {
+                ns_guard.remove(&key);
+                return Ok(());
+            }
+            return Err(FsError::NotFound.into());
+        }
+
+        self.state
+            .lock_save_irq()
+            .remove_mount_by_target(target_id)
             .ok_or(FsError::NotFound)?;
 
         Ok(())
@@ -235,7 +380,8 @@ impl VFS {
             root
         };
 
-        self.resolve_path_internal(path, root, true).await
+        self.resolve_path_internal(path, root, true, Some(task))
+            .await
     }
 
     /// Resolves a path string to an Inode, starting from a given root for
@@ -252,7 +398,8 @@ impl VFS {
             root
         };
 
-        self.resolve_path_internal(path, root, false).await
+        self.resolve_path_internal(path, root, false, Some(task))
+            .await
     }
 
     /// Resolves a path string to an Inode, starting from a given root for
@@ -272,7 +419,7 @@ impl VFS {
             root
         };
 
-        self.resolve_path_internal(path, root, true).await
+        self.resolve_path_internal(path, root, true, None).await
     }
 
     async fn resolve_path_internal(
@@ -280,6 +427,7 @@ impl VFS {
         path: &Path,
         root: Arc<dyn Inode>,
         follow_last_sym: bool,
+        task: Option<&Arc<Task>>,
     ) -> Result<Arc<dyn Inode>> {
         let mut current_inode = root;
         let mut symlink_count = 0;
@@ -296,11 +444,7 @@ impl VFS {
         while let Some(component) = components.pop() {
             // Before looking up the component, check if the current inode is a
             // mount point. If so, traverse into the mounted filesystem's root.
-            if let Some(mount_root) = self
-                .state
-                .lock_save_irq()
-                .get_mount_root(&current_inode.id())
-            {
+            if let Some(mount_root) = self.lookup_mount_root(&current_inode.id(), task) {
                 current_inode = mount_root;
             }
 
@@ -353,11 +497,7 @@ impl VFS {
         }
 
         // After the final lookup, check if the destination is itself a mount point.
-        if let Some(mount_root) = self
-            .state
-            .lock_save_irq()
-            .get_mount_root(&current_inode.id())
-        {
+        if let Some(mount_root) = self.lookup_mount_root(&current_inode.id(), task) {
             current_inode = mount_root;
         }
 

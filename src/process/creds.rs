@@ -68,6 +68,11 @@ impl Credentials {
     pub fn caps(&self) -> Capabilities {
         self.caps
     }
+
+    /// Grants namespace-scoped root capabilities after `unshare(CLONE_NEWUSER)`.
+    pub fn grant_namespace_root_caps(&mut self) {
+        self.caps = Capabilities::new_root();
+    }
 }
 
 pub fn sys_getuid(ctx: &ProcessCtx) -> core::result::Result<usize, Infallible> {

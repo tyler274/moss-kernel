@@ -196,6 +196,8 @@ pub enum SigId {
 }
 
 impl SigId {
+    pub const SIGSYS: Self = Self::SIGUNUSED;
+
     pub fn user_id(self) -> u64 {
         self as u64 + 1
     }

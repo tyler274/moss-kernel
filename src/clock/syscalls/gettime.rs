@@ -51,3 +51,20 @@ pub async fn sys_clock_gettime(
 
     Ok(0)
 }
+
+pub async fn sys_clock_getres(clockid: i32, res: TUA<TimeSpec>) -> Result<usize> {
+    let _ = ClockId::try_from(clockid).map_err(|_| KernelError::InvalidValue)?;
+    if !res.is_null() {
+        let freq = now().map(|t| t.freq()).unwrap_or(1_000_000_000).max(1);
+        let res_ns = (1_000_000_000u64 / freq).max(1);
+        copy_to_user(
+            res,
+            TimeSpec {
+                tv_sec: 0,
+                tv_nsec: res_ns,
+            },
+        )
+        .await?;
+    }
+    Ok(0)
+}

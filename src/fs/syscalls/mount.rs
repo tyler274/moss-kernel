@@ -51,35 +51,66 @@ pub async fn sys_mount(
     dir_name: TUA<c_char>,
     type_: TUA<c_char>,
     flags: i64,
-    _data: UA,
+    data: UA,
 ) -> Result<usize> {
     let flags = MountFlags::from_bits_truncate(flags as u64);
-    if flags.contains(MountFlags::MS_REC) {
-        // TODO: Handle later
+    if !flags.contains(MountFlags::MS_BIND)
+        && flags.intersects(
+            MountFlags::MS_REC
+                | MountFlags::MS_PRIVATE
+                | MountFlags::MS_SLAVE
+                | MountFlags::MS_SHARED,
+        )
+    {
         return Ok(0);
     }
-    let mut buf = [0u8; 1024];
+    let mut dev_buf = [0u8; 1024];
     let dev_name = if dev_name.is_null() {
         None
     } else {
         Some(
             UserCStr::from_ptr(dev_name)
-                .copy_from_user(&mut buf)
+                .copy_from_user(&mut dev_buf)
                 .await?,
         )
     };
-    let mut buf = [0u8; 1024];
+    let mut dir_buf = [0u8; 1024];
     let dir_name = UserCStr::from_ptr(dir_name)
-        .copy_from_user(&mut buf)
+        .copy_from_user(&mut dir_buf)
         .await?;
     let mount_point = VFS
         .resolve_path(Path::new(dir_name), VFS.root_inode(), ctx.shared())
         .await?;
-    let mut buf = [0u8; 1024];
+
+    if flags.contains(MountFlags::MS_BIND) {
+        let src_path = dev_name.ok_or(KernelError::InvalidValue)?;
+        let src_inode = VFS
+            .resolve_path(Path::new(src_path), VFS.root_inode(), ctx.shared())
+            .await?;
+        VFS.bind_mount(mount_point, src_inode, ctx.shared()).await?;
+        return Ok(0);
+    }
+
+    let mut type_buf = [0u8; 1024];
     let fs_type = if type_.is_null() {
         None
     } else {
-        Some(UserCStr::from_ptr(type_).copy_from_user(&mut buf).await?)
+        Some(
+            UserCStr::from_ptr(type_)
+                .copy_from_user(&mut type_buf)
+                .await?,
+        )
+    };
+
+    let mut data_buf = [0u8; 2048];
+    let mount_options = if data.is_null() {
+        None
+    } else {
+        Some(
+            UserCStr::from_ptr(TUA::<c_char>::from_value(data.value()))
+                .copy_from_user(&mut data_buf)
+                .await?,
+        )
     };
 
     let fs_name = fs_type.or(dev_name).ok_or(KernelError::NotSupported)?;
@@ -90,6 +121,7 @@ pub async fn sys_mount(
         "cgroup2" => "cgroupfs",
         "ext4" => "ext4fs",
         "squashfs" => "squashfs",
+        "overlayfs" => "overlay",
         s => s,
     };
 
@@ -106,6 +138,17 @@ pub async fn sys_mount(
     });
     #[cfg(not(target_arch = "x86_64"))]
     let blkdev = None;
-    VFS.mount(mount_point, fs_name, blkdev).await?;
+    VFS.mount_with_options(mount_point, fs_name, blkdev, mount_options, ctx.shared())
+        .await?;
+    Ok(0)
+}
+
+pub async fn sys_umount2(ctx: &ProcessCtx, target: TUA<c_char>, _flags: i32) -> Result<usize> {
+    let mut buf = [0u8; 1024];
+    let target_path = UserCStr::from_ptr(target).copy_from_user(&mut buf).await?;
+    let target_inode = VFS
+        .resolve_path(Path::new(target_path), VFS.root_inode(), ctx.shared())
+        .await?;
+    VFS.unmount(target_inode, ctx.shared()).await?;
     Ok(0)
 }

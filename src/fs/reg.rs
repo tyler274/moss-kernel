@@ -173,4 +173,29 @@ impl FileOps for RegFile {
 
         Ok(bytes_read)
     }
+
+    async fn splice_from(
+        &mut self,
+        ctx: &mut FileCtx,
+        kbuf: &KPipe,
+        count: usize,
+    ) -> Result<usize> {
+        let mut buf = [0; SPLICE_BUF_SZ];
+        let to_read = min(SPLICE_BUF_SZ, count);
+        let bytes_popped = kbuf.pop_slice(&mut buf[..to_read]).await;
+        if bytes_popped == 0 {
+            return Ok(0);
+        }
+
+        if ctx.flags.contains(OpenFlags::O_APPEND) {
+            ctx.pos = self.inode.getattr().await?.size;
+        }
+
+        let bytes_written = self.inode.write_at(ctx.pos, &buf[..bytes_popped]).await?;
+        ctx.pos += bytes_written as u64;
+        if bytes_written > 0 {
+            notify_modify(self.inode.id()).await;
+        }
+        Ok(bytes_written)
+    }
 }

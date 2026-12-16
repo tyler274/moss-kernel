@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     future::{Future, poll_fn},
-    pin::{Pin, pin},
+    pin::Pin,
     task::Poll,
 };
 use libkernel::{
@@ -11,6 +11,7 @@ use libkernel::{
 };
 
 use crate::{
+    clock::timespec::TimeSpec,
     drivers::timer::sleep,
     fs::{fops::FileOps, open_file::OpenFile},
     memory::uaccess::{UserCopyable, copy_from_user, copy_objs_to_user},
@@ -22,6 +23,7 @@ use crate::{
     sched::syscall_ctx::ProcessCtx,
     sync::Mutex,
 };
+use core::time::Duration;
 
 pub const EPOLL_CTL_ADD: i32 = 1;
 pub const EPOLL_CTL_DEL: i32 = 2;
@@ -180,6 +182,42 @@ pub async fn sys_epoll_pwait(
     maxevents: i32,
     timeout: i32,
     sigmask: TUA<SigSet>,
+    sigsetsize: usize,
+) -> Result<usize> {
+    let duration = (timeout >= 0).then(|| Duration::from_millis(timeout as u64));
+    epoll_pwait_inner(
+        ctx, epfd, events_ptr, maxevents, duration, sigmask, sigsetsize,
+    )
+    .await
+}
+
+pub async fn sys_epoll_pwait2(
+    ctx: &ProcessCtx,
+    epfd: Fd,
+    events_ptr: TUA<EpollEvent>,
+    maxevents: i32,
+    timeout_ptr: TUA<TimeSpec>,
+    sigmask: TUA<SigSet>,
+    sigsetsize: usize,
+) -> Result<usize> {
+    let duration = if timeout_ptr.is_null() {
+        None
+    } else {
+        Some(Duration::from(TimeSpec::copy_from_user(timeout_ptr).await?))
+    };
+    epoll_pwait_inner(
+        ctx, epfd, events_ptr, maxevents, duration, sigmask, sigsetsize,
+    )
+    .await
+}
+
+async fn epoll_pwait_inner(
+    ctx: &ProcessCtx,
+    epfd: Fd,
+    events_ptr: TUA<EpollEvent>,
+    maxevents: i32,
+    timeout: Option<Duration>,
+    sigmask: TUA<SigSet>,
     _sigsetsize: usize,
 ) -> Result<usize> {
     if maxevents <= 0 {
@@ -206,13 +244,8 @@ pub async fn sys_epoll_pwait(
         task.sig_mask.store(m);
     }
 
-    let mut timeout_fut = if timeout >= 0 {
-        Some(pin!(sleep(core::time::Duration::from_millis(
-            timeout as u64
-        ))))
-    } else {
-        None
-    };
+    let immediate = timeout.is_some_and(|d| d.is_zero());
+    let mut timeout_fut = timeout.filter(|d| !d.is_zero()).map(|d| Box::pin(sleep(d)));
 
     // We take a snapshot of the watches.
     // we map over them and create polling futures.
@@ -273,7 +306,7 @@ pub async fn sys_epoll_pwait(
             return Poll::Ready(true);
         }
 
-        if timeout == 0 {
+        if immediate {
             return Poll::Ready(false);
         }
 

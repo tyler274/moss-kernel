@@ -9,7 +9,10 @@ use crate::{
         },
         memory::uaccess::UAccessResult,
     },
-    memory::fault::{FaultResolution, handle_demand_fault_with_mode, handle_protection_fault},
+    memory::fault::{
+        BUS_ADRERR, FaultResolution, deliver_sync_fault_signal, handle_demand_fault_with_mode,
+        handle_protection_fault,
+    },
     process::{ProcVM, thread_group::signal::SigId},
     sched::{current_work, spawn_kernel_work, syscall_ctx::ProcessCtx},
     sync::SpinLock,
@@ -130,15 +133,20 @@ pub fn handle_mem_fault(ctx: &mut ProcessCtx, exception: Exception, info: AbortI
         Ok(FaultResolution::Denied) => {
             ctx.task().process.deliver_signal(SigId::SIGSEGV);
         }
-        // If the page fault involves sleepy kernel work, we can
-        // spawn that work on the process, since there is no other
-        // kernel work happening.
-        Ok(FaultResolution::Deferred(fut)) => spawn_kernel_work(ctx, async {
-            if Box::into_pin(fut).await.is_err() {
-                panic!("Page fault defered error, SIGBUS on process");
-            }
-        }),
-        Err(_) => panic!("Page fault handler error, SIGBUS on process"),
+        Ok(FaultResolution::Deferred(fut)) => {
+            let task = ctx.shared().clone();
+            let fault_va = VA::from_value(info.far.unwrap_or(0) as usize);
+            spawn_kernel_work(ctx, async move {
+                if Box::into_pin(fut).await.is_err() {
+                    deliver_sync_fault_signal(&task, SigId::SIGBUS, BUS_ADRERR, fault_va);
+                }
+            });
+        }
+        Err(_) => {
+            let task = ctx.shared();
+            let fault_va = VA::from_value(info.far.unwrap_or(0) as usize);
+            deliver_sync_fault_signal(task, SigId::SIGBUS, BUS_ADRERR, fault_va);
+        }
     }
 }
 

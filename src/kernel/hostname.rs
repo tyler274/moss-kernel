@@ -37,7 +37,7 @@ pub async fn sys_sethostname(
     let name = core::str::from_utf8(&buf)
         .map_err(|_| KernelError::InvalidValue)?
         .trim_end_matches('\0');
-    *hostname().lock_save_irq() = name.to_string();
+    *ctx.shared().uts_hostname.lock_save_irq().lock_save_irq() = name.to_string();
     Ok(0)
 }
 

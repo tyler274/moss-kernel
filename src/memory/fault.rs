@@ -1,9 +1,16 @@
-use crate::{process::ProcVM, sync::SpinLock};
+use crate::{
+    process::{
+        ProcVM, Task,
+        thread_group::signal::{SigId, SigSet},
+    },
+    sync::SpinLock,
+};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use libkernel::{
-    error::{KernelError, MapError, Result},
+    error::{IoError, KernelError, MapError, Result},
     memory::{
+        PAGE_SIZE,
         address::VA,
         address_space::{AccessKind, PageInfo, UserAddressSpace},
         paging::permissions::PtePermissions,
@@ -11,7 +18,7 @@ use libkernel::{
     },
 };
 
-use super::{PAGE_ALLOC, page::ClaimedPage};
+use super::{PAGE_ALLOC, page::ClaimedPage, shared_file::SharedFileBacking};
 
 /// Represents the outcome of a page fault handling attempt.
 ///
@@ -78,6 +85,47 @@ pub fn handle_demand_fault_with_mode(
 
     if let VMAreaKind::SharedAnon(mapping) = vma.kind() {
         let offset = page_va.value() - vma.region.start_address().value();
+        if let Some(shared_file) = mapping
+            .backing()
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SharedFileBacking>())
+        {
+            let file_offset = mapping
+                .offset()
+                .checked_add(offset)
+                .ok_or(KernelError::InvalidValue)?;
+            let shared_file = shared_file.arc_self();
+            drop(vm);
+
+            return Ok(FaultResolution::Deferred(Box::new(async move {
+                let frame = shared_file.ensure_page_and_claim(file_offset).await?;
+                // SAFETY: `ensure_page_and_claim` returns one owned reference
+                // which will be leaked only once installed in the page table.
+                let shared_page = unsafe { ClaimedPage::from_pfn(frame) };
+
+                let mut vm = proc_vm.lock_save_irq();
+                let is_vma_still_valid = vm
+                    .find_vma_for_fault(faulting_addr, access_kind)
+                    .is_some_and(|validated_vma| *validated_vma == vma);
+                if !is_vma_still_valid {
+                    return Ok(());
+                }
+
+                match vm.mm_mut().address_space_mut().map_page(
+                    frame,
+                    page_va,
+                    vma.permissions().into(),
+                ) {
+                    Ok(()) => {
+                        shared_page.leak();
+                        Ok(())
+                    }
+                    Err(KernelError::MappingError(MapError::AlreadyMapped)) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })));
+        }
+
         let frame = mapping.claim_page(offset)?;
         // SAFETY: claim_page transfers an owned allocator reference to us.
         let shared_page = unsafe { ClaimedPage::from_pfn(frame) };
@@ -106,6 +154,14 @@ pub fn handle_demand_fault_with_mode(
         drop(vm);
 
         Ok(FaultResolution::Deferred(Box::new(async move {
+            let file_size = vma_read.inode.getattr().await?.size;
+            let eof_limit = file_size
+                .div_ceil(PAGE_SIZE as u64)
+                .saturating_mul(PAGE_SIZE as u64);
+            if vma_read.file_offset >= eof_limit {
+                return Err(IoError::OutOfBounds.into());
+            }
+
             let pg_buf = &mut new_page.as_slice_mut()
                 [vma_read.page_offset..vma_read.page_offset + vma_read.read_len];
 
@@ -233,4 +289,24 @@ pub fn handle_protection_fault(
 
         Ok(FaultResolution::Denied)
     }
+}
+
+/// `BUS_ADRERR`: non-existent physical address / mapping beyond object EOF.
+pub const BUS_ADRERR: i32 = 2;
+
+/// Delivers a synchronous fault signal (`SIGSEGV` or `SIGBUS`) with `si_code`
+/// and `si_addr`. Forces immediate termination if blocked or ignored on a
+/// non-init process so user threads cannot spin indefinitely on the fault.
+pub fn deliver_sync_fault_signal(task: &Arc<Task>, sig: SigId, si_code: i32, fault_addr: VA) {
+    let sig_bit: SigSet = sig.into();
+    let blocked = task.sig_mask.load().contains(sig_bit);
+    let ignored = task.process.signals.lock_save_irq().is_ignored(sig);
+
+    if (blocked || ignored) && !task.process.tgid.is_init() {
+        crate::process::exit::kernel_exit_with_signal(task.clone(), sig, true);
+        return;
+    }
+
+    *task.last_fault_info.lock_save_irq() = Some((sig, si_code, fault_addr.value() as u64));
+    task.raise_task_signal(sig);
 }

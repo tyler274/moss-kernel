@@ -1,5 +1,4 @@
 use crate::clock::timer::{TimerNamespace, make_timer_id, parse_timer_id};
-use crate::clock::timespec::TimeSpec;
 use crate::drivers::timer::{Instant, now};
 use crate::memory::uaccess::{UserCopyable, copy_from_user, copy_to_user};
 use crate::process::thread_group::signal::SigId;
@@ -7,7 +6,33 @@ use crate::process::{ITimer, Task, Tid, find_task_by_tid};
 use crate::sched::syscall_ctx::ProcessCtx;
 use alloc::boxed::Box;
 use core::time::Duration;
-use libkernel::memory::address::TUA;
+use libkernel::{error::KernelError, memory::address::TUA};
+
+#[derive(Copy, Clone, Debug, Default)]
+#[repr(C)]
+pub struct TimeVal {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+
+impl TimeVal {
+    fn from_duration(d: Duration) -> Self {
+        Self {
+            tv_sec: d.as_secs() as i64,
+            tv_usec: d.subsec_micros() as i64,
+        }
+    }
+
+    fn to_duration(self) -> libkernel::error::Result<Duration> {
+        if self.tv_sec < 0 || self.tv_usec < 0 || self.tv_usec >= 1_000_000 {
+            return Err(KernelError::InvalidValue);
+        }
+        Ok(Duration::new(
+            self.tv_sec as u64,
+            (self.tv_usec as u32) * 1000,
+        ))
+    }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -30,35 +55,20 @@ impl TryFrom<i32> for ITimerType {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 #[repr(C)]
 pub struct ITimerVal {
-    it_interval: TimeSpec,
-    it_value: TimeSpec,
+    it_interval: TimeVal,
+    it_value: TimeVal,
 }
 
 impl ITimerVal {
     fn is_disabled(&self) -> bool {
-        self.it_value.tv_sec == 0 && self.it_value.tv_nsec == 0
+        self.it_value.tv_sec == 0 && self.it_value.tv_usec == 0
     }
 
     fn is_oneshot(&self) -> bool {
-        self.it_interval.tv_sec == 0 && self.it_interval.tv_nsec == 0
-    }
-}
-
-impl Default for ITimerVal {
-    fn default() -> Self {
-        Self {
-            it_interval: TimeSpec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-            it_value: TimeSpec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-        }
+        self.it_interval.tv_sec == 0 && self.it_interval.tv_usec == 0
     }
 }
 
@@ -81,8 +91,13 @@ pub fn itimer_irq_handler(tid: Tid, id: u64) -> Option<Instant> {
                 task.process.deliver_signal(SigId::SIGALRM);
 
                 if let Some(interval) = timer.interval {
-                    timer.next = now().unwrap() + interval;
-                    Some(timer.next)
+                    let now_inst = now().unwrap();
+                    let mut next = timer.next + interval;
+                    if next <= now_inst {
+                        next = now_inst + interval;
+                    }
+                    timer.next = next;
+                    Some(next)
                 } else {
                     timers.real = None;
                     None
@@ -108,14 +123,8 @@ async fn getitimer(current_task: &Task, which: ITimerType) -> libkernel::error::
             let remaining = t.next - now;
             let interval = t.interval.unwrap_or_default();
             ITimerVal {
-                it_interval: TimeSpec {
-                    tv_sec: interval.as_secs() as _,
-                    tv_nsec: interval.subsec_nanos() as _,
-                },
-                it_value: TimeSpec {
-                    tv_sec: remaining.as_secs() as _,
-                    tv_nsec: remaining.subsec_nanos() as _,
-                },
+                it_interval: TimeVal::from_duration(interval),
+                it_value: TimeVal::from_duration(remaining),
             }
         })
         .unwrap_or_default())
@@ -150,27 +159,18 @@ pub async fn sys_setitimer(
     let new_timer = copy_from_user(new_value).await?;
     match timer_type {
         ITimerType::Real => {
-            let current_task = ctx.shared();
-            let mut timers = current_task.i_timers.lock_save_irq();
             let interval = if new_timer.is_oneshot() {
                 None
             } else {
-                Some(Duration::new(
-                    new_timer.it_interval.tv_sec as _,
-                    new_timer.it_interval.tv_nsec as _,
-                ))
+                Some(new_timer.it_interval.to_duration()?)
             };
             let next = if new_timer.is_disabled() {
                 None
             } else {
-                Some(
-                    now().unwrap()
-                        + Duration::new(
-                            new_timer.it_value.tv_sec as _,
-                            new_timer.it_value.tv_nsec as _,
-                        ),
-                )
+                Some(now().unwrap() + new_timer.it_value.to_duration()?)
             };
+            let current_task = ctx.shared();
+            let mut timers = current_task.i_timers.lock_save_irq();
             if timers.real.is_some() {
                 crate::drivers::timer::SYS_TIMER
                     .get()

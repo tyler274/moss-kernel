@@ -13,7 +13,9 @@ use crate::{
 use alloc::{
     boxed::Box,
     collections::btree_map::BTreeMap,
+    string::String,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -44,10 +46,12 @@ pub mod exec;
 pub mod exit;
 pub mod fd_table;
 pub mod inotify;
+pub mod ns;
 pub mod owned;
 pub mod pidfd;
 pub mod prctl;
 pub mod ptrace;
+pub mod seccomp;
 pub mod sleep;
 pub mod thread_group;
 pub mod threading;
@@ -252,6 +256,16 @@ pub struct Task {
     pub pi_boost_priority: AtomicU8,
     /// EDF parameters and replenishment state when `sched_policy == SCHED_DEADLINE (6)`.
     pub deadline_params: SpinLock<Option<DeadlineState>>,
+    /// Saved `set_robust_list` user pointer (per thread).
+    pub robust_list: SpinLock<Option<u64>>,
+    /// Seccomp filter mode (`0` = disabled, `1` = strict, `2` = filter).
+    pub seccomp_mode: AtomicU8,
+    /// Stacked cBPF seccomp filters (inherited across fork/clone).
+    pub seccomp_filters: SpinLock<Vec<Arc<Vec<seccomp::SockFilter>>>>,
+    /// Per-task UTS hostname handle (shared until `unshare(CLONE_NEWUTS)`).
+    pub uts_hostname: SpinLock<Arc<SpinLock<String>>>,
+    /// Optional per-task private mount namespace table (`unshare(CLONE_NEWNS)`).
+    pub mount_ns: SpinLock<Option<Arc<SpinLock<crate::fs::MountNamespace>>>>,
 }
 
 /// Per-task `SCHED_DEADLINE` (EDF) runtime/deadline/period state.

@@ -17,6 +17,8 @@ const PR_CAPBSET_DROP: i32 = 24;
 const PR_SET_NAME: i32 = 15;
 const PR_GET_NAME: i32 = 16;
 const PR_GET_SECUREBITS: i32 = 27;
+const PR_GET_SECCOMP: i32 = 21;
+const PR_SET_SECCOMP: i32 = 22;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
 const PR_CAP_AMBIENT: i32 = 47;
@@ -136,6 +138,22 @@ pub async fn sys_prctl(ctx: &ProcessCtx, op: i32, arg1: u64, arg2: u64) -> Resul
         PR_CAPBSET_READ => pr_read_capbset(ctx, arg1 as usize),
         PR_CAPBSET_DROP => pr_drop_capbset(ctx, arg1 as usize).await,
         PR_GET_SECUREBITS => Ok(0),
+        PR_GET_SECCOMP => Ok(ctx
+            .shared()
+            .seccomp_mode
+            .load(core::sync::atomic::Ordering::Acquire) as usize),
+        PR_SET_SECCOMP => {
+            if arg1 == 1 {
+                crate::process::seccomp::enable_strict_mode(ctx)?;
+                Ok(0)
+            } else if arg1 == 2 {
+                crate::process::seccomp::install_filter_from_user(ctx, TUA::from_value(arg2 as _))
+                    .await?;
+                Ok(0)
+            } else {
+                Err(KernelError::InvalidValue)
+            }
+        }
         PR_SET_NO_NEW_PRIVS => {
             if arg1 != 1 || arg2 != 0 {
                 return Err(KernelError::InvalidValue);

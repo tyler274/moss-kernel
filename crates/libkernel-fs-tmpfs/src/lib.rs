@@ -549,16 +549,17 @@ where
                 return Err(FsError::AlreadyExists.into());
             }
 
-            let new_entry = entries.iter().position(|e| e.name == new_name);
+            let source_idx = entries
+                .iter()
+                .position(|e| e.name == old_name)
+                .ok_or(FsError::NotFound)?;
 
-            entries
-                .iter_mut()
-                .find(|e| e.name == old_name)
-                .ok_or(FsError::NotFound)?
-                .name = new_name;
-
-            if let Some(new_entry) = new_entry {
-                entries.remove(new_entry);
+            if let Some(target_idx) = entries.iter().position(|e| e.name == new_name) {
+                validate_rename_replace(entries[source_idx].kind, &entries[target_idx])?;
+                entries[source_idx].name = new_name;
+                entries.remove(target_idx);
+            } else {
+                entries[source_idx].name = new_name;
             }
 
             return Ok(());
@@ -588,19 +589,7 @@ where
         } else if let Some(target_idx) = new_parent.iter().position(|e| e.name == new_name)
             && let Some(source_idx) = old_parent.iter().position(|e| e.name == old_name)
         {
-            let target = &new_parent[target_idx];
-            let source = &old_parent[source_idx];
-
-            if target.kind == FileType::Directory {
-                if !target.inode.dir_is_empty()? {
-                    return Err(FsError::DirectoryNotEmpty.into());
-                } else if source.kind != FileType::Directory {
-                    return Err(FsError::IsADirectory.into());
-                }
-            } else if source.kind != FileType::Directory {
-                return Err(FsError::NotADirectory.into());
-            }
-
+            validate_rename_replace(old_parent[source_idx].kind, &new_parent[target_idx])?;
             new_parent.remove(target_idx);
         }
 
@@ -857,6 +846,20 @@ where
     fn magic(&self) -> u64 {
         0x01021994 // Tmpfs magic number
     }
+}
+
+fn validate_rename_replace(source_kind: FileType, target: &TmpFsDirEnt) -> Result<()> {
+    if target.kind == FileType::Directory {
+        if !target.inode.dir_is_empty()? {
+            return Err(FsError::DirectoryNotEmpty.into());
+        }
+        if source_kind != FileType::Directory {
+            return Err(FsError::IsADirectory.into());
+        }
+    } else if source_kind == FileType::Directory {
+        return Err(FsError::NotADirectory.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1132,5 +1135,56 @@ mod tests {
 
         assert_ne!(f1.id(), f2.id());
         assert_ne!(f1.id(), root.id());
+    }
+
+    #[tokio::test]
+    async fn test_rename_cross_dir_overwrite_and_nonempty_dir() {
+        let fs = setup_fs();
+        let root = fs.root_inode().await.unwrap();
+
+        let d1 = root
+            .create("d1", FileType::Directory, FilePermissions::empty(), None)
+            .await
+            .unwrap();
+        let d2 = root
+            .create("d2", FileType::Directory, FilePermissions::empty(), None)
+            .await
+            .unwrap();
+        let ned = root
+            .create("ned", FileType::Directory, FilePermissions::empty(), None)
+            .await
+            .unwrap();
+
+        let src = d1
+            .create("src", FileType::File, FilePermissions::empty(), None)
+            .await
+            .unwrap();
+        src.write_at(0, b"NEW").await.unwrap();
+
+        let dst = d2
+            .create("dst", FileType::File, FilePermissions::empty(), None)
+            .await
+            .unwrap();
+        dst.write_at(0, b"OLD").await.unwrap();
+
+        ned.create("child", FileType::File, FilePermissions::empty(), None)
+            .await
+            .unwrap();
+
+        // Cross-dir overwrite of a regular file over a regular file must succeed.
+        d2.rename_from(d1.clone(), "src", "dst", false)
+            .await
+            .unwrap();
+        let renamed = d2.lookup("dst").await.unwrap();
+        let mut buf = [0u8; 3];
+        assert_eq!(renamed.read_at(0, &mut buf).await.unwrap(), 3);
+        assert_eq!(&buf, b"NEW");
+
+        // Overwriting a non-empty directory must fail with DirectoryNotEmpty.
+        let err = root
+            .rename_from(root.clone(), "d2", "ned", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KernelError::Fs(FsError::DirectoryNotEmpty)));
     }
 }

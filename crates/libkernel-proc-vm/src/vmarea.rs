@@ -147,6 +147,11 @@ pub trait SharedAnonBacking: Send + Sync {
     /// The backing retains its own reference. The caller must either install
     /// the returned reference in a page table or release it on failure.
     fn claim_page(&self, offset: usize) -> Result<PageFrame>;
+
+    /// Optional type-erased view for specialized kernel backings (e.g., shared files).
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
 }
 
 /// A slice of a shared anonymous backing object.
@@ -180,6 +185,16 @@ impl VMSharedMapping {
             .checked_add(offset)
             .ok_or(KernelError::InvalidValue)?;
         self.backing.claim_page(offset)
+    }
+
+    /// Returns the underlying backing object.
+    pub fn backing(&self) -> &Arc<dyn SharedAnonBacking> {
+        &self.backing
+    }
+
+    /// Returns the starting byte offset within the backing object.
+    pub fn offset(&self) -> usize {
+        self.offset
     }
 }
 
