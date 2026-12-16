@@ -29,6 +29,7 @@ mod wave6g;
 pub struct Test {
     pub test_text: &'static str,
     pub test_fn: fn(),
+    pub skip_reason: Option<&'static str>,
 }
 
 inventory::collect!(Test);
@@ -36,20 +37,24 @@ inventory::collect!(Test);
 #[macro_export]
 macro_rules! register_test {
     ($name:ident) => {
-        // Add to inventory
-        inventory::submit! {
-            $crate::Test {
-                test_text: concat!(module_path!(), "::", stringify!($name)),
-                test_fn: $name,
-            }
-        }
+        $crate::register_test!($name, concat!(module_path!(), "::", stringify!($name)));
+    };
+    ($name:ident, skip_if_unavailable: $reason:literal) => {
+        $crate::register_test!(
+            $name,
+            concat!(module_path!(), "::", stringify!($name)),
+            Some($reason)
+        );
     };
     ($name:ident, $text:expr) => {
-        // Add to inventory
+        $crate::register_test!($name, $text, None);
+    };
+    ($name:ident, $text:expr, $skip_reason:expr) => {
         inventory::submit! {
             $crate::Test {
                 test_text: $text,
                 test_fn: $name,
+                skip_reason: $skip_reason,
             }
         }
     };
@@ -385,7 +390,27 @@ fn test_itimer() {
 
 register_test!(test_itimer);
 
-fn run_test(test_fn: fn()) -> Result<(), i32> {
+const SKIP_EXIT: i32 = 77;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Passed,
+    Skipped(&'static str),
+    Failed(i32),
+}
+
+fn outcome(status: i32, skip_reason: Option<&'static str>) -> Outcome {
+    if libc::WIFEXITED(status) {
+        match (libc::WEXITSTATUS(status), skip_reason) {
+            (0, _) => return Outcome::Passed,
+            (SKIP_EXIT, Some(reason)) => return Outcome::Skipped(reason),
+            _ => {}
+        }
+    }
+    Outcome::Failed(status)
+}
+
+fn run_test(test: &Test) -> Outcome {
     // Fork a new process to run the test
     unsafe {
         let pid = libc::fork();
@@ -394,7 +419,7 @@ fn run_test(test_fn: fn()) -> Result<(), i32> {
         } else if pid == 0 {
             // Child process
             let result = std::panic::catch_unwind(|| {
-                test_fn();
+                (test.test_fn)();
             });
             let exit_code = if let Err(e) = result {
                 // Get the panic info
@@ -420,35 +445,38 @@ fn run_test(test_fn: fn()) -> Result<(), i32> {
                 }
                 panic!("waitpid({pid}) failed: {error}");
             }
-            if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
-                Err(status)
-            } else {
-                Ok(())
-            }
+            outcome(status, test.skip_reason)
         }
     }
 }
 
-fn main() {
-    println!("Running userspace tests ...");
-    // Get all args
-    let args: Vec<String> = std::env::args().collect();
-    let filter = args.get(1).map(|s| s.as_str());
+fn run_suite<'a>(
+    tests: impl IntoIterator<Item = &'a Test>,
+    filter: Option<&str>,
+) -> std::process::ExitCode {
+    use std::process::ExitCode;
     let start = std::time::Instant::now();
     let mut failures = 0;
-    let mut executed = 0;
-    for test in inventory::iter::<Test> {
+    let mut passed = 0;
+    let mut skipped = 0;
+    for test in tests {
         if let Some(filter) = filter
             && !test.test_text.contains(filter)
         {
             continue;
         }
         print!("{} ...", test.test_text);
-        executed += 1;
         let _ = stdout().flush();
-        match run_test(test.test_fn) {
-            Ok(()) => println!("{}", " OK".green()),
-            Err(status) => {
+        match run_test(test) {
+            Outcome::Passed => {
+                println!("{}", " OK".green());
+                passed += 1;
+            }
+            Outcome::Skipped(reason) => {
+                println!(" SKIP: {reason}");
+                skipped += 1;
+            }
+            Outcome::Failed(status) => {
                 println!(" {}", "FAILED".red());
                 if libc::WIFSIGNALED(status) {
                     eprintln!(
@@ -470,16 +498,86 @@ fn main() {
         }
     }
     let end = std::time::Instant::now();
-    if executed == 0 {
-        eprintln!("No tests matched filter {filter:?}");
-        std::process::exit(1);
-    }
     if failures > 0 {
         eprintln!(
             "{failures} tests failed in {} ms",
             (end - start).as_millis()
         );
-        std::process::exit(1);
+        return ExitCode::FAILURE;
+    }
+    if passed == 0 {
+        if skipped == 0 {
+            eprintln!("No tests matched filter {filter:?}");
+        } else {
+            eprintln!("No tests executed for filter {filter:?}: {skipped} skipped");
+        }
+        return ExitCode::FAILURE;
+    }
+    if skipped > 0 {
+        println!("{passed} passed; {skipped} skipped");
     }
     println!("All tests passed in {} ms", (end - start).as_millis());
+    ExitCode::SUCCESS
+}
+
+fn main() -> std::process::ExitCode {
+    println!("Running userspace tests ...");
+    run_suite(inventory::iter::<Test>, std::env::args().nth(1).as_deref())
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    use std::process::ExitCode;
+
+    #[test]
+    fn nested_registration_is_x86_only_and_skippable() {
+        let mut nested = inventory::iter::<Test>.into_iter().filter(|test| {
+            test.test_text
+                .ends_with("::test_kvm_nested_svm_and_shadow_npt_contract")
+        });
+        if cfg!(target_arch = "x86_64") {
+            assert!(nested.next().unwrap().skip_reason.is_some());
+        }
+        assert!(nested.next().is_none());
+    }
+
+    const OPTIONAL: Test = Test {
+        test_text: "synthetic_optional",
+        test_fn: || unsafe { libc::_exit(SKIP_EXIT) },
+        skip_reason: Some("unavailable"),
+    };
+    const PASS: Test = Test {
+        test_text: "synthetic_pass",
+        test_fn: || (),
+        skip_reason: None,
+    };
+
+    #[test]
+    fn only_opted_in_normal_exits_can_skip() {
+        assert_eq!(run_test(&OPTIONAL), Outcome::Skipped("unavailable"));
+        assert_eq!(run_test(&PASS), Outcome::Passed);
+        let status = SKIP_EXIT << 8;
+        assert_eq!(outcome(status, None), Outcome::Failed(status));
+        for status in [1 << 8, libc::SIGTERM, status | libc::SIGKILL] {
+            assert_eq!(
+                outcome(status, OPTIONAL.skip_reason),
+                Outcome::Failed(status)
+            );
+        }
+    }
+
+    #[test]
+    fn targeted_skip_or_no_match_cannot_pass() {
+        let tests = [&OPTIONAL, &PASS];
+        assert_eq!(run_suite(tests, Some("optional")), ExitCode::FAILURE);
+        assert_eq!(run_suite(tests, Some("absent")), ExitCode::FAILURE);
+        assert_eq!(run_suite(tests, Some("pass")), ExitCode::SUCCESS);
+        assert_eq!(run_suite(tests, None), ExitCode::SUCCESS);
+        let failed = Test {
+            test_fn: || unsafe { libc::_exit(1) },
+            ..OPTIONAL
+        };
+        assert_eq!(run_suite([&failed, &PASS], None), ExitCode::FAILURE);
+    }
 }

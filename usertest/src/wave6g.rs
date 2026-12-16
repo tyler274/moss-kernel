@@ -89,8 +89,8 @@ fn test_xsave_signal_checkpoint_sanitization() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn test_kvm_nested_svm_and_shadow_npt_contract() {
-    #[cfg(target_arch = "x86_64")]
     {
         const KVM_GET_API_VERSION: u32 = 0xAE00;
         const KVM_CREATE_VM: u32 = 0xAE01;
@@ -155,8 +155,8 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
                 std::io::Error::last_os_error().raw_os_error(),
                 Some(libc::ENODEV)
             );
-            eprintln!("SKIP: /dev/kvm has no usable AMD SVM backend; nested guest not run");
-            return;
+            // SAFETY: The harness runs this test in a dedicated child.
+            unsafe { libc::_exit(crate::SKIP_EXIT) };
         }
 
         unsafe {
@@ -560,5 +560,9 @@ fn test_sigaltstack_and_noexec_enforcement() {
 
 register_test!(test_tsc_monotonicity_across_threads);
 register_test!(test_xsave_signal_checkpoint_sanitization);
-register_test!(test_kvm_nested_svm_and_shadow_npt_contract);
+#[cfg(target_arch = "x86_64")]
+register_test!(
+    test_kvm_nested_svm_and_shadow_npt_contract,
+    skip_if_unavailable: "/dev/kvm has no usable AMD SVM backend; nested guest not run"
+);
 register_test!(test_sigaltstack_and_noexec_enforcement);
