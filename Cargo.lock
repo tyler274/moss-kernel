@@ -672,6 +672,7 @@ name = "libkernel-cpu"
 version = "0.2.2"
 dependencies = [
  "loom",
+ "proptest",
 ]
 
 [[package]]
@@ -734,6 +735,7 @@ dependencies = [
  "libkernel-sync",
  "log",
  "loom",
+ "proptest",
  "rand",
  "ringbuf",
  "tokio",
@@ -744,6 +746,7 @@ name = "libkernel-pci"
 version = "0.2.2"
 dependencies = [
  "libkernel-core",
+ "proptest",
 ]
 
 [[package]]
@@ -766,6 +769,7 @@ dependencies = [
  "libkernel-vfs",
  "loom",
  "object",
+ "proptest",
  "tokio",
 ]
 
@@ -776,6 +780,7 @@ dependencies = [
  "libkernel-core",
  "log",
  "loom",
+ "proptest",
  "tokio",
 ]
 

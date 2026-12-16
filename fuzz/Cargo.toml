@@ -1,0 +1,53 @@
+[package]
+name = "libkernel-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "libFuzzer parser targets, checked-in seed corpora and a corpus replay test for libkernel"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace: `cargo fuzz` builds with sanitizer flags and must not
+# disturb the kernel workspace lockfile or its default bare-metal target.
+[workspace]
+
+[dependencies]
+async-trait = "0.1.89"
+libfuzzer-sys = "0.4"
+libkernel-core = { path = "../crates/libkernel-core", features = ["test-utils"] }
+libkernel-fs-ext4 = { path = "../crates/libkernel-fs-ext4" }
+libkernel-fs-fat32 = { path = "../crates/libkernel-fs-fat32" }
+libkernel-fs-squashfs = { path = "../crates/libkernel-fs-squashfs" }
+libkernel-pci = { path = "../crates/libkernel-pci" }
+libkernel-vfs = { path = "../crates/libkernel-vfs" }
+tokio = { version = "1.47.1", features = ["rt"] }
+
+[[bin]]
+name = "squashfs_mount"
+path = "fuzz_targets/squashfs_mount.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat32_mount"
+path = "fuzz_targets/fat32_mount.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ext4_mount"
+path = "fuzz_targets/ext4_mount.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pci_ecam"
+path = "fuzz_targets/pci_ecam.rs"
+test = false
+doc = false
+bench = false

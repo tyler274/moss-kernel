@@ -8,5 +8,8 @@ license = "MIT"
 [dependencies]
 libkernel-core = { workspace = true }
 
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
 [lints]
 workspace = true

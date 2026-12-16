@@ -4,6 +4,8 @@ use log::warn;
 
 use super::{Cluster, Sector};
 
+const MAX_FAT_BYTES: u64 = 32 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct BiosParameterBlock {
     _jump: [u8; 3],
@@ -62,8 +64,18 @@ impl BiosParameterBlock {
             _fsinfo_sector: u16::from_le_bytes([raw[48], raw[49]]),
         };
 
-        if bpb._fat_size_16 != 0 || bpb._root_entry_count != 0 {
+        if bpb._fat_size_16 != 0 || bpb._root_entry_count != 0 || bpb._total_sectors_16 != 0 {
             warn!("Not a FAT32 volume (FAT16 fields are non-zero)");
+            return Err(FsError::InvalidFs.into());
+        }
+
+        if bpb._total_sectors_32 == 0 {
+            warn!("FAT32 total_sectors_32 is zero");
+            return Err(FsError::InvalidFs.into());
+        }
+
+        if bpb.reserved_sector_count == 0 {
+            warn!("FAT32 reserved_sector_count is zero");
             return Err(FsError::InvalidFs.into());
         }
 
@@ -111,6 +123,35 @@ impl BiosParameterBlock {
             return Err(FsError::InvalidFs.into());
         }
 
+        let fat_bytes = (bpb.fat_size_32 as u64)
+            .checked_mul(bpb.bytes_per_sector as u64)
+            .ok_or(FsError::InvalidFs)?;
+        if fat_bytes > MAX_FAT_BYTES {
+            warn!("FAT32 table size ({fat_bytes} bytes) exceeds limit");
+            return Err(FsError::InvalidFs.into());
+        }
+
+        let total_fat_sectors = (bpb.fat_size_32 as u64)
+            .checked_mul(bpb.num_fats as u64)
+            .ok_or(FsError::InvalidFs)?;
+        let data_start = (bpb.reserved_sector_count as u64)
+            .checked_add(total_fat_sectors)
+            .ok_or(FsError::InvalidFs)?;
+        if data_start >= bpb._total_sectors_32 as u64 {
+            warn!("FAT32 data region starts past end of volume");
+            return Err(FsError::InvalidFs.into());
+        }
+
+        let total_data_sectors = bpb._total_sectors_32 - data_start as u32;
+        let max_clusters = total_data_sectors / bpb.sectors_per_cluster as u32;
+        if bpb.root_cluster.0 - 2 >= max_clusters {
+            warn!(
+                "FAT32 root_cluster {} exceeds volume cluster count {max_clusters}",
+                bpb.root_cluster
+            );
+            return Err(FsError::InvalidFs.into());
+        }
+
         Ok(bpb)
     }
 
@@ -122,10 +163,12 @@ impl BiosParameterBlock {
         if fat_number >= self.num_fats as usize {
             None
         } else {
-            let start = self.fat_region_start() + self.fat_len() * fat_number;
-            let end = start + self.fat_len();
+            let fat_idx = u32::try_from(fat_number).ok()?;
+            let offset = self.fat_size_32.checked_mul(fat_idx)?;
+            let start = self.fat_region_start().0.checked_add(offset)?;
+            let end = start.checked_add(self.fat_size_32)?;
 
-            Some((start, end))
+            Some((Sector(start), Sector(end)))
         }
     }
 
@@ -146,16 +189,20 @@ impl BiosParameterBlock {
     }
 
     pub fn cluster_to_sectors(&self, cluster: Cluster) -> Result<impl Iterator<Item = Sector>> {
-        if cluster.0 < 2 {
+        let rel = cluster.0.checked_sub(2).ok_or_else(|| {
             warn!("Cannot convert sentinel cluster number");
-            Err(FsError::InvalidFs.into())
-        } else {
-            let root_sector = Sector(
-                self.data_region_start().0 + (cluster.0 - 2) * self.sectors_per_cluster as u32,
-            );
+            FsError::InvalidFs
+        })?;
+        let spc = self.sectors_per_cluster as u32;
+        let rel_sectors = rel.checked_mul(spc).ok_or(FsError::InvalidFs)?;
+        let root_sector = self
+            .data_region_start()
+            .0
+            .checked_add(rel_sectors)
+            .ok_or(FsError::InvalidFs)?;
+        let end_sector = root_sector.checked_add(spc).ok_or(FsError::InvalidFs)?;
 
-            Ok(root_sector.sectors_until(Sector(root_sector.0 + self.sectors_per_cluster as u32)))
-        }
+        Ok(Sector(root_sector).sectors_until(Sector(end_sector)))
     }
 }
 
@@ -269,5 +316,15 @@ pub mod test {
         // Clusters 0 and 1 are reserved and should not be converted to sectors.
         assert!(bpb.cluster_to_sectors(Cluster(0)).is_err());
         assert!(bpb.cluster_to_sectors(Cluster(1)).is_err());
+        // Overflowing cluster numbers must return Err rather than panicking.
+        assert!(bpb.cluster_to_sectors(Cluster(u32::MAX)).is_err());
+    }
+
+    #[test]
+    fn fat_region_overflow_returns_none() {
+        let mut bpb = create_test_bpb();
+        bpb.fat_size_32 = u32::MAX;
+        assert!(bpb.fat_region(0).is_none());
+        assert!(bpb.fat_region(1).is_none());
     }
 }

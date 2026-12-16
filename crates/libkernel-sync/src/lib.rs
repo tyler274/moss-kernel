@@ -11,6 +11,9 @@ extern crate alloc;
 #[cfg(all(test, loom))]
 mod loom_tests;
 
+#[cfg(all(test, not(loom), not(miri)))]
+mod proptest_tests;
+
 pub mod condvar;
 pub mod mpsc;
 pub mod mutex;

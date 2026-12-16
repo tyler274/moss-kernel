@@ -878,3 +878,6 @@ impl<AS: UserAddressSpace> MemoryMap<AS> {
 #[cfg(test)]
 #[allow(missing_docs)]
 pub mod tests;
+
+#[cfg(all(test, not(miri)))]
+mod proptest_tests;

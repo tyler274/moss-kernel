@@ -5,6 +5,9 @@ edition = "2024"
 description = "CPU feature masks, FPU/XSAVE state invariants, and fault recovery tables"
 license = "MIT"
 
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = { workspace = true }
 

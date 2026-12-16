@@ -524,6 +524,9 @@ pub trait PageAllocGetter<C: CpuOps>: Send + Sync + 'static {
     fn global_page_alloc() -> &'static FrameAllocator<C>;
 }
 
+#[cfg(all(test, not(miri)))]
+mod proptest_tests;
+
 #[cfg(any(test, feature = "test-utils"))]
 #[allow(missing_docs, dead_code)]
 pub mod tests {

@@ -54,6 +54,8 @@ jobs:
           --all-features --all-targets -- -D warnings
 
       - name: Run libkernel workspace & moss-uefi unit tests (arm64 + x86_64 paging, core & UEFI)
+        env:
+          PROPTEST_CASES: "256"
         run: |
           cargo test \
             -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc \
@@ -64,6 +66,9 @@ jobs:
             --all-features --target x86_64-unknown-linux-gnu
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu arm64
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu x86_64
+
+      - name: Replay fuzz corpora (squashfs, fat32, ext4, pci_ecam)
+        run: cargo test --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu --test replay
 
       - name: Build and verify x86_64 bare-metal ELF and UEFI PE32+ UKI
         run: |

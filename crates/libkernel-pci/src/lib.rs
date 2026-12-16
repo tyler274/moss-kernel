@@ -271,6 +271,9 @@ pub const fn dma_page_count(phys_addr: u64, len: usize) -> Option<usize> {
     }
 }
 
+#[cfg(all(test, not(miri)))]
+mod proptest_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

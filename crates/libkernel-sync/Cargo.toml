@@ -13,6 +13,9 @@ log = { workspace = true }
 libkernel-core = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true }
 
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
 [target.'cfg(loom)'.dependencies]
 loom = { workspace = true }
 

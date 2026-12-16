@@ -76,10 +76,19 @@ impl Fat {
         fat_number: usize,
     ) -> Result<Self> {
         let (start, end) = bpb.fat_region(fat_number).ok_or(FsError::InvalidFs)?;
+        let sector_count = end.0.checked_sub(start.0).ok_or(FsError::InvalidFs)? as usize;
+        let fat_bytes = (sector_count as u64)
+            .checked_mul(bpb.sector_size() as u64)
+            .ok_or(FsError::InvalidFs)?;
+        if fat_bytes > 32 * 1024 * 1024 {
+            return Err(FsError::InvalidFs.into());
+        }
 
-        let mut fat: Vec<FatEntry> = Vec::with_capacity(
-            (bpb.sector_offset(end) as usize - bpb.sector_offset(start) as usize) / 4,
-        );
+        let entries_per_sector = bpb.sector_size() / 4;
+        // Cap initial capacity so untrusted metadata cannot trigger a huge
+        // upfront allocation.
+        let mut fat: Vec<FatEntry> =
+            Vec::with_capacity(sector_count.min(256).saturating_mul(entries_per_sector));
 
         let mut buf = vec![0; bpb.sector_size()];
 
@@ -334,5 +343,19 @@ mod test {
             chain[0],
             Err(KernelError::Io(IoError::OutOfBounds))
         ));
+    }
+
+    #[tokio::test]
+    async fn rejects_corrupted_bpb_huge_fat_size() {
+        let mut img = vec![0u8; 512 * 4];
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 1; // sectors_per_cluster
+        img[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved_sector_count
+        img[16] = 1; // num_fats
+        img[32..36].copy_from_slice(&4u32.to_le_bytes()); // total_sectors_32
+        img[36..40].copy_from_slice(&0xFF00_0001u32.to_le_bytes()); // corrupted huge fat_size_32
+        img[44..48].copy_from_slice(&2u32.to_le_bytes()); // root_cluster
+        let dev = BlockBuffer::new(Box::new(MemBlkDevice { data: img }));
+        assert!(crate::Fat32Filesystem::new(dev, 1).await.is_err());
     }
 }
