@@ -186,3 +186,54 @@ fn rsp_server_tcp_end_to_end_reverse_debug() {
 
     server_thread.join().unwrap();
 }
+
+#[test]
+fn wire_mux_bridge_incremental_trace_perfetto_and_folded() {
+    use moss_ttd::bridge::{BridgeConfig, WireMuxBridge};
+    use moss_ttd::timeline::{EventAnalyzer, export_folded_stacks, export_perfetto_json};
+    use std::io;
+
+    let stream = build_sample_trace();
+    let trace_bytes = TraceStream::encode_mosstrace(stream.records());
+    // Split Ch1 .mosstrace across two frames to test incremental buffering.
+    let split = 25;
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&encode_frame_alloc(WireChannel::Console, 0, 1, b"boot\n").unwrap());
+    wire.extend_from_slice(
+        &encode_frame_alloc(WireChannel::Telemetry, 0, 2, &trace_bytes[..split]).unwrap(),
+    );
+    wire.extend_from_slice(
+        &encode_frame_alloc(WireChannel::Telemetry, 0, 3, &trace_bytes[split..]).unwrap(),
+    );
+
+    let mut console_out = Vec::new();
+    let mut trace_out = Vec::new();
+    let mut bridge = WireMuxBridge::new(
+        &mut console_out,
+        &mut trace_out,
+        io::sink(),
+        io::sink(),
+        BridgeConfig::default(),
+    );
+    let stats = bridge.pump(Cursor::new(wire)).unwrap();
+    assert_eq!(stats.frames_decoded, 3);
+    assert_eq!(stats.bad_frames, 0);
+    assert_eq!(stats.trace_records_written, 5);
+    assert_eq!(console_out, b"boot\n");
+
+    let reloaded = TraceStream::from_mosstrace_bytes(&trace_out).unwrap();
+    let summary = EventAnalyzer::summarize(&reloaded);
+    assert_eq!(summary.total_records, 5);
+    assert_eq!(summary.mem_writes, 2);
+    assert_eq!(summary.reg_writes, 1);
+    assert_eq!(summary.checkpoints, 1);
+    assert_eq!(summary.sched_switches, 1);
+    assert_eq!(summary.duration_ns, 4000);
+
+    let json = export_perfetto_json(&reloaded);
+    assert!(json.contains("\"name\":\"process_name\""));
+    assert!(json.contains("\"name\":\"mem_write\""));
+    assert!(json.contains("\"name\":\"sched_switch\""));
+    let folded = export_folded_stacks(&reloaded);
+    assert!(folded.contains("cpu0;pid1;ttd;mem_write;0x4000 2"));
+}

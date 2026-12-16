@@ -4,6 +4,7 @@ use crate::replay::{
     CHECKPOINT_FLAG_MEM_WRITE, CHECKPOINT_FLAG_REG_WRITE, ReplayCursor, StopReason, TraceStream,
     demux_wire_bytes,
 };
+use crate::timeline::{EventAnalyzer, export_folded_stacks, export_perfetto_json};
 use libkernel_ttd::gdb_rsp::WatchKind;
 use libkernel_ttd::trace::{TraceEventKind, TraceRecord};
 use libkernel_ttd::wire::{WireChannel, encode_frame_alloc};
@@ -71,6 +72,19 @@ proptest! {
 
         let bytes = TraceStream::encode_mosstrace(&records);
         let stream = TraceStream::from_mosstrace_bytes(&bytes).unwrap();
+        let summary = EventAnalyzer::summarize(&stream);
+        prop_assert_eq!(summary.total_records, records.len());
+        prop_assert_eq!(summary.mem_writes + summary.reg_writes, records.len());
+        let json = export_perfetto_json(&stream);
+        let ok_start = json.starts_with("{\"traceEvents\":[");
+        let ok_end = json.ends_with("],\"displayTimeUnit\":\"ns\"}");
+        prop_assert!(ok_start && ok_end);
+        let folded = export_folded_stacks(&stream);
+        let folded_total: usize = folded
+            .lines()
+            .map(|l| l.rsplit_once(' ').unwrap().1.parse::<usize>().unwrap())
+            .sum();
+        prop_assert_eq!(folded_total, records.len());
         let q_addr = 0x1000 + watch_addr * 8;
 
         // Verify history_of_addr matches a linear scan over records.
