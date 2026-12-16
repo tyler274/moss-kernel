@@ -1,0 +1,14 @@
+[package]
+name = "libkernel-ttd"
+version = "0.2.2"
+edition = "2024"
+description = "Pure-safe no_std moss-wire COBS/CRC32 framing, GDB RSP reverse-debug codec, and .mosstrace WriteIndex for Moss"
+license = "MIT"
+
+[dependencies]
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
+[lints]
+workspace = true

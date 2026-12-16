@@ -794,6 +794,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-ttd"
+version = "0.2.2"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "libkernel-vfs"
 version = "0.2.2"
 dependencies = [
