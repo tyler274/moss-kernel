@@ -799,6 +799,66 @@ impl<AS: UserAddressSpace> MemoryMap<AS> {
         })
     }
 
+    /// Discards private page-table mappings across `region` (`MADV_DONTNEED`),
+    /// leaving VMAs intact so subsequent accesses fault in fresh zeroed or
+    /// file-reloaded pages.
+    pub fn madvise_dontneed(&mut self, region: VirtMemoryRegion) -> Result<Vec<PageFrame>> {
+        if !region.start_address().is_page_aligned() {
+            return Err(KernelError::InvalidValue);
+        }
+        if region.size() == 0 {
+            return Ok(Vec::new());
+        }
+
+        let aligned_len = Self::align_len(region.size());
+        let req_end = region
+            .start_address()
+            .value()
+            .checked_add(aligned_len)
+            .ok_or(KernelError::NoMemory)?;
+        let req_region = VirtMemoryRegion::from_start_end_address(
+            region.start_address(),
+            VA::from_value(req_end),
+        );
+
+        let mut cursor = req_region.start_address();
+        let mut zap_ranges = Vec::new();
+
+        if let Some((_, first)) = self.vmas.range(..cursor).next_back()
+            && first.region.end_address() > cursor
+        {
+            let slice_end = first.region.end_address().min(req_region.end_address());
+            if !first.is_shared() {
+                zap_ranges.push(VirtMemoryRegion::from_start_end_address(cursor, slice_end));
+            }
+            cursor = slice_end;
+        }
+
+        for (_, vma) in self.vmas.range(cursor..) {
+            if cursor >= req_region.end_address() {
+                break;
+            }
+            if vma.region.start_address() > cursor {
+                return Err(KernelError::NoMemory);
+            }
+            let slice_end = vma.region.end_address().min(req_region.end_address());
+            if !vma.is_shared() {
+                zap_ranges.push(VirtMemoryRegion::from_start_end_address(cursor, slice_end));
+            }
+            cursor = slice_end;
+        }
+
+        if cursor < req_region.end_address() {
+            return Err(KernelError::NoMemory);
+        }
+
+        let mut freed_pages = Vec::new();
+        for range in zap_ranges {
+            freed_pages.append(&mut self.address_space.unmap_range(range)?);
+        }
+        Ok(freed_pages)
+    }
+
     /// Returns a mutable reference to the underlying address space.
     pub fn address_space_mut(&mut self) -> &mut AS {
         &mut self.address_space

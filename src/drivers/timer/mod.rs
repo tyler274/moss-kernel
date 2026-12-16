@@ -416,6 +416,21 @@ pub async fn sleep(duration: Duration) {
     }
 }
 
+/// Puts the current task to sleep until the absolute timer instant `when`.
+pub async fn sleep_until(when: Instant) {
+    if let Some(timer) = SYS_TIMER.get() {
+        if timer.driver.now() >= when {
+            return;
+        }
+        SleepFuture {
+            timer,
+            when,
+            registered: None,
+        }
+        .await;
+    }
+}
+
 /// Arms the per-CPU hardware timer for the current core.
 /// See [`SysTimer::kick_current_cpu`]
 pub fn kick_current_cpu() {

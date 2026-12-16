@@ -71,7 +71,22 @@ pub trait FileOps: Send + Sync {
     }
 
     async fn readvat(&mut self, iovecs: &[IoVec], offset: u64) -> Result<usize> {
-        process_iovec!(iovecs, |addr, count| self.readat(addr, count, offset)).await
+        let mut total_bytes = 0usize;
+        let mut cur_offset = offset;
+        for vec in iovecs {
+            if vec.iov_len == 0 {
+                continue;
+            }
+            let bytes = self.readat(vec.iov_base, vec.iov_len, cur_offset).await?;
+            total_bytes += bytes;
+            cur_offset = cur_offset
+                .checked_add(bytes as u64)
+                .ok_or(KernelError::InvalidValue)?;
+            if bytes != vec.iov_len {
+                break;
+            }
+        }
+        Ok(total_bytes)
     }
 
     async fn readdir<'a>(&'a mut self, _ctx: &'a mut FileCtx) -> Result<OpenFileDirIter<'a>> {
@@ -83,7 +98,22 @@ pub trait FileOps: Send + Sync {
     }
 
     async fn writevat(&mut self, iovecs: &[IoVec], offset: u64) -> Result<usize> {
-        process_iovec!(iovecs, |addr, count| self.writeat(addr, count, offset)).await
+        let mut total_bytes = 0usize;
+        let mut cur_offset = offset;
+        for vec in iovecs {
+            if vec.iov_len == 0 {
+                continue;
+            }
+            let bytes = self.writeat(vec.iov_base, vec.iov_len, cur_offset).await?;
+            total_bytes += bytes;
+            cur_offset = cur_offset
+                .checked_add(bytes as u64)
+                .ok_or(KernelError::InvalidValue)?;
+            if bytes != vec.iov_len {
+                break;
+            }
+        }
+        Ok(total_bytes)
     }
 
     /// Puts the current task to sleep until a call to `read()` would no longer

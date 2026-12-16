@@ -16,7 +16,7 @@ use libkernel::{
 
 use crate::{
     arch::x86_64::exceptions::X86_64ExceptionFrame,
-    memory::fault::{FaultResolution, handle_demand_fault, handle_protection_fault},
+    memory::fault::{FaultResolution, handle_demand_fault_with_mode, handle_protection_fault},
     process::{ProcVM, thread_group::signal::SigId},
     sched::{current_work, spawn_kernel_work, syscall_ctx::ProcessCtx},
     sync::SpinLock,
@@ -76,6 +76,7 @@ fn run_mem_fault_handler(
     proc_vm: Arc<SpinLock<ProcVM>>,
     fault_addr: VA,
     error_code: u64,
+    from_user: bool,
 ) -> Result<FaultResolution> {
     if fault_addr.value() >= USER_VA_LIMIT {
         return Ok(FaultResolution::Denied);
@@ -83,7 +84,7 @@ fn run_mem_fault_handler(
 
     let access_kind = access_kind_from_pf_error(error_code);
     if (error_code & PF_ERR_PRESENT) == 0 {
-        handle_demand_fault(proc_vm, fault_addr, access_kind)
+        handle_demand_fault_with_mode(proc_vm, fault_addr, access_kind, from_user)
     } else {
         let mut vm = proc_vm.lock_save_irq();
         let Some(pg_info) = vm.mm_mut().address_space_mut().translate(fault_addr) else {
@@ -91,7 +92,7 @@ fn run_mem_fault_handler(
             // flush any stale local TLB entry and re-evaluate as a demand fault.
             drop(vm);
             tlb::invlpg(fault_addr.value());
-            return handle_demand_fault(proc_vm, fault_addr, access_kind);
+            return handle_demand_fault_with_mode(proc_vm, fault_addr, access_kind, from_user);
         };
 
         // Benign SMP race: another `CLONE_VM` thread resolved CoW or upgraded
@@ -120,7 +121,7 @@ pub fn try_handle_kernel_uaccess_pf(
     }
 
     let fixup_rip = unsafe { __X86_64_UACCESS_FIXUP.fixup.value() as u64 };
-    match run_mem_fault_handler(current_work().vm.shared_vm(), fault_addr, error_code) {
+    match run_mem_fault_handler(current_work().vm.shared_vm(), fault_addr, error_code, false) {
         Ok(FaultResolution::Resolved) => {}
         Ok(FaultResolution::Denied) | Err(_) => {
             frame.rax = UAccessResult::AbortDenied as u64;
@@ -185,7 +186,7 @@ fn deliver_sync_sigsegv(ctx: &ProcessCtx, fault_addr: VA, error_code: u64) {
 /// Handles a Ring-3 `#PF` on `fault_addr`, resolving demand/CoW faults,
 /// spawning deferred async fault work, or delivering `SIGSEGV`.
 pub fn handle_user_page_fault(ctx: &mut ProcessCtx, fault_addr: VA, error_code: u64) {
-    match run_mem_fault_handler(ctx.shared().vm.shared_vm(), fault_addr, error_code) {
+    match run_mem_fault_handler(ctx.shared().vm.shared_vm(), fault_addr, error_code, true) {
         Ok(FaultResolution::Resolved) => {}
         Ok(FaultResolution::Denied) => {
             if crate::arch::x86_64::debug::debug_faults_enabled() {

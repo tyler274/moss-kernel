@@ -85,6 +85,7 @@ impl OwnedTask {
             sched_policy: AtomicU8::new(0),
             rt_priority: AtomicU8::new(0),
             pi_boost_priority: AtomicU8::new(0),
+            deadline_params: SpinLock::new(None),
         };
 
         Self {
@@ -122,6 +123,7 @@ impl OwnedTask {
             sched_policy: AtomicU8::new(0),
             rt_priority: AtomicU8::new(0),
             pi_boost_priority: AtomicU8::new(0),
+            deadline_params: SpinLock::new(None),
         };
 
         Self {

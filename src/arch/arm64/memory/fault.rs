@@ -9,7 +9,7 @@ use crate::{
         },
         memory::uaccess::UAccessResult,
     },
-    memory::fault::{FaultResolution, handle_demand_fault, handle_protection_fault},
+    memory::fault::{FaultResolution, handle_demand_fault_with_mode, handle_protection_fault},
     process::{ProcVM, thread_group::signal::SigId},
     sched::{current_work, spawn_kernel_work, syscall_ctx::ProcessCtx},
     sync::SpinLock,
@@ -45,6 +45,7 @@ fn run_mem_fault_handler(
     proc_vm: Arc<SpinLock<ProcVM>>,
     exception: Exception,
     info: AbortIss,
+    from_user: bool,
 ) -> Result<FaultResolution> {
     let access_kind = determine_access_kind(exception, info);
 
@@ -53,7 +54,7 @@ fn run_mem_fault_handler(
 
         match info.ifsc.category() {
             IfscCategory::TranslationFault => {
-                handle_demand_fault(proc_vm.clone(), fault_addr, access_kind)
+                handle_demand_fault_with_mode(proc_vm.clone(), fault_addr, access_kind, from_user)
             }
             IfscCategory::PermissionFault => {
                 let mut vm = proc_vm.lock_save_irq();
@@ -74,7 +75,7 @@ fn run_mem_fault_handler(
 }
 
 fn handle_uacess_abort(exception: Exception, info: AbortIss, state: &mut ExceptionState) {
-    match run_mem_fault_handler(current_work().vm.shared_vm(), exception, info) {
+    match run_mem_fault_handler(current_work().vm.shared_vm(), exception, info, false) {
         // We mapped in a page, the uacess handler can proceed.
         Ok(FaultResolution::Resolved) => (),
         // If the fault couldn't be resolved, signal to the uacess fixup that
@@ -124,7 +125,7 @@ pub fn handle_kernel_mem_fault(exception: Exception, info: AbortIss, state: &mut
 }
 
 pub fn handle_mem_fault(ctx: &mut ProcessCtx, exception: Exception, info: AbortIss) {
-    match run_mem_fault_handler(ctx.shared().vm.shared_vm(), exception, info) {
+    match run_mem_fault_handler(ctx.shared().vm.shared_vm(), exception, info, true) {
         Ok(FaultResolution::Resolved) => {}
         Ok(FaultResolution::Denied) => {
             ctx.task().process.deliver_signal(SigId::SIGSEGV);

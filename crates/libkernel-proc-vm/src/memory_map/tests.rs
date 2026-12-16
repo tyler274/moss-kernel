@@ -4,7 +4,7 @@ use crate::{
     vmarea::{VMAPermissions, VMArea, VMAreaKind, VMFileMapping, tests::DummyTestInode},
 };
 use alloc::sync::Arc;
-use libkernel_core::error::Result;
+use libkernel_core::error::{KernelError, Result};
 use libkernel_memory::{
     PAGE_SIZE,
     address::VA,
@@ -897,4 +897,35 @@ fn test_mprotect_merge_restoration() {
     );
     assert_vma_exists(&pvm, start, size);
     assert_vma_perms(&pvm, start, VMAPermissions::rw());
+}
+
+#[test]
+fn test_madvise_dontneed_zaps_private_keeps_vma() {
+    let mut pvm: MemoryMap<MockAddressSpace> = MemoryMap::new().unwrap();
+    let start = 0x60000;
+    let size = 3 * PAGE_SIZE;
+    pvm.insert_and_merge(create_anon_vma(start, size, VMAPermissions::rw()));
+
+    let zap = VirtMemoryRegion::new(VA::from_value(start + PAGE_SIZE), PAGE_SIZE);
+    let pages = pvm.madvise_dontneed(zap).unwrap();
+    assert!(pages.is_empty());
+    assert_eq!(pvm.vmas.len(), 1);
+    assert_vma_exists(&pvm, start, size);
+    assert_eq!(
+        *pvm.address_space.ops_log.lock().unwrap(),
+        vec![MockPageTableOp::UnmapRange { region: zap }]
+    );
+}
+
+#[test]
+fn test_madvise_dontneed_rejects_unmapped_gap() {
+    let mut pvm: MemoryMap<MockAddressSpace> = MemoryMap::new().unwrap();
+    let start = 0x70000;
+    pvm.insert_and_merge(create_anon_vma(start, PAGE_SIZE, VMAPermissions::rw()));
+
+    let bad = VirtMemoryRegion::new(VA::from_value(start), 2 * PAGE_SIZE);
+    assert!(matches!(
+        pvm.madvise_dontneed(bad),
+        Err(KernelError::NoMemory)
+    ));
 }

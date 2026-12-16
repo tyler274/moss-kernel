@@ -4,11 +4,18 @@ use crate::{
     sync::{AsyncMutexGuard, Mutex},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{future, pin::Pin, task::Poll};
+use core::{
+    future,
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    task::Poll,
+};
 use libkernel::{
     error::Result,
     fs::{Inode, OpenFlags, path::Path, pathbuf::PathBuf},
 };
+
+static NEXT_OPEN_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct FileCtx {
     pub flags: OpenFlags,
@@ -22,6 +29,8 @@ impl FileCtx {
 }
 
 pub struct OpenFile {
+    id: u64,
+    has_flock: AtomicBool,
     inode: Option<Arc<dyn Inode>>,
     path: Option<PathBuf>,
     state: Mutex<(Box<dyn FileOps>, FileCtx)>,
@@ -30,10 +39,24 @@ pub struct OpenFile {
 impl OpenFile {
     pub fn new(ops: Box<dyn FileOps>, flags: OpenFlags) -> Self {
         Self {
+            id: NEXT_OPEN_FILE_ID.fetch_add(1, Ordering::Relaxed),
+            has_flock: AtomicBool::new(false),
             state: Mutex::new((ops, FileCtx::new(flags))),
             inode: None,
             path: None,
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn mark_flock_held(&self) {
+        self.has_flock.store(true, Ordering::Release);
+    }
+
+    pub fn clear_flock_held(&self) {
+        self.has_flock.store(false, Ordering::Release);
     }
 
     pub fn update(&mut self, inode: Arc<dyn Inode>, path: PathBuf) {
@@ -120,5 +143,13 @@ impl OpenFile {
                 Poll::Ready(Ok(flags))
             }
         })
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if *self.has_flock.get_mut() {
+            crate::fs::syscalls::flock::release_open_file(self.id);
+        }
     }
 }

@@ -109,13 +109,26 @@ impl RunQueue {
             match state {
                 TaskState::Running | TaskState::Woken => {
                     cur_task.rt_priority = cur_task.work.task.effective_rt_priority();
+                    if cur_task.rt_priority == 100 {
+                        let dl_opt = *cur_task.work.task.t_shared.deadline_params.lock_save_irq();
+                        if let Some(dl) = dl_opt {
+                            cur_task.dl_abs_deadline = dl.abs_deadline;
+                            cur_task.dl_remaining_ns = dl.remaining_ns;
+                            cur_task.dl_runtime_ns = dl.runtime_ns;
+                            cur_task.dl_period_ns = dl.period_ns;
+                        }
+                    } else {
+                        cur_task.dl_abs_deadline = None;
+                    }
                     if yielding {
                         cur_task.yield_slice();
                     }
-                    let higher_rt_waiting = self
-                        .eligible
-                        .peek()
-                        .is_some_and(|top| top.0.rt_priority > cur_task.rt_priority);
+                    let higher_rt_waiting = self.eligible.peek().is_some_and(|top| {
+                        top.0.rt_priority > cur_task.rt_priority
+                            || (top.0.rt_priority == 100
+                                && cur_task.rt_priority == 100
+                                && top.0.dl_abs_deadline < cur_task.dl_abs_deadline)
+                    });
                     if cur_task.tick(now) || higher_rt_waiting {
                         // Deadline exceeded or higher-priority RT task ready — requeue.
                         self.enqueue(cur_task);

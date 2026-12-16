@@ -20,6 +20,7 @@ pub mod page;
 pub mod process_vm;
 pub mod shared_anon;
 pub mod uaccess;
+pub mod userfaultfd;
 
 pub type PageOffsetTranslator =
     libkernel::memory::address::PageOffsetTranslator<{ ArchImpl::PAGE_OFFSET }>;

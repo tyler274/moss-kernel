@@ -47,6 +47,17 @@ pub fn handle_demand_fault(
     faulting_addr: VA,
     access_kind: AccessKind,
 ) -> Result<FaultResolution> {
+    handle_demand_fault_with_mode(proc_vm, faulting_addr, access_kind, false)
+}
+
+/// Handle a demand page fault, indicating whether it originated in Ring-3 user
+/// execution (`from_user = true`) or kernel `uaccess` (`from_user = false`).
+pub fn handle_demand_fault_with_mode(
+    proc_vm: Arc<SpinLock<ProcVM>>,
+    faulting_addr: VA,
+    access_kind: AccessKind,
+    from_user: bool,
+) -> Result<FaultResolution> {
     let mut vm = proc_vm.lock_save_irq();
 
     let vma = match vm.find_vma_for_fault(faulting_addr, access_kind) {
@@ -56,6 +67,14 @@ pub fn handle_demand_fault(
     .clone();
 
     let page_va = faulting_addr.page_aligned();
+
+    if !vma.is_file_backed()
+        && !vma.is_shared()
+        && let Some(uffd_fut) =
+            super::userfaultfd::maybe_defer_fault(&proc_vm, page_va, access_kind, from_user)
+    {
+        return Ok(FaultResolution::Deferred(uffd_fut));
+    }
 
     if let VMAreaKind::SharedAnon(mapping) = vma.kind() {
         let offset = page_va.value() - vma.region.start_address().value();

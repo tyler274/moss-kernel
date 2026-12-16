@@ -1,6 +1,7 @@
 use core::{
     cmp::Ordering,
     ops::{Deref, DerefMut},
+    time::Duration,
 };
 
 use super::{DEFAULT_TIME_SLICE, SCHED_WEIGHT_BASE, VT_FIXED_SHIFT};
@@ -35,10 +36,19 @@ pub struct SchedulerData {
     pub priority: i8,
     /// Snapshot of `Task::effective_rt_priority()` taken when entering the runqueue.
     pub rt_priority: u8,
+    /// EDF absolute deadline when `rt_priority == 100` (`SCHED_DEADLINE`).
+    pub dl_abs_deadline: Option<Instant>,
+    /// Remaining `SCHED_DEADLINE` runtime budget in nanoseconds for the current period.
+    pub dl_remaining_ns: u64,
+    /// Configured `SCHED_DEADLINE` runtime budget in nanoseconds.
+    pub dl_runtime_ns: u64,
+    /// Configured `SCHED_DEADLINE` period in nanoseconds.
+    pub dl_period_ns: u64,
 }
 
 impl SchedulerData {
     fn new(task: &OwnedTask) -> Self {
+        let dl = *task.t_shared.deadline_params.lock_save_irq();
         Self {
             v_runtime: 0,
             v_eligible: 0,
@@ -50,6 +60,10 @@ impl SchedulerData {
             cpu_mask: [u8::MAX; CPU_MASK_SIZE],
             priority: task.priority(),
             rt_priority: task.effective_rt_priority(),
+            dl_abs_deadline: dl.and_then(|d| d.abs_deadline),
+            dl_remaining_ns: dl.map_or(0, |d| d.remaining_ns),
+            dl_runtime_ns: dl.map_or(0, |d| d.runtime_ns),
+            dl_period_ns: dl.map_or(0, |d| d.period_ns),
         }
     }
 }
@@ -92,9 +106,20 @@ impl Work {
             .take()
             .expect("Should have sched data");
 
-        // Refresh priority and effective RT/PI priority snapshot.
+        // Refresh priority and effective RT/PI/DEADLINE priority snapshot.
         sd.priority = self.task.priority();
         sd.rt_priority = self.task.effective_rt_priority();
+        if sd.rt_priority == 100 {
+            if let Some(dl) = *self.task.t_shared.deadline_params.lock_save_irq() {
+                sd.dl_abs_deadline = dl.abs_deadline;
+                sd.dl_remaining_ns = dl.remaining_ns;
+                sd.dl_runtime_ns = dl.runtime_ns;
+                sd.dl_period_ns = dl.period_ns;
+            }
+        } else {
+            sd.dl_abs_deadline = None;
+            sd.dl_remaining_ns = 0;
+        }
 
         RunnableTask {
             work: self,
@@ -146,12 +171,10 @@ impl RunnableTask {
     /// Update accounting info for this task given the latest time. Returns
     /// `true` when we should try to reschedule another task, `false` otherwise.
     pub fn tick(&mut self, now: Instant) -> bool {
-        let dv_increment = if let Some(start) = self.exec_start {
-            let delta = now - start;
+        let delta = self.exec_start.map_or(Duration::ZERO, |start| now - start);
+        let dv_increment = {
             let w = self.weight() as u128;
             ((delta.as_nanos()) << VT_FIXED_SHIFT) / w
-        } else {
-            0
         };
 
         self.v_runtime = self.v_runtime.saturating_add(dv_increment);
@@ -161,6 +184,30 @@ impl RunnableTask {
         self.v_eligible = self.v_eligible.saturating_add(dv_increment);
 
         self.exec_start = Some(now);
+
+        if self.rt_priority == 100 && self.dl_runtime_ns > 0 {
+            let used_ns = delta.as_nanos().min(u64::MAX as u128) as u64;
+            self.dl_remaining_ns = self.dl_remaining_ns.saturating_sub(used_ns);
+            if self.dl_remaining_ns == 0 {
+                self.dl_remaining_ns = self.dl_runtime_ns;
+                if let Some(cur_dl) = self.dl_abs_deadline {
+                    self.dl_abs_deadline = Some(cur_dl + Duration::from_nanos(self.dl_period_ns));
+                }
+                if let Some(dl) = self
+                    .work
+                    .task
+                    .t_shared
+                    .deadline_params
+                    .lock_save_irq()
+                    .as_mut()
+                {
+                    dl.remaining_ns = self.dl_remaining_ns;
+                    dl.abs_deadline = self.dl_abs_deadline;
+                }
+                self.replenish_deadline();
+                return true;
+            }
+        }
 
         // Has the task exceeded its deadline?
         if self.v_eligible >= self.v_deadline {
@@ -184,11 +231,18 @@ impl RunnableTask {
     }
 
     pub fn compare_with(&self, other: &Self) -> core::cmp::Ordering {
-        // Strictly prefer higher effective RT priority (1..=99, including PI
-        // boost) over lower RT priority and SCHED_OTHER (0).
+        // Strictly prefer SCHED_DEADLINE (100, earliest absolute deadline first)
+        // over higher effective RT priority (1..=99, including PI boost) over
+        // lower RT priority and SCHED_OTHER (0).
         other
             .rt_priority
             .cmp(&self.rt_priority)
+            .then_with(|| match (self.dl_abs_deadline, other.dl_abs_deadline) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
             .then_with(|| self.v_deadline.cmp(&other.v_deadline))
             .then_with(|| self.v_runtime.cmp(&other.v_runtime))
             // If completely equal, prefer the one that hasn't run in a while?
@@ -223,9 +277,15 @@ impl RunnableTask {
         self.exec_start = Some(now);
         self.work.state.activate();
 
+        let slice = if self.rt_priority == 100 && self.dl_remaining_ns > 0 {
+            Duration::from_nanos(self.dl_remaining_ns).min(DEFAULT_TIME_SLICE)
+        } else {
+            DEFAULT_TIME_SLICE
+        };
+
         // Deadline logic
-        if self.deadline.is_none_or(|d| d <= now + DEFAULT_TIME_SLICE) {
-            self.deadline = Some(now + DEFAULT_TIME_SLICE);
+        if self.deadline.is_none_or(|d| d <= now + slice) {
+            self.deadline = Some(now + slice);
         }
 
         if let Some(d) = self.deadline {

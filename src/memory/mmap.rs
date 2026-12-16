@@ -201,6 +201,11 @@ fn free_unmapped_pages(pages: Vec<PageFrame>) -> Result<()> {
 pub async fn sys_munmap(ctx: &ProcessCtx, addr: VA, len: usize) -> Result<usize> {
     let region = VirtMemoryRegion::new(addr, len);
     let proc_vm = ctx.shared().vm.shared_vm();
+    if len > 0
+        && let Some(end) = addr.value().checked_add(len)
+    {
+        super::userfaultfd::unregister_range(Arc::as_ptr(&proc_vm) as usize, addr.value(), end);
+    }
     let pages = proc_vm.lock_save_irq().mm_mut().munmap(region)?;
     free_unmapped_pages(pages)?;
     Ok(0)
@@ -262,6 +267,19 @@ pub async fn sys_mremap(
     Ok(new_mapping_addr.value())
 }
 
+const MADV_NORMAL: i32 = 0;
+const MADV_RANDOM: i32 = 1;
+const MADV_SEQUENTIAL: i32 = 2;
+const MADV_WILLNEED: i32 = 3;
+const MADV_DONTNEED: i32 = 4;
+const MADV_FREE: i32 = 8;
+const MADV_DONTFORK: i32 = 10;
+const MADV_DOFORK: i32 = 11;
+const MADV_HUGEPAGE: i32 = 14;
+const MADV_NOHUGEPAGE: i32 = 15;
+const MADV_DONTDUMP: i32 = 16;
+const MADV_DODUMP: i32 = 17;
+
 pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result<usize> {
     let perms = prot_to_perms(prot);
     let region = VirtMemoryRegion::new(addr, len);
@@ -270,4 +288,26 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
     proc_vm.lock_save_irq().mm_mut().mprotect(region, perms)?;
 
     Ok(0)
+}
+
+pub async fn sys_madvise(ctx: &ProcessCtx, addr: VA, len: usize, advice: i32) -> Result<usize> {
+    if !addr.is_page_aligned() {
+        return Err(KernelError::InvalidValue);
+    }
+
+    match advice {
+        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_FREE | MADV_DONTFORK
+        | MADV_DOFORK | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP => Ok(0),
+        MADV_DONTNEED => {
+            if len == 0 {
+                return Ok(0);
+            }
+            let region = VirtMemoryRegion::new(addr, len);
+            let proc_vm = ctx.shared().vm.shared_vm();
+            let pages = proc_vm.lock_save_irq().mm_mut().madvise_dontneed(region)?;
+            free_unmapped_pages(pages)?;
+            Ok(0)
+        }
+        _ => Err(KernelError::InvalidValue),
+    }
 }

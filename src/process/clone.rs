@@ -221,6 +221,7 @@ pub async fn sys_clone(
                         .load(core::sync::atomic::Ordering::Acquire),
                 ),
                 pi_boost_priority: core::sync::atomic::AtomicU8::new(0),
+                deadline_params: SpinLock::new(None),
             }),
             in_syscall: false,
         }

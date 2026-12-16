@@ -244,21 +244,38 @@ pub struct Task {
     pub utime: AtomicUsize,
     pub stime: AtomicUsize,
     pub last_account: AtomicUsize,
-    /// Linux scheduling policy (`SCHED_OTHER = 0`, `SCHED_FIFO = 1`, `SCHED_RR = 2`, ...).
+    /// Linux scheduling policy (`SCHED_OTHER = 0`, `SCHED_FIFO = 1`, `SCHED_RR = 2`, ..., `SCHED_DEADLINE = 6`).
     pub sched_policy: AtomicU8,
     /// Base real-time priority (`0` for `SCHED_OTHER`, `1..=99` for `SCHED_FIFO`/`SCHED_RR`).
     pub rt_priority: AtomicU8,
     /// Temporary priority boost inherited from higher-priority PI futex waiters (`0` = none).
     pub pi_boost_priority: AtomicU8,
+    /// EDF parameters and replenishment state when `sched_policy == SCHED_DEADLINE (6)`.
+    pub deadline_params: SpinLock<Option<DeadlineState>>,
+}
+
+/// Per-task `SCHED_DEADLINE` (EDF) runtime/deadline/period state.
+#[derive(Clone, Copy, Debug)]
+pub struct DeadlineState {
+    pub runtime_ns: u64,
+    pub deadline_ns: u64,
+    pub period_ns: u64,
+    pub remaining_ns: u64,
+    pub abs_deadline: Option<Instant>,
+    pub next_period: Option<Instant>,
 }
 
 impl Task {
     /// Returns this task's effective real-time priority (`0` for `SCHED_OTHER`,
-    /// `1..=99` for `SCHED_FIFO`/`SCHED_RR` or priority-inheritance boost).
+    /// `1..=99` for `SCHED_FIFO`/`SCHED_RR` or PI boost, `100` for `SCHED_DEADLINE`).
     pub fn effective_rt_priority(&self) -> u8 {
-        self.rt_priority
-            .load(Ordering::Acquire)
-            .max(self.pi_boost_priority.load(Ordering::Acquire))
+        if self.sched_policy.load(Ordering::Acquire) == 6 {
+            100
+        } else {
+            self.rt_priority
+                .load(Ordering::Acquire)
+                .max(self.pi_boost_priority.load(Ordering::Acquire))
+        }
     }
 
     pub fn is_idle_task(&self) -> bool {

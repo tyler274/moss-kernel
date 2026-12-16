@@ -58,6 +58,7 @@ use crate::{
             chown::sys_fchown,
             close::{sys_close, sys_close_range},
             copy_file_range::sys_copy_file_range,
+            flock::sys_flock,
             getxattr::{sys_fgetxattr, sys_getxattr, sys_lgetxattr},
             ioctl::sys_ioctl,
             iov::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2, sys_readv, sys_writev},
@@ -81,9 +82,10 @@ use crate::{
     memory::{
         brk::sys_brk,
         mincore::sys_mincore,
-        mmap::{sys_mmap, sys_mprotect, sys_mremap, sys_munmap},
+        mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap},
         process_vm::sys_process_vm_readv,
         uaccess::copy_to_user,
+        userfaultfd::sys_userfaultfd,
     },
     net::syscalls::{
         accept::{sys_accept, sys_accept4},
@@ -146,8 +148,8 @@ use crate::{
         syscall_ctx::ProcessCtx,
         syscalls::{
             sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getaffinity,
-            sys_sched_getparam, sys_sched_getscheduler, sys_sched_setaffinity, sys_sched_setparam,
-            sys_sched_setscheduler, sys_sched_yield,
+            sys_sched_getattr, sys_sched_getparam, sys_sched_getscheduler, sys_sched_setaffinity,
+            sys_sched_setattr, sys_sched_setparam, sys_sched_setscheduler, sys_sched_yield,
         },
     },
 };
@@ -364,7 +366,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
-        24 => sys_sched_yield(),
+        24 => sys_sched_yield(&ctx).await,
         25 => {
             sys_mremap(
                 &ctx,
@@ -377,7 +379,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             .await
         }
         27 => sys_mincore(&ctx, arg1, arg2 as _, TUA::from_value(arg3 as _)).await,
-        28 => Ok(0), // madvise no-op
+        28 => sys_madvise(&ctx, VA::from_value(arg1 as _), arg2 as _, arg3 as _).await,
         32 => sys_dup(&ctx, arg1.into()),
         33 => sys_dup2(&ctx, arg1.into(), arg2.into()),
         35 => sys_nanosleep(TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
@@ -545,7 +547,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         63 => sys_uname(TUA::from_value(arg1 as _)).await,
         // --- Filesystem & metadata ---
         72 => sys_fcntl(&ctx, arg1.into(), arg2 as _, arg3 as _).await,
-        73 => Ok(0), // flock no-op
+        73 => sys_flock(&ctx, arg1.into(), arg2 as _).await,
         74 => sys_fsync(&ctx, arg1.into()).await,
         75 => sys_fdatasync(&ctx, arg1.into()).await,
         76 => sys_truncate(&ctx, TUA::from_value(arg1 as _), arg2 as _).await,
@@ -1113,6 +1115,17 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        314 => sys_sched_setattr(&ctx, arg1 as _, TUA::from_value(arg2 as _), arg3 as _).await,
+        315 => {
+            sys_sched_getattr(
+                &ctx,
+                arg1 as _,
+                TUA::from_value(arg2 as _),
+                arg3 as _,
+                arg4 as _,
+            )
+            .await
+        }
         316 => {
             sys_renameat2(
                 &ctx,
@@ -1126,6 +1139,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         }
         318 => sys_getrandom(TUA::from_value(arg1 as _), arg2 as _, arg3 as _).await,
         319 => sys_memfd_create(&ctx, TUA::from_value(arg1 as _), arg2 as _).await,
+        323 => sys_userfaultfd(&ctx, arg1 as _),
         326 => {
             sys_copy_file_range(
                 &ctx,
