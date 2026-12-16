@@ -189,7 +189,7 @@ pub async fn sys_futex(
     }
 
     let key = if op & FUTEX_PRIVATE_FLAG != 0 {
-        FutexKey::new_private(ctx, uaddr)
+        FutexKey::new_private(ctx, uaddr)?
     } else {
         FutexKey::new_shared(ctx, uaddr)?
     };

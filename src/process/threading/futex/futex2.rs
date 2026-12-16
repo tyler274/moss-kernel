@@ -74,7 +74,7 @@ fn make_key(ctx: &ProcessCtx, uaddr: u64, private: bool) -> Result<(FutexKey, TU
     }
 
     let key = if private {
-        FutexKey::new_private(ctx, addr)
+        FutexKey::new_private(ctx, addr)?
     } else {
         FutexKey::new_shared(ctx, addr)?
     };

@@ -106,6 +106,38 @@ fn test_uaccess_and_dumpable_hardening() {
         assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
         libc::kill(target, libc::SIGKILL);
         libc::waitpid(target, std::ptr::null_mut(), 0);
+
+        // Unaligned futex addresses must fail closed with EINVAL before sleeping.
+        let mut futex_buf = [0u64; 2];
+        let unaligned = (&raw mut futex_buf).cast::<u8>().add(1);
+        let futex_wait = libc::syscall(
+            libc::SYS_futex,
+            unaligned,
+            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+            0u32,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            0u32,
+        );
+        assert_eq!(futex_wait, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        let futex_wake = libc::syscall(
+            libc::SYS_futex,
+            unaligned,
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            1u32,
+            0usize,
+            0usize,
+            0u32,
+        );
+        assert_eq!(futex_wake, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
     }
 }
 
