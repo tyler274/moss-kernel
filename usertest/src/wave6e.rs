@@ -1,0 +1,288 @@
+use crate::register_test;
+use std::ffi::CString;
+use std::io::Read;
+
+#[cfg(target_arch = "x86_64")]
+const SYS_PERF_EVENT_OPEN: libc::c_long = 298;
+#[cfg(target_arch = "aarch64")]
+const SYS_PERF_EVENT_OPEN: libc::c_long = 241;
+
+fn test_uaccess_and_dumpable_hardening() {
+    unsafe {
+        let null_p = CString::new("/dev/null").unwrap();
+        let nfd = libc::open(null_p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        assert!(nfd >= 0);
+        let w1 = libc::write(nfd, 0x4141_4141_4141_4141usize as *const libc::c_void, 16);
+        assert_eq!(w1, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EFAULT)
+        );
+        let w2 = libc::write(nfd, 0xFFFF_8000_0000_0000usize as *const libc::c_void, 16);
+        assert_eq!(w2, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EFAULT)
+        );
+        libc::close(nfd);
+
+        let zero_p = CString::new("/dev/zero").unwrap();
+        let zfd = libc::open(zero_p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        assert!(zfd >= 0);
+        let r1 = libc::read(zfd, 0xFFFF_8000_0000_1000usize as *mut libc::c_void, 16);
+        assert_eq!(r1, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EFAULT)
+        );
+        libc::close(zfd);
+
+        // PR_SET_DUMPABLE=0 isolation across same-UID sibling processes
+        let mut pfd = [0i32; 2];
+        assert_eq!(libc::pipe2(pfd.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        let target = libc::fork();
+        assert!(target >= 0);
+        if target == 0 {
+            libc::close(pfd[0]);
+            if libc::setgid(1000) != 0 || libc::setuid(1000) != 0 {
+                libc::_exit(2);
+            }
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                libc::_exit(3);
+            }
+            if libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                libc::_exit(4);
+            }
+            let secret: u64 = 0xCAFE_BABE_1234_5678;
+            let addr = (&raw const secret) as usize;
+            let _ = libc::write(pfd[1], (&raw const addr).cast(), size_of::<usize>());
+            libc::close(pfd[1]);
+            libc::usleep(300_000);
+            libc::_exit(0);
+        }
+        libc::close(pfd[1]);
+        let mut target_addr: usize = 0;
+        assert_eq!(
+            libc::read(pfd[0], (&raw mut target_addr).cast(), size_of::<usize>()),
+            size_of::<usize>() as isize
+        );
+        libc::close(pfd[0]);
+
+        let attacker = libc::fork();
+        assert!(attacker >= 0);
+        if attacker == 0 {
+            if libc::setgid(1000) != 0 || libc::setuid(1000) != 0 {
+                libc::_exit(10);
+            }
+            if libc::ptrace(
+                libc::PTRACE_ATTACH,
+                target,
+                std::ptr::null_mut::<libc::c_void>(),
+                std::ptr::null_mut::<libc::c_void>(),
+            ) != -1
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                libc::_exit(11);
+            }
+            let mut buf = [0u8; 8];
+            let local = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: 8,
+            };
+            let remote = libc::iovec {
+                iov_base: target_addr as *mut libc::c_void,
+                iov_len: 8,
+            };
+            if libc::process_vm_readv(target, &local, 1, &remote, 1, 0) != -1
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                libc::_exit(12);
+            }
+            libc::_exit(0);
+        }
+
+        let mut st = 0;
+        assert_eq!(libc::waitpid(attacker, &mut st, 0), attacker);
+        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
+        libc::kill(target, libc::SIGKILL);
+        libc::waitpid(target, std::ptr::null_mut(), 0);
+    }
+}
+
+fn test_userns_maps_and_overlayfs() {
+    unsafe {
+        let pid = libc::fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                libc::_exit(2);
+            }
+            if std::fs::write("/proc/self/setgroups", "deny").is_err() {
+                libc::_exit(3);
+            }
+            let map = "0 0 1\n";
+            if std::fs::write("/proc/self/uid_map", map).is_err() {
+                libc::_exit(4);
+            }
+            if std::fs::write("/proc/self/gid_map", map).is_err() {
+                libc::_exit(5);
+            }
+            let base = std::path::Path::new("/tmp/ut_userns_ovl");
+            let _ = std::fs::remove_dir_all(base);
+            let lower = base.join("lower");
+            let upper = base.join("upper");
+            let work = base.join("work");
+            let merged = base.join("merged");
+            if std::fs::create_dir_all(&lower).is_err()
+                || std::fs::create_dir_all(&upper).is_err()
+                || std::fs::create_dir_all(&work).is_err()
+                || std::fs::create_dir_all(&merged).is_err()
+            {
+                libc::_exit(6);
+            }
+            if std::fs::write(lower.join("ok.txt"), b"OVL_OK").is_err() {
+                libc::_exit(7);
+            }
+            let src = CString::new("overlay").unwrap();
+            let tgt = CString::new(merged.to_str().unwrap()).unwrap();
+            let fst = CString::new("overlay").unwrap();
+            let opts = CString::new(format!(
+                "lowerdir={},upperdir={},workdir={}",
+                lower.display(),
+                upper.display(),
+                work.display()
+            ))
+            .unwrap();
+            if libc::mount(
+                src.as_ptr(),
+                tgt.as_ptr(),
+                fst.as_ptr(),
+                0,
+                opts.as_ptr().cast(),
+            ) != 0
+            {
+                libc::_exit(8);
+            }
+            let read_back = std::fs::read(merged.join("ok.txt")).unwrap_or_default();
+            let _ = libc::umount(tgt.as_ptr());
+            let _ = std::fs::remove_dir_all(base);
+            if read_back != b"OVL_OK" {
+                libc::_exit(9);
+            }
+            libc::_exit(0);
+        }
+        let mut st = 0;
+        assert_eq!(libc::waitpid(pid, &mut st, 0), pid);
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "userns overlay child exited status={st:#x}"
+        );
+    }
+}
+
+fn test_perf_event_open_and_moss_trace() {
+    #[repr(C)]
+    #[derive(Default)]
+    struct PerfAttrMin {
+        kind: u32,
+        size: u32,
+        config: u64,
+        rest: [u64; 15],
+    }
+
+    unsafe {
+        let attr = PerfAttrMin {
+            kind: 1, // PERF_TYPE_SOFTWARE
+            size: size_of::<PerfAttrMin>() as u32,
+            config: 0, // PERF_COUNT_SW_CPU_CLOCK
+            rest: [0; 15],
+        };
+        let pfd = libc::syscall(
+            SYS_PERF_EVENT_OPEN,
+            &raw const attr,
+            0i32,
+            -1i32,
+            -1i32,
+            8usize, // PERF_FLAG_FD_CLOEXEC
+        ) as i32;
+        assert!(pfd >= 0, "perf_event_open failed");
+
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            pfd,
+            0,
+        );
+        assert_ne!(page, libc::MAP_FAILED);
+        let version = std::ptr::read_volatile(page.cast::<u32>());
+        assert_eq!(version, 1);
+        libc::munmap(page, 4096);
+
+        let mut val: u64 = 0;
+        assert_eq!(libc::read(pfd, (&raw mut val).cast(), 8), 8);
+        libc::close(pfd);
+    }
+
+    let mut trace = Vec::new();
+    std::fs::File::open("/proc/moss_trace")
+        .unwrap()
+        .read_to_end(&mut trace)
+        .unwrap();
+    assert!(trace.len() >= 48);
+    assert_eq!(&trace[0..8], b"MOSSTRC1");
+    assert_eq!((trace.len() - 8) % 40, 0);
+
+    let perf_txt = std::fs::read_to_string("/proc/moss_perf").unwrap();
+    assert!(perf_txt.contains("syscall:"));
+}
+
+fn test_zfs_chardev_transport() {
+    unsafe {
+        let p = CString::new("/dev/zfs").unwrap();
+        let fd = libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        assert!(fd >= 0, "open /dev/zfs failed");
+
+        // Invalid magic frame must fail closed with EINVAL.
+        let bad = [0u8; 24];
+        assert_eq!(libc::write(fd, bad.as_ptr().cast(), bad.len()), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
+        // Valid ZFS_IOC_POOL_STATS envelope ("nonexistent" -> ReplyStatus::NotFound = 2).
+        let name = b"nonexistent";
+        let payload_len = (2 + name.len()) as u32;
+        let mut frame = Vec::with_capacity(24 + payload_len as usize);
+        frame.extend_from_slice(&0x4D5A_4653u32.to_le_bytes()); // ZFS_IOCTL_MAGIC
+        frame.extend_from_slice(&1u32.to_le_bytes()); // version 1
+        frame.extend_from_slice(&0x5A05u32.to_le_bytes()); // ZFS_IOC_POOL_STATS
+        frame.extend_from_slice(&0u32.to_le_bytes()); // flags
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.extend_from_slice(&77u32.to_le_bytes()); // seq
+        frame.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        frame.extend_from_slice(name);
+
+        assert_eq!(
+            libc::write(fd, frame.as_ptr().cast(), frame.len()),
+            frame.len() as isize
+        );
+
+        let mut reply = [0u8; 52];
+        assert_eq!(libc::read(fd, reply.as_mut_ptr().cast(), reply.len()), 52);
+        assert_eq!(&reply[0..4], &0x4D5A_4653u32.to_le_bytes());
+        assert_eq!(&reply[8..12], &0x5A05u32.to_le_bytes());
+        assert_eq!(&reply[20..24], &77u32.to_le_bytes());
+        let status = u32::from_le_bytes(reply[24..28].try_into().unwrap());
+        assert_eq!(status, 2); // ReplyStatus::NotFound
+
+        libc::close(fd);
+    }
+}
+
+register_test!(test_uaccess_and_dumpable_hardening);
+register_test!(test_userns_maps_and_overlayfs);
+register_test!(test_perf_event_open_and_moss_trace);
+register_test!(test_zfs_chardev_transport);

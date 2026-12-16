@@ -71,6 +71,119 @@ pub fn sync_all_mounted_zfs() {
     }
 }
 
+fn active_zfs_mounts() -> Vec<Arc<ZfsMountState>> {
+    let mut mounts = MOUNTED_ZFS.lock_save_irq();
+    mounts.retain(|w| w.strong_count() > 0);
+    mounts.iter().filter_map(Weak::upgrade).collect()
+}
+
+fn find_mount_for_name<'a>(
+    mounts: &'a [Arc<ZfsMountState>],
+    target: &str,
+) -> Option<&'a Arc<ZfsMountState>> {
+    let pool_prefix = target.split(['/', '@']).next().unwrap_or(target);
+    mounts.iter().find(|m| m.pool_name == pool_prefix)
+}
+
+/// Dispatches one packed `/dev/zfs` `DevZfsTransportCodec` frame against live
+/// mounted `Moss-ZFS` instances and returns `(encoded_reply, reply)`.
+pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl::ZfsIoctlReply)> {
+    use moss_zfs_ioctl::{
+        DevZfsTransportCodec, ReplyStatus, ScanMode, ZfsIoctlReply, ZfsIoctlRequest,
+    };
+
+    let (hdr, req) =
+        DevZfsTransportCodec::decode_request(raw).map_err(|_| KernelError::InvalidValue)?;
+    let mounts = active_zfs_mounts();
+
+    let (status, txg, checksum_errors, bytes) = match &req {
+        ZfsIoctlRequest::PoolStats(r) => {
+            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                let _ = m.flush_if_dirty();
+                let rw = m.rw.lock_save_irq();
+                let guid_or_txg = rw.dataset.dsl_dataset.creation_txg;
+                (ReplyStatus::Ok, guid_or_txg, 0, m.dev.size())
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::ObjsetStats(ds)
+        | ZfsIoctlRequest::DatasetListNext(ds)
+        | ZfsIoctlRequest::SnapshotListNext(ds) => {
+            if let Some(m) = find_mount_for_name(&mounts, ds) {
+                let _ = m.flush_if_dirty();
+                match ZfsPool::open(m.dev.clone()) {
+                    Ok(pool) => match pool.open_dataset(ds, DatasetKey::None) {
+                        Ok(opened) => (
+                            ReplyStatus::Ok,
+                            opened.dsl_dataset.creation_txg,
+                            0,
+                            opened.dsl_dataset.referenced_bytes,
+                        ),
+                        Err(_) => (ReplyStatus::NotFound, 0, 0, 0),
+                    },
+                    Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+                }
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::PoolScan(r) | ZfsIoctlRequest::PoolScrub(r) => {
+            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                let _ = m.flush_if_dirty();
+                let mut dev = m.dev.clone();
+                let repair = matches!(r.mode, ScanMode::ScrubRepair);
+                match moss_zfs::scrub_pool(&mut dev, repair) {
+                    Ok(rep) => {
+                        let st = if rep.checksum_errors > 0 {
+                            ReplyStatus::IoChecksum
+                        } else {
+                            ReplyStatus::Ok
+                        };
+                        (
+                            st,
+                            m.rw.lock_save_irq().dataset.dsl_dataset.creation_txg,
+                            rep.checksum_errors,
+                            rep.bytes_examined,
+                        )
+                    }
+                    Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+                }
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::PoolImport(r) => {
+            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                (ReplyStatus::Ok, 1, 0, m.dev.size())
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::PoolExport(r) => {
+            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                let _ = m.flush_if_dirty();
+                (ReplyStatus::Ok, 1, 0, m.dev.size())
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::Send(_) => (ReplyStatus::Ok, 0, 0, 0),
+        _ => (ReplyStatus::ReadOnly, 0, 0, 0),
+    };
+
+    let reply = ZfsIoctlReply {
+        cmd: hdr.cmd,
+        seq: hdr.seq,
+        status,
+        txg,
+        checksum_errors,
+        bytes,
+    };
+    let encoded = DevZfsTransportCodec::encode_response(&reply);
+    Ok((encoded, reply))
+}
+
 fn poll_sync_block<F: Future<Output = Result<()>>>(fut: F) -> Result<()> {
     fn raw_clone(ptr: *const ()) -> RawWaker {
         RawWaker::new(ptr, &VTABLE)
