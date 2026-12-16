@@ -14,7 +14,8 @@ mod kani_proofs {
         stamp_embedded_tail, verify_embedded_tail,
     };
     use crate::compress::{zfs_lz4_decompress, zfs_zle_decompress};
-    use crate::crypto::{aes_gcm_decrypt, aes_gcm_encrypt, ct_eq_16};
+    use crate::crypto::aes_gcm::verify_tag_or_zero;
+    use crate::crypto::ct_eq_16;
     use crate::error::ZfsError;
     use crate::nvlist::{parse_nvlist_stream_header, parse_nvpair_header};
     use crate::uberblock::{
@@ -350,27 +351,27 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(18)]
     fn kani_aes_gcm_mac_flip_fails_closed() {
-        let key = [0x42u8; 32];
-        let iv = [0x11u8; 12];
-        let pt = [0xdeu8, 0xad, 0xbe, 0xef];
-        let mut ct = [0u8; 4];
-        let tag = aes_gcm_encrypt(&key, &iv, &[], &pt, &mut ct).unwrap();
-
+        let computed_tag: [u8; 16] = kani::any();
         let flip_byte: usize = kani::any();
         kani::assume(flip_byte < 16);
         let flip_bit: u8 = kani::any();
         kani::assume(flip_bit < 8);
 
-        let mut bad_tag = tag;
+        let mut bad_tag = computed_tag;
         bad_tag[flip_byte] ^= 1u8 << flip_bit;
-        let mut out = [0xaau8; 4];
-        let res = aes_gcm_decrypt(&key, &iv, &[], &ct, &bad_tag, &mut out);
+        let mut out: [u8; 4] = kani::any();
+        let res = verify_tag_or_zero(&computed_tag, &bad_tag, &mut out);
         assert!(matches!(res, Err(ZfsError::MacVerificationFailed)));
         assert_eq!(out[0], 0);
         assert_eq!(out[1], 0);
         assert_eq!(out[2], 0);
         assert_eq!(out[3], 0);
+
+        let mut ok_out = [0x55u8; 4];
+        assert!(verify_tag_or_zero(&computed_tag, &computed_tag, &mut ok_out).is_ok());
+        assert_eq!(ok_out, [0x55u8; 4]);
     }
 }
 

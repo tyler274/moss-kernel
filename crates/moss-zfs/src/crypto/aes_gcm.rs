@@ -297,6 +297,21 @@ pub fn aes_gcm_encrypt(
     Ok(tag)
 }
 
+/// Constant-time authentication tag gate used by [`aes_gcm_decrypt`] before
+/// releasing plaintext. On any mismatch, zeroes `plaintext_out` and returns
+/// `Err(ZfsError::MacVerificationFailed)`.
+pub(crate) fn verify_tag_or_zero(
+    computed_tag: &[u8; 16],
+    expected_tag: &[u8; 16],
+    plaintext_out: &mut [u8],
+) -> Result<(), ZfsError> {
+    if !ct_eq_16(computed_tag, expected_tag) {
+        plaintext_out.fill(0);
+        return Err(ZfsError::MacVerificationFailed);
+    }
+    Ok(())
+}
+
 /// Decrypt and authenticate `ciphertext` with AES-GCM (fail-closed).
 ///
 /// Verifies `expected_tag` in constant time BEFORE releasing plaintext. On any
@@ -328,10 +343,7 @@ pub fn aes_gcm_decrypt(
     let mut computed_tag = [0u8; 16];
     gctr(&cipher, j0, &s, &mut computed_tag);
 
-    if !ct_eq_16(&computed_tag, expected_tag) {
-        plaintext_out.fill(0);
-        return Err(ZfsError::MacVerificationFailed);
-    }
+    verify_tag_or_zero(&computed_tag, expected_tag, plaintext_out)?;
 
     let icb = inc32(j0);
     gctr(&cipher, icb, ciphertext, plaintext_out);
