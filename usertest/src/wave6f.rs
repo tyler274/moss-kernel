@@ -57,6 +57,7 @@ fn test_seccomp_abi_confusion_and_stacking() {
 
     const SECCOMP_SET_MODE_FILTER: usize = 1;
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
     const BPF_LD: u16 = 0x00;
     const BPF_W: u16 = 0x00;
@@ -166,6 +167,51 @@ fn test_seccomp_abi_confusion_and_stacking() {
             }
             if raw_syscall0(libc::SYS_getppid as u64) != -(libc::EACCES as i64) {
                 libc::_exit(9);
+            }
+
+            // Fail-closed SECCOMP_RET_USER_NOTIF without supervisor -> -ENOSYS.
+            let notif_egid_insns = [
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 1,
+                    k: libc::SYS_getegid as u32,
+                },
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_USER_NOTIF,
+                },
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_ALLOW,
+                },
+            ];
+            let p_notif = SockFprog {
+                len: notif_egid_insns.len() as u16,
+                _pad: [0; 3],
+                filter: notif_egid_insns.as_ptr(),
+            };
+            if libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                0usize,
+                &raw const p_notif,
+            ) != 0
+            {
+                libc::_exit(10);
+            }
+            if raw_syscall0(libc::SYS_getegid as u64) != -(libc::ENOSYS as i64) {
+                libc::_exit(11);
             }
             libc::_exit(0);
         }
@@ -379,6 +425,23 @@ fn test_libkernel_rt_acl_cbs_and_quarantine() {
             Some(libc::EPERM)
         );
 
+        // Partition ID aliasing via % 32 (part_id + 32) must be rejected with EINVAL.
+        assert_eq!(
+            libc::syscall(
+                libc::SYS_prctl,
+                PR_MOSS_PARTITION_ACL,
+                0u64,
+                (part_id as u64) + 32,
+                0u64,
+                0u64
+            ),
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
         // Authorize -> allowed -> revoke -> denied.
         assert_eq!(
             libc::syscall(
@@ -425,17 +488,53 @@ fn test_libkernel_rt_acl_cbs_and_quarantine() {
             -1
         );
 
-        // CBS admission: 1ms / 10ms accepted; 9.6ms / 10ms (>95%) rejected with EBUSY.
+        // CBS admission: 50ms / 200ms accepted; burn a bounded slice and confirm
+        // elapsed_ns decreases rt_budget monotonically without instant 0-drain;
+        // 9.6ms / 10ms (>95%) rejected with EBUSY.
         assert_eq!(
             libc::syscall(
                 libc::SYS_prctl,
                 PR_MOSS_SET_CBS_BUDGET,
-                1_000_000u64,
-                10_000_000u64,
+                50_000_000u64,
+                200_000_000u64,
                 0u64,
                 0u64
             ),
             0
+        );
+        let part_prefix = format!("part[{part_id}] ");
+        let parse_rt_budget = |text: &str| -> u64 {
+            let line = text
+                .lines()
+                .find(|l| l.trim_start().starts_with(&part_prefix))
+                .expect("partition line in /proc/kdebug");
+            line.split_whitespace()
+                .find_map(|tok| tok.strip_prefix("rt_budget="))
+                .expect("rt_budget token")
+                .parse::<u64>()
+                .expect("rt_budget numeric")
+        };
+        let mut observed_budget = 50_000_000u64;
+        for _ in 0..40 {
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 2_000_000,
+            };
+            libc::nanosleep(&raw const ts, core::ptr::null_mut());
+            let mut sum = 0u64;
+            for j in 0..50_000u64 {
+                sum = sum.wrapping_add(core::ptr::read_volatile(&raw const j));
+            }
+            core::hint::black_box(sum);
+            let kdbg = fs::read_to_string("/proc/kdebug").unwrap();
+            observed_budget = parse_rt_budget(&kdbg);
+            if observed_budget < 50_000_000 {
+                break;
+            }
+        }
+        assert!(
+            observed_budget > 0 && observed_budget < 50_000_000,
+            "expected bounded CBS drain (0 < rt_budget < 50_000_000), got {observed_budget}"
         );
         assert_eq!(
             libc::syscall(
@@ -474,6 +573,23 @@ fn test_libkernel_rt_acl_cbs_and_quarantine() {
         let mut st = 0;
         assert_eq!(libc::waitpid(pid, &mut st, 0), pid);
         assert!(libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGSEGV);
+
+        // Re-arming a fault policy on an already-quarantined partition must fail with EPERM.
+        assert_eq!(
+            libc::syscall(
+                libc::SYS_prctl,
+                PR_MOSS_SET_FAULT_POLICY,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+            ),
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
     }
 
     let kdebug = fs::read_to_string("/proc/kdebug").unwrap();

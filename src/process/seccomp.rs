@@ -118,10 +118,8 @@ pub fn evaluate(ctx: &ProcessCtx, data: SeccompData) -> SeccompVerdict {
                 winning = stack_results(winning, res);
             }
             match winning & SECCOMP_RET_ACTION_FULL {
-                SECCOMP_RET_ALLOW
-                | SECCOMP_RET_LOG
-                | SECCOMP_RET_TRACE
-                | SECCOMP_RET_USER_NOTIF => SeccompVerdict::Allow,
+                SECCOMP_RET_ALLOW | SECCOMP_RET_LOG | SECCOMP_RET_TRACE => SeccompVerdict::Allow,
+                SECCOMP_RET_USER_NOTIF => SeccompVerdict::Errno(38),
                 SECCOMP_RET_ERRNO => SeccompVerdict::Errno(winning & SECCOMP_RET_DATA),
                 SECCOMP_RET_TRAP => SeccompVerdict::Trap,
                 SECCOMP_RET_KILL_PROCESS => SeccompVerdict::KillProcess,

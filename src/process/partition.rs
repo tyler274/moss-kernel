@@ -28,9 +28,7 @@ use libkernel_rt::{
     fault_policy::{
         AtomicPartitionBudget, FaultAction, FaultOutcome, FaultPolicyConfig, PartitionFaultState,
     },
-    partition::{
-        MAX_PARTITIONS as RT_MAX_PARTITIONS, PartitionAclMatrix, PartitionId as RtPartitionId,
-    },
+    partition::{PartitionAclMatrix, PartitionId as RtPartitionId},
 };
 
 /// Maximum number of concurrent non-root user partitions retained globally.
@@ -101,7 +99,7 @@ impl PartitionRecord {
         caps: PartitionCaps,
         quota: PartitionQuota,
     ) -> Self {
-        let rt_id = u16::try_from(id.raw() % (RT_MAX_PARTITIONS as u32))
+        let rt_id = u16::try_from(id.raw())
             .ok()
             .and_then(|v| RtPartitionId::new(v).ok());
         Self {
@@ -140,8 +138,7 @@ fn acl_matrix() -> &'static SpinLock<PartitionAclMatrix> {
 }
 
 fn to_rt_part_id(id: u32) -> Result<RtPartitionId> {
-    let slot =
-        u16::try_from(id % (RT_MAX_PARTITIONS as u32)).map_err(|_| KernelError::InvalidValue)?;
+    let slot = u16::try_from(id).map_err(|_| KernelError::InvalidValue)?;
     RtPartitionId::new(slot).map_err(map_rt_err)
 }
 
@@ -221,7 +218,7 @@ pub fn charge_cbs_runtime(task: &Task, elapsed_ns: u64) {
     let mut cbs_guard = part.rt_cbs.lock_save_irq();
     if let Some(ref mut srv) = *cbs_guard {
         let now_ns = monotonic_now_ns();
-        let _throttled = srv.consume_and_check_throttle(now_ns, elapsed_ns);
+        let _throttled = srv.consume_and_check_throttle(elapsed_ns, now_ns);
         let _ = part.rt_budget.replenish(srv.remaining_budget_ns);
     }
 }
@@ -354,6 +351,16 @@ pub fn configure_fault_policy(
         return Err(KernelError::NotPermitted);
     }
 
+    if part.rt_budget.snapshot().1
+        || part
+            .rt_fault_state
+            .lock_save_irq()
+            .as_ref()
+            .is_some_and(PartitionFaultState::is_quarantined)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+
     let mut fr = task.fault_recovery.lock_save_irq();
     // Always discard any unconsumed recovery frame across policy transitions.
     fr.pending_recovered_ctx = None;
@@ -478,6 +485,16 @@ pub fn arm_checkpoint(
         }
         snapshot.set_stack_pointer(custom_rsp as usize);
     }
+    if part.rt_budget.snapshot().1
+        || part
+            .rt_fault_state
+            .lock_save_irq()
+            .as_ref()
+            .is_some_and(PartitionFaultState::is_quarantined)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+
     let mut fr = task.fault_recovery.lock_save_irq();
     fr.checkpoint = Some(snapshot);
     Ok(0)
