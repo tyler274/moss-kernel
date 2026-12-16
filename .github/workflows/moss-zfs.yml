@@ -189,11 +189,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Rust (nightly for Miri)
+      - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: nightly
-          components: miri, rust-src
           rustflags: ""
 
       - name: Check formatting
@@ -215,7 +213,9 @@ jobs:
         working-directory: crates/moss-zfs-ioctl
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
-        run: cargo +nightly miri test --target x86_64-unknown-linux-gnu --lib -- --skip ioctl_request_roundtrip --skip ioctl_reply_roundtrip --skip drr_stream_roundtrip
+        run: |
+          rustup component add miri
+          cargo +nightly miri test --target x86_64-unknown-linux-gnu --lib -- --skip ioctl_request_roundtrip --skip ioctl_reply_roundtrip --skip drr_stream_roundtrip
 
       - name: Install Kani & run bounded proofs
         working-directory: crates/moss-zfs-ioctl
