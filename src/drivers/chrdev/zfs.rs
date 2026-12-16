@@ -9,6 +9,7 @@ use libkernel::{
     error::{FsError, KernelError, Result},
     fs::{OpenFlags, attr::FilePermissions},
     memory::address::UA,
+    proc::caps::CapabilitiesFlags,
 };
 use log::info;
 use moss_zfs_ioctl::{
@@ -23,8 +24,40 @@ use crate::{
     },
     kernel_driver,
     memory::uaccess::{copy_from_user_slice, copy_to_user_slice, validate_user_buf},
+    sched::current_work,
     sync::SpinLock,
 };
+
+struct ZeroizeVec(Vec<u8>);
+
+impl Drop for ZeroizeVec {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        core::hint::black_box(self.0.as_slice());
+    }
+}
+
+fn check_zfs_cmd_privilege(cmd: ZfsIoctlCmd) -> Result<()> {
+    let read_only = matches!(
+        cmd,
+        ZfsIoctlCmd::PoolStats
+            | ZfsIoctlCmd::ObjsetStats
+            | ZfsIoctlCmd::DatasetListNext
+            | ZfsIoctlCmd::SnapshotListNext
+            | ZfsIoctlCmd::GetHolds
+    );
+    if read_only {
+        return Ok(());
+    }
+    let caller = current_work();
+    let creds = caller.creds.lock_save_irq();
+    let euid: u32 = creds.euid().into();
+    if euid == 0 || creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(KernelError::NotPermitted)
+    }
+}
 
 struct ZfsCharFileOps {
     pending_reply: SpinLock<Vec<u8>>,
@@ -63,9 +96,12 @@ impl FileOps for ZfsCharFileOps {
             return Err(KernelError::InvalidValue);
         }
         validate_user_buf(buf, count)?;
-        let mut raw = vec![0u8; count];
-        copy_from_user_slice(buf, &mut raw).await?;
-        let (encoded, _reply) = crate::drivers::fs::zfs::handle_zfs_ioctl_envelope(&raw)?;
+        let mut raw = ZeroizeVec(vec![0u8; count]);
+        copy_from_user_slice(buf, &mut raw.0).await?;
+        let hdr = ZfsIoctlHeader::decode(&raw.0[..ZFS_IOCTL_HEADER_SIZE])
+            .map_err(|_| KernelError::InvalidValue)?;
+        check_zfs_cmd_privilege(hdr.cmd)?;
+        let (encoded, _reply) = crate::drivers::fs::zfs::handle_zfs_ioctl_envelope(&raw.0)?;
         *self.pending_reply.lock_save_irq() = encoded;
         Ok(count)
     }
@@ -83,6 +119,7 @@ impl FileOps for ZfsCharFileOps {
 
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
         let cmd = ZfsIoctlCmd::from_raw(request as u32).map_err(|_| KernelError::NotATty)?;
+        check_zfs_cmd_privilege(cmd)?;
         let user_ptr = UA::from_value(argp);
         validate_user_buf(user_ptr, ZFS_IOCTL_HEADER_SIZE)?;
 
@@ -92,12 +129,27 @@ impl FileOps for ZfsCharFileOps {
         if hdr.cmd != cmd {
             return Err(KernelError::InvalidValue);
         }
+        let payload_len = hdr.payload_len as usize;
+        if payload_len > ZFS_IOCTL_MAX_PAYLOAD {
+            return Err(KernelError::InvalidValue);
+        }
 
-        let total_len = ZFS_IOCTL_HEADER_SIZE + (hdr.payload_len as usize);
-        validate_user_buf(user_ptr, total_len.max(52))?;
-        let mut raw = vec![0u8; total_len];
-        copy_from_user_slice(user_ptr, &mut raw).await?;
-        let (encoded, reply) = crate::drivers::fs::zfs::handle_zfs_ioctl_envelope(&raw)?;
+        let total_len = ZFS_IOCTL_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or(KernelError::InvalidValue)?;
+        let mut raw = ZeroizeVec(vec![0u8; total_len]);
+        // Keep the already-validated header bytes instead of re-fetching them from user memory (no double-fetch TOCTOU).
+        raw.0[..ZFS_IOCTL_HEADER_SIZE].copy_from_slice(&hdr_bytes);
+        if payload_len > 0 {
+            let payload_ptr = UA::from_value(
+                argp.checked_add(ZFS_IOCTL_HEADER_SIZE)
+                    .ok_or(KernelError::Fault)?,
+            );
+            validate_user_buf(payload_ptr, payload_len)?;
+            copy_from_user_slice(payload_ptr, &mut raw.0[ZFS_IOCTL_HEADER_SIZE..]).await?;
+        }
+        let (encoded, reply) = crate::drivers::fs::zfs::handle_zfs_ioctl_envelope(&raw.0)?;
+        validate_user_buf(user_ptr, encoded.len())?;
         copy_to_user_slice(&encoded, user_ptr).await?;
 
         match reply.status {

@@ -138,6 +138,21 @@ fn test_uaccess_and_dumpable_hardening() {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EINVAL)
         );
+
+        // PR_SET_DUMPABLE must reject suidsafe (2) and upper-bit non-boolean values.
+        assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 2, 0, 0, 0), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            libc::prctl(libc::PR_SET_DUMPABLE, 1usize << 32, 0, 0, 0),
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
     }
 }
 
@@ -254,7 +269,45 @@ fn test_perf_event_open_and_moss_trace() {
 
         let mut val: u64 = 0;
         assert_eq!(libc::read(pfd, (&raw mut val).cast(), 8), 8);
+
+        // Verify PERF_EVENT_IOC_DISABLE freezes elapsed counts rather than discarding them.
+        const PERF_EVENT_IOC_ENABLE: libc::Ioctl = 0x2400;
+        const PERF_EVENT_IOC_DISABLE: libc::Ioctl = 0x2401;
+        assert_eq!(libc::ioctl(pfd, PERF_EVENT_IOC_ENABLE, 0), 0);
+        libc::usleep(5_000);
+        assert_eq!(libc::ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0), 0);
+        let mut frozen: u64 = 0;
+        assert_eq!(libc::read(pfd, (&raw mut frozen).cast(), 8), 8);
+        assert!(frozen > 0, "disabled counter discarded elapsed progress");
+        libc::usleep(5_000);
+        let mut frozen_after: u64 = 0;
+        assert_eq!(libc::read(pfd, (&raw mut frozen_after).cast(), 8), 8);
+        assert_eq!(frozen_after, frozen, "disabled counter kept advancing");
         libc::close(pfd);
+
+        // Unprivileged system-wide perf_event_open(pid = -1, cpu = 0) must return EPERM.
+        let unpriv = libc::fork();
+        assert!(unpriv >= 0);
+        if unpriv == 0 {
+            if libc::setgid(1000) != 0 || libc::setuid(1000) != 0 {
+                libc::_exit(20);
+            }
+            let r = libc::syscall(
+                SYS_PERF_EVENT_OPEN,
+                &raw const attr,
+                -1i32,
+                0i32,
+                -1i32,
+                8usize,
+            );
+            if r != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                libc::_exit(21);
+            }
+            libc::_exit(0);
+        }
+        let mut st = 0;
+        assert_eq!(libc::waitpid(unpriv, &mut st, 0), unpriv);
+        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
     }
 
     let mut trace = Vec::new();

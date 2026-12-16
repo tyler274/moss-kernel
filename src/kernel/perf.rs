@@ -237,15 +237,19 @@ impl PerfEventFileOps {
         }
     }
 
+    fn running_delta(&self) -> u64 {
+        let now_ns = uptime().as_nanos() as u64;
+        let cur = raw_counter_sample(&self.attr, now_ns);
+        let base = self.base_value.load(Ordering::Acquire);
+        cur.saturating_sub(base)
+    }
+
     fn current_value(&self) -> u64 {
         let acc = self.accumulated.load(Ordering::Acquire);
         if !self.enabled.load(Ordering::Acquire) {
             return acc;
         }
-        let now_ns = uptime().as_nanos() as u64;
-        let cur = raw_counter_sample(&self.attr, now_ns);
-        let base = self.base_value.load(Ordering::Acquire);
-        acc.saturating_add(cur.saturating_sub(base))
+        acc.saturating_add(self.running_delta())
     }
 }
 
@@ -319,8 +323,8 @@ impl FileOps for PerfEventFileOps {
             }
             PERF_EVENT_IOC_DISABLE => {
                 if self.enabled.swap(false, Ordering::AcqRel) {
-                    let val = self.current_value();
-                    self.accumulated.store(val, Ordering::Release);
+                    let delta = self.running_delta();
+                    self.accumulated.fetch_add(delta, Ordering::AcqRel);
                 }
                 Ok(0)
             }
@@ -350,6 +354,28 @@ pub async fn sys_perf_event_open(
     if pid == -1 && cpu == -1 {
         return Err(KernelError::InvalidValue);
     }
+    {
+        use libkernel::proc::caps::CapabilitiesFlags;
+        let caller = current_work();
+        if pid == -1 {
+            let creds = caller.creds.lock_save_irq();
+            let caller_euid: u32 = creds.euid().into();
+            let permitted = caller_euid == 0
+                || creds.caps().is_capable(CapabilitiesFlags::CAP_PERFMON)
+                || creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN);
+            if !permitted {
+                return Err(KernelError::NotPermitted);
+            }
+        } else if pid > 0 {
+            let target = crate::process::find_task_by_tid(crate::process::Tid::from_pid_t(pid))
+                .ok_or(KernelError::NoProcess)?;
+            crate::process::ptrace::check_ptrace_or_vm_access(
+                &caller,
+                &target,
+                libkernel_security::ptrace::PtraceMode::Read,
+            )?;
+        }
+    }
     if group_fd != -1 {
         let _ = ctx
             .shared()
@@ -360,7 +386,8 @@ pub async fn sys_perf_event_open(
     }
 
     validate_user_buf(attr_ptr.to_untyped(), PERF_EVENT_ATTR_MIN_SIZE)?;
-    let size_ptr = TUA::<UserU32>::from_value(attr_ptr.value() + 4);
+    let size_ptr =
+        TUA::<UserU32>::from_value(attr_ptr.value().checked_add(4).ok_or(KernelError::Fault)?);
     let raw_size = copy_from_user(size_ptr).await?.0;
     let user_size = if raw_size == 0 {
         PERF_EVENT_ATTR_MIN_SIZE

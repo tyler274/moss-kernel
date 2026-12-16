@@ -134,26 +134,22 @@ pub fn scrub_kmsg_bytes(raw: &[u8], has_cap_syslog: bool) -> Vec<u8> {
     if has_cap_syslog {
         return raw.to_vec();
     }
-    let Ok(text) = core::str::from_utf8(raw) else {
-        return raw.to_vec();
-    };
-    let mut out = alloc::string::String::with_capacity(text.len());
-    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 10 < bytes.len()
-            && bytes[i] == b'0'
-            && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
-            && bytes[i + 2..i + 6]
+    while i < raw.len() {
+        if i + 10 < raw.len()
+            && raw[i] == b'0'
+            && (raw[i + 1] == b'x' || raw[i + 1] == b'X')
+            && raw[i + 2..i + 6]
                 .iter()
                 .all(|b| b.eq_ignore_ascii_case(&b'f'))
-            && bytes[i + 6].is_ascii_hexdigit()
+            && raw[i + 6].is_ascii_hexdigit()
         {
             let mut end = i + 2;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() && end - (i + 2) < 16 {
+            while end < raw.len() && raw[end].is_ascii_hexdigit() && end - (i + 2) < 16 {
                 end += 1;
             }
-            if let Ok(hex) = core::str::from_utf8(&bytes[i + 2..end])
+            if let Ok(hex) = core::str::from_utf8(&raw[i + 2..end])
                 && let Ok(val) = u64::from_str_radix(hex, 16)
             {
                 let masked = libkernel_security::mitigations::scrub_kptr(
@@ -161,15 +157,16 @@ pub fn scrub_kmsg_bytes(raw: &[u8], has_cap_syslog: bool) -> Vec<u8> {
                     libkernel_security::mitigations::KptrRestrict::CapSyslogOnly,
                     false,
                 );
-                out.push_str(&alloc::format!("{masked:#018x}"));
+                let formatted = alloc::format!("{masked:#018x}");
+                out.extend_from_slice(formatted.as_bytes());
                 i = end;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        out.push(raw[i]);
         i += 1;
     }
-    out.into_bytes()
+    out
 }
 
 pub async fn sys_syslog(

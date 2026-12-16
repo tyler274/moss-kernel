@@ -147,6 +147,9 @@ pub async fn sys_prctl(
             .dumpable
             .load(core::sync::atomic::Ordering::Acquire) as usize),
         PR_SET_DUMPABLE => {
+            if arg1 > 1 {
+                return Err(KernelError::InvalidValue);
+            }
             let state = libkernel_security::ptrace::DumpableState::from_raw(arg1 as u32)
                 .ok_or(KernelError::InvalidValue)?;
             ctx.shared()

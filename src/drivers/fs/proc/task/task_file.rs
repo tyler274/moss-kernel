@@ -288,6 +288,25 @@ Threads:\t{tasks}\n",
     fn write_userns_file(&self, buf: &[u8]) -> libkernel::error::Result<usize> {
         let target = find_task_by_tid(self.tid).ok_or(FsError::NotFound)?;
         let caller = current_work();
+        // Require unshared user namespace so root userns state cannot be corrupted.
+        if !target.in_user_ns.load(Ordering::Acquire) {
+            return Err(KernelError::NotPermitted);
+        }
+        // Only the target thread group itself, a ptrace-authorized caller, or CAP_SYS_ADMIN may write maps.
+        if caller.process.tgid != target.process.tgid {
+            let caller_is_admin = caller
+                .creds
+                .lock_save_irq()
+                .caps()
+                .is_capable(CapabilitiesFlags::CAP_SYS_ADMIN);
+            if !caller_is_admin {
+                crate::process::ptrace::check_ptrace_or_vm_access(
+                    &caller,
+                    &target,
+                    libkernel_security::ptrace::PtraceMode::Attach,
+                )?;
+            }
+        }
         let text = core::str::from_utf8(buf).map_err(|_| KernelError::InvalidValue)?;
         let ns = target.user_ns.lock_save_irq().clone();
         let mut st = ns.lock_save_irq();
@@ -325,7 +344,13 @@ Threads:\t{tasks}\n",
                     .next()
                     .and_then(|s| s.parse().ok())
                     .ok_or(KernelError::InvalidValue)?;
-                if count == 0 || parts.next().is_some() {
+                if count == 0
+                    || inside == u32::MAX
+                    || outside == u32::MAX
+                    || inside.checked_add(count).is_none()
+                    || outside.checked_add(count).is_none()
+                    || parts.next().is_some()
+                {
                     return Err(KernelError::InvalidValue);
                 }
 
