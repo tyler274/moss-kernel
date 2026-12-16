@@ -325,13 +325,19 @@ fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     }
 
     if import_all || search_dir.is_some() {
+        let selector = match images.as_slice() {
+            [] => None,
+            [pool] if !import_all => Some(pool.as_str()),
+            _ if import_all => return Err(String::from("-a cannot be combined with a pool")),
+            _ => return Err(String::from("-d accepts at most one pool name or GUID")),
+        };
         let dir = search_dir.as_deref().unwrap_or(".");
-        return cmd_import_dir(dir, no_mount, json, out);
+        return cmd_import_dir(dir, selector, no_mount, json, out);
     }
 
     if images.is_empty() {
         return Err(String::from(
-            "usage: zpool import [-a] [-d <dir>] [-N] [--json] [<pool.img...>]",
+            "usage: zpool import [-N] [--json] (-a [-d <dir>] | -d <dir> [<pool|guid>] | <pool.img...>)",
         ));
     }
     let mut json_entries = Vec::new();
@@ -393,6 +399,7 @@ struct DiscoveredVdev {
 
 fn cmd_import_dir(
     dir: &str,
+    selector: Option<&str>,
     no_mount: bool,
     json: bool,
     out: &mut dyn Write,
@@ -428,12 +435,37 @@ fn cmd_import_dir(
             });
     }
 
-    let mut json_entries = Vec::new();
-    for (pool_guid, members) in groups {
+    // Resolve names using the winning label, not a stale member from before a rename.
+    // Check uniqueness before opening any pool or emitting partial results.
+    let mut selected = Vec::new();
+    for (&pool_guid, members) in &groups {
         let best = members
             .iter()
             .max_by_key(|m| (m.txg, m.valid_labels))
             .ok_or_else(|| String::from("empty vdev group"))?;
+        if let Some(pool) = selector
+            && pool
+                .parse::<u64>()
+                .map_or_else(|_| pool != best.pool_name, |id| id != pool_guid)
+        {
+            continue;
+        }
+        selected.push((pool_guid, members, best));
+    }
+    if let Some(pool) = selector {
+        match selected.len() {
+            0 => return Err(format!("cannot import `{pool}`: no such pool available")),
+            1 => {}
+            _ => {
+                return Err(format!(
+                    "multiple pools named `{pool}`; specify a pool GUID"
+                ));
+            }
+        }
+    }
+
+    let mut json_entries = Vec::new();
+    for (pool_guid, members, best) in selected {
         let is_raidz = best.vdev_tree.vdev_type == "raidz";
         if !is_raidz && best.vdev_tree.children.len() > 1 {
             return Err(format!(

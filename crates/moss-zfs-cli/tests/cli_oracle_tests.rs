@@ -932,6 +932,51 @@ fn defensive_checks_and_invalid_flags() {
 }
 
 #[test]
+fn import_directory_selects_root_pool_by_name_or_guid() {
+    let dir = std::env::temp_dir().join(format!("moss-zfs-select-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let create = |name, file: &str| {
+        run_cli(&["zpool", "create", name, dir.join(file).to_str().unwrap()]).unwrap();
+    };
+    create("rpool", "root.img");
+    create("data", "data.img");
+    let import = |selector: &str| {
+        run_cli(&[
+            "zpool",
+            "import",
+            "-N",
+            "-d",
+            dir.to_str().unwrap(),
+            selector,
+        ])
+    };
+    let root = import("rpool").unwrap();
+    assert!(root.contains("pool: rpool"));
+    assert!(root.contains("nomount=true"));
+    assert!(!root.contains("pool: data"));
+    let guid = root
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("id: "))
+        .unwrap();
+    assert!(import("missing").unwrap_err().contains("no such pool"));
+    assert!(
+        run_cli(&[
+            "zpool",
+            "import",
+            "-a",
+            "-d",
+            dir.to_str().unwrap(),
+            "rpool"
+        ])
+        .is_err()
+    );
+    create("rpool", "other.img");
+    assert!(import("rpool").unwrap_err().contains("multiple pools"));
+    assert_eq!(import(guid).unwrap(), root);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn scrub_wait_and_recursive_descending_sort() {
     let img = std::env::temp_dir().join(format!("moss-zfs-m6m-{}.img", std::process::id()));
     std::fs::File::create_new(&img)
