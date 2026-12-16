@@ -14,7 +14,7 @@
 //! - **ZFS-M5 & ZFS-FV**: Snapshot & CoW clone creation, dirty-pool ZIL replay, online
 //!   self-healing scrub across vdev labels `L0..L3` & multi-DVA mirrors, and 22 bounded Kani proofs.
 
-#![no_std]
+#![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -26,16 +26,20 @@ pub mod accel;
 pub mod blkptr;
 pub mod checksum;
 pub mod compress;
+pub mod concurrent;
 pub mod crypto;
 pub mod dmu;
 pub mod error;
 pub mod label;
+#[cfg(all(test, loom))]
+pub mod loom_tests;
 pub mod nvlist;
 pub mod pool;
 pub mod raidz;
 pub mod sa;
 pub mod scrub;
 pub mod spacemap;
+mod sync_prim;
 pub mod txg;
 pub mod uberblock;
 pub mod verify;
@@ -54,6 +58,11 @@ pub use checksum::{
 pub use compress::{
     ZLE_DEFAULT_N, ZstdHeaderMeta, decompress, lz4_decompress_block, zfs_lz4_decompress,
     zfs_zle_decompress, zfs_zstd_decompress, zfs_zstd_parse_header, zstd_decompress_frame,
+};
+pub use concurrent::{
+    ArcInsertOutcome, ArcLookupOutcome, ArcPinGuard, ArcStats, MetaslabGuardStats,
+    MetaslabTxgGuard, TXG_RING_SLOTS, TxgCoordinator, TxgPhase, TxgSyncRecord, TxgWriteTicket,
+    ZfsArc, ZioChildCompletion, ZioFanIn, ZioFanInOutcome,
 };
 pub use crypto::{
     IvNonceGenerator, WrappedKeyParams, WrappingKey, ZioCryptKey, ZioCryptSuite, aes_gcm_decrypt,

@@ -11,8 +11,11 @@ description = "Pure-Rust no_std OpenZFS on-disk structures, checksums, XDR nvlis
 default = []
 std = []
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [lints.clippy]
 semicolon_if_nothing_returned = "warn"

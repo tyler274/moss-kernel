@@ -112,6 +112,8 @@ pub enum ZfsError {
     InvalidRaidz(&'static str),
     /// RAIDZ erasure count exceeds parity tolerance (`1` for RAIDZ1, `2` for RAIDZ2).
     RaidzReconstructionFailed,
+    /// Concurrent TXG/ARC/ZIO/metaslab coordinator state rejected the transition.
+    InvalidConcurrencyState(&'static str),
 }
 
 impl fmt::Display for ZfsError {
@@ -221,6 +223,9 @@ impl fmt::Display for ZfsError {
             Self::InvalidRaidz(msg) => write!(f, "invalid OpenZFS RAIDZ geometry: {msg}"),
             Self::RaidzReconstructionFailed => {
                 write!(f, "RAIDZ failure count exceeds parity tolerance")
+            }
+            Self::InvalidConcurrencyState(msg) => {
+                write!(f, "invalid ZFS concurrency state: {msg}")
             }
         }
     }
