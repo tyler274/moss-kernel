@@ -48,10 +48,9 @@ mod auxv;
 const LINKER_BIAS: usize = 0x0000_7000_0000_0000;
 const PROG_BIAS: usize = 0x0000_5000_0000_0000;
 
-#[cfg(target_arch = "x86_64")]
+// Place user stacks well below `libkernel_security::uaccess::USER_VA_MAX`
+// (`0x0000_7FFF_FFFF_F000`) on every architecture so stack locals pass uaccess bounds.
 const STACK_END: usize = 0x0000_7800_0000_0000;
-#[cfg(not(target_arch = "x86_64"))]
-const STACK_END: usize = 0x0000_8000_0000_0000;
 const STACK_SZ: usize = 0x2000 * 0x400;
 const STACK_START: usize = STACK_END - STACK_SZ;
 
