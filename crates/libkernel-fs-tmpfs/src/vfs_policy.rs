@@ -104,6 +104,13 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig {
+            // File-backed seed replay requires getcwd, unavailable in isolated Miri.
+            #[cfg(miri)]
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
         #[test]
         fn follow_count(links in 1u32..100, follow_last: bool) {
             let result = (1..=links).try_fold(0, |used, i| charge_link(used, i == links, follow_last));

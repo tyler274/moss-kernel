@@ -36,6 +36,13 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig {
+            // File-backed seed replay requires getcwd, unavailable in isolated Miri.
+            #[cfg(miri)]
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
         #[test]
         fn extent_matches_widened_end(start: u64, len: u64, limit: u64) {
             let end = u128::from(start) + u128::from(len);
