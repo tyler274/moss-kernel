@@ -18,7 +18,7 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU8, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use libkernel::{
     fs::pathbuf::PathBuf,
     memory::{
@@ -92,6 +92,8 @@ impl OwnedTask {
             uts_hostname: SpinLock::new(Arc::new(SpinLock::new(alloc::string::String::from(
                 "moss-machine",
             )))),
+            uts_is_private: AtomicBool::new(false),
+            in_user_ns: AtomicBool::new(false),
             mount_ns: SpinLock::new(None),
         };
 
@@ -137,6 +139,8 @@ impl OwnedTask {
             uts_hostname: SpinLock::new(Arc::new(SpinLock::new(
                 crate::kernel::hostname::hostname().lock_save_irq().clone(),
             ))),
+            uts_is_private: AtomicBool::new(false),
+            in_user_ns: AtomicBool::new(false),
             mount_ns: SpinLock::new(None),
         };
 

@@ -245,7 +245,7 @@ pub async fn sys_munmap(ctx: &ProcessCtx, addr: VA, len: usize) -> Result<usize>
     {
         super::userfaultfd::unregister_range(Arc::as_ptr(&proc_vm) as usize, addr.value(), end);
     }
-    sync_shared_file_vmas(&proc_vm, region).await?;
+    let _ = sync_shared_file_vmas(&proc_vm, region).await;
     let pages = proc_vm.lock_save_irq().mm_mut().munmap(region)?;
     free_unmapped_pages(pages)?;
     Ok(0)
@@ -282,6 +282,9 @@ async fn sync_shared_file_vmas(
         vm.mm()
             .iter_vmas()
             .filter_map(|vma| {
+                if !vma.permissions().write {
+                    return None;
+                }
                 let VMAreaKind::SharedAnon(mapping) = vma.kind() else {
                     return None;
                 };

@@ -17,7 +17,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
 use creds::Credentials;
 use fd_table::FileDescriptorTable;
@@ -264,6 +264,10 @@ pub struct Task {
     pub seccomp_filters: SpinLock<Vec<Arc<Vec<seccomp::SockFilter>>>>,
     /// Per-task UTS hostname handle (shared until `unshare(CLONE_NEWUTS)`).
     pub uts_hostname: SpinLock<Arc<SpinLock<String>>>,
+    /// `true` once this task (or an ancestor) unshared `CLONE_NEWUTS`.
+    pub uts_is_private: AtomicBool,
+    /// `true` once this task (or an ancestor) unshared `CLONE_NEWUSER`.
+    pub in_user_ns: AtomicBool,
     /// Optional per-task private mount namespace table (`unshare(CLONE_NEWNS)`).
     pub mount_ns: SpinLock<Option<Arc<SpinLock<crate::fs::MountNamespace>>>>,
 }

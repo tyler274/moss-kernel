@@ -2,6 +2,7 @@
 //! `CLONE_NEWNS`, and sibling namespace flags).
 
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 use libkernel::error::{KernelError, Result};
 
 use crate::{process::clone::CloneFlags, sched::syscall_ctx::ProcessCtx, sync::SpinLock};
@@ -26,15 +27,15 @@ pub async fn sys_unshare(ctx: &ProcessCtx, unshare_flags: u32) -> Result<usize> 
     let task = ctx.shared();
 
     if flags.contains(CloneFlags::CLONE_NEWUSER) {
-        // Creating a new user namespace grants effective namespace capabilities
-        // (such as CAP_SYS_ADMIN for sethostname / mount inside this namespace).
-        task.creds.lock_save_irq().grant_namespace_root_caps();
+        // Record user-namespace membership without elevating global root caps.
+        task.in_user_ns.store(true, Ordering::Release);
     }
 
     if flags.contains(CloneFlags::CLONE_NEWUTS) {
         let mut uts = task.uts_hostname.lock_save_irq();
         let current_name = uts.lock_save_irq().clone();
         *uts = Arc::new(SpinLock::new(current_name));
+        task.uts_is_private.store(true, Ordering::Release);
     }
 
     if flags.contains(CloneFlags::CLONE_NEWNS) {

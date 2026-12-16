@@ -232,6 +232,16 @@ pub async fn sys_clone(
                     current_task.seccomp_filters.lock_save_irq().clone(),
                 ),
                 uts_hostname: SpinLock::new(current_task.uts_hostname.lock_save_irq().clone()),
+                uts_is_private: core::sync::atomic::AtomicBool::new(
+                    current_task
+                        .uts_is_private
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
+                in_user_ns: core::sync::atomic::AtomicBool::new(
+                    current_task
+                        .in_user_ns
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
                 mount_ns: SpinLock::new(current_task.mount_ns.lock_save_irq().clone()),
             }),
             in_syscall: false,

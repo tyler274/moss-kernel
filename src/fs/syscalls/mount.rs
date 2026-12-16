@@ -6,6 +6,19 @@ use core::ffi::c_char;
 use libkernel::error::{KernelError, Result};
 use libkernel::fs::path::Path;
 use libkernel::memory::address::{TUA, UA};
+use libkernel::proc::caps::CapabilitiesFlags;
+
+fn check_mount_capable(task: &crate::process::Task) -> Result<()> {
+    let ns_allowed = task.in_user_ns.load(core::sync::atomic::Ordering::Acquire)
+        && task.mount_ns.lock_save_irq().is_some();
+    if ns_allowed {
+        return Ok(());
+    }
+    task.creds
+        .lock_save_irq()
+        .caps()
+        .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)
+}
 
 bitflags! {
     #[derive(Debug)]
@@ -53,6 +66,7 @@ pub async fn sys_mount(
     flags: i64,
     data: UA,
 ) -> Result<usize> {
+    check_mount_capable(ctx.shared())?;
     let flags = MountFlags::from_bits_truncate(flags as u64);
     if !flags.contains(MountFlags::MS_BIND)
         && flags.intersects(
@@ -144,6 +158,7 @@ pub async fn sys_mount(
 }
 
 pub async fn sys_umount2(ctx: &ProcessCtx, target: TUA<c_char>, _flags: i32) -> Result<usize> {
+    check_mount_capable(ctx.shared())?;
     let mut buf = [0u8; 1024];
     let target_path = UserCStr::from_ptr(target).copy_from_user(&mut buf).await?;
     let target_inode = VFS

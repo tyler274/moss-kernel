@@ -23,10 +23,17 @@ pub async fn sys_sethostname(
     name_len: usize,
 ) -> Result<usize> {
     {
-        let creds = ctx.shared().creds.lock_save_irq();
-        creds
-            .caps()
-            .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)?;
+        let task = ctx.shared();
+        let ns_allowed = task.in_user_ns.load(core::sync::atomic::Ordering::Acquire)
+            && task
+                .uts_is_private
+                .load(core::sync::atomic::Ordering::Acquire);
+        if !ns_allowed {
+            let creds = task.creds.lock_save_irq();
+            creds
+                .caps()
+                .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)?;
+        }
     }
 
     if name_len > HOST_NAME_MAX {

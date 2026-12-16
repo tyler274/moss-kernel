@@ -25,6 +25,7 @@ static SHARED_FILE_BACKINGS: SpinLock<BTreeMap<InodeId, Weak<SharedFileBacking>>
 pub fn get_or_create_shared_file_backing(inode: Arc<dyn Inode>) -> Arc<SharedFileBacking> {
     let id = inode.id();
     let mut reg = SHARED_FILE_BACKINGS.lock_save_irq();
+    reg.retain(|_, w| w.strong_count() > 0);
     if let Some(existing) = reg.get(&id).and_then(Weak::upgrade) {
         return existing;
     }

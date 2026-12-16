@@ -37,6 +37,7 @@ pub const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
 pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
 const BPF_MAXINSNS: usize = 4096;
+const MAX_INSNS_PER_PATH: usize = 32_768;
 const BPF_MEMWORDS: usize = 16;
 const SECCOMP_DATA_LEN: usize = 64;
 
@@ -405,9 +406,9 @@ pub fn evaluate(ctx: &ProcessCtx, data: SeccompData) -> SeccompVerdict {
             }
         }
         SECCOMP_MODE_FILTER => {
-            let filters = task.seccomp_filters.lock_save_irq();
+            let filters = task.seccomp_filters.lock_save_irq().clone();
             let mut winning = SECCOMP_RET_ALLOW;
-            for filter in filters.iter() {
+            for filter in &filters {
                 let res = run_bpf(filter, &data);
                 if action_precedence(res) < action_precedence(winning) {
                     winning = res;
@@ -483,6 +484,10 @@ pub async fn install_filter_from_user(ctx: &ProcessCtx, prog_ptr: TUA<SockFprog>
     validate_filter(&insns)?;
 
     let mut filters = task.seccomp_filters.lock_save_irq();
+    let total_insns: usize = filters.iter().map(|f| f.len()).sum::<usize>() + insns.len();
+    if total_insns > MAX_INSNS_PER_PATH {
+        return Err(KernelError::NoMemory);
+    }
     filters.push(Arc::new(insns));
     task.seccomp_mode
         .store(SECCOMP_MODE_FILTER, Ordering::Release);
