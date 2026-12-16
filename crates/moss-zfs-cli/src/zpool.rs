@@ -178,6 +178,7 @@ fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
 fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut repair = false;
+    let mut json = false;
     let mut raw_key_path: Option<String> = None;
     let mut passphrase: Option<String> = None;
     let mut images: Vec<String> = Vec::new();
@@ -186,6 +187,7 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--repair" => repair = true,
+            "--json" => json = true,
             "--key" | "--raw-key-file" => {
                 i += 1;
                 raw_key_path = Some(
@@ -236,16 +238,36 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
         .map_err(|e| format!("scrub `{img}`: {e}"))?;
 
-        let _ = writeln!(
-            out,
-            "scrub {pool_name}: labels={}/4 repaired={} blocks={} bytes={} dvas={} checksum_errors={}",
-            report.valid_labels,
-            report.repaired_labels,
-            report.blocks_examined,
-            report.bytes_examined,
-            report.dvas_checked,
-            report.checksum_errors,
-        );
+        if json {
+            let status = if report.checksum_errors == 0 {
+                "clean"
+            } else {
+                "errors"
+            };
+            let _ = writeln!(
+                out,
+                "{{\"pool\":\"{}\",\"valid_labels\":{},\"repaired_labels\":{},\"blocks_examined\":{},\"bytes_examined\":{},\"dvas_checked\":{},\"checksum_errors\":{},\"status\":\"{}\"}}",
+                pool_name.replace('"', "\\\""),
+                report.valid_labels,
+                report.repaired_labels,
+                report.blocks_examined,
+                report.bytes_examined,
+                report.dvas_checked,
+                report.checksum_errors,
+                status,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "scrub {pool_name}: labels={}/4 repaired={} blocks={} bytes={} dvas={} checksum_errors={}",
+                report.valid_labels,
+                report.repaired_labels,
+                report.blocks_examined,
+                report.bytes_examined,
+                report.dvas_checked,
+                report.checksum_errors,
+            );
+        }
         if report.checksum_errors > 0 {
             return Err(format!(
                 "scrub detected {} checksum error(s) in `{pool_name}`",

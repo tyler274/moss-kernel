@@ -1,0 +1,113 @@
+//! Host unit and `proptest` property tests for `moss-zfs-ioctl`.
+
+use proptest::prelude::*;
+
+use crate::drr::{DrrError, DrrStreamEncoder, validate_drr_stream};
+use crate::{
+    IoctlError, KeyFormat, KeyLoadReq, PoolImportReq, PoolScanReq, ReplyStatus, ScanMode,
+    SnapshotReq, ZfsIoctlCmd, ZfsIoctlReply, ZfsIoctlRequest,
+};
+
+proptest! {
+    #[test]
+    fn ioctl_request_roundtrip_and_truncation_fail_closed(
+        name in "[a-zA-Z][a-zA-Z0-9_-]{0,30}",
+        guid in any::<u64>(),
+        readonly in any::<bool>(),
+        seq in any::<u32>(),
+        flags in any::<u32>(),
+    ) {
+        let req = ZfsIoctlRequest::PoolImport(PoolImportReq {
+            pool_name: name,
+            pool_guid: guid,
+            readonly,
+        });
+        let wire = req.encode(seq, flags).expect("encode");
+        let (hdr, dec) = ZfsIoctlRequest::decode(&wire).expect("decode");
+        prop_assert_eq!(hdr.seq, seq);
+        prop_assert_eq!(hdr.flags, flags);
+        prop_assert_eq!(dec, req);
+
+        if wire.len() > 1 {
+            prop_assert!(ZfsIoctlRequest::decode(&wire[..wire.len() - 1]).is_err());
+        }
+        let mut with_trailing = wire.clone();
+        with_trailing.push(0);
+        prop_assert_eq!(ZfsIoctlRequest::decode(&with_trailing), Err(IoctlError::TrailingBytes));
+    }
+
+    #[test]
+    fn ioctl_reply_roundtrip_and_arbitrary_bytes_fail_closed(
+        seq in any::<u32>(),
+        txg in any::<u64>(),
+        errs in any::<u64>(),
+        bytes in any::<u64>(),
+        garbage in proptest::collection::vec(any::<u8>(), 0..128),
+    ) {
+        let reply = ZfsIoctlReply {
+            cmd: ZfsIoctlCmd::PoolScan,
+            seq,
+            status: ReplyStatus::Ok,
+            txg,
+            checksum_errors: errs,
+            bytes,
+        };
+        let wire = reply.encode();
+        prop_assert_eq!(ZfsIoctlReply::decode(&wire), Ok(reply));
+        // Arbitrary bytes that do not start with MZFS magic must fail closed.
+        if !garbage.starts_with(&crate::ZFS_IOCTL_MAGIC.to_le_bytes()) {
+            prop_assert!(ZfsIoctlReply::decode(&garbage).is_err());
+        }
+    }
+
+    #[test]
+    fn drr_stream_roundtrip_and_corruption_rejected(
+        ds in "[a-z][a-z0-9]{0,12}/[a-z][a-z0-9]{0,12}@[a-z][a-z0-9]{0,8}",
+        toguid in 1u64..u64::MAX,
+        payload in proptest::collection::vec(any::<u8>(), 1..512),
+    ) {
+        let mut enc = DrrStreamEncoder::begin(&ds, toguid, 0, 1_700_000_000).expect("begin");
+        enc.push_object(1, 19, 131_072, &[]).expect("obj");
+        enc.push_write(1, 0, &payload).expect("write");
+        enc.push_free(1, 131_072, 4096);
+        let stream = enc.finish();
+
+        let summary = validate_drr_stream(&stream).expect("valid stream");
+        prop_assert_eq!(summary.toname, ds);
+        prop_assert_eq!(summary.toguid, toguid);
+        prop_assert_eq!(summary.write_records, 1);
+        prop_assert_eq!(summary.total_write_bytes, payload.len() as u64);
+
+        // Truncating the stream must fail closed.
+        prop_assert!(validate_drr_stream(&stream[..stream.len() - 8]).is_err());
+    }
+}
+
+#[test]
+fn key_load_and_snapshot_validation_rules() {
+    assert_eq!(
+        KeyLoadReq::new("tank".into(), KeyFormat::Raw32, vec![0u8; 16]),
+        Err(IoctlError::InvalidKeyMaterial)
+    );
+    let ok_key = KeyLoadReq::new("tank".into(), KeyFormat::Raw32, vec![0xAB; 32]).unwrap();
+    assert_eq!(ok_key.key_bytes().len(), 32);
+
+    let snap = ZfsIoctlRequest::Snapshot(SnapshotReq {
+        dataset_name: "tank/fs".into(),
+        snap_name: "s1".into(),
+        recursive: true,
+    });
+    let wire = snap.encode(7, 0).unwrap();
+    let (_, dec) = ZfsIoctlRequest::decode(&wire).unwrap();
+    assert_eq!(dec, snap);
+
+    let scan = ZfsIoctlRequest::PoolScan(PoolScanReq {
+        pool_name: "tank".into(),
+        mode: ScanMode::ScrubVerify,
+    });
+    let swire = scan.encode(8, 0).unwrap();
+    let (_, sdec) = ZfsIoctlRequest::decode(&swire).unwrap();
+    assert_eq!(sdec, scan);
+
+    assert_eq!(validate_drr_stream(&[]), Err(DrrError::MissingBegin));
+}

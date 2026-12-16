@@ -9,6 +9,7 @@ description = "Pure-Rust OpenZFS multi-call CLI (zdb, zpool, zfs, ztest) backed 
 
 [dependencies]
 moss-zfs = { path = "../moss-zfs", features = ["std"] }
+moss-zfs-ioctl = { path = "../moss-zfs-ioctl" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 moss-zfs-simd = { path = "../moss-zfs-simd", features = ["std"] }

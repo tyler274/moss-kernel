@@ -227,4 +227,75 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     assert!(ztest_pool.contains("ztest PASS:"));
     assert!(ztest_pool.contains("cow_ops=6"));
     assert!(ztest_pool.contains("healed_labels=1"));
+
+    // 7. zpool scrub --json & zfs get -H -p property completeness
+    let scrub_json = run_cli(&["zpool", "scrub", "--json", plain_str]).unwrap();
+    assert!(scrub_json.contains("\"pool\":\"plain\""));
+    assert!(scrub_json.contains("\"valid_labels\":4"));
+    assert!(scrub_json.contains("\"checksum_errors\":0"));
+    assert!(scrub_json.contains("\"status\":\"clean\""));
+
+    let zfs_get = run_cli(&["zfs", "get", "-H", "-p", "all", plain_str, "plain"]).unwrap();
+    assert!(!zfs_get.contains("NAME\tPROPERTY"));
+    assert!(zfs_get.contains("plain\trecordsize\t131072\tdefault"));
+    assert!(zfs_get.contains("plain\tencryption\toff\tdefault"));
+    assert!(zfs_get.contains("plain\tcompression\ton\tdefault"));
+    assert!(zfs_get.contains("plain\tavailable\t"));
+
+    // 8. zfs snapshot + zfs send --dry-run / -o + zfs recv --dry-run
+    let tmp_img =
+        std::env::temp_dir().join(format!("moss-zfs-m6b-send-{}.img", std::process::id()));
+    let tmp_stream =
+        std::env::temp_dir().join(format!("moss-zfs-m6b-send-{}.zfs", std::process::id()));
+    std::fs::copy(&plain_img, &tmp_img).unwrap();
+    let tmp_img_str = tmp_img.to_str().unwrap();
+    let tmp_stream_str = tmp_stream.to_str().unwrap();
+
+    run_cli(&["zfs", "snapshot", tmp_img_str, "plain@m6b"]).unwrap();
+    let dry = run_cli(&["zfs", "send", "--dry-run", "-p", tmp_img_str, "plain@m6b"]).unwrap();
+    assert!(dry.contains("full\tplain@m6b\t"));
+    assert!(dry.contains("total estimated size is "));
+
+    run_cli(&[
+        "zfs",
+        "send",
+        "-o",
+        tmp_stream_str,
+        tmp_img_str,
+        "plain@m6b",
+    ])
+    .unwrap();
+    let recv_out = run_cli(&["zfs", "recv", "--dry-run", tmp_stream_str]).unwrap();
+    assert!(recv_out.contains("recv dry-run:"));
+    assert!(recv_out.contains("toname=plain@m6b"));
+
+    let _ = std::fs::remove_file(&tmp_img);
+    let _ = std::fs::remove_file(&tmp_stream);
+}
+
+#[test]
+fn send_recv_drr_stream_roundtrip_and_fail_closed() {
+    let mut enc =
+        moss_zfs_ioctl::drr::DrrStreamEncoder::begin("tank/fs@s1", 0xCAFE_BABE, 0, 1_700_000_000)
+            .unwrap();
+    enc.push_object(7, 19, 131_072, &[]).unwrap();
+    enc.push_write(7, 0, b"hello-zfs-m6b").unwrap();
+    enc.push_free(7, 131_072, 4096);
+    let stream = enc.finish();
+
+    let path = std::env::temp_dir().join(format!("moss-zfs-cli-drr-{}.zfs", std::process::id()));
+    let path_str = path.to_str().unwrap();
+    std::fs::write(&path, &stream).unwrap();
+
+    let ok = run_cli(&["zfs", "recv", "--dry-run", path_str]).unwrap();
+    assert!(ok.contains("recv dry-run:"));
+    assert!(ok.contains("toname=tank/fs@s1"));
+    assert!(ok.contains("writes=1"));
+    assert!(ok.contains("bytes=13"));
+
+    // Truncated stream must fail closed.
+    std::fs::write(&path, &stream[..stream.len() - 16]).unwrap();
+    assert!(run_cli(&["zfs", "recv", "--dry-run", path_str]).is_err());
+
+    let _ = std::fs::remove_file(&path);
 }

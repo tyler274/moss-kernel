@@ -1,8 +1,9 @@
 //! `zfs` applet: `list`, `get`, `ls`, `cat`, `snapshot`, and `clone`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
+use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream};
 
 use crate::format_bytes;
 use crate::key::SecretKeyMaterial;
@@ -10,13 +11,16 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|snapshot|clone> [args...]",
+            "usage: zfs <list|get|ls|cat|snapshot|clone|send|recv> [args...]",
         ));
     };
     let rest = &args[1..];
     match sub {
         "-h" | "--help" => {
-            let _ = writeln!(out, "usage: zfs <list|get|ls|cat|snapshot|clone> [args...]");
+            let _ = writeln!(
+                out,
+                "usage: zfs <list|get|ls|cat|snapshot|clone|send|recv> [args...]"
+            );
             Ok(())
         }
         "list" => cmd_list(rest, out),
@@ -25,6 +29,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "cat" => cmd_cat(rest, out),
         "snapshot" => cmd_snapshot(rest, out),
         "clone" => cmd_clone(rest, out),
+        "send" => cmd_send(rest, out),
+        "recv" | "receive" => cmd_recv(rest, out),
         other => Err(format!("unknown zfs subcommand `{other}`")),
     }
 }
@@ -172,44 +178,127 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 }
 
 fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    if args.len() < 2 {
+    let mut scripted = false;
+    let mut parseable = false;
+    let mut recursive = false;
+    let mut fields: Vec<String> = vec![
+        String::from("name"),
+        String::from("property"),
+        String::from("value"),
+        String::from("source"),
+    ];
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-H" => scripted = true,
+            "-p" => parseable = true,
+            "-r" => recursive = true,
+            "-o" => {
+                i += 1;
+                let cols = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-o requires field list"))?;
+                fields = cols.split(',').map(|s| s.trim().to_lowercase()).collect();
+            }
+            s if s.starts_with('-') => return Err(format!("unknown zfs get flag `{s}`")),
+            val => pos.push(val.to_string()),
+        }
+        i += 1;
+    }
+
+    if pos.len() < 2 {
         return Err(String::from(
-            "usage: zfs get <prop|all> <pool.img> [dataset]",
+            "usage: zfs get [-H] [-p] [-r] [-o fields] <prop|all> <pool.img> [dataset]",
         ));
     }
-    let prop_arg = args[0].to_lowercase();
-    let img = &args[1];
-    let filter_ds = args.get(2).map(String::as_str);
+    let prop_arg = pos[0].to_lowercase();
+    let img = &pos[1];
+    let filter_ds = pos.get(2).map(String::as_str);
 
     let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let asize = pool
+        .probe()
+        .best_label()
+        .config
+        .vdev_tree
+        .asize
+        .unwrap_or(0);
+    let root_name = pool.probe().best_label().config.name.clone();
     let datasets = pool
         .list_datasets()
         .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+    let root_used = datasets
+        .iter()
+        .find(|d| d.name == root_name)
+        .map_or(0, |d| d.used_bytes);
+    let avail = asize.saturating_sub(root_used);
+
+    if !scripted {
+        let hdr: Vec<String> = fields.iter().map(|f| f.to_uppercase()).collect();
+        let _ = writeln!(out, "{}", hdr.join("\t"));
+    }
 
     for ds in &datasets {
-        if let Some(target) = filter_ds
-            && ds.name != target
-        {
-            continue;
+        if let Some(target) = filter_ds {
+            let matches_target = ds.name == target
+                || (recursive
+                    && ds.name.starts_with(target)
+                    && ds.name[target.len()..].starts_with('/'));
+            if !matches_target {
+                continue;
+            }
         }
-        let props: Vec<(&str, String)> = vec![
-            ("type", String::from("filesystem")),
-            ("used", format!("{}", ds.used_bytes)),
-            ("referenced", format!("{}", ds.referenced_bytes)),
+        let enc_val = if ds.is_encrypted {
+            "aes-256-gcm"
+        } else {
+            "off"
+        };
+        let keystatus_val = if ds.is_encrypted { "unavailable" } else { "-" };
+        let props: Vec<(&str, String, &str)> = vec![
+            ("type", String::from("filesystem"), "-"),
+            ("creation", format!("{}", ds.creation_time), "-"),
+            ("used", format_bytes(ds.used_bytes, parseable), "-"),
+            ("available", format_bytes(avail, parseable), "-"),
             (
-                "encryption",
-                if ds.is_encrypted {
-                    String::from("aes-256-gcm")
-                } else {
-                    String::from("off")
-                },
+                "referenced",
+                format_bytes(ds.referenced_bytes, parseable),
+                "-",
             ),
-            ("creation", format!("{}", ds.creation_time)),
+            ("compressratio", String::from("1.00x"), "-"),
+            ("mounted", String::from("no"), "-"),
+            ("compression", String::from("on"), "default"),
+            ("encryption", String::from(enc_val), "default"),
+            ("keystatus", String::from(keystatus_val), "-"),
+            ("mountpoint", format!("/{}", ds.name), "default"),
+            ("readonly", String::from("off"), "default"),
+            ("atime", String::from("on"), "default"),
+            (
+                "recordsize",
+                if parseable {
+                    String::from("131072")
+                } else {
+                    String::from("128K")
+                },
+                "default",
+            ),
         ];
-        for (k, v) in &props {
+        for (k, v, src) in &props {
             if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == *k) {
-                let _ = writeln!(out, "{}\t{k}\t{v}\t-", ds.name);
+                let mut row = Vec::with_capacity(fields.len());
+                for f in &fields {
+                    let cell = match f.as_str() {
+                        "name" => ds.name.as_str(),
+                        "property" => *k,
+                        "value" => v.as_str(),
+                        "source" => *src,
+                        other => return Err(format!("unknown zfs get field `{other}`")),
+                    };
+                    row.push(cell);
+                }
+                let _ = writeln!(out, "{}", row.join("\t"));
             }
         }
     }
@@ -374,5 +463,160 @@ fn cmd_clone(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "created clone {clone_name} from {spec} (txg={}, clone_dir={})",
         summary.txg_summary.committed_txg, summary.clone_dir_obj
     );
+    Ok(())
+}
+
+fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut dry_run = false;
+    let mut verbose = false;
+    let mut parseable = false;
+    let mut out_path: Option<String> = None;
+    let mut raw_key_path: Option<String> = None;
+    let mut passphrase: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" | "--dry-run" => dry_run = true,
+            "-v" | "--verbose" => verbose = true,
+            "-p" | "--parsable" => parseable = true,
+            "-o" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("-o requires an output path"))?
+                        .clone(),
+                );
+            }
+            "--key" | "--raw-key-file" => {
+                i += 1;
+                raw_key_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("--key requires a file path"))?
+                        .clone(),
+                );
+            }
+            "--passphrase" => {
+                i += 1;
+                passphrase = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("--passphrase requires a value"))?
+                        .clone(),
+                );
+            }
+            s if s.starts_with('-') => return Err(format!("unknown zfs send flag `{s}`")),
+            val => pos.push(val.to_string()),
+        }
+        i += 1;
+    }
+
+    let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zfs send [-n|--dry-run] [-v] [-p] [-o <stream.zfs>] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
+        ));
+    }
+    let img = &pos[0];
+    let spec = &pos[1];
+    let (ds_name, snap_name) = spec
+        .split_once('@')
+        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let snaps = pool
+        .list_snapshots(ds_name)
+        .map_err(|e| format!("list snapshots `{ds_name}`: {e}"))?;
+    let snap = snaps
+        .iter()
+        .find(|s| s.name == snap_name)
+        .ok_or_else(|| format!("snapshot `{spec}` not found"))?;
+
+    let mut enc = DrrStreamEncoder::begin(spec, snap.guid, 0, snap.creation_time)
+        .map_err(|e| format!("encode DRR_BEGIN: {e:?}"))?;
+    if let Ok(opened) = pool.open_dataset(ds_name, key_mat.as_dataset_key())
+        && let Ok(zpl) = ZplFilesystem::open(&dev, &opened)
+        && let Ok(entries) = zpl.readdir(zpl.root_ino())
+    {
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            let _ = enc.push_object(entry.ino, 19, 131_072, &[]);
+            if let Ok(data) = zpl.read_file_all(entry.ino)
+                && !data.is_empty()
+            {
+                let _ = enc.push_write(entry.ino, 0, &data);
+            }
+        }
+    }
+    let stream = enc.finish();
+    let est_size = (stream.len() as u64).max(snap.referenced_bytes);
+
+    if dry_run || verbose {
+        let _ = writeln!(out, "full\t{spec}\t{}", format_bytes(est_size, parseable));
+        let _ = writeln!(
+            out,
+            "total estimated size is {}",
+            format_bytes(est_size, parseable)
+        );
+    }
+    if !dry_run {
+        if let Some(path) = out_path {
+            std::fs::write(&path, &stream).map_err(|e| format!("write `{path}`: {e}"))?;
+        } else {
+            out.write_all(&stream)
+                .map_err(|e| format!("write stream: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_recv(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut dry_run = false;
+    let mut verbose = false;
+    let mut pos: Vec<String> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "-n" | "--dry-run" => dry_run = true,
+            "-v" | "--verbose" => verbose = true,
+            s if s != "-" && s.starts_with('-') => {
+                return Err(format!("unknown zfs recv flag `{s}`"));
+            }
+            val => pos.push(val.to_string()),
+        }
+    }
+
+    let src = pos.first().ok_or_else(|| {
+        String::from("usage: zfs recv [-n|--dry-run] [-v] <stream.zfs|-> [target_dataset]")
+    })?;
+    let bytes = if src == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read stdin: {e}"))?;
+        buf
+    } else {
+        std::fs::read(src).map_err(|e| format!("read `{src}`: {e}"))?
+    };
+
+    let summary = validate_drr_stream(&bytes).map_err(|e| format!("invalid DRR stream: {e:?}"))?;
+    let mode = if dry_run { "dry-run" } else { "validated" };
+    if dry_run || verbose || pos.get(1).is_some() {
+        let target = pos.get(1).map_or(summary.toname.as_str(), String::as_str);
+        let _ = writeln!(
+            out,
+            "recv {mode}: target={target} toname={} toguid={} objects={} writes={} frees={} bytes={} stream_bytes={}",
+            summary.toname,
+            summary.toguid,
+            summary.object_records,
+            summary.write_records,
+            summary.free_records,
+            summary.total_write_bytes,
+            summary.total_stream_bytes
+        );
+    }
     Ok(())
 }

@@ -1,0 +1,811 @@
+//! Pure-safe `#![no_std]` `/dev/zfs` ioctl and OpenZFS `DRR_*` send-stream ABI.
+//!
+//! Provides OpenZFS `ZFS_IOC_*` ABI constants, typed request/reply envelopes
+//! with fail-closed serialization, zeroized key-load payloads, and `DRR_*`
+//! stream validation (`drr`).
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+
+pub mod drr;
+
+#[cfg(kani)]
+mod kani_proofs;
+#[cfg(all(test, not(target_os = "none")))]
+mod proptest_tests;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Envelope magic (`"MZFS"`).
+pub const ZFS_IOCTL_MAGIC: u32 = 0x4D5A_4653;
+
+/// Current `/dev/zfs` envelope ABI version.
+pub const ZFS_IOCTL_ABI_VERSION: u32 = 1;
+
+/// Fixed byte length of a serialized `ZfsIoctlHeader`.
+pub const ZFS_IOCTL_HEADER_SIZE: usize = 24;
+
+/// Maximum pool/dataset/snapshot name length (matching `ZFS_MAX_DATASET_NAME_LEN`).
+pub const ZFS_MAX_NAME_LEN: usize = 256;
+
+/// Maximum serialized payload size accepted in an ioctl envelope (64 KiB).
+pub const ZFS_IOCTL_MAX_PAYLOAD: usize = 64 * 1024;
+
+/// OpenZFS `ZFS_IOC_FIRST` base (`'Z' << 8`).
+pub const ZFS_IOC_BASE: u32 = 0x5A00;
+/// OpenZFS `ZFS_IOC_POOL_CREATE`.
+pub const ZFS_IOC_POOL_CREATE: u32 = ZFS_IOC_BASE;
+/// OpenZFS `ZFS_IOC_POOL_DESTROY`.
+pub const ZFS_IOC_POOL_DESTROY: u32 = ZFS_IOC_BASE + 1;
+/// OpenZFS `ZFS_IOC_POOL_IMPORT`.
+pub const ZFS_IOC_POOL_IMPORT: u32 = ZFS_IOC_BASE + 2;
+/// OpenZFS `ZFS_IOC_POOL_EXPORT`.
+pub const ZFS_IOC_POOL_EXPORT: u32 = ZFS_IOC_BASE + 3;
+/// OpenZFS `ZFS_IOC_POOL_CONFIGS`.
+pub const ZFS_IOC_POOL_CONFIGS: u32 = ZFS_IOC_BASE + 4;
+/// OpenZFS `ZFS_IOC_POOL_STATS`.
+pub const ZFS_IOC_POOL_STATS: u32 = ZFS_IOC_BASE + 5;
+/// OpenZFS `ZFS_IOC_POOL_TRYIMPORT`.
+pub const ZFS_IOC_POOL_TRYIMPORT: u32 = ZFS_IOC_BASE + 6;
+/// OpenZFS `ZFS_IOC_POOL_SCAN` (scrub/resilver).
+pub const ZFS_IOC_POOL_SCAN: u32 = ZFS_IOC_BASE + 7;
+/// OpenZFS `ZFS_IOC_OBJSET_STATS`.
+pub const ZFS_IOC_OBJSET_STATS: u32 = ZFS_IOC_BASE + 0x12;
+/// OpenZFS `ZFS_IOC_DATASET_LIST_NEXT`.
+pub const ZFS_IOC_DATASET_LIST_NEXT: u32 = ZFS_IOC_BASE + 0x14;
+/// OpenZFS `ZFS_IOC_SNAPSHOT_LIST_NEXT`.
+pub const ZFS_IOC_SNAPSHOT_LIST_NEXT: u32 = ZFS_IOC_BASE + 0x15;
+/// OpenZFS `ZFS_IOC_CREATE`.
+pub const ZFS_IOC_CREATE: u32 = ZFS_IOC_BASE + 0x1B;
+/// OpenZFS `ZFS_IOC_DESTROY`.
+pub const ZFS_IOC_DESTROY: u32 = ZFS_IOC_BASE + 0x1C;
+/// OpenZFS `ZFS_IOC_SNAPSHOT`.
+pub const ZFS_IOC_SNAPSHOT: u32 = ZFS_IOC_BASE + 0x26;
+/// OpenZFS `ZFS_IOC_CLONE`.
+pub const ZFS_IOC_CLONE: u32 = ZFS_IOC_BASE + 0x27;
+/// OpenZFS `ZFS_IOC_SEND`.
+pub const ZFS_IOC_SEND: u32 = ZFS_IOC_BASE + 0x28;
+/// OpenZFS `ZFS_IOC_RECV`.
+pub const ZFS_IOC_RECV: u32 = ZFS_IOC_BASE + 0x29;
+/// OpenZFS `ZFS_IOC_LOAD_KEY`.
+pub const ZFS_IOC_LOAD_KEY: u32 = ZFS_IOC_BASE + 0x51;
+/// OpenZFS `ZFS_IOC_UNLOAD_KEY`.
+pub const ZFS_IOC_UNLOAD_KEY: u32 = ZFS_IOC_BASE + 0x52;
+
+/// Typed `/dev/zfs` ioctl command discriminant.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZfsIoctlCmd {
+    /// `ZFS_IOC_POOL_IMPORT`
+    PoolImport = ZFS_IOC_POOL_IMPORT,
+    /// `ZFS_IOC_POOL_STATS`
+    PoolStats = ZFS_IOC_POOL_STATS,
+    /// `ZFS_IOC_POOL_SCAN`
+    PoolScan = ZFS_IOC_POOL_SCAN,
+    /// `ZFS_IOC_OBJSET_STATS`
+    ObjsetStats = ZFS_IOC_OBJSET_STATS,
+    /// `ZFS_IOC_DATASET_LIST_NEXT`
+    DatasetListNext = ZFS_IOC_DATASET_LIST_NEXT,
+    /// `ZFS_IOC_SNAPSHOT_LIST_NEXT`
+    SnapshotListNext = ZFS_IOC_SNAPSHOT_LIST_NEXT,
+    /// `ZFS_IOC_CREATE`
+    Create = ZFS_IOC_CREATE,
+    /// `ZFS_IOC_DESTROY`
+    Destroy = ZFS_IOC_DESTROY,
+    /// `ZFS_IOC_SNAPSHOT`
+    Snapshot = ZFS_IOC_SNAPSHOT,
+    /// `ZFS_IOC_CLONE`
+    Clone = ZFS_IOC_CLONE,
+    /// `ZFS_IOC_SEND`
+    Send = ZFS_IOC_SEND,
+    /// `ZFS_IOC_RECV`
+    Recv = ZFS_IOC_RECV,
+    /// `ZFS_IOC_LOAD_KEY`
+    LoadKey = ZFS_IOC_LOAD_KEY,
+    /// `ZFS_IOC_UNLOAD_KEY`
+    UnloadKey = ZFS_IOC_UNLOAD_KEY,
+}
+
+impl ZfsIoctlCmd {
+    /// Decodes a raw `u32` ioctl number, failing closed on unknown commands.
+    pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
+        match raw {
+            ZFS_IOC_POOL_IMPORT => Ok(Self::PoolImport),
+            ZFS_IOC_POOL_STATS => Ok(Self::PoolStats),
+            ZFS_IOC_POOL_SCAN => Ok(Self::PoolScan),
+            ZFS_IOC_OBJSET_STATS => Ok(Self::ObjsetStats),
+            ZFS_IOC_DATASET_LIST_NEXT => Ok(Self::DatasetListNext),
+            ZFS_IOC_SNAPSHOT_LIST_NEXT => Ok(Self::SnapshotListNext),
+            ZFS_IOC_CREATE => Ok(Self::Create),
+            ZFS_IOC_DESTROY => Ok(Self::Destroy),
+            ZFS_IOC_SNAPSHOT => Ok(Self::Snapshot),
+            ZFS_IOC_CLONE => Ok(Self::Clone),
+            ZFS_IOC_SEND => Ok(Self::Send),
+            ZFS_IOC_RECV => Ok(Self::Recv),
+            ZFS_IOC_LOAD_KEY => Ok(Self::LoadKey),
+            ZFS_IOC_UNLOAD_KEY => Ok(Self::UnloadKey),
+            _ => Err(IoctlError::UnknownCommand(raw)),
+        }
+    }
+
+    /// Returns the OpenZFS `ZFS_IOC_*` numeric constant.
+    pub const fn to_raw(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Errors produced by `/dev/zfs` envelope validation and serialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoctlError {
+    /// Buffer is shorter than required header or payload.
+    Truncated,
+    /// Trailing bytes remained after decoding an envelope.
+    TrailingBytes,
+    /// Envelope magic did not match `ZFS_IOCTL_MAGIC`.
+    BadMagic(u32),
+    /// Envelope version did not match `ZFS_IOCTL_ABI_VERSION`.
+    UnsupportedVersion(u32),
+    /// Command number is not a supported `ZFS_IOC_*` constant.
+    UnknownCommand(u32),
+    /// Payload length in header disagrees with remaining bytes or exceeds `ZFS_IOCTL_MAX_PAYLOAD`.
+    PayloadLengthMismatch,
+    /// Pool, dataset, or snapshot name is empty, too long, or contains invalid characters.
+    InvalidName,
+    /// Key material length or format is invalid.
+    InvalidKeyMaterial,
+    /// Scan/scrub mode discriminant is invalid.
+    InvalidScanMode,
+    /// Reply status discriminant is invalid.
+    InvalidStatus,
+}
+
+/// Fixed 24-byte wire header for `/dev/zfs` ioctl envelopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZfsIoctlHeader {
+    /// Must be `ZFS_IOCTL_MAGIC`.
+    pub magic: u32,
+    /// Must be `ZFS_IOCTL_ABI_VERSION`.
+    pub version: u32,
+    /// Command discriminant (`ZfsIoctlCmd`).
+    pub cmd: ZfsIoctlCmd,
+    /// Command-specific flags (`0` unless specified).
+    pub flags: u32,
+    /// Byte length of the serialized payload following the header.
+    pub payload_len: u32,
+    /// Caller sequence number echoed in the reply.
+    pub seq: u32,
+}
+
+impl ZfsIoctlHeader {
+    /// Serializes the 24-byte header in little-endian wire order.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.magic.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.cmd.to_raw().to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.payload_len.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+    }
+
+    /// Decodes and validates a 24-byte header from `buf`.
+    pub fn decode(buf: &[u8]) -> Result<Self, IoctlError> {
+        let hdr = buf
+            .get(..ZFS_IOCTL_HEADER_SIZE)
+            .ok_or(IoctlError::Truncated)?;
+        let magic = read_u32(hdr, 0)?;
+        if magic != ZFS_IOCTL_MAGIC {
+            return Err(IoctlError::BadMagic(magic));
+        }
+        let version = read_u32(hdr, 4)?;
+        if version != ZFS_IOCTL_ABI_VERSION {
+            return Err(IoctlError::UnsupportedVersion(version));
+        }
+        let cmd = ZfsIoctlCmd::from_raw(read_u32(hdr, 8)?)?;
+        let flags = read_u32(hdr, 12)?;
+        let payload_len = read_u32(hdr, 16)?;
+        if payload_len as usize > ZFS_IOCTL_MAX_PAYLOAD {
+            return Err(IoctlError::PayloadLengthMismatch);
+        }
+        let seq = read_u32(hdr, 20)?;
+        Ok(Self {
+            magic,
+            version,
+            cmd,
+            flags,
+            payload_len,
+            seq,
+        })
+    }
+}
+
+/// Validates a ZFS pool/dataset/snapshot name (non-empty, `<= 255` bytes, no NUL, no leading/trailing `/`).
+pub fn validate_zfs_name(name: &str) -> Result<(), IoctlError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= ZFS_MAX_NAME_LEN {
+        return Err(IoctlError::InvalidName);
+    }
+    if bytes.contains(&0) || bytes.starts_with(b"/") || bytes.ends_with(b"/") {
+        return Err(IoctlError::InvalidName);
+    }
+    if bytes.windows(2).any(|w| w == b"//") {
+        return Err(IoctlError::InvalidName);
+    }
+    Ok(())
+}
+
+/// Scrub / scan mode for `ZFS_IOC_POOL_SCAN`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanMode {
+    /// Cancel any active scan.
+    None = 0,
+    /// Read-only scrub verification.
+    ScrubVerify = 1,
+    /// Scrub with label/mirror/RAIDZ repair.
+    ScrubRepair = 2,
+}
+
+impl ScanMode {
+    /// Parses a raw `u32` scan mode, failing closed on unknown values.
+    pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
+        match raw {
+            0 => Ok(Self::None),
+            1 => Ok(Self::ScrubVerify),
+            2 => Ok(Self::ScrubRepair),
+            _ => Err(IoctlError::InvalidScanMode),
+        }
+    }
+}
+
+/// Request payload for `ZFS_IOC_POOL_IMPORT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolImportReq {
+    /// Pool name to import.
+    pub pool_name: String,
+    /// Optional expected pool GUID (`0` for any).
+    pub pool_guid: u64,
+    /// Read-only import flag.
+    pub readonly: bool,
+}
+
+/// Request payload for `ZFS_IOC_POOL_STATS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolStatsReq {
+    /// Pool name to query.
+    pub pool_name: String,
+}
+
+/// Request payload for `ZFS_IOC_POOL_SCAN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolScanReq {
+    /// Pool name to scrub.
+    pub pool_name: String,
+    /// Scan mode (`ScrubVerify` or `ScrubRepair`).
+    pub mode: ScanMode,
+}
+
+/// Request payload for `ZFS_IOC_CREATE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetCreateReq {
+    /// Full dataset name (`pool/child`).
+    pub dataset_name: String,
+    /// Whether the dataset is encrypted (`aes-256-gcm`).
+    pub encrypted: bool,
+}
+
+/// Request payload for `ZFS_IOC_SNAPSHOT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotReq {
+    /// Dataset name (`pool/fs`).
+    pub dataset_name: String,
+    /// Snapshot name (without `@`).
+    pub snap_name: String,
+    /// Recursive snapshot flag.
+    pub recursive: bool,
+}
+
+/// Request payload for `ZFS_IOC_CLONE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloneReq {
+    /// Origin snapshot (`pool/fs@snap`).
+    pub origin_snap: String,
+    /// Target clone dataset (`pool/clone`).
+    pub clone_name: String,
+}
+
+/// Request payload for `ZFS_IOC_SEND` dry-run / stream request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendDryRunReq {
+    /// Snapshot to send (`pool/fs@snap`).
+    pub snap_name: String,
+    /// Dry-run only (`-n`).
+    pub dry_run: bool,
+}
+
+/// Request payload for `ZFS_IOC_RECV` dry-run / stream validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecvDryRunReq {
+    /// Target dataset name (`pool/fs`).
+    pub target_dataset: String,
+    /// Dry-run only (`-n`).
+    pub dry_run: bool,
+}
+
+/// Key material kind for `ZFS_IOC_LOAD_KEY`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFormat {
+    /// 32-byte raw AES-256-GCM key.
+    Raw32 = 1,
+    /// UTF-8 passphrase (`1..=512` bytes).
+    Passphrase = 2,
+}
+
+/// Request payload for `ZFS_IOC_LOAD_KEY` (zeroizes key bytes on drop).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyLoadReq {
+    /// Dataset name whose key is loaded.
+    pub dataset_name: String,
+    /// Key format (`Raw32` or `Passphrase`).
+    pub format: KeyFormat,
+    /// Secret key bytes (zeroized on drop).
+    key_bytes: Vec<u8>,
+}
+
+impl KeyLoadReq {
+    /// Constructs a validated `KeyLoadReq`.
+    pub fn new(
+        dataset_name: String,
+        format: KeyFormat,
+        key_bytes: Vec<u8>,
+    ) -> Result<Self, IoctlError> {
+        validate_zfs_name(&dataset_name)?;
+        match format {
+            KeyFormat::Raw32 if key_bytes.len() != 32 => {
+                return Err(IoctlError::InvalidKeyMaterial);
+            }
+            KeyFormat::Passphrase if key_bytes.is_empty() || key_bytes.len() > 512 => {
+                return Err(IoctlError::InvalidKeyMaterial);
+            }
+            _ => {}
+        }
+        Ok(Self {
+            dataset_name,
+            format,
+            key_bytes,
+        })
+    }
+
+    /// Borrows the secret key bytes.
+    pub fn key_bytes(&self) -> &[u8] {
+        &self.key_bytes
+    }
+}
+
+impl Drop for KeyLoadReq {
+    fn drop(&mut self) {
+        self.key_bytes.fill(0);
+        core::hint::black_box(self.key_bytes.as_slice());
+    }
+}
+
+/// Typed `/dev/zfs` ioctl request envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZfsIoctlRequest {
+    /// `ZFS_IOC_POOL_IMPORT`
+    PoolImport(PoolImportReq),
+    /// `ZFS_IOC_POOL_STATS`
+    PoolStats(PoolStatsReq),
+    /// `ZFS_IOC_POOL_SCAN`
+    PoolScan(PoolScanReq),
+    /// `ZFS_IOC_CREATE`
+    Create(DatasetCreateReq),
+    /// `ZFS_IOC_DESTROY`
+    Destroy(String),
+    /// `ZFS_IOC_SNAPSHOT`
+    Snapshot(SnapshotReq),
+    /// `ZFS_IOC_CLONE`
+    Clone(CloneReq),
+    /// `ZFS_IOC_SEND`
+    Send(SendDryRunReq),
+    /// `ZFS_IOC_RECV`
+    Recv(RecvDryRunReq),
+    /// `ZFS_IOC_LOAD_KEY`
+    LoadKey(KeyLoadReq),
+    /// `ZFS_IOC_UNLOAD_KEY`
+    UnloadKey(String),
+}
+
+impl ZfsIoctlRequest {
+    /// Returns the matching `ZfsIoctlCmd`.
+    pub const fn cmd(&self) -> ZfsIoctlCmd {
+        match self {
+            Self::PoolImport(_) => ZfsIoctlCmd::PoolImport,
+            Self::PoolStats(_) => ZfsIoctlCmd::PoolStats,
+            Self::PoolScan(_) => ZfsIoctlCmd::PoolScan,
+            Self::Create(_) => ZfsIoctlCmd::Create,
+            Self::Destroy(_) => ZfsIoctlCmd::Destroy,
+            Self::Snapshot(_) => ZfsIoctlCmd::Snapshot,
+            Self::Clone(_) => ZfsIoctlCmd::Clone,
+            Self::Send(_) => ZfsIoctlCmd::Send,
+            Self::Recv(_) => ZfsIoctlCmd::Recv,
+            Self::LoadKey(_) => ZfsIoctlCmd::LoadKey,
+            Self::UnloadKey(_) => ZfsIoctlCmd::UnloadKey,
+        }
+    }
+
+    /// Serializes the envelope (`ZfsIoctlHeader` + payload) in little-endian wire order.
+    pub fn encode(&self, seq: u32, flags: u32) -> Result<Vec<u8>, IoctlError> {
+        let mut payload = Vec::new();
+        match self {
+            Self::PoolImport(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                push_str(&mut payload, &r.pool_name)?;
+                payload.extend_from_slice(&r.pool_guid.to_le_bytes());
+                payload.push(u8::from(r.readonly));
+            }
+            Self::PoolStats(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                push_str(&mut payload, &r.pool_name)?;
+            }
+            Self::PoolScan(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                push_str(&mut payload, &r.pool_name)?;
+                payload.extend_from_slice(&(r.mode as u32).to_le_bytes());
+            }
+            Self::Create(r) => {
+                validate_zfs_name(&r.dataset_name)?;
+                push_str(&mut payload, &r.dataset_name)?;
+                payload.push(u8::from(r.encrypted));
+            }
+            Self::Destroy(ds) => {
+                validate_zfs_name(ds)?;
+                push_str(&mut payload, ds)?;
+            }
+            Self::Snapshot(r) => {
+                validate_zfs_name(&r.dataset_name)?;
+                validate_zfs_name(&r.snap_name)?;
+                if r.snap_name.contains('@') || r.snap_name.contains('/') {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &r.dataset_name)?;
+                push_str(&mut payload, &r.snap_name)?;
+                payload.push(u8::from(r.recursive));
+            }
+            Self::Clone(r) => {
+                validate_zfs_name(&r.origin_snap)?;
+                validate_zfs_name(&r.clone_name)?;
+                if !r.origin_snap.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &r.origin_snap)?;
+                push_str(&mut payload, &r.clone_name)?;
+            }
+            Self::Send(r) => {
+                validate_zfs_name(&r.snap_name)?;
+                if !r.snap_name.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &r.snap_name)?;
+                payload.push(u8::from(r.dry_run));
+            }
+            Self::Recv(r) => {
+                validate_zfs_name(&r.target_dataset)?;
+                push_str(&mut payload, &r.target_dataset)?;
+                payload.push(u8::from(r.dry_run));
+            }
+            Self::LoadKey(r) => {
+                validate_zfs_name(&r.dataset_name)?;
+                push_str(&mut payload, &r.dataset_name)?;
+                payload.push(r.format as u8);
+                payload.extend_from_slice(&(r.key_bytes.len() as u16).to_le_bytes());
+                payload.extend_from_slice(&r.key_bytes);
+            }
+            Self::UnloadKey(ds) => {
+                validate_zfs_name(ds)?;
+                push_str(&mut payload, ds)?;
+            }
+        }
+        if payload.len() > ZFS_IOCTL_MAX_PAYLOAD {
+            return Err(IoctlError::PayloadLengthMismatch);
+        }
+        let hdr = ZfsIoctlHeader {
+            magic: ZFS_IOCTL_MAGIC,
+            version: ZFS_IOCTL_ABI_VERSION,
+            cmd: self.cmd(),
+            flags,
+            payload_len: payload.len() as u32,
+            seq,
+        };
+        let mut out = Vec::with_capacity(ZFS_IOCTL_HEADER_SIZE + payload.len());
+        hdr.encode_into(&mut out);
+        out.extend_from_slice(&payload);
+        // Zeroize temporary payload buffer in case it held LoadKey bytes.
+        payload.fill(0);
+        core::hint::black_box(payload.as_slice());
+        Ok(out)
+    }
+
+    /// Decodes a wire envelope into `(ZfsIoctlHeader, ZfsIoctlRequest)`, failing closed on any mismatch.
+    pub fn decode(buf: &[u8]) -> Result<(ZfsIoctlHeader, Self), IoctlError> {
+        let hdr = ZfsIoctlHeader::decode(buf)?;
+        let expected_len = ZFS_IOCTL_HEADER_SIZE
+            .checked_add(hdr.payload_len as usize)
+            .ok_or(IoctlError::PayloadLengthMismatch)?;
+        if buf.len() < expected_len {
+            return Err(IoctlError::Truncated);
+        }
+        if buf.len() > expected_len {
+            return Err(IoctlError::TrailingBytes);
+        }
+        let mut cursor = &buf[ZFS_IOCTL_HEADER_SIZE..expected_len];
+        let req = match hdr.cmd {
+            ZfsIoctlCmd::PoolImport => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                let pool_guid = take_u64(&mut cursor)?;
+                let readonly = take_bool(&mut cursor)?;
+                Self::PoolImport(PoolImportReq {
+                    pool_name,
+                    pool_guid,
+                    readonly,
+                })
+            }
+            ZfsIoctlCmd::PoolStats => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                Self::PoolStats(PoolStatsReq { pool_name })
+            }
+            ZfsIoctlCmd::PoolScan => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                let mode = ScanMode::from_raw(take_u32(&mut cursor)?)?;
+                Self::PoolScan(PoolScanReq { pool_name, mode })
+            }
+            ZfsIoctlCmd::Create => {
+                let dataset_name = take_str(&mut cursor)?;
+                validate_zfs_name(&dataset_name)?;
+                let encrypted = take_bool(&mut cursor)?;
+                Self::Create(DatasetCreateReq {
+                    dataset_name,
+                    encrypted,
+                })
+            }
+            ZfsIoctlCmd::Destroy => {
+                let ds = take_str(&mut cursor)?;
+                validate_zfs_name(&ds)?;
+                Self::Destroy(ds)
+            }
+            ZfsIoctlCmd::Snapshot => {
+                let dataset_name = take_str(&mut cursor)?;
+                validate_zfs_name(&dataset_name)?;
+                let snap_name = take_str(&mut cursor)?;
+                validate_zfs_name(&snap_name)?;
+                if snap_name.contains('@') || snap_name.contains('/') {
+                    return Err(IoctlError::InvalidName);
+                }
+                let recursive = take_bool(&mut cursor)?;
+                Self::Snapshot(SnapshotReq {
+                    dataset_name,
+                    snap_name,
+                    recursive,
+                })
+            }
+            ZfsIoctlCmd::Clone => {
+                let origin_snap = take_str(&mut cursor)?;
+                validate_zfs_name(&origin_snap)?;
+                if !origin_snap.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                let clone_name = take_str(&mut cursor)?;
+                validate_zfs_name(&clone_name)?;
+                Self::Clone(CloneReq {
+                    origin_snap,
+                    clone_name,
+                })
+            }
+            ZfsIoctlCmd::Send => {
+                let snap_name = take_str(&mut cursor)?;
+                validate_zfs_name(&snap_name)?;
+                if !snap_name.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                let dry_run = take_bool(&mut cursor)?;
+                Self::Send(SendDryRunReq { snap_name, dry_run })
+            }
+            ZfsIoctlCmd::Recv => {
+                let target_dataset = take_str(&mut cursor)?;
+                validate_zfs_name(&target_dataset)?;
+                let dry_run = take_bool(&mut cursor)?;
+                Self::Recv(RecvDryRunReq {
+                    target_dataset,
+                    dry_run,
+                })
+            }
+            ZfsIoctlCmd::LoadKey => {
+                let dataset_name = take_str(&mut cursor)?;
+                let fmt_byte = take_u8(&mut cursor)?;
+                let format = match fmt_byte {
+                    1 => KeyFormat::Raw32,
+                    2 => KeyFormat::Passphrase,
+                    _ => return Err(IoctlError::InvalidKeyMaterial),
+                };
+                let key_len = take_u16(&mut cursor)? as usize;
+                let key_slice = cursor.get(..key_len).ok_or(IoctlError::Truncated)?;
+                cursor = &cursor[key_len..];
+                Self::LoadKey(KeyLoadReq::new(dataset_name, format, key_slice.to_vec())?)
+            }
+            ZfsIoctlCmd::UnloadKey => {
+                let ds = take_str(&mut cursor)?;
+                validate_zfs_name(&ds)?;
+                Self::UnloadKey(ds)
+            }
+            ZfsIoctlCmd::ObjsetStats
+            | ZfsIoctlCmd::DatasetListNext
+            | ZfsIoctlCmd::SnapshotListNext => {
+                return Err(IoctlError::UnknownCommand(hdr.cmd.to_raw()));
+            }
+        };
+        if !cursor.is_empty() {
+            return Err(IoctlError::TrailingBytes);
+        }
+        Ok((hdr, req))
+    }
+}
+
+/// Reply status code for `/dev/zfs` ioctl responses.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyStatus {
+    /// Operation succeeded (`0`).
+    Ok = 0,
+    /// Target pool or dataset was not found (`ENOENT`).
+    NotFound = 2,
+    /// Target is read-only (`EROFS`).
+    ReadOnly = 30,
+    /// Invalid argument (`EINVAL`).
+    InvalidArg = 22,
+    /// Checksum or authentication failure (`EIO`).
+    IoChecksum = 5,
+}
+
+impl ReplyStatus {
+    /// Decodes a raw status code, failing closed on unknown values.
+    pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
+        match raw {
+            0 => Ok(Self::Ok),
+            2 => Ok(Self::NotFound),
+            5 => Ok(Self::IoChecksum),
+            22 => Ok(Self::InvalidArg),
+            30 => Ok(Self::ReadOnly),
+            _ => Err(IoctlError::InvalidStatus),
+        }
+    }
+}
+
+/// Typed `/dev/zfs` reply envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZfsIoctlReply {
+    /// Echoed command discriminant.
+    pub cmd: ZfsIoctlCmd,
+    /// Echoed sequence number.
+    pub seq: u32,
+    /// Result status.
+    pub status: ReplyStatus,
+    /// Committed transaction group (`txg`) if applicable.
+    pub txg: u64,
+    /// Checksum errors observed if applicable.
+    pub checksum_errors: u64,
+    /// Bytes examined or estimated stream size.
+    pub bytes: u64,
+}
+
+impl ZfsIoctlReply {
+    /// Serializes the reply envelope (`24`-byte header + `28`-byte fixed payload = `52` bytes).
+    pub fn encode(&self) -> Vec<u8> {
+        let hdr = ZfsIoctlHeader {
+            magic: ZFS_IOCTL_MAGIC,
+            version: ZFS_IOCTL_ABI_VERSION,
+            cmd: self.cmd,
+            flags: 0,
+            payload_len: 28,
+            seq: self.seq,
+        };
+        let mut out = Vec::with_capacity(ZFS_IOCTL_HEADER_SIZE + 28);
+        hdr.encode_into(&mut out);
+        out.extend_from_slice(&(self.status as u32).to_le_bytes());
+        out.extend_from_slice(&self.txg.to_le_bytes());
+        out.extend_from_slice(&self.checksum_errors.to_le_bytes());
+        out.extend_from_slice(&self.bytes.to_le_bytes());
+        out
+    }
+
+    /// Decodes a 52-byte reply envelope, failing closed on truncation, trailing bytes, or bad fields.
+    pub fn decode(buf: &[u8]) -> Result<Self, IoctlError> {
+        let hdr = ZfsIoctlHeader::decode(buf)?;
+        if hdr.payload_len != 28 {
+            return Err(IoctlError::PayloadLengthMismatch);
+        }
+        let expected_len = ZFS_IOCTL_HEADER_SIZE + 28;
+        if buf.len() < expected_len {
+            return Err(IoctlError::Truncated);
+        }
+        if buf.len() > expected_len {
+            return Err(IoctlError::TrailingBytes);
+        }
+        let mut cursor = &buf[ZFS_IOCTL_HEADER_SIZE..expected_len];
+        let status = ReplyStatus::from_raw(take_u32(&mut cursor)?)?;
+        let txg = take_u64(&mut cursor)?;
+        let checksum_errors = take_u64(&mut cursor)?;
+        let bytes = take_u64(&mut cursor)?;
+        Ok(Self {
+            cmd: hdr.cmd,
+            seq: hdr.seq,
+            status,
+            txg,
+            checksum_errors,
+            bytes,
+        })
+    }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), IoctlError> {
+    let b = s.as_bytes();
+    if b.len() > u16::MAX as usize {
+        return Err(IoctlError::InvalidName);
+    }
+    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn take_u8(cursor: &mut &[u8]) -> Result<u8, IoctlError> {
+    let (&b, rest) = cursor.split_first().ok_or(IoctlError::Truncated)?;
+    *cursor = rest;
+    Ok(b)
+}
+
+fn take_bool(cursor: &mut &[u8]) -> Result<bool, IoctlError> {
+    match take_u8(cursor)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(IoctlError::InvalidStatus),
+    }
+}
+
+fn take_u16(cursor: &mut &[u8]) -> Result<u16, IoctlError> {
+    let head = cursor.get(..2).ok_or(IoctlError::Truncated)?;
+    *cursor = &cursor[2..];
+    Ok(u16::from_le_bytes([head[0], head[1]]))
+}
+
+fn take_u32(cursor: &mut &[u8]) -> Result<u32, IoctlError> {
+    let head = cursor.get(..4).ok_or(IoctlError::Truncated)?;
+    *cursor = &cursor[4..];
+    Ok(u32::from_le_bytes([head[0], head[1], head[2], head[3]]))
+}
+
+fn take_u64(cursor: &mut &[u8]) -> Result<u64, IoctlError> {
+    let head = cursor.get(..8).ok_or(IoctlError::Truncated)?;
+    *cursor = &cursor[8..];
+    Ok(u64::from_le_bytes([
+        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+    ]))
+}
+
+fn take_str(cursor: &mut &[u8]) -> Result<String, IoctlError> {
+    let len = take_u16(cursor)? as usize;
+    let slice = cursor.get(..len).ok_or(IoctlError::Truncated)?;
+    *cursor = &cursor[len..];
+    let s = core::str::from_utf8(slice).map_err(|_| IoctlError::InvalidName)?;
+    Ok(String::from(s))
+}
+
+fn read_u32(buf: &[u8], off: usize) -> Result<u32, IoctlError> {
+    let slice = buf.get(off..off + 4).ok_or(IoctlError::Truncated)?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
