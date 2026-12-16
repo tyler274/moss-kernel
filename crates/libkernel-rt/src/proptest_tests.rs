@@ -66,6 +66,32 @@ proptest! {
         }
     }
 
+    // Cross-check formal/verus/cbs_admission.rs against the production loop.
+    #[test]
+    fn cbs_admitted_demand_fits_window(
+        tasks in prop::collection::vec((1u64..=1_000, 1u64..=10_000).prop_map(|(runtime_ns, slack)| {
+            CbsParams { runtime_ns, period_ns: runtime_ns + slack }
+        }), 0..16),
+        window in any::<u64>(),
+        max_ppm in 1u64..=CBS_BANDWIDTH_SCALE,
+    ) {
+        let scale = u128::from(CBS_BANDWIDTH_SCALE);
+        let charge: u128 = tasks.iter().map(|t| {
+            let n = u128::from(t.runtime_ns) * scale;
+            let p = u128::from(t.period_ns);
+            n / p + u128::from(n % p != 0)
+        }).sum();
+        let result = admission_check(&tasks, max_ppm);
+        prop_assert_eq!(result.is_ok(), charge <= u128::from(max_ppm));
+        if let Ok(total) = result {
+            prop_assert_eq!(u128::from(total), charge);
+            let demand: u128 = tasks.iter().map(|t| {
+                u128::from(window / t.period_ns) * u128::from(t.runtime_ns)
+            }).sum();
+            prop_assert!(demand * scale <= u128::from(window) * charge);
+        }
+    }
+
     #[test]
     fn fault_loop_always_quarantines_after_max_recoveries(
         max_rec in 0u32..8,
