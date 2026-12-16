@@ -681,15 +681,21 @@ impl Blkptr {
         }
         let words = self.as_u64_words();
         let mut buf = [0u8; BPE_PAYLOAD_SIZE];
-        let mut dst = 0usize;
-        for (idx, &word) in words.iter().enumerate() {
-            if idx == 6 || idx == 10 {
-                continue;
-            }
-            let bytes = word.to_le_bytes();
-            buf[dst..dst + 8].copy_from_slice(&bytes);
-            dst += 8;
-        }
+        // Unrolled copy of the 14 payload u64 words (skipping word 6 = blk_prop and word 10 = blk_birth).
+        buf[0..8].copy_from_slice(&words[0].to_le_bytes());
+        buf[8..16].copy_from_slice(&words[1].to_le_bytes());
+        buf[16..24].copy_from_slice(&words[2].to_le_bytes());
+        buf[24..32].copy_from_slice(&words[3].to_le_bytes());
+        buf[32..40].copy_from_slice(&words[4].to_le_bytes());
+        buf[40..48].copy_from_slice(&words[5].to_le_bytes());
+        buf[48..56].copy_from_slice(&words[7].to_le_bytes());
+        buf[56..64].copy_from_slice(&words[8].to_le_bytes());
+        buf[64..72].copy_from_slice(&words[9].to_le_bytes());
+        buf[72..80].copy_from_slice(&words[11].to_le_bytes());
+        buf[80..88].copy_from_slice(&words[12].to_le_bytes());
+        buf[88..96].copy_from_slice(&words[13].to_le_bytes());
+        buf[96..104].copy_from_slice(&words[14].to_le_bytes());
+        buf[104..112].copy_from_slice(&words[15].to_le_bytes());
         Some((buf, psize))
     }
 
