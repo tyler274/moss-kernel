@@ -65,6 +65,7 @@ use crate::{
     sched::current_work,
     sync::SpinLock,
 };
+use libkernel_security::{SecurityError, toctou::SingleFetchGuard, uaccess::validate_user_slice};
 
 use super::npt::{KvmMemorySlot, NptPageTable};
 
@@ -823,7 +824,22 @@ impl FileOps for KvmVmFileOps {
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
         match request {
             x if x == KVM_SET_USER_MEMORY_REGION as usize => {
-                let reg = copy_from_user(TUA::<UserKvmMemRegion>::from_value(argp)).await?;
+                let raw = copy_from_user(TUA::<UserKvmMemRegion>::from_value(argp)).await?;
+                let reg = SingleFetchGuard::from_single_copy(raw)
+                    .validate(|r| {
+                        let m = r.0;
+                        if (m.guest_phys_addr & 0xFFF) != 0
+                            || (m.memory_size & 0xFFF) != 0
+                            || (m.userspace_addr & 0xFFF) != 0
+                            || m.memory_size == 0
+                            || m.memory_size > 256 * 1024 * 1024
+                        {
+                            return Err(SecurityError::Einval);
+                        }
+                        validate_user_slice(m.userspace_addr, m.memory_size as usize).map(|_| ())
+                    })
+                    .map_err(|_| KernelError::InvalidValue)?
+                    .consume();
                 self.vm.set_user_memory_region(reg.0).await?;
                 Ok(0)
             }
@@ -882,7 +898,12 @@ impl FileOps for KvmVcpuFileOps {
                 Ok(0)
             }
             x if x == KVM_SET_REGS as usize => {
-                let regs = copy_from_user(TUA::<UserKvmRegs>::from_value(argp)).await?;
+                let regs = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<UserKvmRegs>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 self.vcpu.set_regs(regs.0);
                 Ok(0)
             }
@@ -892,7 +913,12 @@ impl FileOps for KvmVcpuFileOps {
                 Ok(0)
             }
             x if x == KVM_SET_SREGS as usize => {
-                let sregs = copy_from_user(TUA::<KvmSregs>::from_value(argp)).await?;
+                let sregs = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<KvmSregs>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 self.vcpu.set_sregs(sregs)?;
                 Ok(0)
             }

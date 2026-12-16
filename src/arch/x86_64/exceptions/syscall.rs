@@ -257,7 +257,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
     let verdict = evaluate_seccomp(
         &ctx,
         SeccompData {
-            nr: nr as i32,
+            raw_nr: nr,
             arch: AUDIT_ARCH_X86_64,
             ip,
             args: [arg1, arg2, arg3, arg4, arg5, arg6],

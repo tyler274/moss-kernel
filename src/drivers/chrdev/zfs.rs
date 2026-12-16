@@ -11,6 +11,10 @@ use libkernel::{
     memory::address::UA,
     proc::caps::CapabilitiesFlags,
 };
+use libkernel_security::{
+    SecurityError,
+    toctou::{CopyOnceSlice, SingleFetchGuard},
+};
 use log::info;
 use moss_zfs_ioctl::{
     ReplyStatus, ZFS_IOCTL_HEADER_SIZE, ZFS_IOCTL_MAX_PAYLOAD, ZfsIoctlCmd, ZfsIoctlHeader,
@@ -98,8 +102,14 @@ impl FileOps for ZfsCharFileOps {
         validate_user_buf(buf, count)?;
         let mut raw = ZeroizeVec(vec![0u8; count]);
         copy_from_user_slice(buf, &mut raw.0).await?;
-        let hdr = ZfsIoctlHeader::decode(&raw.0[..ZFS_IOCTL_HEADER_SIZE])
+        let mut snap = CopyOnceSlice::from_kernel_snapshot(&raw.0);
+        let hdr_bytes = snap
+            .take_bytes(ZFS_IOCTL_HEADER_SIZE)
             .map_err(|_| KernelError::InvalidValue)?;
+        let hdr = ZfsIoctlHeader::decode(hdr_bytes).map_err(|_| KernelError::InvalidValue)?;
+        if snap.remaining() != hdr.payload_len as usize {
+            return Err(KernelError::InvalidValue);
+        }
         check_zfs_cmd_privilege(hdr.cmd)?;
         let (encoded, _reply) = crate::drivers::fs::zfs::handle_zfs_ioctl_envelope(&raw.0)?;
         *self.pending_reply.lock_save_irq() = encoded;
@@ -125,21 +135,27 @@ impl FileOps for ZfsCharFileOps {
 
         let mut hdr_bytes = [0u8; ZFS_IOCTL_HEADER_SIZE];
         copy_from_user_slice(user_ptr, &mut hdr_bytes).await?;
-        let hdr = ZfsIoctlHeader::decode(&hdr_bytes).map_err(|_| KernelError::InvalidValue)?;
-        if hdr.cmd != cmd {
-            return Err(KernelError::InvalidValue);
-        }
-        let payload_len = hdr.payload_len as usize;
-        if payload_len > ZFS_IOCTL_MAX_PAYLOAD {
-            return Err(KernelError::InvalidValue);
-        }
+        let hdr = SingleFetchGuard::from_single_copy(hdr_bytes)
+            .validate(|b| {
+                let decoded = ZfsIoctlHeader::decode(b).map_err(|_| SecurityError::Einval)?;
+                if decoded.cmd != cmd || (decoded.payload_len as usize) > ZFS_IOCTL_MAX_PAYLOAD {
+                    Err(SecurityError::Einval)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|_| KernelError::InvalidValue)?;
+        let validated_hdr_bytes = hdr.consume();
+        let decoded_hdr =
+            ZfsIoctlHeader::decode(&validated_hdr_bytes).map_err(|_| KernelError::InvalidValue)?;
+        let payload_len = decoded_hdr.payload_len as usize;
 
         let total_len = ZFS_IOCTL_HEADER_SIZE
             .checked_add(payload_len)
             .ok_or(KernelError::InvalidValue)?;
         let mut raw = ZeroizeVec(vec![0u8; total_len]);
         // Keep the already-validated header bytes instead of re-fetching them from user memory (no double-fetch TOCTOU).
-        raw.0[..ZFS_IOCTL_HEADER_SIZE].copy_from_slice(&hdr_bytes);
+        raw.0[..ZFS_IOCTL_HEADER_SIZE].copy_from_slice(&validated_hdr_bytes);
         if payload_len > 0 {
             let payload_ptr = UA::from_value(
                 argp.checked_add(ZFS_IOCTL_HEADER_SIZE)
@@ -147,6 +163,13 @@ impl FileOps for ZfsCharFileOps {
             );
             validate_user_buf(payload_ptr, payload_len)?;
             copy_from_user_slice(payload_ptr, &mut raw.0[ZFS_IOCTL_HEADER_SIZE..]).await?;
+        }
+        let mut snap = CopyOnceSlice::from_kernel_snapshot(&raw.0);
+        let _ = snap
+            .take_bytes(ZFS_IOCTL_HEADER_SIZE)
+            .map_err(|_| KernelError::InvalidValue)?;
+        if snap.remaining() != payload_len {
+            return Err(KernelError::InvalidValue);
         }
         let (encoded, reply) = crate::drivers::fs::zfs::handle_zfs_ioctl_envelope(&raw.0)?;
         validate_user_buf(user_ptr, encoded.len())?;

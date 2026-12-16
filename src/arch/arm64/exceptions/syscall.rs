@@ -143,10 +143,11 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
     ctx.task_mut().in_syscall = true;
     ptrace_stop(&ctx, TracePoint::SyscallEntry).await;
 
-    let (nr, ip, arg1, arg2, arg3, arg4, arg5, arg6) = {
+    let (raw_nr, nr, ip, arg1, arg2, arg3, arg4, arg5, arg6) = {
         let state = ctx.task().ctx.user();
 
         (
+            state.x[8],
             state.x[8] as u32,
             state.elr_el1,
             state.x[0],
@@ -162,7 +163,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
     match evaluate_seccomp(
         &ctx,
         SeccompData {
-            nr: nr as i32,
+            raw_nr,
             arch: AUDIT_ARCH_AARCH64,
             ip,
             args: [arg1, arg2, arg3, arg4, arg5, arg6],

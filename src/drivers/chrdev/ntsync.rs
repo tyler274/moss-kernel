@@ -20,6 +20,7 @@ use libkernel::fs::OpenFlags;
 use libkernel::fs::attr::FilePermissions;
 use libkernel::memory::address::{TUA, UA};
 use libkernel::sync::condvar::WakeupType;
+use libkernel_security::{SecurityError, toctou::SingleFetchGuard};
 
 use crate::clock::Deadline;
 use crate::drivers::fs::dev::devfs;
@@ -519,10 +520,18 @@ impl FileOps for NtsyncDevFileOps {
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
         match request {
             NTSYNC_IOC_CREATE_SEM => {
-                let args = copy_from_user(TUA::<NtsyncSemArgs>::from_value(argp)).await?;
-                if args.count > args.max {
-                    return Err(KernelError::InvalidValue);
-                }
+                let args = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NtsyncSemArgs>::from_value(argp)).await?,
+                )
+                .validate(|a| {
+                    if a.count > a.max {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let fd = self.instance.create_obj_fd(NtsyncObjKind::Sem {
                     count: args.count,
                     max: args.max,
@@ -530,10 +539,18 @@ impl FileOps for NtsyncDevFileOps {
                 Ok(fd.as_raw() as usize)
             }
             NTSYNC_IOC_CREATE_MUTEX => {
-                let args = copy_from_user(TUA::<NtsyncMutexArgs>::from_value(argp)).await?;
-                if (args.owner == 0) != (args.count == 0) {
-                    return Err(KernelError::InvalidValue);
-                }
+                let args = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NtsyncMutexArgs>::from_value(argp)).await?,
+                )
+                .validate(|a| {
+                    if (a.owner == 0) != (a.count == 0) {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let fd = self.instance.create_obj_fd(NtsyncObjKind::Mutex {
                     owner: args.owner,
                     count: args.count,
@@ -541,7 +558,12 @@ impl FileOps for NtsyncDevFileOps {
                 Ok(fd.as_raw() as usize)
             }
             NTSYNC_IOC_CREATE_EVENT => {
-                let args = copy_from_user(TUA::<NtsyncEventArgs>::from_value(argp)).await?;
+                let args = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NtsyncEventArgs>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let fd = self.instance.create_obj_fd(NtsyncObjKind::Event {
                     manual: args.manual != 0,
                     signaled: args.signaled != 0,
@@ -588,7 +610,12 @@ impl FileOps for NtsyncObjFileOps {
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
         match request {
             NTSYNC_IOC_SEM_RELEASE => {
-                let add = copy_from_user(TUA::<u32>::from_value(argp)).await?;
+                let add = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<u32>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let prev = {
                     let _guard = self.instance.op_lock.lock_save_irq();
                     let mut st = self.obj.kind.lock_save_irq();
@@ -625,10 +652,18 @@ impl FileOps for NtsyncObjFileOps {
                 Ok(0)
             }
             NTSYNC_IOC_MUTEX_UNLOCK => {
-                let mut args = copy_from_user(TUA::<NtsyncMutexArgs>::from_value(argp)).await?;
-                if args.owner == 0 {
-                    return Err(KernelError::InvalidValue);
-                }
+                let mut args = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NtsyncMutexArgs>::from_value(argp)).await?,
+                )
+                .validate(|a| {
+                    if a.owner == 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 let (prev_count, released) = {
                     let _guard = self.instance.op_lock.lock_save_irq();
                     let mut st = self.obj.kind.lock_save_irq();
@@ -656,10 +691,18 @@ impl FileOps for NtsyncObjFileOps {
                 Ok(0)
             }
             NTSYNC_IOC_MUTEX_KILL => {
-                let req_owner = copy_from_user(TUA::<u32>::from_value(argp)).await?;
-                if req_owner == 0 {
-                    return Err(KernelError::InvalidValue);
-                }
+                let req_owner = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<u32>::from_value(argp)).await?,
+                )
+                .validate(|o| {
+                    if *o == 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
                 {
                     let _guard = self.instance.op_lock.lock_save_irq();
                     let mut st = self.obj.kind.lock_save_irq();
