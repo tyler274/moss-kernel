@@ -188,7 +188,7 @@ jobs:
           cargo kani --package libkernel-fs-squashfs
 
   tier2-loom-verification:
-    name: Tier 2 — Loom concurrency & Miri Tree Borrows (libkernel-sync)
+    name: Tier 2 — Loom concurrency & Miri Tree Borrows (sync, cpu, memory, proc-vm)
     needs: tier0-lint-and-unit
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -204,18 +204,19 @@ jobs:
           components: miri, rust-src
           rustflags: ""
 
-      - name: Run Loom exhaustive concurrency models (libkernel-sync)
+      - name: Run Loom exhaustive concurrency models (sync, cpu, memory, proc-vm)
         env:
           RUSTFLAGS: "--cfg loom"
           LOOM_MAX_PREEMPTIONS: "2"
         run: |
-          cargo test --target x86_64-unknown-linux-gnu --release -p libkernel-sync --lib loom_tests
+          cargo test --target x86_64-unknown-linux-gnu --release -p libkernel-sync -p libkernel-cpu -p libkernel-memory --all-features -p libkernel-proc-vm --lib loom_tests
 
-      - name: Run Miri Tree Borrows checks (libkernel-sync)
+      - name: Run Miri Tree Borrows checks (sync, cpu, proc-vm, memory)
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
         run: |
-          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-memory --all-features -- --skip allocators::phys::tests --skip allocators::slab::
 
   tier2-verus-verification:
     name: Tier 2 — Verus unbounded formal proofs (kernel + Moss-ZFS)

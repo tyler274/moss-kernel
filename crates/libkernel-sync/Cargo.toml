@@ -13,8 +13,8 @@ log = { workspace = true }
 libkernel-core = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true }
 
-[target.'cfg(loom)'.dev-dependencies]
-loom = { version = "0.7", features = ["futures"] }
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
 
 [lints]
 workspace = true

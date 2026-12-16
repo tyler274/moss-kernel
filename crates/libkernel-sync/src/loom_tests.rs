@@ -5,7 +5,7 @@ use core::task::{Context, Poll, Waker};
 use libkernel_core::test::MockCpuOps;
 use loom::future::block_on;
 use loom::sync::Arc;
-use loom::sync::atomic::{AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool as LoomAtomicBool, AtomicUsize, Ordering};
 use loom::thread;
 
 use crate::condvar::{CondVar, WakeupType};
@@ -13,6 +13,7 @@ use crate::mpsc;
 use crate::mutex::Mutex;
 use crate::once_lock::OnceLock;
 use crate::rwlock::Rwlock;
+use crate::smp_cores::{KmsgRing, PiMutex, TaskState, TaskStateCell};
 use crate::spinlock::SpinLockIrq;
 
 #[test]
@@ -199,5 +200,91 @@ fn loom_mpsc_concurrent_send_recv_close() {
         s1.join().unwrap();
         s2.join().unwrap();
         assert_eq!((sum, count), (3, 2));
+    });
+}
+
+#[test]
+fn loom_smp_task_state_sleep_wake_no_lost_wakeup() {
+    loom::model(|| {
+        let cell = Arc::new(TaskStateCell::new(TaskState::Running));
+        let event = Arc::new(LoomAtomicBool::new(false));
+
+        let c_waker = Arc::clone(&cell);
+        let e_waker = Arc::clone(&event);
+        let waker = thread::spawn(move || {
+            e_waker.store(true, Ordering::Release);
+            let _ = c_waker.wake_up();
+        });
+
+        if !event.load(Ordering::Acquire) {
+            let _ = cell.try_sleep();
+        }
+
+        waker.join().unwrap();
+        // Because `event` is true before `wake_up()`, the task must NEVER remain Sleeping.
+        assert_ne!(cell.load(), TaskState::Sleeping);
+    });
+}
+
+#[test]
+fn loom_kmsg_ring_concurrent_writers_and_wrap_reader() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(1);
+    builder.max_branches = 10_000;
+    builder.check(|| {
+        let ring = Arc::new(KmsgRing::<2>::new());
+
+        let r1 = Arc::clone(&ring);
+        let w1 = thread::spawn(move || {
+            r1.push(1);
+            r1.push(2);
+        });
+
+        let r2 = Arc::clone(&ring);
+        let w2 = thread::spawn(move || {
+            r2.push(3);
+        });
+
+        if let Some(v) = ring.try_pop() {
+            assert!(v == 1 || v == 2 || v == 3);
+        }
+
+        w1.join().unwrap();
+        w2.join().unwrap();
+
+        while let Some(v) = ring.try_pop() {
+            assert!(v == 1 || v == 2 || v == 3);
+        }
+        assert_eq!(ring.try_pop(), None);
+    });
+}
+
+#[test]
+fn loom_pi_mutex_priority_boost_and_handoff() {
+    loom::model(|| {
+        let mu = Arc::new(PiMutex::<MockCpuOps>::new());
+        assert!(mu.try_lock_or_donate(1, 10));
+
+        let m_high = Arc::clone(&mu);
+        let t_high = thread::spawn(move || {
+            let acquired = m_high.try_lock_or_donate(2, 90);
+            if acquired {
+                assert_eq!(m_high.owner_effective_prio(), 90);
+                assert_eq!(m_high.unlock_and_handoff(), None);
+            }
+            acquired
+        });
+
+        let handoff = mu.unlock_and_handoff();
+        let acquired_directly = t_high.join().unwrap();
+
+        if acquired_directly {
+            assert_eq!(handoff, None);
+        } else {
+            assert_eq!(handoff, Some((2, 90)));
+            assert_eq!(mu.owner_effective_prio(), 90);
+            assert_eq!(mu.unlock_and_handoff(), None);
+        }
+        assert_eq!(mu.owner_effective_prio(), 0);
     });
 }

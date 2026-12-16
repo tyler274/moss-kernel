@@ -329,3 +329,72 @@ mod kani_proofs {
         assert_eq!(q.heap_used_bytes, 0);
     }
 }
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::atomic::{AtomicU32, Ordering};
+    use loom::sync::{Arc, Mutex};
+    use loom::thread;
+
+    #[inline]
+    const fn pack_qos(clos_id: u16, rmid: u16) -> u32 {
+        ((clos_id as u32) << 16) | (rmid as u32)
+    }
+
+    #[inline]
+    const fn unpack_qos(packed: u32) -> (u16, u16) {
+        ((packed >> 16) as u16, (packed & 0xFFFF) as u16)
+    }
+
+    #[test]
+    fn loom_partition_quota_concurrent_charge_and_reclaim() {
+        loom::model(|| {
+            let quota = Arc::new(Mutex::new(PartitionQuota::bounded(4096)));
+
+            let q1 = Arc::clone(&quota);
+            let t1 = thread::spawn(move || {
+                let mut g = q1.lock().unwrap();
+                let charged = g.try_charge(2048);
+                assert!(g.heap_used_bytes <= g.heap_limit_bytes);
+                charged
+            });
+
+            let q2 = Arc::clone(&quota);
+            let t2 = thread::spawn(move || {
+                let mut g = q2.lock().unwrap();
+                let _ = g.try_charge(3072);
+                assert!(g.heap_used_bytes <= g.heap_limit_bytes);
+                let used = g.heap_used_bytes;
+                assert_eq!(g.reclaim_all(), used);
+                assert_eq!(g.heap_used_bytes, 0);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let mut g = quota.lock().unwrap();
+            assert!(g.heap_used_bytes <= g.heap_limit_bytes);
+            let _ = g.reclaim_all();
+            assert_eq!(g.heap_used_bytes, 0);
+        });
+    }
+
+    #[test]
+    fn loom_partition_qos_packed_atomic_u32_parity() {
+        loom::model(|| {
+            let qos_packed = Arc::new(AtomicU32::new(pack_qos(1, 10)));
+
+            let q_writer = Arc::clone(&qos_packed);
+            let writer = thread::spawn(move || {
+                q_writer.store(pack_qos(4, 42), Ordering::Release);
+            });
+
+            let observed = unpack_qos(qos_packed.load(Ordering::Acquire));
+            assert!(observed == (1, 10) || observed == (4, 42));
+
+            writer.join().unwrap();
+            assert_eq!(unpack_qos(qos_packed.load(Ordering::Acquire)), (4, 42));
+        });
+    }
+}

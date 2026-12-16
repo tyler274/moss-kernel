@@ -602,6 +602,9 @@ dependencies = [
 [[package]]
 name = "libkernel-cpu"
 version = "0.2.2"
+dependencies = [
+ "loom",
+]
 
 [[package]]
 name = "libkernel-fs-ext4"
@@ -662,6 +665,7 @@ dependencies = [
  "libkernel-core",
  "libkernel-sync",
  "log",
+ "loom",
  "rand",
  "ringbuf",
  "tokio",
@@ -690,7 +694,9 @@ dependencies = [
  "bitflags 2.11.1",
  "libkernel-core",
  "libkernel-memory",
+ "libkernel-sync",
  "libkernel-vfs",
+ "loom",
  "object",
  "tokio",
 ]

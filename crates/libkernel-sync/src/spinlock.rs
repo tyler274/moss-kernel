@@ -24,7 +24,7 @@ unsafe impl<T: ?Sized + Send, CPU: CpuOps> Sync for SpinLockIrq<T, CPU> {}
 
 impl<T, CPU: CpuOps> SpinLockIrq<T, CPU> {
     /// Creates a new IRQ-safe spinlock.
-    #[cfg(not(all(test, loom)))]
+    #[cfg(not(loom))]
     pub const fn new(data: T) -> Self {
         Self {
             lock: AtomicBool::new(false),
@@ -34,7 +34,7 @@ impl<T, CPU: CpuOps> SpinLockIrq<T, CPU> {
     }
 
     /// Creates a new IRQ-safe spinlock (non-`const` under `cfg(loom)`).
-    #[cfg(all(test, loom))]
+    #[cfg(loom)]
     pub fn new(data: T) -> Self {
         Self {
             lock: AtomicBool::new(false),

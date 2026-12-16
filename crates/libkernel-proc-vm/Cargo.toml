@@ -17,5 +17,9 @@ async-trait = { workspace = true }
 libkernel-core = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true }
 
+[target.'cfg(loom)'.dev-dependencies]
+libkernel-sync = { workspace = true }
+loom = { workspace = true }
+
 [lints]
 workspace = true

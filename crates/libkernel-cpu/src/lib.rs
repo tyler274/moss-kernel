@@ -1,7 +1,7 @@
 //! Architecture-independent CPU feature masks, FPU/XSAVE state invariants,
 //! and fault-recovery search helpers.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

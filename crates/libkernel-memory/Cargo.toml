@@ -26,5 +26,8 @@ libkernel-core = { workspace = true, features = ["test-utils"] }
 rand = { workspace = true, features = ["default"] }
 tokio = { workspace = true }
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = { workspace = true }
+
 [lints]
 workspace = true

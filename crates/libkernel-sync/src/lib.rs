@@ -17,6 +17,7 @@ pub mod mutex;
 pub mod once_lock;
 pub mod per_cpu;
 pub mod rwlock;
+pub mod smp_cores;
 pub mod spinlock;
 mod sync_prim;
 pub mod waker_set;

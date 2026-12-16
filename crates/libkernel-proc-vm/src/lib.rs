@@ -1,6 +1,6 @@
 //! Manages the virtual memory address space of a process.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -16,6 +16,9 @@ use libkernel_memory::{
 };
 use memory_map::{AddressRequest, MemoryMap};
 use vmarea::{FaultValidation, VMAPermissions, VMArea, VMAreaKind};
+
+#[cfg(all(test, loom))]
+mod loom_tests;
 
 pub mod memory_map;
 pub mod vmarea;

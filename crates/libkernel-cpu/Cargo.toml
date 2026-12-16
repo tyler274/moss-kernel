@@ -5,5 +5,8 @@ edition = "2024"
 description = "CPU feature masks, FPU/XSAVE state invariants, and fault recovery tables"
 license = "MIT"
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = { workspace = true }
+
 [lints]
 workspace = true

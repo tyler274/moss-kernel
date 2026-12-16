@@ -92,7 +92,7 @@ pub struct MutexGuardFuture<'a, T: ?Sized, CPU: CpuOps> {
 
 impl<T, CPU: CpuOps> Mutex<T, CPU> {
     /// Creates a new asynchronous mutex in an unlocked state.
-    #[cfg(not(all(test, loom)))]
+    #[cfg(not(loom))]
     pub const fn new(data: T) -> Self {
         Self {
             state: SpinLockIrq::new(MutexState {
@@ -105,7 +105,7 @@ impl<T, CPU: CpuOps> Mutex<T, CPU> {
     }
 
     /// Creates a new asynchronous mutex in an unlocked state (non-`const` under `cfg(loom)`).
-    #[cfg(all(test, loom))]
+    #[cfg(loom)]
     pub fn new(data: T) -> Self {
         Self {
             state: SpinLockIrq::new(MutexState {

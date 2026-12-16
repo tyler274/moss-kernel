@@ -5,10 +5,10 @@
 //! [`SpinLockIrq`] atomics, `UnsafeCell`, and spin-loop hints to `loom` so
 //! Loom exhaustively model-checks the production sync primitives.
 
-#[cfg(not(all(test, loom)))]
+#[cfg(not(loom))]
 mod imp {
     pub(crate) use core::hint::spin_loop;
-    pub(crate) use core::sync::atomic::{AtomicBool, Ordering};
+    pub(crate) use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
     #[repr(transparent)]
     pub(crate) struct UnsafeCell<T: ?Sized>(core::cell::UnsafeCell<T>);
@@ -38,9 +38,9 @@ mod imp {
     }
 }
 
-#[cfg(all(test, loom))]
+#[cfg(loom)]
 mod imp {
-    pub(crate) use loom::sync::atomic::{AtomicBool, Ordering};
+    pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
     #[inline]
     pub(crate) fn spin_loop() {
@@ -76,4 +76,6 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{AtomicBool, Ordering, UnsafeCell, spin_loop};
+pub(crate) use imp::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering, UnsafeCell, spin_loop,
+};

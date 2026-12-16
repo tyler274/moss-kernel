@@ -8,11 +8,14 @@
 //! no features. Higher-level subsystems are gated behind their respective
 //! feature flags.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, loom)), no_std)]
 #![warn(missing_docs)]
 
 #[cfg(any(feature = "alloc", feature = "kbuf", test))]
 extern crate alloc;
+
+#[cfg(all(test, loom, feature = "all"))]
+mod loom_tests;
 
 pub mod address;
 #[cfg(feature = "address_space")]

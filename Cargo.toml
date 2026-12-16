@@ -29,6 +29,7 @@ bitflags = "2.11"
 ext4plus = "0.1.0-rc.2"
 intrusive-collections = { version = "0.10.0", default-features = false }
 log = "0.4"
+loom = { version = "0.7", features = ["futures"] }
 object = { version = "0.39.0", default-features = false, features = ["core", "elf", "read_core"] }
 paste = "1.0.15"
 rand = { version = "0.10", default-features = false }
