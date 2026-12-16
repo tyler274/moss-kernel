@@ -22,6 +22,16 @@ use crate::process::ctx::UserCtx;
 use crate::process::thread_group::signal::{SigId, SigSet};
 use crate::sync::{OnceLock, SpinLock};
 use libkernel::proc::caps::CapabilitiesFlags;
+use libkernel_rt::{
+    RtError,
+    cbs::{CBS_BANDWIDTH_SCALE, CbsParams, CbsServerState, admission_check},
+    fault_policy::{
+        AtomicPartitionBudget, FaultAction, FaultOutcome, FaultPolicyConfig, PartitionFaultState,
+    },
+    partition::{
+        MAX_PARTITIONS as RT_MAX_PARTITIONS, PartitionAclMatrix, PartitionId as RtPartitionId,
+    },
+};
 
 /// Maximum number of concurrent non-root user partitions retained globally.
 const MAX_PARTITIONS: usize = 4096;
@@ -77,6 +87,10 @@ pub struct PartitionRecord {
     pub qos_packed: AtomicU32,
     pub quota: SpinLock<PartitionQuota>,
     pub health: SpinLock<HealthStatus>,
+    pub rt_id: Option<RtPartitionId>,
+    pub rt_fault_state: SpinLock<Option<PartitionFaultState>>,
+    pub rt_cbs: SpinLock<Option<CbsServerState>>,
+    pub rt_budget: AtomicPartitionBudget,
 }
 
 impl PartitionRecord {
@@ -87,6 +101,9 @@ impl PartitionRecord {
         caps: PartitionCaps,
         quota: PartitionQuota,
     ) -> Self {
+        let rt_id = u16::try_from(id.raw() % (RT_MAX_PARTITIONS as u32))
+            .ok()
+            .and_then(|v| RtPartitionId::new(v).ok());
         Self {
             id,
             name,
@@ -97,13 +114,117 @@ impl PartitionRecord {
             qos_packed: AtomicU32::new(0),
             quota: SpinLock::new(quota),
             health: SpinLock::new(HealthStatus::default()),
+            rt_id,
+            rt_fault_state: SpinLock::new(None),
+            rt_cbs: SpinLock::new(None),
+            rt_budget: AtomicPartitionBudget::new(u64::MAX),
         }
     }
 }
 
 static ROOT_PARTITION: OnceLock<Arc<PartitionRecord>> = OnceLock::new();
 static PARTITIONS: OnceLock<SpinLock<BTreeMap<u32, Weak<PartitionRecord>>>> = OnceLock::new();
+static PARTITION_ACL: OnceLock<SpinLock<PartitionAclMatrix>> = OnceLock::new();
 static NEXT_PARTITION_ID: AtomicU32 = AtomicU32::new(1);
+
+fn map_rt_err(err: RtError) -> KernelError {
+    match err {
+        RtError::CrossPartitionDenied | RtError::Quarantined => KernelError::NotPermitted,
+        RtError::BandwidthExceeded => KernelError::InUse,
+        _ => KernelError::InvalidValue,
+    }
+}
+
+fn acl_matrix() -> &'static SpinLock<PartitionAclMatrix> {
+    PARTITION_ACL.get_or_init(|| SpinLock::new(PartitionAclMatrix::deny_all()))
+}
+
+fn to_rt_part_id(id: u32) -> Result<RtPartitionId> {
+    let slot =
+        u16::try_from(id % (RT_MAX_PARTITIONS as u32)).map_err(|_| KernelError::InvalidValue)?;
+    RtPartitionId::new(slot).map_err(map_rt_err)
+}
+
+/// Authorizes or checks cross-partition IPC using `libkernel_rt::partition::PartitionAclMatrix`.
+pub fn partition_acl_op(task: &Task, op: u32, dst_part_id: u32) -> Result<usize> {
+    match op {
+        // 3 = query current task partition id (ensures non-root partition if requested).
+        3 => {
+            let part = ensure_user_partition(task)?;
+            Ok(part.id.raw() as usize)
+        }
+        // 0 = check IPC from caller partition -> dst_part_id
+        0 => {
+            let src = to_rt_part_id(partition_for_task(task).id.raw())?;
+            let dst = to_rt_part_id(dst_part_id)?;
+            acl_matrix()
+                .lock_save_irq()
+                .check_ipc(src, dst)
+                .map_err(map_rt_err)?;
+            Ok(0)
+        }
+        // 1 = authorize, 2 = revoke (CAP_SYS_ADMIN required)
+        1 | 2 => {
+            {
+                let creds = task.creds.lock_save_irq();
+                creds
+                    .caps()
+                    .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)?;
+            }
+            let src = to_rt_part_id(partition_for_task(task).id.raw())?;
+            let dst = to_rt_part_id(dst_part_id)?;
+            let mut acl = acl_matrix().lock_save_irq();
+            if op == 1 {
+                acl.authorize(src, dst).map_err(map_rt_err)?;
+            } else {
+                acl.revoke(src, dst).map_err(map_rt_err)?;
+            }
+            Ok(0)
+        }
+        _ => Err(KernelError::InvalidValue),
+    }
+}
+
+/// Configures CBS server parameters and partition budget via `libkernel_rt::cbs`.
+pub fn configure_partition_cbs(task: &Task, runtime_ns: u64, period_ns: u64) -> Result<usize> {
+    {
+        let creds = task.creds.lock_save_irq();
+        creds
+            .caps()
+            .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)?;
+    }
+    let part = ensure_user_partition(task)?;
+    let params = CbsParams {
+        runtime_ns,
+        period_ns,
+    };
+    let _ = admission_check(&[params], (CBS_BANDWIDTH_SCALE * 95) / 100).map_err(map_rt_err)?;
+    let now_ns = monotonic_now_ns();
+    let srv = CbsServerState::new(params, now_ns).map_err(map_rt_err)?;
+    *part.rt_cbs.lock_save_irq() = Some(srv);
+    part.rt_budget.replenish(runtime_ns).map_err(map_rt_err)?;
+    Ok(0)
+}
+
+/// Charges elapsed runtime (`ns`) against the task partition's `libkernel_rt`
+/// CBS server and atomic budget tracker.
+#[inline]
+pub fn charge_cbs_runtime(task: &Task, elapsed_ns: u64) {
+    if elapsed_ns == 0 {
+        return;
+    }
+    let part = partition_for_task(task);
+    if part.id == PartitionId::ROOT {
+        return;
+    }
+    let _ = part.rt_budget.try_consume(elapsed_ns);
+    let mut cbs_guard = part.rt_cbs.lock_save_irq();
+    if let Some(ref mut srv) = *cbs_guard {
+        let now_ns = monotonic_now_ns();
+        let _throttled = srv.consume_and_check_throttle(now_ns, elapsed_ns);
+        let _ = part.rt_budget.replenish(srv.remaining_budget_ns);
+    }
+}
 
 /// Returns the shared system root partition (`PartitionId(0)`).
 pub fn root_partition() -> Arc<PartitionRecord> {
@@ -291,6 +412,40 @@ pub fn configure_fault_policy(
         }
     }
 
+    let now_ns = monotonic_now_ns();
+    let rt_cfg = match policy {
+        FaultPolicy::FailClosed | FaultPolicy::PosixSigsegv | FaultPolicy::Userfaultfd => {
+            Some(FaultPolicyConfig {
+                action: FaultAction::KillPartition,
+                max_recoveries_in_window: 0,
+                window_ns: 1_000_000_000,
+            })
+        }
+        FaultPolicy::SafeResumeCheckpoint => Some(FaultPolicyConfig {
+            action: FaultAction::TrapToUserHandler,
+            max_recoveries_in_window: if arg4 == 0 {
+                8
+            } else {
+                u32::try_from(arg4.min(1024)).unwrap_or(1024)
+            },
+            window_ns: 1_000_000_000,
+        }),
+        FaultPolicy::RestartPartition => Some(FaultPolicyConfig {
+            action: FaultAction::RestartPartition,
+            max_recoveries_in_window: if arg4 == 0 {
+                4
+            } else {
+                u32::try_from(arg4.min(256)).unwrap_or(256)
+            },
+            window_ns: 5_000_000_000,
+        }),
+    };
+    if let Some(cfg) = rt_cfg
+        && let Ok(rt_state) = PartitionFaultState::new(cfg, now_ns)
+    {
+        *part.rt_fault_state.lock_save_irq() = Some(rt_state);
+    }
+
     *part.policy.lock_save_irq() = policy;
     Ok(0)
 }
@@ -436,6 +591,17 @@ pub fn try_recover_sync_fault(
     let now_ns = monotonic_now_ns();
     let part = partition_for_task(task);
 
+    if let Some(ref mut rt_state) = *part.rt_fault_state.lock_save_irq() {
+        let outcome = rt_state.record_fault(now_ns);
+        if matches!(outcome, FaultOutcome::Quarantined | FaultOutcome::Killed) {
+            part.rt_budget.quarantine();
+            part.health
+                .lock_save_irq()
+                .record_escalation(vector, fault_addr, now_ns);
+            return FaultRecoveryOutcome::EscalateFailClosed;
+        }
+    }
+
     match fr.policy {
         FaultPolicy::FailClosed => {
             part.health
@@ -545,9 +711,20 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
         let qos = *part.qos.lock_save_irq();
         let quota = *part.quota.lock_save_irq();
         let health = *part.health.lock_save_irq();
+        let (rt_budget, rt_quarantined) = part.rt_budget.snapshot();
+        let rt_faults = part
+            .rt_fault_state
+            .lock_save_irq()
+            .as_ref()
+            .map_or(0, |s| s.total_faults());
+        let (cbs_repl, cbs_throttled) = part
+            .rt_cbs
+            .lock_save_irq()
+            .as_ref()
+            .map_or((0, false), |c| (c.replenishments, c.throttled));
         writeln!(
             w,
-            "  part[{}] name={} tgid={} state={} policy={:?} caps=0x{:x} clos={} rmid={} cbm=0x{:x} mba={} recoveries={} escalations={} warm_restarts={} cold_restarts={} heap={}/{} reclaimed={}",
+            "  part[{}] name={} tgid={} state={} policy={:?} caps=0x{:x} clos={} rmid={} cbm=0x{:x} mba={} recoveries={} escalations={} warm_restarts={} cold_restarts={} heap={}/{} reclaimed={} rt_quarantined={} rt_faults={} rt_budget={} cbs_repl={} cbs_throttled={}",
             part.id.raw(),
             part.name,
             part.owner_tgid.load(Ordering::Relaxed),
@@ -565,6 +742,11 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
             quota.heap_used_bytes,
             quota.heap_limit_bytes,
             quota.heap_reclaimed_bytes,
+            rt_quarantined,
+            rt_faults,
+            rt_budget,
+            cbs_repl,
+            cbs_throttled,
         )?;
     }
     Ok(())

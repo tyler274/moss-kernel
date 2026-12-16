@@ -947,6 +947,7 @@ dependencies = [
  "getargs",
  "libkernel",
  "libkernel-perf",
+ "libkernel-rt",
  "libkernel-security",
  "libkernel-ttd",
  "libkernel-vmm",

@@ -81,6 +81,7 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-perf = { path = "crates/libkernel-perf" }
+libkernel-rt = { path = "crates/libkernel-rt" }
 libkernel-security = { path = "crates/libkernel-security" }
 libkernel-ttd = { path = "crates/libkernel-ttd" }
 moss-macros = { path = "moss-macros" }

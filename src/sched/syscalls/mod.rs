@@ -197,13 +197,21 @@ pub async fn sys_sched_setattr(
             return Err(KernelError::InvalidValue);
         }
 
-        // Global EDF admission control: cap total utilization at 95% of online CPUs.
+        // Global EDF/CBS admission control via `libkernel_rt::cbs`.
+        let cpus = ArchImpl::cpu_count().max(1) as u64;
+        let new_params = libkernel_rt::cbs::CbsParams {
+            runtime_ns,
+            period_ns,
+        };
+        let mut all_params = alloc::vec![libkernel_rt::cbs::CbsParams {
+            runtime_ns,
+            period_ns: period_ns.saturating_mul(cpus),
+        }];
         let tasks: alloc::vec::Vec<_> = TASK_LIST
             .lock_save_irq()
             .values()
             .filter_map(|w| w.upgrade())
             .collect();
-        let mut used_bw: u128 = 0;
         for other in tasks {
             if other.tid == task.tid {
                 continue;
@@ -212,13 +220,24 @@ pub async fn sys_sched_setattr(
                 && let Some(dl) = *other.deadline_params.lock_save_irq()
                 && dl.period_ns > 0
             {
-                used_bw += (dl.runtime_ns as u128 * 1024).div_ceil(dl.period_ns as u128);
+                all_params.push(libkernel_rt::cbs::CbsParams {
+                    runtime_ns: dl.runtime_ns,
+                    period_ns: dl.period_ns.saturating_mul(cpus),
+                });
             }
         }
-        let new_bw = (runtime_ns as u128 * 1024).div_ceil(period_ns as u128);
-        let cap_bw = (ArchImpl::cpu_count().max(1) as u128) * 950;
-        if used_bw.saturating_add(new_bw) > cap_bw {
-            return Err(KernelError::InUse);
+        libkernel_rt::cbs::admission_check(
+            &all_params,
+            (libkernel_rt::cbs::CBS_BANDWIDTH_SCALE * 95) / 100,
+        )
+        .map_err(|_| KernelError::InUse)?;
+        if let Ok(srv) = libkernel_rt::cbs::CbsServerState::new(
+            new_params,
+            u64::try_from(crate::drivers::timer::uptime().as_nanos()).unwrap_or(u64::MAX),
+        ) {
+            let part = crate::process::partition::partition_for_task(&task);
+            *part.rt_cbs.lock_save_irq() = Some(srv);
+            let _ = part.rt_budget.replenish(runtime_ns);
         }
 
         let now = crate::drivers::timer::now();

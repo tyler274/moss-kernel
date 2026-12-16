@@ -26,6 +26,8 @@ const PR_MOSS_SET_FAULT_POLICY: i32 = 0x4d4f_5353;
 const PR_MOSS_GET_FAULT_POLICY: i32 = 0x4d4f_5354;
 const PR_MOSS_SET_CHECKPOINT: i32 = 0x4d4f_5355;
 const PR_MOSS_SET_PARTITION_QOS: i32 = 0x4d4f_5356;
+const PR_MOSS_PARTITION_ACL: i32 = 0x4d4f_5357;
+const PR_MOSS_SET_CBS_BUDGET: i32 = 0x4d4f_5358;
 
 #[derive(Debug)]
 enum AmbientCapOp {
@@ -218,6 +220,14 @@ pub async fn sys_prctl(
             let cbm = u32::try_from(arg3).map_err(|_| KernelError::InvalidValue)?;
             let mba = u16::try_from(arg4).map_err(|_| KernelError::InvalidValue)?;
             crate::process::partition::configure_partition_qos(ctx.task(), clos, rmid, cbm, mba)
+        }
+        PR_MOSS_PARTITION_ACL => {
+            let acl_op = u32::try_from(arg1).map_err(|_| KernelError::InvalidValue)?;
+            let dst_part = u32::try_from(arg2).map_err(|_| KernelError::InvalidValue)?;
+            crate::process::partition::partition_acl_op(ctx.task(), acl_op, dst_part)
+        }
+        PR_MOSS_SET_CBS_BUDGET => {
+            crate::process::partition::configure_partition_cbs(ctx.task(), arg1, arg2)
         }
         _ => {
             log::debug!("Unsupported prctl op: {op}");
