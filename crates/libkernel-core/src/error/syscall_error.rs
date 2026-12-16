@@ -56,6 +56,7 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
     match err {
         KernelError::BadFd => EBADF,
         KernelError::InvalidValue => EINVAL,
+        KernelError::TooLarge => E2BIG,
         KernelError::Fault => EFAULT,
         KernelError::TryAgain => EAGAIN,
         KernelError::BrokenPipe => EPIPE,

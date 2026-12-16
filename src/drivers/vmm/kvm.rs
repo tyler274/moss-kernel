@@ -1325,6 +1325,9 @@ impl FileOps for KvmVcpuFileOps {
                 .consume();
                 let (hdr_out, data) = self.vcpu.get_nested_state(hdr_in.size)?;
                 copy_to_user(TUA::<UserKvmNestedStateHeader>::from_value(argp), hdr_out).await?;
+                if hdr_in.size < hdr_out.size {
+                    return Err(KernelError::TooLarge);
+                }
                 if let Some(bytes) = data {
                     let data_ua = argp
                         .checked_add(KVM_STATE_NESTED_HEADER_SIZE)

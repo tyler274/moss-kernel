@@ -29,7 +29,6 @@ bitflags! {
     struct SigAltStackFlags: i32 {
         const SS_ONSTACK = 1;
         const SS_DISABLE = 2;
-        const SS_AUTODISARM = i32::MIN;
     }
 }
 
@@ -91,13 +90,8 @@ pub async fn sys_sigaltstack(
         let old_ss_value = signals.alt_stack.clone();
 
         if let Some(ss) = ss {
-            let raw_flags = ss.ss_flags.bits();
-            let allowed_flags =
-                SigAltStackFlags::SS_DISABLE.bits() | SigAltStackFlags::SS_AUTODISARM.bits();
-            if (raw_flags & !allowed_flags) != 0
-                || (ss.ss_flags.contains(SigAltStackFlags::SS_DISABLE)
-                    && ss.ss_flags.contains(SigAltStackFlags::SS_AUTODISARM))
-            {
+            // SS_AUTODISARM requires delivery and sigreturn support.
+            if ss.ss_flags.bits() & !SigAltStackFlags::SS_DISABLE.bits() != 0 {
                 Err(KernelError::InvalidValue)?;
             }
 

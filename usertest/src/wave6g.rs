@@ -275,7 +275,19 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
             );
 
             let mut out = KvmNestedStateBuf::zeroed();
-            out.size = TOTAL_SIZE as u32;
+            out.size = HEADER_SIZE as u32;
+            out.vmcb12.fill(0xa5);
+            assert_eq!(
+                libc::ioctl(vcpu, KVM_GET_NESTED_STATE as libc::Ioctl, &raw mut out),
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::E2BIG)
+            );
+            assert_eq!(out.size, TOTAL_SIZE as u32);
+            assert_eq!(out.vmcb12, [0xa5; VMCB_SIZE]);
+            // Retry with the size returned in the header.
             assert_eq!(
                 libc::ioctl(vcpu, KVM_GET_NESTED_STATE as libc::Ioctl, &raw mut out),
                 0
@@ -442,7 +454,12 @@ fn test_sigaltstack_and_noexec_enforcement() {
         let mut stack_buf = vec![0u8; 16 * 1024];
 
         // Invalid sigaltstack flags (e.g. SS_ONSTACK or unknown bit) -> EINVAL.
-        for bad_flags in [libc::SS_ONSTACK, 0x40, libc::SS_DISABLE | i32::MIN] {
+        for bad_flags in [
+            libc::SS_ONSTACK,
+            0x40,
+            i32::MIN,
+            libc::SS_DISABLE | i32::MIN,
+        ] {
             let ss = libc::stack_t {
                 ss_sp: stack_buf.as_mut_ptr().cast(),
                 ss_flags: bad_flags,
