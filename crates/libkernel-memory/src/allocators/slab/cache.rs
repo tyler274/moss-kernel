@@ -158,3 +158,71 @@ impl SlabCache {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn kani_ptr_cache_full_saturation_and_lifo_drain() {
+        let mut cache = PtrCache::new();
+        assert!(cache.is_empty());
+        assert!(!cache.is_full());
+        assert!(cache.alloc().is_none());
+
+        let base_addr: usize = kani::any();
+        kani::assume(base_addr >= 0x1000 && base_addr <= 0x1_0000_0000);
+        let base_addr = base_addr & !0xFFF;
+
+        let mut i = 0usize;
+        while i < PTRS_PER_SZ_CLASS {
+            let ptr = (base_addr + i * 64) as *mut u8;
+            assert!(cache.free(ptr).is_ok());
+            i += 1;
+        }
+        assert!(cache.is_full());
+
+        let extra = (base_addr + PTRS_PER_SZ_CLASS * 64) as *mut u8;
+        assert_eq!(cache.free(extra), Err(extra));
+
+        let mut drained = PTRS_PER_SZ_CLASS;
+        while drained > 0 {
+            drained -= 1;
+            let expected = (base_addr + drained * 64) as *mut u8;
+            assert_eq!(cache.alloc(), Some(expected));
+        }
+        assert!(cache.is_empty());
+        assert!(cache.alloc().is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_ptr_cache_symbolic_alloc_free_sequence() {
+        let mut cache = PtrCache::new();
+        let mut shadow: [*mut u8; 8] = [ptr::null_mut(); 8];
+        let mut shadow_len = 0usize;
+
+        let mut step = 0usize;
+        while step < 8 {
+            let do_free: bool = kani::any();
+            if do_free {
+                let p = (0x10000 + step * 64) as *mut u8;
+                let res = cache.free(p);
+                assert!(res.is_ok());
+                shadow[shadow_len] = p;
+                shadow_len += 1;
+            } else {
+                let got = cache.alloc();
+                if shadow_len == 0 {
+                    assert!(got.is_none());
+                } else {
+                    shadow_len -= 1;
+                    assert_eq!(got, Some(shadow[shadow_len]));
+                }
+            }
+            assert_eq!(cache.is_empty(), shadow_len == 0);
+            step += 1;
+        }
+    }
+}

@@ -349,4 +349,83 @@ mod tests {
         let new_ptr = slab.alloc_object().unwrap();
         assert_eq!(new_ptr, ptr);
     }
+
+    #[cfg(not(target_os = "none"))]
+    mod proptest_slab {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum SlabOp {
+            Alloc,
+            Free(usize),
+        }
+
+        fn slab_op() -> impl Strategy<Value = SlabOp> {
+            prop_oneof![
+                3 => Just(SlabOp::Alloc),
+                2 => any::<usize>().prop_map(SlabOp::Free),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn slab_stateful_alloc_free_disjoint_and_recovery(
+                obj_shift in 5usize..=12,
+                ops in proptest::collection::vec(slab_op(), 0..96),
+            ) {
+                let fixture = create_slab_fixture();
+                let alloc = fixture
+                    .allocator
+                    .alloc_frames(SLAB_FRAME_ALLOC_ORDER as _)
+                    .unwrap();
+                let base_addr = alloc.region().start_address().value();
+                let obj_size = 1usize << obj_shift;
+                let capacity = SLAB_SIZE_BYTES >> obj_shift;
+
+                let mut slab = Slab::new::<IdentityTranslator, MockCpuOps>(&alloc, obj_shift);
+                prop_assert_eq!(slab.state(), SlabState::Free);
+
+                let mut live: Vec<*mut u8> = Vec::new();
+                for op in ops {
+                    match op {
+                        SlabOp::Alloc => {
+                            if let Some(p) = slab.alloc_object() {
+                                let addr = p as usize;
+                                prop_assert!(addr >= base_addr);
+                                prop_assert!(addr + obj_size <= base_addr + SLAB_SIZE_BYTES);
+                                prop_assert_eq!((addr - base_addr) % obj_size, 0);
+                                prop_assert!(!live.contains(&p), "duplicate live slab pointer");
+                                live.push(p);
+                            } else {
+                                prop_assert_eq!(live.len(), capacity);
+                                prop_assert_eq!(slab.state(), SlabState::Full);
+                            }
+                        }
+                        SlabOp::Free(idx) if !live.is_empty() => {
+                            let p = live.swap_remove(idx % live.len());
+                            slab.put_object(p);
+                        }
+                        _ => {}
+                    }
+
+                    let expected_state = if live.is_empty() {
+                        SlabState::Free
+                    } else if live.len() == capacity {
+                        SlabState::Full
+                    } else {
+                        SlabState::Partial
+                    };
+                    prop_assert_eq!(slab.state(), expected_state);
+                }
+
+                for p in live {
+                    slab.put_object(p);
+                }
+                prop_assert_eq!(slab.state(), SlabState::Free);
+            }
+        }
+    }
 }

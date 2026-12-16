@@ -1171,4 +1171,47 @@ mod kani_proofs {
         assert_eq!(merged.value() & (parent_pages - 1), 0);
         assert_eq!(pfn.value().abs_diff(buddy.value()), block_pages);
     }
+
+    #[kani::proof]
+    fn kani_buddy_multi_step_split_and_coalesce() {
+        let order: usize = kani::any();
+        kani::assume((2..=MAX_ORDER).contains(&order));
+
+        let block_idx: usize = kani::any();
+        kani::assume(block_idx < (1usize << 16));
+
+        let root_pfn = PageFrame::from_pfn(block_idx << order);
+        let root_region =
+            PhysMemoryRegion::new(root_pfn.pa(), (1usize << order) * crate::PAGE_SIZE);
+
+        // Step 1 split: order -> two disjoint buddies at (order - 1).
+        let left1 = root_pfn;
+        let right1 = left1.buddy(order - 1);
+        let r_left1 = PhysMemoryRegion::new(left1.pa(), (1usize << (order - 1)) * crate::PAGE_SIZE);
+        let r_right1 =
+            PhysMemoryRegion::new(right1.pa(), (1usize << (order - 1)) * crate::PAGE_SIZE);
+        assert!(root_region.contains(r_left1));
+        assert!(root_region.contains(r_right1));
+        assert!(r_left1.intersection(r_right1).is_none());
+
+        // Step 2 split on upper half: (order - 1) -> two disjoint buddies at (order - 2).
+        let left2 = right1;
+        let right2 = left2.buddy(order - 2);
+        let r_left2 = PhysMemoryRegion::new(left2.pa(), (1usize << (order - 2)) * crate::PAGE_SIZE);
+        let r_right2 =
+            PhysMemoryRegion::new(right2.pa(), (1usize << (order - 2)) * crate::PAGE_SIZE);
+        assert!(r_right1.contains(r_left2));
+        assert!(r_right1.contains(r_right2));
+        assert!(r_left2.intersection(r_right2).is_none());
+        assert!(r_left1.intersection(r_left2).is_none());
+        assert!(r_left1.intersection(r_right2).is_none());
+
+        // Coalesce back up: total free pages conserved and exact parent recovered.
+        assert_eq!(min(left2, right2), right1);
+        assert_eq!(min(left1, min(left2, right2)), root_pfn);
+        assert_eq!(
+            r_left1.size() + r_left2.size() + r_right2.size(),
+            root_region.size()
+        );
+    }
 }
