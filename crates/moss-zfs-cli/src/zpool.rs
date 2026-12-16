@@ -3,10 +3,11 @@
 use std::io::Write;
 
 use moss_zfs::{
-    BlockDevice, BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, ScrubReport,
-    ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys, vdev_label_offset,
+    BlockDevice, BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, RaidzVdev,
+    ScrubReport, ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys,
+    vdev_label_offset,
 };
-use moss_zfs_ioctl::{DevZfsTransportCodec, PoolTrimReq, TrimCmd, ZfsIoctlRequest};
+use moss_zfs_ioctl::{DevZfsTransportCodec, PoolImportReq, PoolTrimReq, TrimCmd, ZfsIoctlRequest};
 
 use crate::key::SecretKeyMaterial;
 use crate::{ReadOnlyScrubDevice, format_bytes};
@@ -218,12 +219,25 @@ fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
 fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut no_mount = false;
+    let mut import_all = false;
+    let mut json = false;
+    let mut search_dir: Option<String> = None;
     let mut images: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-N" => no_mount = true,
+            "-a" => import_all = true,
+            "--json" => json = true,
             "-f" => {}
+            "-d" => {
+                i += 1;
+                search_dir = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("-d requires a directory path"))?
+                        .clone(),
+                );
+            }
             "-o" => {
                 i += 1;
                 if args.get(i).is_none() {
@@ -235,9 +249,18 @@ fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
         i += 1;
     }
-    if images.is_empty() {
-        return Err(String::from("missing pool image path"));
+
+    if import_all || search_dir.is_some() {
+        let dir = search_dir.as_deref().unwrap_or(".");
+        return cmd_import_dir(dir, no_mount, json, out);
     }
+
+    if images.is_empty() {
+        return Err(String::from(
+            "usage: zpool import [-a] [-d <dir>] [-N] [--json] [<pool.img...>]",
+        ));
+    }
+    let mut json_entries = Vec::new();
     for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("import `{img}`: {e}"))?;
@@ -250,14 +273,186 @@ fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         } else {
             "DEGRADED"
         };
-        let _ = writeln!(
-            out,
-            "   pool: {}\n     id: {}\n  state: {state}\n datasets: {} (txg={}, nomount={no_mount})",
-            cfg.name,
-            cfg.pool_guid,
-            datasets.len(),
-            pool.probe().active_uberblock.uberblock.txg
-        );
+        let txg = pool.probe().active_uberblock.uberblock.txg;
+        let req = ZfsIoctlRequest::PoolImport(PoolImportReq {
+            pool_name: cfg.name.clone(),
+            pool_guid: cfg.pool_guid,
+            readonly: true,
+        });
+        let frame = DevZfsTransportCodec::encode_request(&req, 0, 0)
+            .map_err(|e| format!("encode ZFS_IOC_POOL_IMPORT: {e:?}"))?;
+        let _ = DevZfsTransportCodec::decode_request(&frame)
+            .map_err(|e| format!("decode ZFS_IOC_POOL_IMPORT: {e:?}"))?;
+        if json {
+            json_entries.push(format!(
+                "{{\"name\":\"{}\",\"id\":{},\"state\":\"{state}\",\"datasets\":{},\"txg\":{txg},\"nomount\":{no_mount},\"devices\":[\"{}\"]}}",
+                json_escape(&cfg.name),
+                cfg.pool_guid,
+                datasets.len(),
+                json_escape(img)
+            ));
+        } else {
+            let _ = writeln!(
+                out,
+                "   pool: {}\n     id: {}\n  state: {state}\n datasets: {} (txg={txg}, nomount={no_mount})",
+                cfg.name,
+                cfg.pool_guid,
+                datasets.len(),
+            );
+        }
+    }
+    if json {
+        let _ = writeln!(out, "{{\"pools\":[{}]}}", json_entries.join(","));
+    }
+    Ok(())
+}
+
+struct DiscoveredVdev {
+    path: String,
+    pool_name: String,
+    pool_guid: u64,
+    vdev_guid: u64,
+    vdev_tree: moss_zfs::VdevTreeConfig,
+    valid_labels: usize,
+    txg: u64,
+}
+
+fn cmd_import_dir(
+    dir: &str,
+    no_mount: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read_dir `{dir}`: {e}"))?;
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "img"))
+        .collect();
+    paths.sort();
+
+    let mut groups: std::collections::BTreeMap<u64, Vec<DiscoveredVdev>> =
+        std::collections::BTreeMap::new();
+    for path in paths {
+        let Ok(dev) = FileDevice::open(&path) else {
+            continue;
+        };
+        let Ok(probe) = probe_vdev(&dev) else {
+            continue;
+        };
+        let cfg = &probe.best_label().config;
+        groups
+            .entry(cfg.pool_guid)
+            .or_default()
+            .push(DiscoveredVdev {
+                path: path.display().to_string(),
+                pool_name: cfg.name.clone(),
+                pool_guid: cfg.pool_guid,
+                vdev_guid: cfg.guid,
+                vdev_tree: cfg.vdev_tree.clone(),
+                valid_labels: probe.valid_label_count(),
+                txg: probe.active_uberblock.uberblock.txg,
+            });
+    }
+
+    let mut json_entries = Vec::new();
+    for (pool_guid, members) in groups {
+        let best = members
+            .iter()
+            .max_by_key(|m| (m.txg, m.valid_labels))
+            .ok_or_else(|| String::from("empty vdev group"))?;
+        let is_raidz = best.vdev_tree.vdev_type == "raidz";
+        if !is_raidz && best.vdev_tree.children.len() > 1 {
+            return Err(format!(
+                "unsupported multi-child vdev topology `{}` for `{}`",
+                best.vdev_tree.vdev_type, best.pool_name
+            ));
+        }
+        let (ds_count, state, dev_paths) = if is_raidz {
+            let mut ordered_paths = Vec::new();
+            let mut selected_online = true;
+            let mut disks: Vec<Option<FileDevice>> =
+                Vec::with_capacity(best.vdev_tree.children.len());
+            for child in &best.vdev_tree.children {
+                if let Some(m) = members
+                    .iter()
+                    .filter(|m| m.vdev_guid == child.guid && m.pool_guid == pool_guid)
+                    .max_by_key(|m| (m.txg, m.valid_labels))
+                {
+                    if m.valid_labels != 4 {
+                        selected_online = false;
+                    }
+                    ordered_paths.push(m.path.clone());
+                    disks.push(FileDevice::open(&m.path).ok());
+                } else {
+                    selected_online = false;
+                    disks.push(None);
+                }
+            }
+            let raidz = RaidzVdev::open(disks)
+                .map_err(|e| format!("open raidz pool `{}`: {e}", best.pool_name))?;
+            let pool = ZfsPool::open(&raidz)
+                .map_err(|e| format!("import raidz pool `{}`: {e}", best.pool_name))?;
+            let datasets = pool
+                .list_datasets()
+                .map_err(|e| format!("list datasets `{}`: {e}", best.pool_name))?;
+            let online = selected_online && ordered_paths.len() == best.vdev_tree.children.len();
+            (
+                datasets.len(),
+                if online { "ONLINE" } else { "DEGRADED" },
+                ordered_paths,
+            )
+        } else {
+            let dev =
+                FileDevice::open(&best.path).map_err(|e| format!("open `{}`: {e}", best.path))?;
+            let pool = ZfsPool::open(&dev).map_err(|e| format!("import `{}`: {e}", best.path))?;
+            let datasets = pool
+                .list_datasets()
+                .map_err(|e| format!("list datasets `{}`: {e}", best.path))?;
+            (
+                datasets.len(),
+                if best.valid_labels == 4 {
+                    "ONLINE"
+                } else {
+                    "DEGRADED"
+                },
+                vec![best.path.clone()],
+            )
+        };
+
+        let req = ZfsIoctlRequest::PoolImport(PoolImportReq {
+            pool_name: best.pool_name.clone(),
+            pool_guid,
+            readonly: true,
+        });
+        let frame = DevZfsTransportCodec::encode_request(&req, 0, 0)
+            .map_err(|e| format!("encode ZFS_IOC_POOL_IMPORT: {e:?}"))?;
+        let _ = DevZfsTransportCodec::decode_request(&frame)
+            .map_err(|e| format!("decode ZFS_IOC_POOL_IMPORT: {e:?}"))?;
+
+        if json {
+            let devs_json: Vec<String> = dev_paths
+                .iter()
+                .map(|p| format!("\"{}\"", json_escape(p)))
+                .collect();
+            json_entries.push(format!(
+                "{{\"name\":\"{}\",\"id\":{pool_guid},\"state\":\"{state}\",\"datasets\":{ds_count},\"txg\":{},\"nomount\":{no_mount},\"devices\":[{}]}}",
+                json_escape(&best.pool_name),
+                best.txg,
+                devs_json.join(",")
+            ));
+        } else {
+            let _ = writeln!(
+                out,
+                "   pool: {}\n     id: {pool_guid}\n  state: {state}\n datasets: {ds_count} (txg={}, nomount={no_mount}, devices={})",
+                best.pool_name,
+                best.txg,
+                dev_paths.len()
+            );
+        }
+    }
+
+    if json {
+        let _ = writeln!(out, "{{\"pools\":[{}]}}", json_entries.join(","));
     }
     Ok(())
 }

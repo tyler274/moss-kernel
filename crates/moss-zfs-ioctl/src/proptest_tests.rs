@@ -198,6 +198,15 @@ fn key_load_and_snapshot_validation_rules() {
             rate: 1024 * 1024,
             secure: false,
         }),
+        ZfsIoctlRequest::ChangeKey(
+            crate::LoadKeyReq::new("tank/enc".into(), KeyFormat::Raw32, vec![0xAB; 32]).unwrap(),
+        ),
+        ZfsIoctlRequest::Mount(crate::MountReq {
+            dataset_name: "tank/root".into(),
+            mountpoint: "/".into(),
+            readonly: false,
+            nomount: true,
+        }),
     ];
     for (idx, req) in all_reqs.iter().enumerate() {
         let wire =

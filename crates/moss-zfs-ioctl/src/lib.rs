@@ -89,8 +89,12 @@ pub const ZFS_IOC_CLONE: u32 = ZFS_IOC_BASE + 0x42;
 pub const ZFS_IOC_LOAD_KEY: u32 = ZFS_IOC_BASE + 0x49;
 /// OpenZFS `ZFS_IOC_UNLOAD_KEY`.
 pub const ZFS_IOC_UNLOAD_KEY: u32 = ZFS_IOC_BASE + 0x4A;
+/// OpenZFS `ZFS_IOC_CHANGE_KEY`.
+pub const ZFS_IOC_CHANGE_KEY: u32 = ZFS_IOC_BASE + 0x4B;
 /// OpenZFS `ZFS_IOC_POOL_TRIM`.
 pub const ZFS_IOC_POOL_TRIM: u32 = ZFS_IOC_BASE + 0x50;
+/// Moss `/dev/zfs` dataset mount command (`ZFS_IOC_BASE + 0xFE`).
+pub const ZFS_IOC_MOUNT: u32 = ZFS_IOC_BASE + 0xFE;
 /// Moss `/dev/zfs` offline vdev labelclear command (`ZFS_IOC_BASE + 0xFF`).
 pub const ZFS_IOC_POOL_LABELCLEAR: u32 = ZFS_IOC_BASE + 0xFF;
 
@@ -146,6 +150,10 @@ pub enum ZfsIoctlCmd {
     Promote = ZFS_IOC_PROMOTE,
     /// `ZFS_IOC_POOL_TRIM`
     PoolTrim = ZFS_IOC_POOL_TRIM,
+    /// `ZFS_IOC_CHANGE_KEY`
+    ChangeKey = ZFS_IOC_CHANGE_KEY,
+    /// `ZFS_IOC_MOUNT`
+    Mount = ZFS_IOC_MOUNT,
 }
 
 impl ZfsIoctlCmd {
@@ -176,6 +184,8 @@ impl ZfsIoctlCmd {
             ZFS_IOC_POOL_LABELCLEAR => Ok(Self::PoolLabelClear),
             ZFS_IOC_PROMOTE => Ok(Self::Promote),
             ZFS_IOC_POOL_TRIM => Ok(Self::PoolTrim),
+            ZFS_IOC_CHANGE_KEY => Ok(Self::ChangeKey),
+            ZFS_IOC_MOUNT => Ok(Self::Mount),
             _ => Err(IoctlError::UnknownCommand(raw)),
         }
     }
@@ -507,6 +517,22 @@ impl Drop for KeyLoadReq {
     }
 }
 
+/// Alias for [`KeyLoadReq`] matching OpenZFS `load_key` naming.
+pub type LoadKeyReq = KeyLoadReq;
+
+/// Request payload for `ZFS_IOC_MOUNT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountReq {
+    /// Dataset name to mount.
+    pub dataset_name: String,
+    /// Target mountpoint path.
+    pub mountpoint: String,
+    /// Mount read-only.
+    pub readonly: bool,
+    /// Dry-run / nomount flag.
+    pub nomount: bool,
+}
+
 /// Trim action for `ZFS_IOC_POOL_TRIM`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +623,10 @@ pub enum ZfsIoctlRequest {
     Promote(PromoteReq),
     /// `ZFS_IOC_POOL_TRIM`
     PoolTrim(PoolTrimReq),
+    /// `ZFS_IOC_CHANGE_KEY`
+    ChangeKey(KeyLoadReq),
+    /// `ZFS_IOC_MOUNT`
+    Mount(MountReq),
 }
 
 impl ZfsIoctlRequest {
@@ -627,6 +657,8 @@ impl ZfsIoctlRequest {
             Self::PoolExport(_) => ZfsIoctlCmd::PoolExport,
             Self::Promote(_) => ZfsIoctlCmd::Promote,
             Self::PoolTrim(_) => ZfsIoctlCmd::PoolTrim,
+            Self::ChangeKey(_) => ZfsIoctlCmd::ChangeKey,
+            Self::Mount(_) => ZfsIoctlCmd::Mount,
         }
     }
 
@@ -771,6 +803,29 @@ impl ZfsIoctlRequest {
                 payload.extend_from_slice(&(r.cmd as u32).to_le_bytes());
                 payload.extend_from_slice(&r.rate.to_le_bytes());
                 payload.push(u8::from(r.secure));
+            }
+            Self::ChangeKey(k) => {
+                validate_zfs_name(&k.dataset_name)?;
+                push_str(&mut payload, &k.dataset_name)?;
+                payload.push(k.format as u8);
+                if k.key_bytes().len() > u16::MAX as usize {
+                    return Err(IoctlError::InvalidKeyMaterial);
+                }
+                payload.extend_from_slice(&(k.key_bytes().len() as u16).to_le_bytes());
+                payload.extend_from_slice(k.key_bytes());
+            }
+            Self::Mount(m) => {
+                validate_zfs_name(&m.dataset_name)?;
+                if m.mountpoint.is_empty()
+                    || m.mountpoint.len() >= ZFS_MAX_NAME_LEN
+                    || m.mountpoint.bytes().any(|b| b == 0 || b.is_ascii_control())
+                {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &m.dataset_name)?;
+                push_str(&mut payload, &m.mountpoint)?;
+                payload.push(u8::from(m.readonly));
+                payload.push(u8::from(m.nomount));
             }
         }
         if payload.len() > ZFS_IOCTL_MAX_PAYLOAD {
@@ -1030,6 +1085,38 @@ impl ZfsIoctlRequest {
                     cmd,
                     rate,
                     secure,
+                })
+            }
+            ZfsIoctlCmd::ChangeKey => {
+                let dataset_name = take_str(&mut cursor)?;
+                let fmt_byte = take_u8(&mut cursor)?;
+                let format = match fmt_byte {
+                    1 => KeyFormat::Raw32,
+                    2 => KeyFormat::Passphrase,
+                    _ => return Err(IoctlError::InvalidKeyMaterial),
+                };
+                let key_len = take_u16(&mut cursor)? as usize;
+                let key_slice = cursor.get(..key_len).ok_or(IoctlError::Truncated)?;
+                cursor = &cursor[key_len..];
+                Self::ChangeKey(KeyLoadReq::new(dataset_name, format, key_slice.to_vec())?)
+            }
+            ZfsIoctlCmd::Mount => {
+                let dataset_name = take_str(&mut cursor)?;
+                validate_zfs_name(&dataset_name)?;
+                let mountpoint = take_str(&mut cursor)?;
+                if mountpoint.is_empty()
+                    || mountpoint.len() >= ZFS_MAX_NAME_LEN
+                    || mountpoint.bytes().any(|b| b == 0 || b.is_ascii_control())
+                {
+                    return Err(IoctlError::InvalidName);
+                }
+                let readonly = take_bool(&mut cursor)?;
+                let nomount = take_bool(&mut cursor)?;
+                Self::Mount(MountReq {
+                    dataset_name,
+                    mountpoint,
+                    readonly,
+                    nomount,
                 })
             }
         };

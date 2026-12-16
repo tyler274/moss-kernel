@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
 use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream};
+use moss_zfs_ioctl::{DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, ZfsIoctlRequest};
 
 use crate::format_bytes;
 use crate::key::SecretKeyMaterial;
@@ -11,7 +12,7 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv> [args...]",
+            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
         ));
     };
     let rest = &args[1..];
@@ -19,7 +20,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv> [args...]"
+                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]"
             );
             Ok(())
         }
@@ -39,6 +40,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "diff" => cmd_diff(rest, out),
         "send" => cmd_send(rest, out),
         "recv" | "receive" => cmd_recv(rest, out),
+        "load-key" => cmd_load_key(rest, out),
+        "unload-key" => cmd_unload_key(rest, out),
+        "mount" => cmd_mount(rest, out),
         other => Err(format!("unknown zfs subcommand `{other}`")),
     }
 }
@@ -1088,6 +1092,222 @@ fn cmd_holds(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     }
     if !scripted {
         let _ = writeln!(out, "NAME\tTAG\tTIMESTAMP");
+    }
+    Ok(())
+}
+
+fn cmd_load_key(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    struct ZeroizeFrame(Vec<u8>);
+    impl Drop for ZeroizeFrame {
+        fn drop(&mut self) {
+            self.0.fill(0);
+            core::hint::black_box(self.0.as_slice());
+        }
+    }
+
+    let mut dry_run = false;
+    let mut keylocation: Option<&str> = None;
+    let mut raw_key_path: Option<String> = None;
+    let mut passphrase: Option<&str> = None;
+    let mut pos: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" | "--dry-run" => dry_run = true,
+            "-L" => {
+                i += 1;
+                keylocation = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            String::from("-L requires a keylocation (`prompt` or `file://<path>`)")
+                        })?
+                        .as_str(),
+                );
+            }
+            "--key" | "--raw-key-file" => {
+                i += 1;
+                raw_key_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("--key requires a file path"))?
+                        .clone(),
+                );
+            }
+            "--passphrase" => {
+                i += 1;
+                passphrase = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("--passphrase requires a value"))?
+                        .as_str(),
+                );
+            }
+            s if s.starts_with('-') => return Err(format!("unknown zfs load-key flag `{s}`")),
+            val => pos.push(val),
+        }
+        i += 1;
+    }
+
+    if let Some(loc) = keylocation {
+        if loc == "prompt" {
+            if passphrase.is_none() && raw_key_path.is_none() {
+                return Err(String::from(
+                    "keylocation=prompt requires --passphrase in non-interactive mode",
+                ));
+            }
+        } else if let Some(file_path) = loc.strip_prefix("file://") {
+            if raw_key_path.is_none() && passphrase.is_none() {
+                raw_key_path = Some(file_path.to_string());
+            }
+        } else if raw_key_path.is_none() && passphrase.is_none() {
+            raw_key_path = Some(loc.to_string());
+        }
+    }
+
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zfs load-key [-n|--dry-run] [-L <prompt|file://path>] [--key <file>|--passphrase <pw>] <pool.img> <dataset>",
+        ));
+    }
+    let img = pos[0];
+    let dataset = pos[1];
+    let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase)?;
+
+    let (fmt, mut key_vec) = match key_mat.as_dataset_key() {
+        DatasetKey::Raw(r) => (KeyFormat::Raw32, r.to_vec()),
+        DatasetKey::Passphrase(p) => (KeyFormat::Passphrase, p.to_vec()),
+        DatasetKey::None | DatasetKey::Wrapping(_) => {
+            return Err(String::from(
+                "load-key requires key material (-L file://<path>, --key, or --passphrase)",
+            ));
+        }
+    };
+    let req = LoadKeyReq::new(dataset.to_string(), fmt, std::mem::take(&mut key_vec))
+        .map_err(|e| format!("invalid key material for `{dataset}`: {e:?}"))?;
+    let frame = ZeroizeFrame(
+        DevZfsTransportCodec::encode_request(&ZfsIoctlRequest::LoadKey(req), 0, 0)
+            .map_err(|e| format!("encode ZFS_IOC_LOAD_KEY: {e:?}"))?,
+    );
+    let _ = DevZfsTransportCodec::decode_request(&frame.0)
+        .map_err(|e| format!("decode ZFS_IOC_LOAD_KEY: {e:?}"))?;
+    drop(frame);
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let opened = pool
+        .open_dataset(dataset, key_mat.as_dataset_key())
+        .map_err(|e| format!("load-key `{dataset}` failed: {e}"))?;
+    let _zpl = ZplFilesystem::open(&dev, &opened)
+        .map_err(|e| format!("verify ZPL key for `{dataset}` failed: {e}"))?;
+    drop(key_mat);
+
+    let mode = if dry_run {
+        "verified (dry-run)"
+    } else {
+        "loaded"
+    };
+    let _ = writeln!(out, "Key {mode} for `{dataset}`");
+    Ok(())
+}
+
+fn cmd_unload_key(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err(String::from("usage: zfs unload-key <pool.img> <dataset>"));
+    }
+    let img = &args[0];
+    let dataset = &args[1];
+    let frame =
+        DevZfsTransportCodec::encode_request(&ZfsIoctlRequest::UnloadKey(dataset.clone()), 0, 0)
+            .map_err(|e| format!("encode ZFS_IOC_UNLOAD_KEY: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&frame)
+        .map_err(|e| format!("decode ZFS_IOC_UNLOAD_KEY: {e:?}"))?;
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let datasets = pool
+        .list_datasets()
+        .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+    if !datasets.iter().any(|d| d.name == *dataset) {
+        return Err(format!("dataset `{dataset}` not found"));
+    }
+    let _ = writeln!(out, "Key unloaded for `{dataset}`");
+    Ok(())
+}
+
+fn mountpoint_depth(mp: &str) -> usize {
+    mp.split('/').filter(|s| !s.is_empty()).count()
+}
+
+fn cmd_mount(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut mount_all = false;
+    let mut dry_run = false;
+    let mut json = false;
+    let mut images: Vec<String> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "-a" => mount_all = true,
+            "-n" | "--dry-run" => dry_run = true,
+            "--json" => json = true,
+            s if s.starts_with('-') => return Err(format!("unknown zfs mount flag `{s}`")),
+            img => images.push(img.to_string()),
+        }
+    }
+
+    if !mount_all || images.is_empty() {
+        return Err(String::from(
+            "usage: zfs mount -a [-n|--dry-run] [--json] <pool.img...>",
+        ));
+    }
+
+    let mut plan: Vec<(String, String)> = Vec::new();
+    for img in &images {
+        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+        let datasets = pool
+            .list_datasets()
+            .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+        for ds in datasets {
+            if ds.name.contains('@') {
+                continue;
+            }
+            let mp = format!("/{}", ds.name);
+            plan.push((ds.name, mp));
+        }
+    }
+
+    plan.sort_by(|(name_a, mp_a), (name_b, mp_b)| {
+        mountpoint_depth(mp_a)
+            .cmp(&mountpoint_depth(mp_b))
+            .then_with(|| mp_a.cmp(mp_b))
+            .then_with(|| name_a.cmp(name_b))
+    });
+
+    let mut json_rows = Vec::with_capacity(plan.len());
+    for (idx, (ds_name, mp)) in plan.iter().enumerate() {
+        let req = ZfsIoctlRequest::Mount(MountReq {
+            dataset_name: ds_name.clone(),
+            mountpoint: mp.clone(),
+            readonly: false,
+            nomount: dry_run,
+        });
+        let frame = DevZfsTransportCodec::encode_request(&req, idx as u32, 0)
+            .map_err(|e| format!("encode ZFS_IOC_MOUNT: {e:?}"))?;
+        let _ = DevZfsTransportCodec::decode_request(&frame)
+            .map_err(|e| format!("decode ZFS_IOC_MOUNT: {e:?}"))?;
+        if json {
+            json_rows.push(format!(
+                "{{\"dataset\":\"{ds_name}\",\"mountpoint\":\"{mp}\",\"order\":{idx}}}"
+            ));
+        } else {
+            let _ = writeln!(out, "{ds_name}\t{mp}");
+        }
+    }
+    if json {
+        let _ = writeln!(
+            out,
+            "{{\"dry_run\":{dry_run},\"mounts\":[{}]}}",
+            json_rows.join(",")
+        );
     }
     Ok(())
 }

@@ -462,6 +462,95 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     }
     let _ = std::fs::remove_file(&tmp_inc);
 
+    // 14. ZFS-M6h: Cyrene initrd recovery CLI parity (zpool import -a -d, zfs load-key/unload-key, zfs mount -a)
+    let import_all_json = run_cli(&[
+        "zpool",
+        "import",
+        "-a",
+        "-d",
+        dir.to_str().unwrap(),
+        "-N",
+        "--json",
+    ])
+    .unwrap();
+    assert!(import_all_json.contains("\"name\":\"plain\""));
+    assert!(import_all_json.contains("\"state\":\"ONLINE\""));
+    assert!(import_all_json.contains("plain.img"));
+    assert!(!import_all_json.contains("corrupt-label0.img"));
+    assert!(import_all_json.contains("\"nomount\":true"));
+
+    let m5b_dir = std::path::PathBuf::from("/tmp/curie-zfs-oracle-m5b");
+    if m5b_dir.is_dir() {
+        let import_raidz = run_cli(&[
+            "zpool",
+            "import",
+            "-a",
+            "-d",
+            m5b_dir.to_str().unwrap(),
+            "-N",
+            "--json",
+        ])
+        .unwrap();
+        assert!(import_raidz.contains("\"pools\":[{"));
+        assert!(import_raidz.contains("\"state\":\"ONLINE\""));
+    }
+
+    if encraw_img.is_file() && raw_key.is_file() {
+        let loc = format!("file://{}", raw_key.to_str().unwrap());
+        let lk_raw = run_cli(&[
+            "zfs",
+            "load-key",
+            "-n",
+            "-L",
+            &loc,
+            encraw_img.to_str().unwrap(),
+            "encraw",
+        ])
+        .unwrap();
+        assert!(lk_raw.contains("Key verified (dry-run) for `encraw`"));
+    }
+    if encpass_img.is_file() && pw_file.is_file() {
+        let pw = std::fs::read_to_string(&pw_file).unwrap();
+        let pw = pw.trim_end_matches(&['\r', '\n'][..]);
+        let lk_pw = run_cli(&[
+            "zfs",
+            "load-key",
+            "-L",
+            "prompt",
+            "--passphrase",
+            pw,
+            encpass_img.to_str().unwrap(),
+            "encpass",
+        ])
+        .unwrap();
+        assert!(lk_pw.contains("Key loaded for `encpass`"));
+        assert!(
+            run_cli(&[
+                "zfs",
+                "load-key",
+                "-L",
+                "prompt",
+                "--passphrase",
+                "definitely-wrong-passphrase",
+                encpass_img.to_str().unwrap(),
+                "encpass",
+            ])
+            .is_err()
+        );
+        let uk = run_cli(&[
+            "zfs",
+            "unload-key",
+            encpass_img.to_str().unwrap(),
+            "encpass",
+        ])
+        .unwrap();
+        assert!(uk.contains("Key unloaded for `encpass`"));
+    }
+
+    let mount_json = run_cli(&["zfs", "mount", "-a", "--dry-run", "--json", plain_str]).unwrap();
+    assert!(mount_json.contains("\"dry_run\":true"));
+    assert!(mount_json.contains("\"dataset\":\"plain\""));
+
     let lc_ok = run_cli(&["zpool", "labelclear", "-f", tmp_img_str]).unwrap();
     assert!(lc_ok.contains("cleared 4 vdev label(s)"));
     assert!(run_cli(&["zdb", "-l", tmp_img_str]).is_err());
