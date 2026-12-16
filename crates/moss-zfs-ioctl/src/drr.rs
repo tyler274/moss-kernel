@@ -10,6 +10,12 @@ use alloc::vec::Vec;
 /// OpenZFS `DMU_BACKUP_MAGIC` stored in `drr_begin.drr_magic`.
 pub const DMU_BACKUP_MAGIC: u64 = 0x0000_0002_F5BA_CBAC;
 
+/// OpenZFS `dmu_objset_type::DMU_OST_ZFS` (`2`).
+pub const DMU_OST_ZFS: u32 = 2;
+
+/// OpenZFS `dmu_object_type::DMU_OT_PLAIN_FILE_CONTENTS` (`19`).
+pub const DMU_OT_PLAIN_FILE_CONTENTS: u32 = 19;
+
 /// Fixed size in bytes of a serialized `dmu_replay_record_t` header.
 pub const DRR_RECORD_SIZE: usize = 312;
 
@@ -166,7 +172,7 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
         }
 
         let body = &rec[8..];
-        match drr_type {
+        let payload_bytes = match drr_type {
             DrrType::Begin => {
                 if seen_begin {
                     return Err(DrrError::DuplicateBegin);
@@ -194,16 +200,26 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
                 summary.fromguid = fromguid;
                 summary.begin_records += 1;
                 seen_begin = true;
+                payload_len
             }
             DrrType::Object => {
                 if !seen_begin {
                     return Err(DrrError::MissingBegin);
+                }
+                let bonus_len = read_u32_le(body, 20).ok_or(DrrError::Truncated)? as usize;
+                if bonus_len > MAX_DRR_PAYLOAD_LEN {
+                    return Err(DrrError::PayloadTooLarge(bonus_len));
                 }
                 let toguid = read_u64_le(body, 32).ok_or(DrrError::Truncated)?;
                 if toguid != summary.toguid {
                     return Err(DrrError::GuidMismatch);
                 }
                 summary.object_records += 1;
+                if payload_len != 0 {
+                    payload_len
+                } else {
+                    round_up_8(bonus_len).ok_or(DrrError::PayloadTooLarge(bonus_len))?
+                }
             }
             DrrType::FreeObjects => {
                 if !seen_begin {
@@ -214,6 +230,7 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
                     return Err(DrrError::GuidMismatch);
                 }
                 summary.freeobjects_records += 1;
+                payload_len
             }
             DrrType::Write => {
                 if !seen_begin {
@@ -224,11 +241,20 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
                 if toguid != summary.toguid {
                     return Err(DrrError::GuidMismatch);
                 }
-                if logical_size == 0 || (payload_len as u64) < logical_size {
+                if logical_size == 0 || logical_size > MAX_DRR_PAYLOAD_LEN as u64 {
                     return Err(DrrError::InvalidWriteRange);
                 }
+                let write_bytes = if payload_len != 0 {
+                    if (payload_len as u64) < logical_size {
+                        return Err(DrrError::InvalidWriteRange);
+                    }
+                    payload_len
+                } else {
+                    logical_size as usize
+                };
                 summary.write_records += 1;
                 summary.total_write_bytes = summary.total_write_bytes.saturating_add(logical_size);
+                write_bytes
             }
             DrrType::Free => {
                 if !seen_begin {
@@ -239,6 +265,7 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
                     return Err(DrrError::GuidMismatch);
                 }
                 summary.free_records += 1;
+                payload_len
             }
             DrrType::End => {
                 if !seen_begin {
@@ -250,13 +277,12 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
                 }
                 summary.end_records += 1;
                 seen_end = true;
+                payload_len
             }
-        }
+        };
 
-        let padded_payload =
-            round_up_8(payload_len).ok_or(DrrError::PayloadTooLarge(payload_len))?;
         let next_off = rec_end
-            .checked_add(padded_payload)
+            .checked_add(payload_bytes)
             .ok_or(DrrError::Truncated)?;
         if next_off > stream.len() {
             return Err(DrrError::Truncated);
@@ -297,7 +323,10 @@ impl DrrStreamEncoder {
         rec[0..4].copy_from_slice(&(DrrType::Begin as u32).to_le_bytes());
         // drr_begin starts at rec[8..]
         rec[8..16].copy_from_slice(&DMU_BACKUP_MAGIC.to_le_bytes());
+        // drr_versioninfo: stream version 1
+        rec[16..24].copy_from_slice(&1u64.to_le_bytes());
         rec[24..32].copy_from_slice(&creation_time.to_le_bytes());
+        rec[32..36].copy_from_slice(&DMU_OST_ZFS.to_le_bytes());
         rec[40..48].copy_from_slice(&toguid.to_le_bytes());
         rec[48..56].copy_from_slice(&fromguid.to_le_bytes());
         rec[56..56 + name_bytes.len()].copy_from_slice(name_bytes);
@@ -307,7 +336,7 @@ impl DrrStreamEncoder {
         Ok(Self { toguid, buf })
     }
 
-    /// Appends a `DRR_OBJECT` record.
+    /// Appends a `DRR_OBJECT` record (bonus payload is 8-byte padded, `drr_payloadlen == 0`).
     pub fn push_object(
         &mut self,
         object: u64,
@@ -320,7 +349,6 @@ impl DrrStreamEncoder {
         }
         let mut rec = [0u8; DRR_RECORD_SIZE];
         rec[0..4].copy_from_slice(&(DrrType::Object as u32).to_le_bytes());
-        rec[4..8].copy_from_slice(&(bonus.len() as u32).to_le_bytes());
         rec[8..16].copy_from_slice(&object.to_le_bytes());
         rec[16..20].copy_from_slice(&dnode_type.to_le_bytes());
         rec[24..28].copy_from_slice(&blksz.to_le_bytes());
@@ -331,7 +359,7 @@ impl DrrStreamEncoder {
         Ok(())
     }
 
-    /// Appends a `DRR_WRITE` record with its payload.
+    /// Appends a `DRR_WRITE` record with its exact unpadded payload (`drr_payloadlen == 0`).
     pub fn push_write(&mut self, object: u64, offset: u64, data: &[u8]) -> Result<(), DrrError> {
         if data.is_empty() {
             return Err(DrrError::InvalidWriteRange);
@@ -341,13 +369,13 @@ impl DrrStreamEncoder {
         }
         let mut rec = [0u8; DRR_RECORD_SIZE];
         rec[0..4].copy_from_slice(&(DrrType::Write as u32).to_le_bytes());
-        rec[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
         rec[8..16].copy_from_slice(&object.to_le_bytes());
+        rec[16..20].copy_from_slice(&DMU_OT_PLAIN_FILE_CONTENTS.to_le_bytes());
         rec[24..32].copy_from_slice(&offset.to_le_bytes());
         rec[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
         rec[40..48].copy_from_slice(&self.toguid.to_le_bytes());
         self.buf.extend_from_slice(&rec);
-        self.push_padded_payload(data);
+        self.buf.extend_from_slice(data);
         Ok(())
     }
 

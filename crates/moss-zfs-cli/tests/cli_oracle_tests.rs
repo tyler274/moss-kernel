@@ -241,6 +241,9 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     assert!(zfs_get.contains("plain\tencryption\toff\tdefault"));
     assert!(zfs_get.contains("plain\tcompression\ton\tdefault"));
     assert!(zfs_get.contains("plain\tavailable\t"));
+    assert!(run_cli(&["zfs", "get", "all", plain_str, "nonexistent_ds"]).is_err());
+    assert!(run_cli(&["zfs", "get", "bogus_prop", plain_str, "plain"]).is_err());
+    assert!(run_cli(&["zfs", "get", "-o", "bogus_field", "all", plain_str, "plain"]).is_err());
 
     // 8. zfs snapshot + zfs send --dry-run / -o + zfs recv --dry-run
     let tmp_img =
@@ -268,6 +271,19 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     let recv_out = run_cli(&["zfs", "recv", "--dry-run", tmp_stream_str]).unwrap();
     assert!(recv_out.contains("recv dry-run:"));
     assert!(recv_out.contains("toname=plain@m6b"));
+
+    if encpass_img.is_file() {
+        assert!(
+            run_cli(&[
+                "zfs",
+                "send",
+                "--dry-run",
+                encpass_img.to_str().unwrap(),
+                "encpass@s1"
+            ])
+            .is_err()
+        );
+    }
 
     let _ = std::fs::remove_file(&tmp_img);
     let _ = std::fs::remove_file(&tmp_stream);

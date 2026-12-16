@@ -247,7 +247,7 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             let _ = writeln!(
                 out,
                 "{{\"pool\":\"{}\",\"valid_labels\":{},\"repaired_labels\":{},\"blocks_examined\":{},\"bytes_examined\":{},\"dvas_checked\":{},\"checksum_errors\":{},\"status\":\"{}\"}}",
-                pool_name.replace('"', "\\\""),
+                json_escape(&pool_name),
                 report.valid_labels,
                 report.repaired_labels,
                 report.blocks_examined,
@@ -329,4 +329,23 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }

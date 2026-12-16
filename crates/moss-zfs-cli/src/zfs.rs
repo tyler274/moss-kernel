@@ -213,7 +213,36 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "usage: zfs get [-H] [-p] [-r] [-o fields] <prop|all> <pool.img> [dataset]",
         ));
     }
+    for f in &fields {
+        match f.as_str() {
+            "name" | "property" | "value" | "source" => {}
+            other => return Err(format!("unknown zfs get field `{other}`")),
+        }
+    }
     let prop_arg = pos[0].to_lowercase();
+    const VALID_PROPS: &[&str] = &[
+        "type",
+        "creation",
+        "used",
+        "available",
+        "referenced",
+        "compressratio",
+        "mounted",
+        "compression",
+        "encryption",
+        "keystatus",
+        "mountpoint",
+        "readonly",
+        "atime",
+        "recordsize",
+    ];
+    if prop_arg != "all" {
+        for p in prop_arg.split(',').map(str::trim) {
+            if !VALID_PROPS.contains(&p) {
+                return Err(format!("unknown zfs property `{p}`"));
+            }
+        }
+    }
     let img = &pos[1];
     let filter_ds = pos.get(2).map(String::as_str);
 
@@ -241,6 +270,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let _ = writeln!(out, "{}", hdr.join("\t"));
     }
 
+    let mut matched_any = false;
     for ds in &datasets {
         if let Some(target) = filter_ds {
             let matches_target = ds.name == target
@@ -250,6 +280,10 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             if !matches_target {
                 continue;
             }
+        }
+        matched_any = true;
+        if !scripted && filter_ds.is_some() {
+            // Header already emitted once before loop when not scripted.
         }
         let enc_val = if ds.is_encrypted {
             "aes-256-gcm"
@@ -301,6 +335,11 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 let _ = writeln!(out, "{}", row.join("\t"));
             }
         }
+    }
+    if let Some(target) = filter_ds
+        && !matched_any
+    {
+        return Err(format!("dataset `{target}` does not exist"));
     }
     Ok(())
 }
@@ -522,6 +561,13 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let (ds_name, snap_name) = spec
         .split_once('@')
         .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+    if ds_name.is_empty()
+        || snap_name.is_empty()
+        || snap_name.contains('@')
+        || snap_name.contains('/')
+    {
+        return Err(format!("invalid snapshot spec `{spec}`"));
+    }
 
     let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
@@ -533,42 +579,70 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         .find(|s| s.name == snap_name)
         .ok_or_else(|| format!("snapshot `{spec}` not found"))?;
 
+    let opened = pool
+        .open_dataset(spec, key_mat.as_dataset_key())
+        .map_err(|e| format!("open snapshot `{spec}`: {e}"))?;
+    let zpl = ZplFilesystem::open(&dev, &opened).map_err(|e| format!("open ZPL `{spec}`: {e}"))?;
+    let entries = zpl
+        .readdir(zpl.root_ino())
+        .map_err(|e| format!("readdir `{spec}`: {e}"))?;
+
     let mut enc = DrrStreamEncoder::begin(spec, snap.guid, 0, snap.creation_time)
         .map_err(|e| format!("encode DRR_BEGIN: {e:?}"))?;
-    if let Ok(opened) = pool.open_dataset(ds_name, key_mat.as_dataset_key())
-        && let Ok(zpl) = ZplFilesystem::open(&dev, &opened)
-        && let Ok(entries) = zpl.readdir(zpl.root_ino())
-    {
-        for entry in entries {
-            if entry.name == "." || entry.name == ".." {
-                continue;
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        if entry.d_type == 8 {
+            enc.push_object(entry.ino, 19, 131_072, &[])
+                .map_err(|e| format!("encode DRR_OBJECT: {e:?}"))?;
+            let data = zpl
+                .read_file_all(entry.ino)
+                .map_err(|e| format!("read `{}` in `{spec}`: {e}", entry.name))?;
+            if !data.is_empty() {
+                enc.push_write(entry.ino, 0, &data)
+                    .map_err(|e| format!("encode DRR_WRITE: {e:?}"))?;
             }
-            let _ = enc.push_object(entry.ino, 19, 131_072, &[]);
-            if let Ok(data) = zpl.read_file_all(entry.ino)
-                && !data.is_empty()
-            {
-                let _ = enc.push_write(entry.ino, 0, &data);
-            }
+        } else {
+            enc.push_object(entry.ino, 20, 131_072, &[])
+                .map_err(|e| format!("encode DRR_OBJECT: {e:?}"))?;
         }
     }
     let stream = enc.finish();
     let est_size = (stream.len() as u64).max(snap.referenced_bytes);
 
-    if dry_run || verbose {
+    if dry_run {
         let _ = writeln!(out, "full\t{spec}\t{}", format_bytes(est_size, parseable));
         let _ = writeln!(
             out,
             "total estimated size is {}",
             format_bytes(est_size, parseable)
         );
-    }
-    if !dry_run {
-        if let Some(path) = out_path {
-            std::fs::write(&path, &stream).map_err(|e| format!("write `{path}`: {e}"))?;
-        } else {
-            out.write_all(&stream)
-                .map_err(|e| format!("write stream: {e}"))?;
+    } else if let Some(path) = out_path {
+        if verbose {
+            let _ = writeln!(out, "full\t{spec}\t{}", format_bytes(est_size, parseable));
+            let _ = writeln!(
+                out,
+                "total estimated size is {}",
+                format_bytes(est_size, parseable)
+            );
         }
+        std::fs::write(&path, &stream).map_err(|e| format!("write `{path}`: {e}"))?;
+    } else {
+        if verbose {
+            let _ = writeln!(
+                std::io::stderr(),
+                "full\t{spec}\t{}",
+                format_bytes(est_size, parseable)
+            );
+            let _ = writeln!(
+                std::io::stderr(),
+                "total estimated size is {}",
+                format_bytes(est_size, parseable)
+            );
+        }
+        out.write_all(&stream)
+            .map_err(|e| format!("write stream: {e}"))?;
     }
     Ok(())
 }

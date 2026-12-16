@@ -60,21 +60,21 @@ pub const ZFS_IOC_DATASET_LIST_NEXT: u32 = ZFS_IOC_BASE + 0x14;
 /// OpenZFS `ZFS_IOC_SNAPSHOT_LIST_NEXT`.
 pub const ZFS_IOC_SNAPSHOT_LIST_NEXT: u32 = ZFS_IOC_BASE + 0x15;
 /// OpenZFS `ZFS_IOC_CREATE`.
-pub const ZFS_IOC_CREATE: u32 = ZFS_IOC_BASE + 0x1B;
+pub const ZFS_IOC_CREATE: u32 = ZFS_IOC_BASE + 0x17;
 /// OpenZFS `ZFS_IOC_DESTROY`.
-pub const ZFS_IOC_DESTROY: u32 = ZFS_IOC_BASE + 0x1C;
-/// OpenZFS `ZFS_IOC_SNAPSHOT`.
-pub const ZFS_IOC_SNAPSHOT: u32 = ZFS_IOC_BASE + 0x26;
-/// OpenZFS `ZFS_IOC_CLONE`.
-pub const ZFS_IOC_CLONE: u32 = ZFS_IOC_BASE + 0x27;
-/// OpenZFS `ZFS_IOC_SEND`.
-pub const ZFS_IOC_SEND: u32 = ZFS_IOC_BASE + 0x28;
+pub const ZFS_IOC_DESTROY: u32 = ZFS_IOC_BASE + 0x18;
 /// OpenZFS `ZFS_IOC_RECV`.
-pub const ZFS_IOC_RECV: u32 = ZFS_IOC_BASE + 0x29;
+pub const ZFS_IOC_RECV: u32 = ZFS_IOC_BASE + 0x1B;
+/// OpenZFS `ZFS_IOC_SEND`.
+pub const ZFS_IOC_SEND: u32 = ZFS_IOC_BASE + 0x1C;
+/// OpenZFS `ZFS_IOC_SNAPSHOT`.
+pub const ZFS_IOC_SNAPSHOT: u32 = ZFS_IOC_BASE + 0x23;
+/// OpenZFS `ZFS_IOC_CLONE`.
+pub const ZFS_IOC_CLONE: u32 = ZFS_IOC_BASE + 0x42;
 /// OpenZFS `ZFS_IOC_LOAD_KEY`.
-pub const ZFS_IOC_LOAD_KEY: u32 = ZFS_IOC_BASE + 0x51;
+pub const ZFS_IOC_LOAD_KEY: u32 = ZFS_IOC_BASE + 0x49;
 /// OpenZFS `ZFS_IOC_UNLOAD_KEY`.
-pub const ZFS_IOC_UNLOAD_KEY: u32 = ZFS_IOC_BASE + 0x52;
+pub const ZFS_IOC_UNLOAD_KEY: u32 = ZFS_IOC_BASE + 0x4A;
 
 /// Typed `/dev/zfs` ioctl command discriminant.
 #[repr(u32)]
@@ -222,16 +222,24 @@ impl ZfsIoctlHeader {
     }
 }
 
-/// Validates a ZFS pool/dataset/snapshot name (non-empty, `<= 255` bytes, no NUL, no leading/trailing `/`).
+/// Validates a ZFS pool/dataset/snapshot name (non-empty, `<= 255` bytes, no control/whitespace, valid `@` snap).
 pub fn validate_zfs_name(name: &str) -> Result<(), IoctlError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() >= ZFS_MAX_NAME_LEN {
         return Err(IoctlError::InvalidName);
     }
-    if bytes.contains(&0) || bytes.starts_with(b"/") || bytes.ends_with(b"/") {
+    if bytes
+        .iter()
+        .any(|&b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return Err(IoctlError::InvalidName);
     }
-    if bytes.windows(2).any(|w| w == b"//") {
+    if bytes.starts_with(b"/") || bytes.ends_with(b"/") || bytes.windows(2).any(|w| w == b"//") {
+        return Err(IoctlError::InvalidName);
+    }
+    if let Some((ds, snap)) = name.split_once('@')
+        && (ds.is_empty() || snap.is_empty() || snap.contains('@') || snap.contains('/'))
+    {
         return Err(IoctlError::InvalidName);
     }
     Ok(())
@@ -357,21 +365,25 @@ pub struct KeyLoadReq {
 }
 
 impl KeyLoadReq {
-    /// Constructs a validated `KeyLoadReq`.
+    /// Constructs a validated `KeyLoadReq`, zeroizing `key_bytes` on any validation error.
     pub fn new(
         dataset_name: String,
         format: KeyFormat,
-        key_bytes: Vec<u8>,
+        mut key_bytes: Vec<u8>,
     ) -> Result<Self, IoctlError> {
-        validate_zfs_name(&dataset_name)?;
-        match format {
-            KeyFormat::Raw32 if key_bytes.len() != 32 => {
-                return Err(IoctlError::InvalidKeyMaterial);
-            }
-            KeyFormat::Passphrase if key_bytes.is_empty() || key_bytes.len() > 512 => {
-                return Err(IoctlError::InvalidKeyMaterial);
-            }
-            _ => {}
+        if let Err(e) = validate_zfs_name(&dataset_name) {
+            key_bytes.fill(0);
+            core::hint::black_box(key_bytes.as_slice());
+            return Err(e);
+        }
+        let valid_len = match format {
+            KeyFormat::Raw32 => key_bytes.len() == 32,
+            KeyFormat::Passphrase => !key_bytes.is_empty() && key_bytes.len() <= 512,
+        };
+        if !valid_len {
+            key_bytes.fill(0);
+            core::hint::black_box(key_bytes.as_slice());
+            return Err(IoctlError::InvalidKeyMaterial);
         }
         Ok(Self {
             dataset_name,
