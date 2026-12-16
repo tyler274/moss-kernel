@@ -31,6 +31,7 @@ pub mod open_file;
 pub mod pipe;
 pub mod reg;
 pub mod syscalls;
+pub mod xattr_fallback;
 
 const MAX_SYMLINK: u32 = 40;
 
@@ -734,6 +735,9 @@ impl VFS {
 
         parent_inode.unlink(name).await?;
         let is_dir = attr.file_type == FileType::Directory;
+        if attr.nlinks <= 1 {
+            xattr_fallback::clear_inode(target_inode.id());
+        }
         notify_delete(parent_inode.id(), name, is_dir).await;
         notify_delete_self(target_inode.id(), is_dir).await;
 

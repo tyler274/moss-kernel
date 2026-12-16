@@ -59,9 +59,17 @@ pub async fn sys_utimensat(
         attr.ctime = date();
     } else {
         let times = copy_from_user(times).await?;
+        for ts in times {
+            if ts.tv_nsec != UTIME_NOW && ts.tv_nsec != UTIME_OMIT && ts.tv_nsec >= 1_000_000_000 {
+                return Err(KernelError::InvalidValue);
+            }
+        }
+        if times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT {
+            return Ok(0);
+        }
         if times[0].tv_nsec == UTIME_NOW && times[1].tv_nsec == UTIME_NOW {
             test_creds(task, &attr)?;
-        } else if times[0].tv_nsec != UTIME_OMIT && times[1].tv_nsec != UTIME_OMIT {
+        } else {
             let creds = task.creds.lock_save_irq();
             if creds.euid() != attr.uid
                 && !creds.caps().is_capable(CapabilitiesFlags::CAP_FOWNER)
@@ -71,19 +79,20 @@ pub async fn sys_utimensat(
             }
         }
 
-        let atime = match times[0].tv_nsec {
-            UTIME_NOW => date(),
-            UTIME_OMIT => attr.atime,
-            _ => times[0].into(),
-        };
-        let mtime = match times[1].tv_nsec {
-            UTIME_NOW => date(),
-            UTIME_OMIT => attr.mtime,
-            _ => times[1].into(),
-        };
-
-        attr.atime = atime;
-        attr.mtime = mtime;
+        if times[0].tv_nsec != UTIME_OMIT {
+            attr.atime = if times[0].tv_nsec == UTIME_NOW {
+                date()
+            } else {
+                times[0].into()
+            };
+        }
+        if times[1].tv_nsec != UTIME_OMIT {
+            attr.mtime = if times[1].tv_nsec == UTIME_NOW {
+                date()
+            } else {
+                times[1].into()
+            };
+        }
         attr.ctime = date();
     }
 

@@ -34,13 +34,19 @@ pub async fn sys_fchmodat(
     let task = ctx.shared().clone();
     let path = Path::new(UserCStr::from_ptr(path).copy_from_user(&mut buf).await?);
     let start_node = resolve_at_start_node(ctx, dirfd, path, flags).await?;
-    let mode = FilePermissions::from_bits_truncate(mode);
+    let mut mode = FilePermissions::from_bits_truncate(mode);
 
     let node = resolve_path_flags(dirfd, path, start_node, &task, flags).await?;
     let mut attr = node.getattr().await?;
 
-    if !can_chmod(task, attr.uid) {
+    if !can_chmod(task.clone(), attr.uid) {
         return Err(KernelError::NotPermitted);
+    }
+    {
+        let creds = task.creds.lock_save_irq();
+        if !creds.caps().is_capable(CapabilitiesFlags::CAP_FSETID) && creds.egid() != attr.gid {
+            mode.remove(FilePermissions::S_ISGID);
+        }
     }
 
     attr.permissions = mode;

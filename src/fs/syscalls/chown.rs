@@ -7,6 +7,7 @@ use libkernel::{
 };
 
 use crate::{
+    fs::syscalls::chmod::strip_suid_sgid_bits,
     process::{fd_table::Fd, inotify::notify_attrib},
     sched::syscall_ctx::ProcessCtx,
 };
@@ -36,6 +37,9 @@ pub async fn sys_fchown(ctx: &ProcessCtx, fd: Fd, owner: i32, group: i32) -> Res
             }
             attr.gid = gid;
         }
+    }
+    if owner != -1 || group != -1 {
+        strip_suid_sgid_bits(&mut attr);
     }
     inode.setattr(attr).await?;
     notify_attrib(inode.id()).await;

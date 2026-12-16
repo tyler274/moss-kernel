@@ -1,17 +1,27 @@
-use crate::fs::VFS;
+use crate::fs::{VFS, xattr_fallback};
 use crate::memory::uaccess::cstr::UserCStr;
-use crate::process::fd_table::Fd;
+use crate::process::{fd_table::Fd, inotify::notify_attrib};
 use crate::sched::syscall_ctx::ProcessCtx;
 use alloc::sync::Arc;
 use core::ffi::c_char;
-use libkernel::error::{KernelError, Result};
+use libkernel::error::{FsError, KernelError, Result};
 use libkernel::fs::Inode;
 use libkernel::fs::path::Path;
 use libkernel::memory::address::TUA;
 
-async fn removexattr(node: Arc<dyn Inode>, name: &str) -> Result<()> {
-    node.removexattr(name).await?;
-    Ok(())
+async fn removexattr(node: Arc<dyn Inode>, name: &str) -> Result<usize> {
+    match node.removexattr(name).await {
+        Ok(()) => {}
+        Err(KernelError::NotSupported) => match xattr_fallback::removexattr(node.id(), name) {
+            Ok(()) => {}
+            Err(KernelError::Fs(FsError::NotFound)) => return Ok(xattr_fallback::ENODATA_RET),
+            Err(e) => return Err(e),
+        },
+        Err(KernelError::Fs(FsError::NotFound)) => return Ok(xattr_fallback::ENODATA_RET),
+        Err(e) => return Err(e),
+    }
+    notify_attrib(node.id()).await;
+    Ok(0)
 }
 
 pub async fn sys_removexattr(
@@ -30,8 +40,7 @@ pub async fn sys_removexattr(
         node,
         UserCStr::from_ptr(name).copy_from_user(&mut buf).await?,
     )
-    .await?;
-    Ok(0)
+    .await
 }
 
 pub async fn sys_lremovexattr(
@@ -52,8 +61,7 @@ pub async fn sys_lremovexattr(
         node,
         UserCStr::from_ptr(name).copy_from_user(&mut buf).await?,
     )
-    .await?;
-    Ok(0)
+    .await
 }
 
 pub async fn sys_fremovexattr(ctx: &ProcessCtx, fd: Fd, name: TUA<c_char>) -> Result<usize> {
@@ -72,6 +80,5 @@ pub async fn sys_fremovexattr(ctx: &ProcessCtx, fd: Fd, name: TUA<c_char>) -> Re
         node,
         UserCStr::from_ptr(name).copy_from_user(&mut buf).await?,
     )
-    .await?;
-    Ok(0)
+    .await
 }

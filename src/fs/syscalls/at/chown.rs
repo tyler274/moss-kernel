@@ -11,7 +11,10 @@ use libkernel::{
 };
 
 use crate::{
-    fs::syscalls::at::{AtFlags, resolve_at_start_node, resolve_path_flags},
+    fs::syscalls::{
+        at::{AtFlags, resolve_at_start_node, resolve_path_flags},
+        chmod::strip_suid_sgid_bits,
+    },
     memory::uaccess::cstr::UserCStr,
     process::{fd_table::Fd, inotify::notify_attrib},
     sched::syscall_ctx::ProcessCtx,
@@ -49,6 +52,9 @@ pub async fn sys_fchownat(
             }
             attr.gid = gid;
         }
+    }
+    if owner != -1 || group != -1 {
+        strip_suid_sgid_bits(&mut attr);
     }
     node.setattr(attr).await?;
     notify_attrib(node.id()).await;

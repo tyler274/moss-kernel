@@ -1,24 +1,40 @@
-use crate::fs::VFS;
+use crate::fs::{VFS, xattr_fallback};
 use crate::memory::uaccess::copy_to_user_slice;
 use crate::memory::uaccess::cstr::UserCStr;
 use crate::process::fd_table::Fd;
 use crate::sched::syscall_ctx::ProcessCtx;
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use libkernel::error::{KernelError, Result};
 use libkernel::fs::Inode;
 use libkernel::fs::path::Path;
 use libkernel::memory::address::{TUA, UA};
 
 async fn listxattr(node: Arc<dyn Inode>, ua: UA, size: usize) -> Result<usize> {
-    let list = node.listxattr().await?;
-    // Join with \0
-    let list = list.join("\0");
-    let list_bytes = list.as_bytes();
-    if size < list_bytes.len() {
+    let mut keys = match node.listxattr().await {
+        Ok(list) => list,
+        Err(KernelError::NotSupported) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    for extra in xattr_fallback::listxattr(node.id()) {
+        if !keys.contains(&extra) {
+            keys.push(extra);
+        }
+    }
+    let mut raw = Vec::new();
+    for k in keys {
+        raw.extend_from_slice(k.as_bytes());
+        raw.push(0);
+    }
+    if size == 0 {
+        return Ok(raw.len());
+    }
+    if size < raw.len() {
         Err(KernelError::RangeError)
     } else {
-        copy_to_user_slice(list_bytes, ua).await?;
-        Ok(list_bytes.len())
+        if !raw.is_empty() {
+            copy_to_user_slice(&raw, ua).await?;
+        }
+        Ok(raw.len())
     }
 }
 

@@ -104,6 +104,18 @@ fn on_panic(info: &PanicInfo) -> ! {
     ArchImpl::power_off();
 }
 
+fn init_realtime_clock() {
+    // Set time to RTC time if available, or built-in epoch (2026-11-05) on RTC-less
+    // microVMs so `UTIME_NOW` and realtime timestamps remain sane.
+    if let Some(rtc) = drivers::rtc::get_rtc()
+        && let Some(time) = rtc.time()
+    {
+        clock::realtime::set_date(time);
+    } else {
+        clock::realtime::set_date(core::time::Duration::from_secs(1_793_885_120));
+    }
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 async fn launch_init(mut ctx: ProcessCtx, mut opts: KOptions) {
     let init = opts
@@ -138,12 +150,7 @@ async fn launch_init(mut ctx: ProcessCtx, mut opts: KOptions) {
         None
     };
 
-    // Set time to rtc time if possible
-    if let Some(rtc) = drivers::rtc::get_rtc()
-        && let Some(time) = rtc.time()
-    {
-        clock::realtime::set_date(time);
-    }
+    init_realtime_clock();
 
     let root_fs = opts
         .root_fs
@@ -252,6 +259,7 @@ async fn mount_first_zfs_block_device(
 
 #[cfg(target_arch = "x86_64")]
 async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
+    init_realtime_clock();
     let explicit_init = opts.init.is_some();
     let mut init = opts.init.unwrap_or_else(|| PathBuf::from("/bin/usertest"));
 

@@ -94,21 +94,54 @@ pub fn sys_getegid(ctx: &ProcessCtx) -> core::result::Result<usize, Infallible> 
     Ok(gid as _)
 }
 
+fn adjust_caps_on_uid_change(creds: &mut Credentials, old_euid: Uid, had_root: bool) {
+    let root_uid = Uid::new_root();
+    let has_root = creds.uid == root_uid || creds.euid == root_uid || creds.suid == root_uid;
+    if had_root && !has_root {
+        creds.caps = Capabilities::new(
+            CapabilitiesFlags::empty(),
+            CapabilitiesFlags::empty(),
+            creds.caps.inheritable(),
+            CapabilitiesFlags::empty(),
+            creds.caps.bounding(),
+        );
+    } else if old_euid == root_uid && creds.euid != root_uid {
+        creds.caps = Capabilities::new(
+            CapabilitiesFlags::empty(),
+            creds.caps.permitted(),
+            creds.caps.inheritable(),
+            creds.caps.ambient(),
+            creds.caps.bounding(),
+        );
+    } else if old_euid != root_uid && creds.euid == root_uid {
+        creds.caps = Capabilities::new(
+            creds.caps.permitted(),
+            creds.caps.permitted(),
+            creds.caps.inheritable(),
+            creds.caps.ambient(),
+            creds.caps.bounding(),
+        );
+    }
+}
+
 pub fn sys_setuid(ctx: &ProcessCtx, uid: usize) -> Result<usize> {
     let mut creds = ctx.shared().creds.lock_save_irq();
     let new_uid = Uid::new(uid as u32);
+    let root_uid = Uid::new_root();
+    let had_root = creds.uid == root_uid || creds.euid == root_uid || creds.suid == root_uid;
+    let old_euid = creds.euid;
 
     if creds.caps.is_capable(CapabilitiesFlags::CAP_SETUID) {
         creds.uid = new_uid;
         creds.euid = new_uid;
         creds.suid = new_uid;
+    } else if new_uid == creds.uid || new_uid == creds.suid {
+        creds.euid = new_uid;
     } else {
-        if new_uid == creds.uid || new_uid == creds.suid {
-            creds.euid = new_uid;
-        } else {
-            return Err(KernelError::NotPermitted);
-        }
+        return Err(KernelError::NotPermitted);
     }
+
+    adjust_caps_on_uid_change(&mut creds, old_euid, had_root);
 
     Ok(0)
 }
@@ -164,12 +197,17 @@ pub fn sys_setreuid(ctx: &ProcessCtx, ruid: usize, euid: usize) -> Result<usize>
         }
     }
 
+    let root_uid = Uid::new_root();
+    let had_root = creds.uid == root_uid || creds.euid == root_uid || creds.suid == root_uid;
+    let old_euid = creds.euid;
+
     if ruid != usize::MAX || (euid != usize::MAX && new_euid != creds.uid) {
         creds.suid = new_euid;
     }
 
     creds.uid = new_ruid;
     creds.euid = new_euid;
+    adjust_caps_on_uid_change(&mut creds, old_euid, had_root);
 
     Ok(0)
 }
@@ -260,9 +298,14 @@ pub fn sys_setresuid(ctx: &ProcessCtx, ruid: usize, euid: usize, suid: usize) ->
         }
     }
 
+    let root_uid = Uid::new_root();
+    let had_root = creds.uid == root_uid || creds.euid == root_uid || creds.suid == root_uid;
+    let old_euid = creds.euid;
+
     creds.uid = new_ruid;
     creds.euid = new_euid;
     creds.suid = new_suid;
+    adjust_caps_on_uid_change(&mut creds, old_euid, had_root);
 
     Ok(0)
 }

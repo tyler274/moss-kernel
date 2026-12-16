@@ -1,4 +1,4 @@
-use crate::fs::VFS;
+use crate::fs::{VFS, xattr_fallback};
 use crate::memory::uaccess::copy_from_user_slice;
 use crate::memory::uaccess::cstr::UserCStr;
 use crate::process::{fd_table::Fd, inotify::notify_attrib};
@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use bitflags::bitflags;
 use core::ffi::c_char;
-use libkernel::error::{KernelError, Result};
+use libkernel::error::{FsError, KernelError, Result};
 use libkernel::fs::Inode;
 use libkernel::fs::path::Path;
 use libkernel::memory::address::{TUA, UA};
@@ -27,7 +27,7 @@ async fn setxattr(
     flags: i32,
 ) -> Result<usize> {
     let flags = match flags {
-        0 => SetXattrFlags::all(),
+        0 => SetXattrFlags::empty(),
         1 => SetXattrFlags::CREATE,
         2 => SetXattrFlags::REPLACE,
         _ => return Err(KernelError::InvalidValue),
@@ -39,16 +39,25 @@ async fn setxattr(
         return Err(KernelError::RangeError);
     }
     let mut value_vec = vec![0u8; size];
-    copy_from_user_slice(value, &mut value_vec[..]).await?;
-    node.setxattr(
-        name,
-        &value_vec,
-        flags.contains(SetXattrFlags::CREATE),
-        flags.contains(SetXattrFlags::REPLACE),
-    )
-    .await?;
+    if size > 0 {
+        copy_from_user_slice(value, &mut value_vec[..]).await?;
+    }
+    let create = flags.contains(SetXattrFlags::CREATE);
+    let replace = flags.contains(SetXattrFlags::REPLACE);
+    match node.setxattr(name, &value_vec, create, replace).await {
+        Ok(()) => {}
+        Err(KernelError::NotSupported) => {
+            match xattr_fallback::setxattr(node.id(), name, &value_vec, create, replace) {
+                Ok(()) => {}
+                Err(KernelError::Fs(FsError::NotFound)) => return Ok(xattr_fallback::ENODATA_RET),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(KernelError::Fs(FsError::NotFound)) => return Ok(xattr_fallback::ENODATA_RET),
+        Err(e) => return Err(e),
+    }
     notify_attrib(node.id()).await;
-    Ok(size)
+    Ok(0)
 }
 
 pub async fn sys_setxattr(

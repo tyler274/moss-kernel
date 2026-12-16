@@ -1,17 +1,29 @@
-use crate::fs::VFS;
+use crate::fs::{VFS, xattr_fallback};
 use crate::memory::uaccess::copy_to_user_slice;
 use crate::memory::uaccess::cstr::UserCStr;
 use crate::process::fd_table::Fd;
 use crate::sched::syscall_ctx::ProcessCtx;
 use alloc::sync::Arc;
 use core::ffi::c_char;
-use libkernel::error::{KernelError, Result};
+use libkernel::error::{FsError, KernelError, Result};
 use libkernel::fs::Inode;
 use libkernel::fs::path::Path;
 use libkernel::memory::address::{TUA, UA};
 
 async fn getxattr(node: Arc<dyn Inode>, name: &str, ua: UA, size: usize) -> Result<usize> {
-    let value = node.getxattr(name).await?;
+    let value = match node.getxattr(name).await {
+        Ok(v) => v,
+        Err(KernelError::NotSupported) => match xattr_fallback::getxattr(node.id(), name) {
+            Ok(v) => v,
+            Err(KernelError::Fs(FsError::NotFound)) => return Ok(xattr_fallback::ENODATA_RET),
+            Err(e) => return Err(e),
+        },
+        Err(KernelError::Fs(FsError::NotFound)) => return Ok(xattr_fallback::ENODATA_RET),
+        Err(e) => return Err(e),
+    };
+    if size == 0 {
+        return Ok(value.len());
+    }
     if size < value.len() {
         Err(KernelError::RangeError)
     } else {

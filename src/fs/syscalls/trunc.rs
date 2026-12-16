@@ -1,7 +1,10 @@
 use core::ffi::c_char;
 
 use crate::{
-    fs::VFS, memory::uaccess::cstr::UserCStr, process::fd_table::Fd, sched::syscall_ctx::ProcessCtx,
+    fs::{VFS, syscalls::chmod::clear_suid_sgid_if_needed},
+    memory::uaccess::cstr::UserCStr,
+    process::fd_table::Fd,
+    sched::syscall_ctx::ProcessCtx,
 };
 use libkernel::{
     error::{KernelError, Result},
@@ -26,20 +29,30 @@ pub async fn sys_truncate(ctx: &ProcessCtx, path: TUA<c_char>, new_size: usize) 
         )
         .await?;
 
-    let (ops, ctx) = &mut *file.lock().await;
-
-    ops.truncate(ctx, new_size).await.map(|_| 0)
+    {
+        let (ops, fctx) = &mut *file.lock().await;
+        ops.truncate(fctx, new_size).await?;
+    }
+    if let Some(inode) = file.inode() {
+        clear_suid_sgid_if_needed(&task, &inode).await;
+    }
+    Ok(0)
 }
 
 pub async fn sys_ftruncate(ctx: &ProcessCtx, fd: Fd, new_size: usize) -> Result<usize> {
-    let fd = ctx
-        .shared()
+    let task = ctx.shared().clone();
+    let fd = task
         .fd_table
         .lock_save_irq()
         .get(fd)
         .ok_or(KernelError::BadFd)?;
 
-    let (ops, ctx) = &mut *fd.lock().await;
-
-    ops.truncate(ctx, new_size).await.map(|_| 0)
+    {
+        let (ops, fctx) = &mut *fd.lock().await;
+        ops.truncate(fctx, new_size).await?;
+    }
+    if let Some(inode) = fd.inode() {
+        clear_suid_sgid_if_needed(&task, &inode).await;
+    }
+    Ok(0)
 }

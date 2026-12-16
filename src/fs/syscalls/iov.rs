@@ -1,4 +1,5 @@
 use crate::{
+    fs::syscalls::chmod::clear_suid_sgid_if_needed,
     memory::uaccess::{UserCopyable, copy_obj_array_from_user},
     process::fd_table::Fd,
     sched::syscall_ctx::ProcessCtx,
@@ -24,8 +25,8 @@ pub async fn sys_writev(
     iov_ptr: TUA<IoVec>,
     no_iov: usize,
 ) -> Result<usize> {
-    let file = ctx
-        .shared()
+    let task = ctx.shared().clone();
+    let file = task
         .fd_table
         .lock_save_irq()
         .get(fd)
@@ -33,9 +34,16 @@ pub async fn sys_writev(
 
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
 
-    let (ops, state) = &mut *file.lock().await;
-
-    ops.writev(state, &iovs).await
+    let written = {
+        let (ops, state) = &mut *file.lock().await;
+        ops.writev(state, &iovs).await?
+    };
+    if written > 0
+        && let Some(inode) = file.inode()
+    {
+        clear_suid_sgid_if_needed(&task, &inode).await;
+    }
+    Ok(written)
 }
 
 pub async fn sys_readv(
@@ -86,8 +94,8 @@ pub async fn sys_pwritev2(
     offset: u64,
     _flags: u32, // TODO: implement these flags
 ) -> Result<usize> {
-    let file = ctx
-        .shared()
+    let task = ctx.shared().clone();
+    let file = task
         .fd_table
         .lock_save_irq()
         .get(fd)
@@ -95,9 +103,16 @@ pub async fn sys_pwritev2(
 
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
 
-    let (ops, _state) = &mut *file.lock().await;
-
-    ops.writevat(&iovs, offset).await
+    let written = {
+        let (ops, _state) = &mut *file.lock().await;
+        ops.writevat(&iovs, offset).await?
+    };
+    if written > 0
+        && let Some(inode) = file.inode()
+    {
+        clear_suid_sgid_if_needed(&task, &inode).await;
+    }
+    Ok(written)
 }
 
 pub async fn sys_preadv2(
