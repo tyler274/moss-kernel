@@ -49,9 +49,11 @@ pub struct FileDescriptorEntry {
 pub struct FileDescriptorTable {
     entries: Vec<Option<FileDescriptorEntry>>,
     next_fd_hint: usize,
+    nofile_limit: usize,
 }
 
-const MAX_FDS: usize = 8192;
+const DEFAULT_NOFILE_LIMIT: usize = 1024;
+const MAX_FDS: usize = 65536;
 
 impl Default for FileDescriptorTable {
     fn default() -> Self {
@@ -64,13 +66,24 @@ impl FileDescriptorTable {
         Self {
             entries: Vec::new(),
             next_fd_hint: 0,
+            nofile_limit: DEFAULT_NOFILE_LIMIT,
         }
+    }
+
+    #[inline]
+    fn effective_limit(&self) -> usize {
+        self.nofile_limit.min(MAX_FDS)
+    }
+
+    pub fn set_nofile_limit(&mut self, limit: u64) {
+        self.nofile_limit = usize::try_from(limit).unwrap_or(MAX_FDS).min(MAX_FDS);
     }
 
     /// Gets the file object associated with a given file descriptor.
     pub fn get(&self, fd: Fd) -> Option<Arc<OpenFile>> {
+        let fd_idx = usize::try_from(fd.0).ok()?;
         self.entries
-            .get(fd.0 as usize)
+            .get(fd_idx)
             .and_then(|entry| entry.as_ref())
             .map(|entry| entry.file.clone())
     }
@@ -86,51 +99,68 @@ impl FileDescriptorTable {
 
         let entry = FileDescriptorEntry { file, flags };
 
-        self.insert_at(fd, entry);
+        let _ = self.try_insert_at(fd, entry)?;
 
         Ok(fd)
     }
 
-    /// Insert the given entry at the specified index. If there was an entry at
-    /// that index `Some(entry)` is returned. Otherwise, `None` is returned.
-    fn insert_at(&mut self, fd: Fd, entry: FileDescriptorEntry) -> Option<FileDescriptorEntry> {
-        let fd_idx = fd.0 as usize;
+    /// Insert the given entry at the specified index, enforcing `RLIMIT_NOFILE`
+    /// and the hard `MAX_FDS` cap without allocating past the allowed range.
+    pub(super) fn try_insert_at(
+        &mut self,
+        fd: Fd,
+        entry: FileDescriptorEntry,
+    ) -> Result<Option<FileDescriptorEntry>> {
+        let fd_idx = usize::try_from(fd.0).map_err(|_| KernelError::BadFd)?;
+        if fd_idx >= self.effective_limit() {
+            return Err(KernelError::BadFd);
+        }
 
         if fd_idx >= self.entries.len() {
             // We need to resize the vector to accommodate the new FD.
             self.entries.resize_with(fd_idx + 1, || None);
         }
 
-        self.entries[fd_idx].replace(entry)
+        Ok(self.entries[fd_idx].replace(entry))
     }
 
     /// Insert the given entry at or above the specified index, returning the
     /// file descriptor used.
     fn insert_above(&mut self, min_fd: Fd, file: Arc<OpenFile>) -> Result<Fd> {
-        let start_idx = min_fd.0 as usize;
+        let start_idx = usize::try_from(min_fd.0).map_err(|_| KernelError::InvalidValue)?;
+        let limit = self.effective_limit();
+        if start_idx >= limit {
+            return Err(KernelError::InvalidValue);
+        }
+
         let entry = FileDescriptorEntry {
             file,
             flags: FdFlags::default(),
         };
 
-        for i in start_idx..self.entries.len() {
+        let scan_end = self.entries.len().min(limit);
+        for i in start_idx..scan_end {
             if self.entries[i].is_none() {
                 let fd = Fd(i as i32);
-                self.insert_at(fd, entry);
+                let _ = self.try_insert_at(fd, entry)?;
                 return Ok(fd);
             }
         }
 
-        // No free slot found, so we need to expand the table.
-        let fd = Fd(self.entries.len() as i32);
-        self.entries.push(Some(entry));
+        let next = self.entries.len().max(start_idx);
+        if next >= limit {
+            return Err(FsError::TooManyFiles.into());
+        }
+        let fd = Fd(next as i32);
+        let _ = self.try_insert_at(fd, entry)?;
         Ok(fd)
     }
 
     pub fn add_flags(&mut self, fd: Fd, flags: FdFlags) -> Result<()> {
+        let fd_idx = usize::try_from(fd.0).map_err(|_| KernelError::BadFd)?;
         let entry = self
             .entries
-            .get_mut(fd.0 as usize)
+            .get_mut(fd_idx)
             .and_then(|entry| entry.as_mut())
             .ok_or(KernelError::BadFd)?;
         entry.flags.insert(flags);
@@ -138,9 +168,10 @@ impl FileDescriptorTable {
     }
 
     pub fn remove_flags(&mut self, fd: Fd, flags: FdFlags) -> Result<()> {
+        let fd_idx = usize::try_from(fd.0).map_err(|_| KernelError::BadFd)?;
         let entry = self
             .entries
-            .get_mut(fd.0 as usize)
+            .get_mut(fd_idx)
             .and_then(|entry| entry.as_mut())
             .ok_or(KernelError::BadFd)?;
         entry.flags.remove(flags);
@@ -183,7 +214,7 @@ impl FileDescriptorTable {
     /// Removes a file descriptor from the table, returning the file if it
     /// existed.
     pub fn remove(&mut self, fd: Fd) -> Option<Arc<OpenFile>> {
-        let fd_idx = fd.0 as usize;
+        let fd_idx = usize::try_from(fd.0).ok()?;
 
         if let Some(entry) = self.entries.get_mut(fd_idx)
             && let Some(old_entry) = entry.take()
@@ -223,20 +254,22 @@ impl FileDescriptorTable {
         }
     }
 
-    /// Finds the lowest-numbered available file descriptor.
+    /// Finds the lowest-numbered available file descriptor within `RLIMIT_NOFILE`.
     fn find_free_fd(&mut self) -> Result<Fd> {
+        let limit = self.effective_limit();
+        let scan_end = self.entries.len().min(limit);
         // Start searching from our hint.
-        for i in self.next_fd_hint..self.entries.len() {
+        for i in self.next_fd_hint..scan_end {
             if self.entries[i].is_none() {
                 self.next_fd_hint = i + 1;
                 return Ok(Fd(i as i32));
             }
         }
 
-        // We didn't find a free slot in the existing capacity
+        // We didn't find a free slot in the existing capacity within `limit`.
         let next = self.entries.len();
 
-        if next >= MAX_FDS {
+        if next >= limit {
             Err(FsError::TooManyFiles.into())
         } else {
             self.next_fd_hint = next + 1;

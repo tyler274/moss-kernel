@@ -19,9 +19,17 @@ pub async fn sys_fcntl(ctx: &ProcessCtx, fd: Fd, op: u32, arg: usize) -> Result<
     let task = ctx.shared();
 
     match op {
-        F_DUPFD => dup_fd(ctx, fd, Some(Fd(arg as i32))).map(|new_fd| new_fd.as_raw() as _),
+        F_DUPFD => {
+            let min_fd = i32::try_from(arg)
+                .map(Fd)
+                .map_err(|_| KernelError::InvalidValue)?;
+            dup_fd(ctx, fd, Some(min_fd)).map(|new_fd| new_fd.as_raw() as _)
+        }
         F_DUPFD_CLOEXEC => {
-            let new_fd = dup_fd(ctx, fd, Some(Fd(arg as i32)))?;
+            let min_fd = i32::try_from(arg)
+                .map(Fd)
+                .map_err(|_| KernelError::InvalidValue)?;
+            let new_fd = dup_fd(ctx, fd, Some(min_fd))?;
             task.fd_table
                 .lock_save_irq()
                 .add_flags(new_fd, FdFlags::CLOEXEC)?;

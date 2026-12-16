@@ -515,20 +515,35 @@ fn test_libkernel_rt_acl_cbs_and_quarantine() {
                 .expect("rt_budget numeric")
         };
         let mut observed_budget = 50_000_000u64;
-        for _ in 0..40 {
-            let ts = libc::timespec {
+        let mut start_ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut start_ts),
+            0
+        );
+        let start_ns = (start_ts.tv_sec as u64) * 1_000_000_000 + (start_ts.tv_nsec as u64);
+        let mut last_probe_ns = start_ns;
+        loop {
+            let mut now_ts = libc::timespec {
                 tv_sec: 0,
-                tv_nsec: 2_000_000,
+                tv_nsec: 0,
             };
-            libc::nanosleep(&raw const ts, core::ptr::null_mut());
-            let mut sum = 0u64;
-            for j in 0..50_000u64 {
-                sum = sum.wrapping_add(core::ptr::read_volatile(&raw const j));
+            assert_eq!(
+                libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now_ts),
+                0
+            );
+            let now_ns = (now_ts.tv_sec as u64) * 1_000_000_000 + (now_ts.tv_nsec as u64);
+            if now_ns.saturating_sub(last_probe_ns) >= 5_000_000 {
+                last_probe_ns = now_ns;
+                let kdbg = fs::read_to_string("/proc/kdebug").unwrap();
+                observed_budget = parse_rt_budget(&kdbg);
+                if observed_budget < 50_000_000 {
+                    break;
+                }
             }
-            core::hint::black_box(sum);
-            let kdbg = fs::read_to_string("/proc/kdebug").unwrap();
-            observed_budget = parse_rt_budget(&kdbg);
-            if observed_budget < 50_000_000 {
+            if now_ns.saturating_sub(start_ns) >= 80_000_000 {
                 break;
             }
         }
@@ -661,7 +676,73 @@ fn test_moss_wire_frame_decode() {
     assert!(perf_txt.contains("pmu:") && perf_txt.contains("syscall:"));
 }
 
+fn test_fd_table_nofile_and_large_fd_dos_bounds() {
+    unsafe {
+        // Huge target FD in dup2 / dup3 / F_DUPFD must fail closed without OOM/panic.
+        assert_eq!(libc::dup2(0, 10_000_000), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(libc::dup2(0, -1), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(libc::dup3(0, 10_000_000, 0), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(libc::fcntl(0, libc::F_DUPFD, 10_000_000), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
+        let mut old_rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut old_rlim), 0);
+        let low = libc::rlimit {
+            rlim_cur: 16,
+            rlim_max: old_rlim.rlim_max,
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const low), 0);
+
+        // dup2 at or above soft RLIMIT_NOFILE must fail with EBADF.
+        assert_eq!(libc::dup2(0, 16), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+
+        let mut opened = Vec::new();
+        let mut hit_emfile = false;
+        for _ in 0..32 {
+            let fd = libc::dup(0);
+            if fd < 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EMFILE)
+                );
+                hit_emfile = true;
+                break;
+            }
+            assert!(fd < 16);
+            opened.push(fd);
+        }
+        assert!(hit_emfile, "expected dup(0) to enforce RLIMIT_NOFILE=16");
+        for fd in opened {
+            libc::close(fd);
+        }
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const old_rlim), 0);
+    }
+}
+
 register_test!(test_seccomp_abi_confusion_and_stacking);
 register_test!(test_nvidia_rm_control_and_drm_gem_single_fetch);
 register_test!(test_libkernel_rt_acl_cbs_and_quarantine);
 register_test!(test_moss_wire_frame_decode);
+register_test!(test_fd_table_nofile_and_large_fd_dos_bounds);

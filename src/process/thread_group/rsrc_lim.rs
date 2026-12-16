@@ -192,13 +192,15 @@ pub async fn sys_prlimit64(
 ) -> Result<usize> {
     let resource: RlimitId = resource.try_into()?;
 
-    let task = if pid == 0 {
-        ctx.shared().process.clone()
+    let target_task_handle = if pid == 0 {
+        Some(ctx.shared().clone())
     } else {
-        find_task_by_tid(Tid::from_pid_t(pid))
-            .map(|x| x.process.clone())
-            .ok_or(KernelError::NoProcess)?
+        find_task_by_tid(Tid::from_pid_t(pid)).map(|w| w.task.t_shared.clone())
     };
+    let task = target_task_handle
+        .as_ref()
+        .map(|x| x.process.clone())
+        .ok_or(KernelError::NoProcess)?;
 
     let new_limit = if !new_rlim.is_null() {
         Some(copy_from_user(new_rlim).await?)
@@ -207,9 +209,18 @@ pub async fn sys_prlimit64(
     };
 
     let old_lim = if let Some(new_limit) = new_limit {
-        task.rsrc_lim
+        let old = task
+            .rsrc_lim
             .lock_save_irq()
-            .set(resource, new_limit, true)?
+            .set(resource, new_limit, true)?;
+        if matches!(resource, RlimitId::NOFILE)
+            && let Some(t) = target_task_handle.as_ref()
+        {
+            t.fd_table
+                .lock_save_irq()
+                .set_nofile_limit(new_limit.rlim_cur);
+        }
+        old
     } else {
         task.rsrc_lim.lock_save_irq().get(resource)
     };

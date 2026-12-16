@@ -1,4 +1,4 @@
-use crate::sched::syscall_ctx::ProcessCtx;
+use crate::{process::thread_group::rsrc_lim::RlimitId, sched::syscall_ctx::ProcessCtx};
 use libkernel::{
     error::{KernelError, Result},
     fs::OpenFlags,
@@ -8,7 +8,14 @@ use super::{Fd, FdFlags, FileDescriptorEntry};
 
 pub fn dup_fd(ctx: &ProcessCtx, fd: Fd, min_fd: Option<Fd>) -> Result<Fd> {
     let task = ctx.shared();
+    let nofile = task
+        .process
+        .rsrc_lim
+        .lock_save_irq()
+        .get(RlimitId::NOFILE)
+        .rlim_cur;
     let mut files = task.fd_table.lock_save_irq();
+    files.set_nofile_limit(nofile);
 
     let file = files.get(fd).ok_or(KernelError::BadFd)?;
 
@@ -39,11 +46,18 @@ pub fn sys_dup3(ctx: &ProcessCtx, oldfd: Fd, newfd: Fd, flags: u32) -> Result<us
     }
 
     let task = ctx.shared();
+    let nofile = task
+        .process
+        .rsrc_lim
+        .lock_save_irq()
+        .get(RlimitId::NOFILE)
+        .rlim_cur;
     let mut files = task.fd_table.lock_save_irq();
+    files.set_nofile_limit(nofile);
 
     let old_file = files.get(oldfd).ok_or(KernelError::BadFd)?;
 
-    files.insert_at(
+    let _ = files.try_insert_at(
         newfd,
         FileDescriptorEntry {
             file: old_file.clone(),
@@ -53,7 +67,7 @@ pub fn sys_dup3(ctx: &ProcessCtx, oldfd: Fd, newfd: Fd, flags: u32) -> Result<us
                 FdFlags::empty()
             },
         },
-    );
+    )?;
 
     Ok(newfd.as_raw() as _)
 }
