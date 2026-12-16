@@ -40,6 +40,7 @@ pub mod percpu;
 pub mod proc;
 pub mod ptrace;
 pub mod serial;
+pub mod svm;
 
 use exceptions::X86_64ExceptionState;
 use memory::{

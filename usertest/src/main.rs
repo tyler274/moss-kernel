@@ -13,6 +13,7 @@ mod fs;
 mod futex;
 mod futex2;
 mod inotify;
+mod kvm;
 mod ntsync;
 mod nvidia;
 mod pidfd;

@@ -1,0 +1,951 @@
+//! `/dev/kvm` Linux-compatible VMM character device driver backed by Zen 5
+//! `AMD SVM` (`src/arch/x86_64/svm.rs`), `crates/libkernel-vmm`, and optional
+//! `AMD-Vi` strict-domain DMA containment.
+
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use async_trait::async_trait;
+use core::{
+    mem::{align_of, size_of},
+    pin::Pin,
+};
+
+use libkernel::{
+    driver::CharDevDescriptor,
+    error::{FsError, KernelError, Result},
+    fs::{OpenFlags, attr::FilePermissions},
+    memory::{
+        PAGE_SIZE,
+        address::{TUA, UA},
+        address_space::AccessKind,
+        allocators::phys::PageAllocation,
+    },
+    pci::PciBdf,
+};
+use libkernel_vmm::{
+    kvm_abi::{
+        KVM_API_VERSION, KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT,
+        KVM_GET_API_VERSION, KVM_GET_REGS, KVM_GET_SREGS, KVM_RUN, KVM_SET_REGS, KVM_SET_SREGS,
+        KVM_SET_USER_MEMORY_REGION, KvmRegs, KvmRun, KvmRunIo, KvmRunMmio,
+        KvmUserspaceMemoryRegion, exit_reason,
+    },
+    vcpu_sync::VcpuRunCoordinator,
+    vmcb::{
+        EFER_SVME, INTERCEPT_CLGI, INTERCEPT_CPUID, INTERCEPT_HLT, INTERCEPT_IOIO_PROT,
+        INTERCEPT_MSR_PROT, INTERCEPT_SHUTDOWN, INTERCEPT_SKINIT, INTERCEPT_STGI, INTERCEPT_VMLOAD,
+        INTERCEPT_VMMCALL, INTERCEPT_VMRUN, INTERCEPT_VMSAVE, NP_ENABLE_BIT, Vmcb, VmcbSeg,
+    },
+    vmexit::VmExitReason,
+};
+use log::info;
+
+use crate::{
+    arch::x86_64::{
+        X86_64, acpi, cpu_ops,
+        memory::uaccess::USER_VA_LIMIT,
+        svm::{self, SvmGuestGprs},
+    },
+    drivers::{
+        CharDriver, DriverManager, OpenableDevice, ReservedMajors, dma::DmaBuffer, fs::dev::devfs,
+        iommu::amd_vi,
+    },
+    fs::{
+        fops::FileOps,
+        open_file::{FileCtx, OpenFile},
+    },
+    kernel_driver,
+    memory::{
+        shared_anon::SharedAnon,
+        uaccess::{UserCopyable, copy_from_user, copy_to_user},
+    },
+    process::fd_table::FdFlags,
+    sched::current_work,
+    sync::SpinLock,
+};
+
+use super::npt::{KvmMemorySlot, NptPageTable};
+
+const KVM_MISC_MINOR: u64 = 232;
+const INTERCEPT_INTR: u32 = 1 << 0;
+const INTERCEPT_INVLPGA: u32 = 1 << 26;
+const INTERCEPT_XSETBV: u32 = 1 << 13;
+const KVM_CHECK_EXTENSION: usize = 0xAE03;
+const KVM_GET_VCPU_MMAP_SIZE: usize = 0xAE04;
+const KVM_MEM_READONLY: u32 = 1 << 1;
+const KVM_IO_DATA_OFFSET: usize = 2048;
+const MAX_KERNEL_EXITS_PER_RUN: usize = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmSegment {
+    base: u64,
+    limit: u32,
+    selector: u16,
+    type_: u8,
+    present: u8,
+    dpl: u8,
+    db: u8,
+    s: u8,
+    l: u8,
+    g: u8,
+    avl: u8,
+    unusable: u8,
+    padding: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmDtable {
+    base: u64,
+    limit: u16,
+    padding: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmSregs {
+    cs: KvmSegment,
+    ds: KvmSegment,
+    es: KvmSegment,
+    fs: KvmSegment,
+    gs: KvmSegment,
+    ss: KvmSegment,
+    tr: KvmSegment,
+    ldt: KvmSegment,
+    gdt: KvmDtable,
+    idt: KvmDtable,
+    cr0: u64,
+    cr2: u64,
+    cr3: u64,
+    cr4: u64,
+    cr8: u64,
+    efer: u64,
+    apic_base: u64,
+    interrupt_bitmap: [u64; 4],
+}
+
+const _: () = {
+    assert!(size_of::<KvmSegment>() == 24);
+    assert!(size_of::<KvmDtable>() == 16);
+    assert!(size_of::<KvmSregs>() == 312);
+    assert!(size_of::<KvmRun>() <= KVM_IO_DATA_OFFSET);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserKvmRegs(KvmRegs);
+// SAFETY: `UserKvmRegs` is a `#[repr(C)]` POD wrapper with no padding invariants.
+unsafe impl UserCopyable for UserKvmRegs {}
+
+// SAFETY: `KvmSregs` is a `#[repr(C)]` POD struct from `libkernel_vmm::kvm_abi`.
+unsafe impl UserCopyable for KvmSregs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserKvmMemRegion(KvmUserspaceMemoryRegion);
+// SAFETY: `UserKvmMemRegion` is a `#[repr(C)]` POD wrapper with no padding invariants.
+unsafe impl UserCopyable for UserKvmMemRegion {}
+
+fn vmcb_seg_to_kvm(seg: VmcbSeg) -> KvmSegment {
+    let a = seg.attrib;
+    let present = ((a >> 7) & 1) as u8;
+    KvmSegment {
+        base: seg.base,
+        limit: seg.limit,
+        selector: seg.selector,
+        type_: (a & 0xF) as u8,
+        present,
+        dpl: ((a >> 5) & 0x3) as u8,
+        db: ((a >> 10) & 1) as u8,
+        s: ((a >> 4) & 1) as u8,
+        l: ((a >> 9) & 1) as u8,
+        g: ((a >> 11) & 1) as u8,
+        avl: ((a >> 8) & 1) as u8,
+        unusable: u8::from(present == 0),
+        padding: 0,
+    }
+}
+
+fn kvm_seg_to_vmcb(s: KvmSegment) -> VmcbSeg {
+    let present = if s.unusable != 0 { 0 } else { s.present & 1 };
+    let attrib = ((s.type_ as u16) & 0xF)
+        | (((s.s as u16) & 1) << 4)
+        | (((s.dpl as u16) & 0x3) << 5)
+        | ((present as u16) << 7)
+        | (((s.avl as u16) & 1) << 8)
+        | (((s.l as u16) & 1) << 9)
+        | (((s.db as u16) & 1) << 10)
+        | (((s.g as u16) & 1) << 11);
+    VmcbSeg {
+        selector: s.selector,
+        attrib,
+        limit: s.limit,
+        base: s.base,
+    }
+}
+
+/// A KVM Virtual Machine owning a 4-level AMD NPT page table and optional
+/// strict-isolation `AMD-Vi` IOMMU domain.
+pub struct KvmVm {
+    npt: SpinLock<NptPageTable>,
+    next_vcpu_id: SpinLock<u32>,
+    vcpus: SpinLock<Vec<Weak<KvmVcpu>>>,
+}
+
+impl KvmVm {
+    fn new() -> Result<Self> {
+        let iommu_domain = if acpi::ivrs_bytes().is_some() {
+            amd_vi::allocate_domain_id().and_then(|id| amd_vi::AmdViDomain::new(id).ok())
+        } else {
+            None
+        };
+        Ok(Self {
+            npt: SpinLock::new(NptPageTable::new(iommu_domain)?),
+            next_vcpu_id: SpinLock::new(0),
+            vcpus: SpinLock::new(Vec::new()),
+        })
+    }
+
+    fn register_vcpu(&self, vcpu: &Arc<KvmVcpu>) {
+        let mut vcpus = self.vcpus.lock_save_irq();
+        vcpus.retain(|w| w.strong_count() > 0);
+        vcpus.push(Arc::downgrade(vcpu));
+    }
+
+    fn notify_npt_update(&self) {
+        let mut vcpus = self.vcpus.lock_save_irq();
+        vcpus.retain(|w| {
+            if let Some(v) = w.upgrade() {
+                v.coord.bump_npt_and_kick();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Attaches a PCIe endpoint to this VM's strict-isolation `AMD-Vi` domain
+    /// when ACPI `IVRS` and an `AMD-Vi` unit are active.
+    #[allow(dead_code)]
+    pub fn attach_iommu_device(&self, bdf: PciBdf) -> Result<()> {
+        let npt = self.npt.lock_save_irq();
+        let Some(dom) = npt.iommu_domain() else {
+            return Err(KernelError::NotSupported);
+        };
+        amd_vi::attach_domain(bdf, dom, true, true)
+    }
+
+    async fn set_user_memory_region(&self, reg: KvmUserspaceMemoryRegion) -> Result<()> {
+        if (reg.guest_phys_addr & 0xFFF) != 0
+            || (reg.memory_size & 0xFFF) != 0
+            || (reg.userspace_addr & 0xFFF) != 0
+            || reg.memory_size == 0
+            || reg.memory_size > 256 * 1024 * 1024
+        {
+            return Err(KernelError::InvalidValue);
+        }
+        let Some(ua_end) = reg.userspace_addr.checked_add(reg.memory_size) else {
+            return Err(KernelError::InvalidValue);
+        };
+        if reg.userspace_addr == 0 || ua_end > USER_VA_LIMIT as u64 {
+            return Err(KernelError::InvalidValue);
+        }
+
+        let caller = current_work();
+        let page_count = (reg.memory_size as usize) / PAGE_SIZE;
+        let readonly = (reg.flags & KVM_MEM_READONLY) != 0;
+        let access = if readonly {
+            AccessKind::Read
+        } else {
+            AccessKind::Write
+        };
+
+        let mut pages: Vec<PageAllocation<'static, X86_64>> = Vec::with_capacity(page_count);
+        for i in 0..page_count {
+            let ua = UA::from_value(
+                (reg.userspace_addr as usize)
+                    .checked_add(i * PAGE_SIZE)
+                    .ok_or(KernelError::Fault)?,
+            );
+            // SAFETY: `ua` is 4 KiB-aligned within the caller's address space and
+            // `get_page` resolves demand/CoW faults and returns a refcounted page handle.
+            let pg = unsafe { caller.get_page(ua, access).await? };
+            pages.push(pg);
+        }
+
+        let slot = KvmMemorySlot {
+            slot_id: reg.slot,
+            readonly,
+            guest_phys_addr: reg.guest_phys_addr,
+            memory_size: reg.memory_size,
+            pages,
+        };
+        let res = self.npt.lock_save_irq().set_slot(slot);
+        self.notify_npt_update();
+        res
+    }
+}
+
+struct KvmVcpuInner {
+    vmcb_page: DmaBuffer,
+    iopm_page: DmaBuffer,
+    msrpm_page: DmaBuffer,
+    gprs: SvmGuestGprs,
+    guest_efer: u64,
+    apic_base: u64,
+    last_npt_gen: u64,
+    pending_io_in: Option<(u8, usize)>,
+}
+
+impl KvmVcpuInner {
+    fn new(ncr3: u64) -> Result<Self> {
+        const {
+            assert!(size_of::<Vmcb>() == PAGE_SIZE);
+            assert!(align_of::<Vmcb>() == PAGE_SIZE);
+        }
+        let mut vmcb_page = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
+        let mut iopm_page = DmaBuffer::alloc_zeroed(3 * PAGE_SIZE)?;
+        let mut msrpm_page = DmaBuffer::alloc_zeroed(2 * PAGE_SIZE)?;
+        iopm_page.as_mut_slice().fill(0xFF);
+        msrpm_page.as_mut_slice().fill(0xFF);
+
+        // SAFETY: `vmcb_page` is 4 KiB-aligned (`PAGE_SIZE == size_of::<Vmcb>()`) and uniquely owned here.
+        let vmcb = unsafe { &mut *(vmcb_page.as_mut_ptr() as *mut Vmcb) };
+        *vmcb = Vmcb::default();
+        vmcb.control.guest_asid = 1;
+        vmcb.control.tlb_control = 1;
+        vmcb.control.intercept_misc1 = INTERCEPT_CPUID
+            | INTERCEPT_HLT
+            | INTERCEPT_INVLPGA
+            | INTERCEPT_SHUTDOWN
+            | INTERCEPT_IOIO_PROT
+            | INTERCEPT_MSR_PROT
+            | INTERCEPT_INTR;
+        vmcb.control.intercept_misc2 = INTERCEPT_VMRUN
+            | INTERCEPT_VMMCALL
+            | INTERCEPT_VMLOAD
+            | INTERCEPT_VMSAVE
+            | INTERCEPT_STGI
+            | INTERCEPT_CLGI
+            | INTERCEPT_SKINIT
+            | INTERCEPT_XSETBV;
+        vmcb.control.iopm_base_pa = iopm_page.phys_addr();
+        vmcb.control.msrpm_base_pa = msrpm_page.phys_addr();
+        vmcb.control.np_enable = NP_ENABLE_BIT;
+        vmcb.control.ncr3 = ncr3;
+
+        // Real-mode reset state matching Intel/AMD x86 reset + Linux KVM defaults.
+        let data_seg = VmcbSeg {
+            selector: 0,
+            attrib: 0x0093,
+            limit: 0xFFFF,
+            base: 0,
+        };
+        let code_seg = VmcbSeg {
+            selector: 0xF000,
+            attrib: 0x009B,
+            limit: 0xFFFF,
+            base: 0xFFFF_0000,
+        };
+        vmcb.save.cs = code_seg;
+        vmcb.save.ds = data_seg;
+        vmcb.save.es = data_seg;
+        vmcb.save.fs = data_seg;
+        vmcb.save.gs = data_seg;
+        vmcb.save.ss = data_seg;
+        vmcb.save.tr = VmcbSeg {
+            selector: 0,
+            attrib: 0x008B,
+            limit: 0xFFFF,
+            base: 0,
+        };
+        vmcb.save.ldtr = VmcbSeg {
+            selector: 0,
+            attrib: 0x0082,
+            limit: 0xFFFF,
+            base: 0,
+        };
+        vmcb.save.gdtr = VmcbSeg {
+            selector: 0,
+            attrib: 0,
+            limit: 0xFFFF,
+            base: 0,
+        };
+        vmcb.save.idtr = VmcbSeg {
+            selector: 0,
+            attrib: 0,
+            limit: 0xFFFF,
+            base: 0,
+        };
+        vmcb.save.cr0 = 0x0000_0010;
+        vmcb.save.dr6 = 0xFFFF_0FF0;
+        vmcb.save.dr7 = 0x0000_0400;
+        vmcb.save.efer = EFER_SVME;
+        vmcb.save.rflags = 0x2;
+        vmcb.save.rip = 0xFFF0;
+
+        Ok(Self {
+            vmcb_page,
+            iopm_page,
+            msrpm_page,
+            gprs: SvmGuestGprs::default(),
+            guest_efer: 0,
+            apic_base: 0xFEE0_0900,
+            last_npt_gen: 0,
+            pending_io_in: None,
+        })
+    }
+
+    #[inline]
+    fn vmcb(&self) -> &Vmcb {
+        // SAFETY: `vmcb_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
+        unsafe { &*(self.vmcb_page.as_slice().as_ptr() as *const Vmcb) }
+    }
+
+    #[inline]
+    fn vmcb_mut(&mut self) -> &mut Vmcb {
+        // SAFETY: `vmcb_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
+        unsafe { &mut *(self.vmcb_page.as_mut_ptr() as *mut Vmcb) }
+    }
+
+    #[inline]
+    fn vmcb_pa(&self) -> u64 {
+        self.vmcb_page.phys_addr()
+    }
+
+    fn keep_backing_pages_alive(&self) -> (u64, u64) {
+        (self.iopm_page.phys_addr(), self.msrpm_page.phys_addr())
+    }
+}
+
+struct KvmVcpu {
+    vm: Arc<KvmVm>,
+    #[allow(dead_code)]
+    vcpu_id: u32,
+    coord: VcpuRunCoordinator,
+    state: SpinLock<KvmVcpuInner>,
+    run_page: Arc<SharedAnon>,
+}
+
+impl KvmVcpu {
+    fn new(vm: Arc<KvmVm>, vcpu_id: u32) -> Result<Self> {
+        let ncr3 = vm.npt.lock_save_irq().root_pa();
+        let run_page = Arc::new(SharedAnon::new());
+        run_page.truncate(PAGE_SIZE);
+        let init_run = KvmRun::default();
+        // SAFETY: `init_run` is a `#[repr(C)]` value initialized cleanly with no uninit bytes read beyond POD bounds.
+        let run_bytes = unsafe {
+            core::slice::from_raw_parts((&raw const init_run) as *const u8, size_of::<KvmRun>())
+        };
+        run_page.write_at(0, run_bytes)?;
+
+        Ok(Self {
+            vm,
+            vcpu_id,
+            coord: VcpuRunCoordinator::new(),
+            state: SpinLock::new(KvmVcpuInner::new(ncr3)?),
+            run_page,
+        })
+    }
+
+    fn write_kvm_run(&self, run: &KvmRun) -> Result<()> {
+        // SAFETY: `run` is a live `#[repr(C)]` `KvmRun` value and `size_of::<KvmRun>()` matches its initialized byte span.
+        let bytes = unsafe {
+            core::slice::from_raw_parts((run as *const KvmRun) as *const u8, size_of::<KvmRun>())
+        };
+        self.run_page.write_at(0, bytes)
+    }
+
+    fn get_regs(&self) -> KvmRegs {
+        let st = self.state.lock_save_irq();
+        let s = &st.vmcb().save;
+        KvmRegs {
+            rax: s.rax,
+            rbx: st.gprs.rbx,
+            rcx: st.gprs.rcx,
+            rdx: st.gprs.rdx,
+            rsi: st.gprs.rsi,
+            rdi: st.gprs.rdi,
+            rsp: s.rsp,
+            rbp: st.gprs.rbp,
+            r8: st.gprs.r8,
+            r9: st.gprs.r9,
+            r10: st.gprs.r10,
+            r11: st.gprs.r11,
+            r12: st.gprs.r12,
+            r13: st.gprs.r13,
+            r14: st.gprs.r14,
+            r15: st.gprs.r15,
+            rip: s.rip,
+            rflags: s.rflags,
+        }
+    }
+
+    fn set_regs(&self, regs: KvmRegs) {
+        let mut st = self.state.lock_save_irq();
+        st.gprs = SvmGuestGprs {
+            rbx: regs.rbx,
+            rcx: regs.rcx,
+            rdx: regs.rdx,
+            rsi: regs.rsi,
+            rdi: regs.rdi,
+            rbp: regs.rbp,
+            r8: regs.r8,
+            r9: regs.r9,
+            r10: regs.r10,
+            r11: regs.r11,
+            r12: regs.r12,
+            r13: regs.r13,
+            r14: regs.r14,
+            r15: regs.r15,
+        };
+        let save = &mut st.vmcb_mut().save;
+        save.rax = regs.rax;
+        save.rsp = regs.rsp;
+        save.rip = regs.rip;
+        save.rflags = regs.rflags | 0x2;
+    }
+
+    fn get_sregs(&self) -> KvmSregs {
+        let st = self.state.lock_save_irq();
+        let s = &st.vmcb().save;
+        KvmSregs {
+            cs: vmcb_seg_to_kvm(s.cs),
+            ds: vmcb_seg_to_kvm(s.ds),
+            es: vmcb_seg_to_kvm(s.es),
+            fs: vmcb_seg_to_kvm(s.fs),
+            gs: vmcb_seg_to_kvm(s.gs),
+            ss: vmcb_seg_to_kvm(s.ss),
+            tr: vmcb_seg_to_kvm(s.tr),
+            ldt: vmcb_seg_to_kvm(s.ldtr),
+            gdt: KvmDtable {
+                base: s.gdtr.base,
+                limit: s.gdtr.limit as u16,
+                padding: [0; 3],
+            },
+            idt: KvmDtable {
+                base: s.idtr.base,
+                limit: s.idtr.limit as u16,
+                padding: [0; 3],
+            },
+            cr0: s.cr0,
+            cr2: s.cr2,
+            cr3: s.cr3,
+            cr4: s.cr4,
+            cr8: 0,
+            efer: st.guest_efer,
+            apic_base: st.apic_base,
+            interrupt_bitmap: [0; 4],
+        }
+    }
+
+    fn set_sregs(&self, sr: KvmSregs) -> Result<()> {
+        let mut st = self.state.lock_save_irq();
+        st.guest_efer = sr.efer;
+        st.apic_base = sr.apic_base;
+        let save = &mut st.vmcb_mut().save;
+        save.cs = kvm_seg_to_vmcb(sr.cs);
+        save.ds = kvm_seg_to_vmcb(sr.ds);
+        save.es = kvm_seg_to_vmcb(sr.es);
+        save.fs = kvm_seg_to_vmcb(sr.fs);
+        save.gs = kvm_seg_to_vmcb(sr.gs);
+        save.ss = kvm_seg_to_vmcb(sr.ss);
+        save.tr = kvm_seg_to_vmcb(sr.tr);
+        save.ldtr = kvm_seg_to_vmcb(sr.ldt);
+        save.gdtr = VmcbSeg {
+            selector: 0,
+            attrib: 0,
+            limit: sr.gdt.limit as u32,
+            base: sr.gdt.base,
+        };
+        save.idtr = VmcbSeg {
+            selector: 0,
+            attrib: 0,
+            limit: sr.idt.limit as u32,
+            base: sr.idt.base,
+        };
+        save.cr0 = sr.cr0;
+        save.cr2 = sr.cr2;
+        save.cr3 = sr.cr3;
+        save.cr4 = sr.cr4;
+        // Hardware VMRUN always requires `EFER.SVME` in `vmcb.save.efer`.
+        save.efer = sr.efer | EFER_SVME;
+        Ok(())
+    }
+
+    fn run_loop(&self) -> Result<usize> {
+        struct GuestRunGuard<'a> {
+            coord: &'a VcpuRunCoordinator,
+            observed_gen: u64,
+        }
+        impl Drop for GuestRunGuard<'_> {
+            fn drop(&mut self) {
+                // Return to `Idle` cleanly on exit or early `?` so neither a fault
+                // nor `KVM_EXIT_HLT` leaves the vCPU coordinator stranded in `Running`/`Halted`.
+                self.coord.exit_guest(false, self.observed_gen);
+            }
+        }
+
+        let Some(observed_gen) = self.coord.try_enter_guest() else {
+            return Err(KernelError::InUse);
+        };
+        let _run_guard = GuestRunGuard {
+            coord: &self.coord,
+            observed_gen,
+        };
+
+        let mut st = self.state.lock_save_irq();
+        let _ = st.keep_backing_pages_alive();
+
+        // Complete any pending userspace `IN` port read from the prior `KVM_EXIT_IO`.
+        if let Some((size, data_off)) = st.pending_io_in.take() {
+            let mut buf = [0u8; 4];
+            let sz = (size as usize).min(4);
+            self.run_page.read_at(data_off, &mut buf[..sz]);
+            let val = u32::from_le_bytes(buf) as u64;
+            let mask = match sz {
+                1 => 0xFF,
+                2 => 0xFFFF,
+                _ => 0xFFFF_FFFF,
+            };
+            st.vmcb_mut().save.rax = (st.vmcb().save.rax & !mask) | (val & mask);
+        }
+
+        let mut out_run = KvmRun::default();
+
+        for _ in 0..MAX_KERNEL_EXITS_PER_RUN {
+            {
+                let npt = self.vm.npt.lock_save_irq();
+                let ncr3 = npt.root_pa();
+                let npt_gen = npt.generation();
+                if st.last_npt_gen != npt_gen || st.vmcb().control.ncr3 != ncr3 {
+                    st.vmcb_mut().control.ncr3 = ncr3;
+                    st.vmcb_mut().control.tlb_control = 1;
+                    st.last_npt_gen = npt_gen;
+                }
+            }
+
+            if st.vmcb().validate().is_err() {
+                out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                break;
+            }
+
+            let vmcb_pa = st.vmcb_pa();
+            let gprs_ptr: *mut SvmGuestGprs = &raw mut st.gprs;
+            // SAFETY: `st` holds unique access to `vmcb_page` and `gprs` while running.
+            if unsafe { svm::run_vcpu(vmcb_pa, &mut *gprs_ptr) }.is_err() {
+                out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                break;
+            }
+            st.vmcb_mut().control.tlb_control = 0;
+
+            let ctrl = &st.vmcb().control;
+            let reason = VmExitReason::decode(
+                ctrl.exit_code,
+                ctrl.exit_info1,
+                ctrl.exit_info2,
+                ctrl.next_rip,
+            );
+
+            match reason {
+                VmExitReason::Intr | VmExitReason::Nmi => {
+                    // Drop the IRQ-saving spinlock briefly so pending host interrupts
+                    // can run in the host IDT before re-entering VMRUN.
+                    drop(st);
+                    core::hint::spin_loop();
+                    st = self.state.lock_save_irq();
+                    continue;
+                }
+                VmExitReason::NestedPageFault {
+                    gpa,
+                    is_write,
+                    is_exec,
+                    ..
+                } => {
+                    let resolved = self
+                        .vm
+                        .npt
+                        .lock_save_irq()
+                        .handle_npf(gpa, is_write, is_exec);
+                    match resolved {
+                        Ok(true) => {
+                            st.vmcb_mut().control.tlb_control = 1;
+                            continue;
+                        }
+                        Ok(false) => {
+                            let mut mmio = KvmRunMmio::default();
+                            mmio.phys_addr = gpa;
+                            mmio.len = 4;
+                            mmio.is_write = u8::from(is_write);
+                            out_run.exit_reason = exit_reason::MMIO;
+                            out_run.exit_data.mmio = mmio;
+                            break;
+                        }
+                        Err(_) => {
+                            out_run.exit_reason = exit_reason::SHUTDOWN;
+                            break;
+                        }
+                    }
+                }
+                VmExitReason::Cpuid => {
+                    let leaf = st.vmcb().save.rax as u32;
+                    let subleaf = st.gprs.rcx as u32;
+                    let mut res = cpu_ops::cpuid(leaf, subleaf);
+                    if leaf == 0x8000_0001 {
+                        // Hide CPUID SVM capability bit (ECX[2]) from unprivileged guests.
+                        res.ecx &= !(1 << 2);
+                    }
+                    st.vmcb_mut().save.rax = res.eax as u64;
+                    st.gprs.rbx = res.ebx as u64;
+                    st.gprs.rcx = res.ecx as u64;
+                    st.gprs.rdx = res.edx as u64;
+                    let next = st.vmcb().control.next_rip;
+                    let rip = st.vmcb().save.rip;
+                    st.vmcb_mut().save.rip = if next > rip { next } else { rip + 2 };
+                    continue;
+                }
+                VmExitReason::Ioio {
+                    port,
+                    is_out,
+                    size,
+                    next_rip,
+                    ..
+                } => {
+                    let rip = st.vmcb().save.rip;
+                    st.vmcb_mut().save.rip = if next_rip > rip { next_rip } else { rip + 1 };
+                    let sz = (size as usize).clamp(1, 4);
+                    if is_out {
+                        let bytes = (st.vmcb().save.rax as u32).to_le_bytes();
+                        self.run_page.write_at(KVM_IO_DATA_OFFSET, &bytes[..sz])?;
+                    } else {
+                        st.pending_io_in = Some((size, KVM_IO_DATA_OFFSET));
+                    }
+                    out_run.exit_reason = exit_reason::IO;
+                    out_run.exit_data.io = KvmRunIo {
+                        direction: if is_out {
+                            KVM_EXIT_IO_OUT
+                        } else {
+                            KVM_EXIT_IO_IN
+                        },
+                        size,
+                        port,
+                        count: 1,
+                        data_offset: KVM_IO_DATA_OFFSET as u64,
+                    };
+                    break;
+                }
+                VmExitReason::Hlt => {
+                    let rip = st.vmcb().save.rip;
+                    let next = st.vmcb().control.next_rip;
+                    st.vmcb_mut().save.rip = if next > rip { next } else { rip + 1 };
+                    out_run.exit_reason = exit_reason::HLT;
+                    break;
+                }
+                VmExitReason::Shutdown => {
+                    out_run.exit_reason = exit_reason::SHUTDOWN;
+                    break;
+                }
+                _ => {
+                    out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                    break;
+                }
+            }
+        }
+
+        drop(st);
+        self.write_kvm_run(&out_run)?;
+        Ok(0)
+    }
+}
+
+struct KvmSystemFileOps;
+
+#[async_trait]
+impl FileOps for KvmSystemFileOps {
+    async fn readat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::InvalidValue)
+    }
+
+    async fn writeat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::InvalidValue)
+    }
+
+    fn poll_read_ready(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        match request {
+            x if x == KVM_GET_API_VERSION as usize => Ok(KVM_API_VERSION as usize),
+            KVM_GET_VCPU_MMAP_SIZE => Ok(PAGE_SIZE),
+            KVM_CHECK_EXTENSION => {
+                // KVM_CAP_USER_MEMORY (3), KVM_CAP_NR_VCPUS (9), KVM_CAP_MAX_VCPUS (66)
+                Ok(usize::from(matches!(argp, 3 | 9 | 66)))
+            }
+            x if x == KVM_CREATE_VM as usize => {
+                let vm = Arc::new(KvmVm::new()?);
+                let file = Arc::new(OpenFile::new(
+                    Box::new(KvmVmFileOps { vm }),
+                    OpenFlags::O_RDWR | OpenFlags::O_CLOEXEC,
+                ));
+                let fd = current_work()
+                    .fd_table
+                    .lock_save_irq()
+                    .insert_with_flags(file, FdFlags::CLOEXEC)?;
+                Ok(fd.as_raw() as usize)
+            }
+            _ => Err(KernelError::NotATty),
+        }
+    }
+}
+
+struct KvmVmFileOps {
+    vm: Arc<KvmVm>,
+}
+
+#[async_trait]
+impl FileOps for KvmVmFileOps {
+    async fn readat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::InvalidValue)
+    }
+
+    async fn writeat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::InvalidValue)
+    }
+
+    fn poll_read_ready(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        match request {
+            x if x == KVM_SET_USER_MEMORY_REGION as usize => {
+                let reg = copy_from_user(TUA::<UserKvmMemRegion>::from_value(argp)).await?;
+                self.vm.set_user_memory_region(reg.0).await?;
+                Ok(0)
+            }
+            x if x == KVM_CREATE_VCPU as usize => {
+                let vcpu_id = if argp == 0 {
+                    let mut next = self.vm.next_vcpu_id.lock_save_irq();
+                    let id = *next;
+                    *next = next.saturating_add(1);
+                    id
+                } else {
+                    argp as u32
+                };
+                let vcpu = Arc::new(KvmVcpu::new(self.vm.clone(), vcpu_id)?);
+                self.vm.register_vcpu(&vcpu);
+                let file = Arc::new(OpenFile::new(
+                    Box::new(KvmVcpuFileOps { vcpu }),
+                    OpenFlags::O_RDWR | OpenFlags::O_CLOEXEC,
+                ));
+                let fd = current_work()
+                    .fd_table
+                    .lock_save_irq()
+                    .insert_with_flags(file, FdFlags::CLOEXEC)?;
+                Ok(fd.as_raw() as usize)
+            }
+            _ => Err(KernelError::NotATty),
+        }
+    }
+}
+
+struct KvmVcpuFileOps {
+    vcpu: Arc<KvmVcpu>,
+}
+
+#[async_trait]
+impl FileOps for KvmVcpuFileOps {
+    async fn readat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::InvalidValue)
+    }
+
+    async fn writeat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::InvalidValue)
+    }
+
+    fn mmap_shared(&mut self, offset: u64, len: usize) -> Option<Result<(Arc<SharedAnon>, u64)>> {
+        if offset != 0 || len == 0 || len > PAGE_SIZE {
+            return Some(Err(KernelError::InvalidValue));
+        }
+        Some(Ok((self.vcpu.run_page.clone(), 0)))
+    }
+
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        match request {
+            x if x == KVM_GET_REGS as usize => {
+                let regs = UserKvmRegs(self.vcpu.get_regs());
+                copy_to_user(TUA::<UserKvmRegs>::from_value(argp), regs).await?;
+                Ok(0)
+            }
+            x if x == KVM_SET_REGS as usize => {
+                let regs = copy_from_user(TUA::<UserKvmRegs>::from_value(argp)).await?;
+                self.vcpu.set_regs(regs.0);
+                Ok(0)
+            }
+            x if x == KVM_GET_SREGS as usize => {
+                let sregs = self.vcpu.get_sregs();
+                copy_to_user(TUA::<KvmSregs>::from_value(argp), sregs).await?;
+                Ok(0)
+            }
+            x if x == KVM_SET_SREGS as usize => {
+                let sregs = copy_from_user(TUA::<KvmSregs>::from_value(argp)).await?;
+                self.vcpu.set_sregs(sregs)?;
+                Ok(0)
+            }
+            x if x == KVM_RUN as usize => self.vcpu.run_loop(),
+            _ => Err(KernelError::NotATty),
+        }
+    }
+}
+
+struct KvmDevice;
+
+impl OpenableDevice for KvmDevice {
+    fn open(&self, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        if svm::probe_svm().is_none() {
+            return Err(FsError::NoDevice.into());
+        }
+        Ok(Arc::new(OpenFile::new(Box::new(KvmSystemFileOps), flags)))
+    }
+}
+
+struct KvmCharDriver {
+    dev: Arc<dyn OpenableDevice>,
+}
+
+impl CharDriver for KvmCharDriver {
+    fn get_device(&self, minor: u64) -> Option<Arc<dyn OpenableDevice>> {
+        (minor == KVM_MISC_MINOR).then(|| self.dev.clone())
+    }
+}
+
+pub fn kvm_chardev_init(
+    _bus: &mut crate::drivers::init::PlatformBus,
+    dm: &mut DriverManager,
+) -> Result<()> {
+    let drv = Arc::new(KvmCharDriver {
+        dev: Arc::new(KvmDevice),
+    });
+    dm.register_char_driver(ReservedMajors::Kvm as _, drv)?;
+    let _ = devfs().mknod(
+        alloc::string::String::from("kvm"),
+        CharDevDescriptor {
+            major: ReservedMajors::Kvm as _,
+            minor: KVM_MISC_MINOR,
+        },
+        FilePermissions::from_bits_retain(0o660),
+    );
+    if let Some(caps) = svm::probe_svm() {
+        info!(
+            "kvm: Zen5/AMD SVM online on /dev/kvm (rev={}, nasid={}, np={}, nrips={})",
+            caps.rev, caps.nasid, caps.np_supported, caps.nrips_supported
+        );
+    }
+    Ok(())
+}
+
+kernel_driver!(kvm_chardev_init);

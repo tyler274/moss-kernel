@@ -923,6 +923,7 @@ dependencies = [
  "futures",
  "getargs",
  "libkernel",
+ "libkernel-vmm",
  "log",
  "moss-macros",
  "moss-zfs",

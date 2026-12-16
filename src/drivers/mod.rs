@@ -43,8 +43,11 @@ pub mod uart;
 #[cfg(target_arch = "x86_64")]
 pub mod virtio;
 mod virtio_hal;
+#[cfg(target_arch = "x86_64")]
+pub mod vmm;
 
 #[repr(u64)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub enum ReservedMajors {
     Null = 1,
     Zero = 2,
@@ -57,7 +60,8 @@ pub enum ReservedMajors {
     Drm = 226,
     Uinput = 227,
     Ntsync = 228,
-    End = 229,
+    Kvm = 229,
+    End = 230,
 }
 
 pub trait Driver: Send + Sync + Any {
