@@ -1,6 +1,13 @@
 //! Low-level x86_64 CPU interrupt, MSR, CPUID, TSC, and I/O port primitives.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use libkernel::cpu_features::{
+    CpuFeatureFlags, CpuFeatures, CpuidRaw, MAX_XSAVE_SIZE, XCR0_SSE, XCR0_X87, XsaveMode,
+};
+
+use crate::sync::OnceLock;
 
 /// RFLAGS bit 8: Trap Flag (TF).
 pub const RFLAGS_TF: u64 = 1 << 8;
@@ -11,6 +18,10 @@ pub const RFLAGS_DF: u64 = 1 << 10;
 
 /// IA32_APIC_BASE MSR.
 pub const IA32_APIC_BASE: u32 = 0x0000_001B;
+/// IA32_TSC_DEADLINE MSR (Local APIC TSC-Deadline one-shot timer).
+pub const IA32_TSC_DEADLINE: u32 = 0x0000_06E0;
+/// IA32_XSS MSR (Extended Supervisor State mask for `XSAVES`/`XRSTORS`).
+pub const IA32_XSS: u32 = 0x0000_0DA0;
 /// IA32_EFER MSR (Extended Feature Enable Register).
 pub const IA32_EFER: u32 = 0xC000_0080;
 /// IA32_STAR MSR (SYSCALL/SYSRET segment selectors).
@@ -25,6 +36,8 @@ pub const IA32_FS_BASE: u32 = 0xC000_0100;
 pub const IA32_GS_BASE: u32 = 0xC000_0101;
 /// IA32_KERNEL_GS_BASE MSR (swapped via `swapgs`).
 pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
+/// IA32_TSC_AUX MSR (logical CPU ID returned by `RDTSCP` and `RDPID`).
+pub const IA32_TSC_AUX: u32 = 0xC000_0103;
 
 /// IA32_EFER bit 0: System Call Extensions (SCE).
 pub const EFER_SCE: u64 = 1 << 0;
@@ -212,6 +225,88 @@ pub fn rdtsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+/// Reads `(tsc, tsc_aux)` via `RDTSCP` when advertised, falling back to
+/// `lfence; rdtsc` with `aux = 0` on CPUs without `RDTSCP`.
+#[inline]
+pub fn rdtscp() -> (u64, u32) {
+    if cpu_features().flags.contains(CpuFeatureFlags::RDTSCP) {
+        let lo: u32;
+        let hi: u32;
+        let aux: u32;
+        unsafe {
+            asm!(
+                "rdtscp",
+                out("eax") lo,
+                out("edx") hi,
+                out("ecx") aux,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        (((hi as u64) << 32) | (lo as u64), aux)
+    } else {
+        (rdtsc(), 0)
+    }
+}
+
+/// Reads the `IA32_TSC_AUX` processor ID via `RDPID` when advertised, or
+/// `RDTSCP` / `0` otherwise.
+#[inline]
+pub fn rdpid() -> u32 {
+    if cpu_features().flags.contains(CpuFeatureFlags::RDPID) {
+        let pid: u64;
+        unsafe {
+            asm!(
+                "rdpid {0}",
+                out(reg) pid,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        pid as u32
+    } else {
+        rdtscp().1
+    }
+}
+
+/// Reads extended control register `idx` (`XCR0` = 0) via `xgetbv`.
+///
+/// # Safety
+/// `CR4.OSXSAVE` must already be set on the current CPU.
+#[inline]
+pub unsafe fn xgetbv(idx: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "xgetbv",
+            in("ecx") idx,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Writes extended control register `idx` (`XCR0` = 0) via `xsetbv`.
+///
+/// # Safety
+/// `CR4.OSXSAVE` must be set and `value` must be a valid hardware-supported
+/// `XCR0` bitmask.
+#[inline]
+pub unsafe fn xsetbv(idx: u32, value: u64) {
+    let lo = value as u32;
+    let hi = (value >> 32) as u32;
+    unsafe {
+        asm!(
+            "xsetbv",
+            in("ecx") idx,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
 /// Writes a byte to an x86 I/O port (`out dx, al`).
 ///
 /// # Safety
@@ -240,16 +335,116 @@ pub fn write_fs_base(val: u64) {
     unsafe { wrmsr(IA32_FS_BASE, val) }
 }
 
-/// Enables x87 FPU and SSE/SSE2 instructions on the current CPU (`CR0.MP|NE`,
-/// clears `CR0.EM|TS`, sets `CR4.OSFXSR|OSXMMEXCPT`, initializes x87 + MXCSR).
-pub fn enable_sse() {
+const XSAVE_MODE_FXSAVE: u8 = 0;
+const XSAVE_MODE_XSAVE: u8 = 1;
+const XSAVE_MODE_XSAVEOPT: u8 = 2;
+const XSAVE_MODE_XSAVES: u8 = 3;
+
+static CPU_FEATURES: OnceLock<CpuFeatures> = OnceLock::new();
+static ACTIVE_XCR0: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_XSAVE_MODE: AtomicU8 = AtomicU8::new(XSAVE_MODE_FXSAVE);
+
+/// Probes x86_64 `CPUID` leaves and decodes them through `libkernel::cpu_features`.
+pub fn probe_cpu_features() -> CpuFeatures {
+    let max_leaf = cpuid(0, 0).eax;
+    let max_ext_leaf = cpuid(0x8000_0000, 0).eax;
+
+    let leaf1 = if max_leaf >= 1 {
+        cpuid(1, 0)
+    } else {
+        CpuidResult::default()
+    };
+    let leaf6 = if max_leaf >= 6 {
+        cpuid(6, 0)
+    } else {
+        CpuidResult::default()
+    };
+    let leaf7 = if max_leaf >= 7 {
+        cpuid(7, 0)
+    } else {
+        CpuidResult::default()
+    };
+    let has_xsave = (leaf1.ecx & (1 << 26)) != 0;
+    let (leaf0d_0, leaf0d_1) = if max_leaf >= 0x0D && has_xsave {
+        (cpuid(0x0D, 0), cpuid(0x0D, 1))
+    } else {
+        (CpuidResult::default(), CpuidResult::default())
+    };
+    let ext1 = if max_ext_leaf >= 0x8000_0001 {
+        cpuid(0x8000_0001, 0)
+    } else {
+        CpuidResult::default()
+    };
+    let ext7 = if max_ext_leaf >= 0x8000_0007 {
+        cpuid(0x8000_0007, 0)
+    } else {
+        CpuidResult::default()
+    };
+    let ext8 = if max_ext_leaf >= 0x8000_0008 {
+        cpuid(0x8000_0008, 0)
+    } else {
+        CpuidResult::default()
+    };
+
+    CpuFeatures::from_cpuid_raw(CpuidRaw {
+        max_leaf,
+        max_ext_leaf,
+        leaf1_ebx: leaf1.ebx,
+        leaf1_ecx: leaf1.ecx,
+        leaf1_edx: leaf1.edx,
+        leaf6_eax: leaf6.eax,
+        leaf7_0_ebx: leaf7.ebx,
+        leaf7_0_ecx: leaf7.ecx,
+        leaf7_0_edx: leaf7.edx,
+        leaf0d_0_eax: leaf0d_0.eax,
+        leaf0d_0_ebx: leaf0d_0.ebx,
+        leaf0d_0_ecx: leaf0d_0.ecx,
+        leaf0d_0_edx: leaf0d_0.edx,
+        leaf0d_1_eax: leaf0d_1.eax,
+        leaf0d_1_ebx: leaf0d_1.ebx,
+        ext8000_0001_edx: ext1.edx,
+        ext8000_0007_edx: ext7.edx,
+        ext8000_0008_ebx: ext8.ebx,
+    })
+}
+
+/// Returns the cached BSP-probed [`CpuFeatures`].
+#[inline]
+pub fn cpu_features() -> CpuFeatures {
+    *CPU_FEATURES.get_or_init(probe_cpu_features)
+}
+
+/// Returns the active `XCR0` value programmed on all CPUs (`0` if legacy FXSAVE).
+#[inline]
+pub fn active_xcr0() -> u64 {
+    ACTIVE_XCR0.load(Ordering::Relaxed)
+}
+
+/// Returns the active [`XsaveMode`] selected during CPU feature bring-up.
+#[inline]
+pub fn active_xsave_mode() -> XsaveMode {
+    let f = cpu_features();
+    f.active_xsave_mode(active_xcr0())
+}
+
+/// Enables x87/SSE/AVX/AVX-512 (`CR0`/`CR4.OSXSAVE`/`XCR0`/`IA32_XSS`),
+/// `CR4.FSGSBASE`/`UMIP`/`SMEP` (gated by `CPUID`), and `IA32_TSC_AUX = cpu_id`
+/// on the current CPU.
+pub fn enable_cpu_features(cpu_id: usize) {
     const CR0_MP: u64 = 1 << 1;
     const CR0_EM: u64 = 1 << 2;
     const CR0_TS: u64 = 1 << 3;
     const CR0_NE: u64 = 1 << 5;
     const CR4_OSFXSR: u64 = 1 << 9;
     const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    const CR4_UMIP: u64 = 1 << 11;
+    const CR4_FSGSBASE: u64 = 1 << 16;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const CR4_SMEP: u64 = 1 << 20;
     let default_mxcsr: u32 = 0x1F80;
+
+    let features = cpu_features();
+    let desired_xcr0 = features.desired_xcr0();
 
     unsafe {
         let mut cr0: u64;
@@ -260,7 +455,33 @@ pub fn enable_sse() {
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
+        if features.flags.contains(CpuFeatureFlags::UMIP) {
+            cr4 |= CR4_UMIP;
+        }
+        if features.flags.contains(CpuFeatureFlags::FSGSBASE) {
+            cr4 |= CR4_FSGSBASE;
+        }
+        if desired_xcr0 != 0 {
+            cr4 |= CR4_OSXSAVE;
+        }
+        if features.flags.contains(CpuFeatureFlags::SMEP) {
+            cr4 |= CR4_SMEP;
+        }
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+        if desired_xcr0 != 0 {
+            xsetbv(0, desired_xcr0);
+            if features.flags.contains(CpuFeatureFlags::XSAVES) {
+                // Supervisor XSAVE components unused; keep IA32_XSS = 0.
+                wrmsr(IA32_XSS, 0);
+            }
+        }
+
+        if features.flags.contains(CpuFeatureFlags::RDTSCP)
+            || features.flags.contains(CpuFeatureFlags::RDPID)
+        {
+            wrmsr(IA32_TSC_AUX, cpu_id as u64);
+        }
 
         asm!(
             "fninit",
@@ -269,29 +490,163 @@ pub fn enable_sse() {
             options(nostack, preserves_flags),
         );
     }
-}
 
-/// Saves the current CPU's x87/MMX/SSE register state into a 16-byte-aligned 512-byte buffer.
-///
-/// # Safety
-/// `buf` must point to a valid, 16-byte-aligned 512-byte writable memory region.
-#[inline]
-pub unsafe fn fxsave(buf: *mut u8) {
-    debug_assert!(buf.addr().is_multiple_of(16));
-    unsafe {
-        asm!("fxsave64 [{}]", in(reg) buf, options(nostack, preserves_flags));
+    if cpu_id == 0 {
+        let live_xcr0 = if desired_xcr0 != 0 {
+            unsafe { xgetbv(0) }
+        } else {
+            0
+        };
+        ACTIVE_XCR0.store(live_xcr0, Ordering::Release);
+        let mode_code = match features.active_xsave_mode(live_xcr0) {
+            XsaveMode::FxSave => XSAVE_MODE_FXSAVE,
+            XsaveMode::XSave { .. } => XSAVE_MODE_XSAVE,
+            XsaveMode::XSaveOpt { .. } => XSAVE_MODE_XSAVEOPT,
+            XsaveMode::XSaveS { .. } => XSAVE_MODE_XSAVES,
+        };
+        ACTIVE_XSAVE_MODE.store(mode_code, Ordering::Release);
     }
 }
 
-/// Restores the current CPU's x87/MMX/SSE register state from a 16-byte-aligned 512-byte buffer.
+/// Initializes the 64-byte XSAVE header (`bytes[512..576]`) for an imminent
+/// `save_fpu()` call without zeroing all 3 KiB of `XSaveArea` on every syscall.
+#[inline]
+pub fn prepare_fpu_save_buffer(bytes: &mut [u8; MAX_XSAVE_SIZE]) {
+    let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
+    if mode != XSAVE_MODE_FXSAVE {
+        bytes[512..576].fill(0);
+    }
+}
+
+/// Initializes an architectural clean FPU/SIMD save buffer matching the active
+/// `XSAVES`/`XSAVE`/`FXSAVE` mode (x87 FCW `0x037F`, SSE MXCSR `0x1F80`, and
+/// valid compacted `xcomp_bv` header when `XSAVES` is active).
+pub fn init_fpu_area(bytes: &mut [u8; MAX_XSAVE_SIZE]) {
+    bytes.fill(0);
+    bytes[0..2].copy_from_slice(&0x037F_u16.to_le_bytes());
+    bytes[24..28].copy_from_slice(&0x1F80_u32.to_le_bytes());
+
+    let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
+    if mode != XSAVE_MODE_FXSAVE {
+        let xstate_bv: u64 = XCR0_X87 | XCR0_SSE;
+        bytes[512..520].copy_from_slice(&xstate_bv.to_le_bytes());
+        if mode == XSAVE_MODE_XSAVES {
+            let xcomp_bv: u64 = (1u64 << 63) | ACTIVE_XCR0.load(Ordering::Relaxed);
+            bytes[520..528].copy_from_slice(&xcomp_bv.to_le_bytes());
+        }
+    }
+}
+
+/// Sanitizes a userspace-supplied FPU/XSAVE buffer (e.g., from `rt_sigreturn`)
+/// so `XRSTORS`/`XRSTOR`/`FXRSTOR` can never `#GP` in Ring 0.
+pub fn sanitize_fpu_area(bytes: &mut [u8; MAX_XSAVE_SIZE]) {
+    // Clamp MXCSR to architectural non-reserved bits (0..15).
+    let mxcsr = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) & 0xFFFF;
+    bytes[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+
+    let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
+    if mode != XSAVE_MODE_FXSAVE {
+        let active_xcr0 = ACTIVE_XCR0.load(Ordering::Relaxed);
+        let raw_xstate_bv = u64::from_le_bytes(bytes[512..520].try_into().unwrap());
+        let clean_xstate_bv = raw_xstate_bv & active_xcr0;
+        bytes[512..520].copy_from_slice(&clean_xstate_bv.to_le_bytes());
+        if mode == XSAVE_MODE_XSAVES {
+            let xcomp_bv: u64 = (1u64 << 63) | active_xcr0;
+            bytes[520..528].copy_from_slice(&xcomp_bv.to_le_bytes());
+        } else {
+            bytes[520..528].fill(0);
+        }
+        // Bytes 528..576 of the XSAVE header are reserved and must be zero.
+        bytes[528..576].fill(0);
+    }
+}
+
+/// Saves the current CPU's FPU/SIMD state into a 64-byte-aligned
+/// [`MAX_XSAVE_SIZE`]-byte buffer using compacted `XSAVES64`, `XSAVEOPT64`,
+/// `XSAVE64`, or legacy `FXSAVE64`.
 ///
 /// # Safety
-/// `buf` must point to a valid, 16-byte-aligned 512-byte FXSAVE image with legal MXCSR bits.
+/// `buf` must point to a valid, 64-byte-aligned writable buffer of at least
+/// [`MAX_XSAVE_SIZE`] bytes.
 #[inline]
-pub unsafe fn fxrstor(buf: *const u8) {
-    debug_assert!(buf.addr().is_multiple_of(16));
+pub unsafe fn save_fpu(buf: *mut u8) {
+    debug_assert!(buf.addr().is_multiple_of(64));
+    let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
+    if mode == XSAVE_MODE_FXSAVE {
+        unsafe {
+            asm!("fxsave64 [{}]", in(reg) buf, options(nostack, preserves_flags));
+        }
+        return;
+    }
+
+    let xcr0 = ACTIVE_XCR0.load(Ordering::Relaxed);
+    let lo = xcr0 as u32;
+    let hi = (xcr0 >> 32) as u32;
     unsafe {
-        asm!("fxrstor64 [{}]", in(reg) buf, options(nostack, preserves_flags));
+        match mode {
+            XSAVE_MODE_XSAVES => asm!(
+                "xsaves64 [{buf}]",
+                buf = in(reg) buf,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags),
+            ),
+            XSAVE_MODE_XSAVEOPT => asm!(
+                "xsaveopt64 [{buf}]",
+                buf = in(reg) buf,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags),
+            ),
+            _ => asm!(
+                "xsave64 [{buf}]",
+                buf = in(reg) buf,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags),
+            ),
+        }
+    }
+}
+
+/// Restores the current CPU's FPU/SIMD state from a 64-byte-aligned
+/// [`MAX_XSAVE_SIZE`]-byte buffer using `XRSTORS64`, `XRSTOR64`, or `FXRSTOR64`.
+///
+/// # Safety
+/// `buf` must point to a valid, 64-byte-aligned buffer of at least
+/// [`MAX_XSAVE_SIZE`] bytes with legal MXCSR and XSAVE header bits.
+#[inline]
+pub unsafe fn restore_fpu(buf: *const u8) {
+    debug_assert!(buf.addr().is_multiple_of(64));
+    let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
+    if mode == XSAVE_MODE_FXSAVE {
+        unsafe {
+            asm!("fxrstor64 [{}]", in(reg) buf, options(nostack, preserves_flags));
+        }
+        return;
+    }
+
+    let xcr0 = ACTIVE_XCR0.load(Ordering::Relaxed);
+    let lo = xcr0 as u32;
+    let hi = (xcr0 >> 32) as u32;
+    unsafe {
+        if mode == XSAVE_MODE_XSAVES {
+            asm!(
+                "xrstors64 [{buf}]",
+                buf = in(reg) buf,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            asm!(
+                "xrstor64 [{buf}]",
+                buf = in(reg) buf,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 }
 

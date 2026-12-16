@@ -18,7 +18,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 use core::ops::Deref;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU8, AtomicUsize};
 use libkernel::{
     fs::pathbuf::PathBuf,
     memory::{
@@ -83,6 +83,9 @@ impl OwnedTask {
             last_fault_info: SpinLock::new(None),
             no_new_privs: core::sync::atomic::AtomicBool::new(false),
             sig_mask: AtomicSigSet::empty(),
+            sched_policy: AtomicU8::new(0),
+            rt_priority: AtomicU8::new(0),
+            pi_boost_priority: AtomicU8::new(0),
         };
 
         Self {
@@ -117,6 +120,9 @@ impl OwnedTask {
             last_fault_info: SpinLock::new(None),
             no_new_privs: core::sync::atomic::AtomicBool::new(false),
             sig_mask: AtomicSigSet::empty(),
+            sched_policy: AtomicU8::new(0),
+            rt_priority: AtomicU8::new(0),
+            pi_boost_priority: AtomicU8::new(0),
         };
 
         Self {

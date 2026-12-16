@@ -52,10 +52,12 @@
 
 #[cfg(feature = "paging")]
 pub mod arch;
+pub mod cpu_features;
 #[cfg(feature = "fs")]
 pub mod driver;
 pub mod error;
 pub mod fault_recovery;
+pub mod fpu_state;
 #[cfg(feature = "fs")]
 pub mod fs;
 pub mod memory;

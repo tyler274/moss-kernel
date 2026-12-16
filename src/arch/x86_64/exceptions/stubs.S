@@ -182,9 +182,11 @@ __x86_64_syscall_entry:
     movq %rsp, %gs:CPU_LOCAL_USER_RSP_SCRATCH_OFF
     movq %gs:CPU_LOCAL_KERNEL_RSP_OFF, %rsp
 
-    /* Build `X86_64ExceptionState` on the per-CPU kernel stack (176 + 512 bytes).
-       Reserve the 512-byte 16-byte-aligned `FxSaveArea` at the tail (`+0xb0..+0x2b0`). */
-    subq $512, %rsp
+    /* Build `X86_64ExceptionState` on the per-CPU kernel stack (176 + 16 pad + 3072 XSaveArea = 3264 bytes).
+       Align %rsp to 64 bytes before subtracting 3088 so that after pushing 22 qwords (176 bytes),
+       `%rsp` and `%rsp + 192` (`&frame.fpu`) are both strictly 64-byte aligned for XSAVES/XRSTORS. */
+    andq $-64, %rsp
+    subq $3088, %rsp
     pushq $0                                    /* +0xa8: fs_base (populated in Rust) */
     pushq $USER_DS_SEL                          /* +0xa0: ss */
     pushq %gs:CPU_LOCAL_USER_RSP_SCRATCH_OFF    /* +0x98: rsp */

@@ -98,7 +98,7 @@ extern "C" fn ap_rust_entry(cpu_id: usize, apic_id: u64, stack_top: u64) -> ! {
         idt::load();
     }
     crate::arch::x86_64::exceptions::syscall::init_for_current_cpu();
-    cpu_ops::enable_sse();
+    cpu_ops::enable_cpu_features(cpu_id);
 
     // 2. Bind this AP's dedicated `ElyMalloc` `Theap` via `GSBASE` TLS slots.
     kernel_heap::init_for_this_cpu();

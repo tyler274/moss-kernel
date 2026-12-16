@@ -33,6 +33,8 @@ pub struct SchedulerData {
     pub last_cpu: usize,
     pub cpu_mask: CpuMask,
     pub priority: i8,
+    /// Snapshot of `Task::effective_rt_priority()` taken when entering the runqueue.
+    pub rt_priority: u8,
 }
 
 impl SchedulerData {
@@ -47,6 +49,7 @@ impl SchedulerData {
             last_cpu: usize::MAX,
             cpu_mask: [u8::MAX; CPU_MASK_SIZE],
             priority: task.priority(),
+            rt_priority: task.effective_rt_priority(),
         }
     }
 }
@@ -89,8 +92,9 @@ impl Work {
             .take()
             .expect("Should have sched data");
 
-        // Refresh priority.
+        // Refresh priority and effective RT/PI priority snapshot.
         sd.priority = self.task.priority();
+        sd.rt_priority = self.task.effective_rt_priority();
 
         RunnableTask {
             work: self,
@@ -180,8 +184,12 @@ impl RunnableTask {
     }
 
     pub fn compare_with(&self, other: &Self) -> core::cmp::Ordering {
-        self.v_deadline
-            .cmp(&other.v_deadline)
+        // Strictly prefer higher effective RT priority (1..=99, including PI
+        // boost) over lower RT priority and SCHED_OTHER (0).
+        other
+            .rt_priority
+            .cmp(&self.rt_priority)
+            .then_with(|| self.v_deadline.cmp(&other.v_deadline))
             .then_with(|| self.v_runtime.cmp(&other.v_runtime))
             // If completely equal, prefer the one that hasn't run in a while?
             // Or prefer the one already running to avoid cache thrashing?

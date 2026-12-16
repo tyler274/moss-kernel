@@ -8,7 +8,10 @@ use core::{
     time::Duration,
 };
 
-use libkernel::error::{KernelError, Result};
+use libkernel::{
+    cpu_features::{CpuFeatureFlags, OneShotTimerMode},
+    error::{KernelError, Result},
+};
 use log::{info, warn};
 
 use crate::{
@@ -202,6 +205,7 @@ fn calibrate_apic_timer_div16(tsc_freq_hz: u64) -> u64 {
 struct X86_64ApicTimer {
     tsc_freq_hz: u64,
     apic_ticks_per_sec: u64,
+    timer_mode: OneShotTimerMode,
     _interrupt: ClaimedInterrupt,
 }
 
@@ -220,6 +224,21 @@ impl HwTimer for X86_64ApicTimer {
     }
 
     fn schedule_interrupt(&self, when: Option<Instant>) {
+        if self.timer_mode == OneShotTimerMode::TscDeadline {
+            let Some(deadline) = when else {
+                apic::mask_timer_tsc_deadline();
+                return;
+            };
+            let now_ticks = cpu_ops::rdtsc();
+            let target = if deadline.ticks <= now_ticks {
+                now_ticks.saturating_add(1)
+            } else {
+                deadline.ticks
+            };
+            apic::arm_timer_tsc_deadline(target);
+            return;
+        }
+
         let Some(deadline) = when else {
             apic::mask_timer();
             return;
@@ -242,6 +261,8 @@ impl HwTimer for X86_64ApicTimer {
 /// Calibrates TSC & Local APIC timer, claims `Ppi(0)` on the root `InterruptManager`,
 /// installs `SYS_TIMER`, and arms the first preemption tick on the BSP.
 pub fn init_bsp() -> Result<()> {
+    let features = cpu_ops::cpu_features();
+    let timer_mode = features.select_oneshot_timer_mode();
     let (tsc_freq_hz, hv_apic_bus_hz, tsc_source) = detect_frequencies();
     CALIBRATED_TSC_HZ.store(tsc_freq_hz, Ordering::Release);
 
@@ -260,6 +281,7 @@ pub fn init_bsp() -> Result<()> {
             let base_driver = Arc::new(X86_64ApicTimer {
                 tsc_freq_hz,
                 apic_ticks_per_sec,
+                timer_mode,
                 _interrupt: claimed_interrupt,
             });
             // Arm an initial 10 ms preemption tick on the BSP.
@@ -273,10 +295,14 @@ pub fn init_bsp() -> Result<()> {
     }
 
     info!(
-        "x86_64 timer online: TSC={} MHz ({}), APIC(div16)={} kHz",
+        "x86_64 timer online: mode={:?}, TSC={} MHz ({}, invariant={}), APIC(div16)={} kHz, xsave={:?} (xcr0=0x{:x})",
+        timer_mode,
         tsc_freq_hz / 1_000_000,
         tsc_source,
+        features.flags.contains(CpuFeatureFlags::INVARIANT_TSC),
         apic_ticks_per_sec / 1_000,
+        cpu_ops::active_xsave_mode(),
+        cpu_ops::active_xcr0(),
     );
 
     Ok(())

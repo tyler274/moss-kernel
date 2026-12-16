@@ -15,7 +15,7 @@ use alloc::{
     collections::btree_map::BTreeMap,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
 use creds::Credentials;
 use fd_table::FileDescriptorTable;
@@ -244,9 +244,23 @@ pub struct Task {
     pub utime: AtomicUsize,
     pub stime: AtomicUsize,
     pub last_account: AtomicUsize,
+    /// Linux scheduling policy (`SCHED_OTHER = 0`, `SCHED_FIFO = 1`, `SCHED_RR = 2`, ...).
+    pub sched_policy: AtomicU8,
+    /// Base real-time priority (`0` for `SCHED_OTHER`, `1..=99` for `SCHED_FIFO`/`SCHED_RR`).
+    pub rt_priority: AtomicU8,
+    /// Temporary priority boost inherited from higher-priority PI futex waiters (`0` = none).
+    pub pi_boost_priority: AtomicU8,
 }
 
 impl Task {
+    /// Returns this task's effective real-time priority (`0` for `SCHED_OTHER`,
+    /// `1..=99` for `SCHED_FIFO`/`SCHED_RR` or priority-inheritance boost).
+    pub fn effective_rt_priority(&self) -> u8 {
+        self.rt_priority
+            .load(Ordering::Acquire)
+            .max(self.pi_boost_priority.load(Ordering::Acquire))
+    }
+
     pub fn is_idle_task(&self) -> bool {
         self.process.tgid.is_idle()
     }

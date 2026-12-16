@@ -59,7 +59,7 @@ pub extern "C" fn x86_64_boot_main(pvh_start_info_pa: usize) -> ! {
         idt::init();
     }
     super::exceptions::syscall::init_for_current_cpu();
-    cpu_ops::enable_sse();
+    cpu_ops::enable_cpu_features(0);
     serial::write_fmt(format_args!(
         "[moss-x86_64] GDT + TSS (IST1 #DF) + GSBASE (cpu=0, apic={bsp_apic_id}) + 256-entry IDT loaded\n"
     ));

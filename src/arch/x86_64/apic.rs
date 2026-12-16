@@ -243,6 +243,29 @@ pub fn arm_timer_oneshot(initial_count: u32) {
     }
 }
 
+/// Programs the current CPU's Local APIC timer in `IA32_TSC_DEADLINE` one-shot
+/// mode (Intel/KVM CPUs advertising `CPUID.01H:ECX[24]`).
+pub fn arm_timer_tsc_deadline(deadline_tsc: u64) {
+    const LVT_TIMER_MODE_TSC_DEADLINE: u32 = 2 << 17;
+    unsafe {
+        lapic_write(
+            LAPIC_REG_LVT_TIMER,
+            LVT_TIMER_MODE_TSC_DEADLINE | (APIC_TIMER_VECTOR as u32),
+        );
+        // SDM Vol. 3A §10.5.4.1: serialize LVT write before WRMSR to IA32_TSC_DEADLINE.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        cpu_ops::wrmsr(cpu_ops::IA32_TSC_DEADLINE, deadline_tsc.max(1));
+    }
+}
+
+/// Masks and disarms the current CPU's Local APIC timer in TSC-Deadline mode.
+pub fn mask_timer_tsc_deadline() {
+    unsafe {
+        cpu_ops::wrmsr(cpu_ops::IA32_TSC_DEADLINE, 0);
+        lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED | (APIC_TIMER_VECTOR as u32));
+    }
+}
+
 /// Masks and stops the current CPU's Local APIC timer.
 pub fn mask_timer() {
     unsafe {

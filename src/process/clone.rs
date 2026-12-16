@@ -210,6 +210,17 @@ pub async fn sys_clone(
                 utime: AtomicUsize::new(0),
                 stime: AtomicUsize::new(0),
                 last_account: AtomicUsize::new(0),
+                sched_policy: core::sync::atomic::AtomicU8::new(
+                    current_task
+                        .sched_policy
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
+                rt_priority: core::sync::atomic::AtomicU8::new(
+                    current_task
+                        .rt_priority
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
+                pi_boost_priority: core::sync::atomic::AtomicU8::new(0),
             }),
             in_syscall: false,
         }

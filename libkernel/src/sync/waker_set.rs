@@ -196,15 +196,21 @@ where
 
         // Check the condition first.
         if let Some(result) = (this.predicate)(&mut inner) {
+            if let Some(id) = this.token.take() {
+                (this.get_waker_set)(&mut inner).remove(id);
+            }
             return Poll::Ready(result);
         }
 
-        // If the condition is not met, register our waker if we haven't already.
-        if this.token.is_none() {
-            let waker_set = (this.get_waker_set)(&mut inner);
-            let id = waker_set.register(cx.waker());
-            this.token = Some(id);
+        // Re-register if we have no token OR if a prior `wake_all()`/`wake_one()`
+        // consumed our entry from the set while the predicate was still `None`
+        // (spurious/shared-condvar wakeup). Leaving `this.token = Some(old_id)`
+        // without an entry in `waker_set` would strand the sleeping task forever.
+        let waker_set = (this.get_waker_set)(&mut inner);
+        if let Some(old_id) = this.token {
+            waker_set.remove(old_id);
         }
+        this.token = Some(waker_set.register(cx.waker()));
 
         Poll::Pending
     }
@@ -351,5 +357,41 @@ mod wait_until_tests {
         // Check that the waker has been removed from the waker set.
         let state = lock_clone.lock_save_irq();
         assert!(state.waker_set.waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_until_reregisters_after_spurious_wake_all() {
+        let initial_state = SharedState {
+            condition_met: false,
+            waker_set: WakerSet::new(),
+        };
+        let lock = Arc::new(SpinLockIrq::<_, MockCpuOps>::new(initial_state));
+        let lock_clone = lock.clone();
+
+        let handle = tokio::spawn(wait_until(
+            lock.clone(),
+            |state| &mut state.waker_set,
+            |state| if state.condition_met { Some(()) } else { None },
+        ));
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!handle.is_finished());
+
+        // Trigger a spurious wake_all() while `condition_met` is still false;
+        // the waiter's waker is drained from the set and MUST be re-registered
+        // on the subsequent Poll::Pending cycle.
+        lock_clone.lock_save_irq().waker_set.wake_all();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!handle.is_finished());
+        assert_eq!(lock_clone.lock_save_irq().waker_set.len(), 1);
+
+        {
+            let mut state = lock_clone.lock_save_irq();
+            state.condition_met = true;
+            state.waker_set.wake_all();
+        }
+
+        let result = tokio::time::timeout(Duration::from_millis(50), handle).await;
+        assert!(result.is_ok(), "Waiter stranded after spurious wake_all");
     }
 }

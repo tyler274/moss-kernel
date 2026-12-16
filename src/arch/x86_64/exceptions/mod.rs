@@ -38,19 +38,18 @@ unsafe extern "C" {
     fn __x86_64_enter_userspace(frame: *mut X86_64ExceptionState) -> !;
 }
 
-/// 512-byte 16-byte-aligned x87/MMX/SSE `FXSAVE64`/`FXRSTOR64` state image.
-#[repr(C, align(16))]
+/// 64-byte-aligned FPU/SIMD save area supporting compacted `XSAVES64`/`XRSTORS64`,
+/// `XSAVEOPT64`/`XSAVE64`/`XRSTOR64`, and legacy 512-byte `FXSAVE64`/`FXRSTOR64`.
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub struct FxSaveArea {
-    pub bytes: [u8; 512],
+pub struct XSaveArea {
+    pub bytes: [u8; libkernel::cpu_features::MAX_XSAVE_SIZE],
 }
 
-impl Default for FxSaveArea {
+impl Default for XSaveArea {
     fn default() -> Self {
-        let mut bytes = [0u8; 512];
-        // Intel SDM default x87 FCW (0x037F) and SSE MXCSR (0x1F80: all exceptions masked).
-        bytes[0..2].copy_from_slice(&0x037F_u16.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0x1F80_u32.to_le_bytes());
+        let mut bytes = [0u8; libkernel::cpu_features::MAX_XSAVE_SIZE];
+        cpu_ops::init_fpu_area(&mut bytes);
         Self { bytes }
     }
 }
@@ -58,8 +57,9 @@ impl Default for FxSaveArea {
 /// Saved CPU register state across x86_64 interrupts, exceptions, and syscalls.
 ///
 /// Layout mirrors the Linux x86_64 `pt_regs` convention so signal frames and
-/// ptrace regsets map directly onto it, followed by the task's `FXSAVE64` state.
-#[repr(C, align(16))]
+/// ptrace regsets map directly onto it, followed by the 64-byte-aligned
+/// `XSaveArea` (compacted `XSAVES` / `XSAVE` / `FXSAVE`).
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Default)]
 pub struct X86_64ExceptionState {
     pub r15: u64,
@@ -84,13 +84,14 @@ pub struct X86_64ExceptionState {
     pub rsp: u64,
     pub ss: u64,
     pub fs_base: u64,
-    pub fxsave: FxSaveArea,
+    pub _fpu_pad: [u64; 2],
+    pub fpu: XSaveArea,
 }
 
 const _: () = {
-    assert!(size_of::<FxSaveArea>() == 512);
-    assert!(core::mem::align_of::<FxSaveArea>() == 16);
-    assert!(size_of::<X86_64ExceptionState>() == 22 * 8 + 512);
+    assert!(size_of::<XSaveArea>() == libkernel::cpu_features::MAX_XSAVE_SIZE);
+    assert!(core::mem::align_of::<XSaveArea>() == 64);
+    assert!(size_of::<X86_64ExceptionState>() == 24 * 8 + libkernel::cpu_features::MAX_XSAVE_SIZE);
     assert!(offset_of!(X86_64ExceptionState, r15) == 0);
     assert!(offset_of!(X86_64ExceptionState, orig_rax) == 15 * 8);
     assert!(offset_of!(X86_64ExceptionState, rip) == 16 * 8);
@@ -99,9 +100,9 @@ const _: () = {
     assert!(offset_of!(X86_64ExceptionState, rsp) == 19 * 8);
     assert!(offset_of!(X86_64ExceptionState, ss) == 20 * 8);
     assert!(offset_of!(X86_64ExceptionState, fs_base) == 21 * 8);
-    assert!(offset_of!(X86_64ExceptionState, fxsave) == 22 * 8);
-    assert!(offset_of!(X86_64ExceptionState, fxsave).is_multiple_of(16));
-    assert!(size_of::<X86_64ExceptionState>().is_multiple_of(16));
+    assert!(offset_of!(X86_64ExceptionState, fpu) == 24 * 8);
+    assert!(offset_of!(X86_64ExceptionState, fpu).is_multiple_of(64));
+    assert!(size_of::<X86_64ExceptionState>().is_multiple_of(64));
 };
 
 impl crate::arch::UserContextOps for X86_64ExceptionState {
@@ -198,10 +199,14 @@ impl X86_64ExceptionFrame {
             rsp: self.rsp,
             ss: self.ss,
             fs_base,
-            fxsave: FxSaveArea::default(),
+            _fpu_pad: [0; 2],
+            fpu: XSaveArea {
+                bytes: [0u8; libkernel::cpu_features::MAX_XSAVE_SIZE],
+            },
         };
+        cpu_ops::prepare_fpu_save_buffer(&mut state.fpu.bytes);
         unsafe {
-            cpu_ops::fxsave(state.fxsave.bytes.as_mut_ptr());
+            cpu_ops::save_fpu(state.fpu.bytes.as_mut_ptr());
         }
         state
     }
@@ -263,7 +268,7 @@ fn read_cr3() -> u64 {
 pub unsafe fn enter_userspace(frame: *mut X86_64ExceptionState) -> ! {
     unsafe {
         cpu_ops::write_fs_base((*frame).fs_base);
-        cpu_ops::fxrstor((*frame).fxsave.bytes.as_ptr());
+        cpu_ops::restore_fpu((*frame).fpu.bytes.as_ptr());
         tlb::prepare_return_to_userspace();
         __x86_64_enter_userspace(frame)
     }
@@ -281,7 +286,9 @@ extern "C" fn x86_64_syscall_handler(frame_ptr: *mut X86_64ExceptionState) -> u6
     let fs_base = cpu_ops::read_fs_base();
     unsafe {
         (*frame_ptr).fs_base = fs_base;
-        cpu_ops::fxsave((*frame_ptr).fxsave.bytes.as_mut_ptr());
+        (*frame_ptr)._fpu_pad = [0; 2];
+        cpu_ops::prepare_fpu_save_buffer(&mut (*frame_ptr).fpu.bytes);
+        cpu_ops::save_fpu((*frame_ptr).fpu.bytes.as_mut_ptr());
     }
 
     // SAFETY: Entered from Ring 3; no in-flight kernel work can concurrently access `OwnedTask`.
@@ -296,7 +303,7 @@ extern "C" fn x86_64_syscall_handler(frame_ptr: *mut X86_64ExceptionState) -> u6
     let frame = unsafe { &*frame_ptr };
     cpu_ops::write_fs_base(frame.fs_base);
     unsafe {
-        cpu_ops::fxrstor(frame.fxsave.bytes.as_ptr());
+        cpu_ops::restore_fpu(frame.fpu.bytes.as_ptr());
     }
 
     // Use fast `sysretq` only when all Intel/AMD safety preconditions hold:
@@ -364,7 +371,7 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
             dispatch_userspace_task(&raw mut user_state);
             cpu_ops::write_fs_base(user_state.fs_base);
             unsafe {
-                cpu_ops::fxrstor(user_state.fxsave.bytes.as_ptr());
+                cpu_ops::restore_fpu(user_state.fpu.bytes.as_ptr());
             }
             frame.apply_user_state(&user_state);
             tlb::prepare_return_to_userspace();
@@ -387,7 +394,7 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
             dispatch_userspace_task(&raw mut user_state);
             cpu_ops::write_fs_base(user_state.fs_base);
             unsafe {
-                cpu_ops::fxrstor(user_state.fxsave.bytes.as_ptr());
+                cpu_ops::restore_fpu(user_state.fpu.bytes.as_ptr());
             }
             frame.apply_user_state(&user_state);
             tlb::prepare_return_to_userspace();
@@ -458,7 +465,7 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
         dispatch_userspace_task(&raw mut user_state);
         cpu_ops::write_fs_base(user_state.fs_base);
         unsafe {
-            cpu_ops::fxrstor(user_state.fxsave.bytes.as_ptr());
+            cpu_ops::restore_fpu(user_state.fpu.bytes.as_ptr());
         }
         frame.apply_user_state(&user_state);
         tlb::prepare_return_to_userspace();

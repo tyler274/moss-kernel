@@ -17,13 +17,18 @@ use waiter::{FutexQueue, WaiterCell};
 
 pub mod futex2;
 pub mod key;
+pub mod pi;
 mod wait;
 mod waiter;
 
 const FUTEX_WAIT: i32 = 0;
 const FUTEX_WAKE: i32 = 1;
+const FUTEX_LOCK_PI: i32 = 6;
+const FUTEX_UNLOCK_PI: i32 = 7;
+const FUTEX_TRYLOCK_PI: i32 = 8;
 const FUTEX_WAIT_BITSET: i32 = 9;
 const FUTEX_WAKE_BITSET: i32 = 10;
+const FUTEX_LOCK_PI2: i32 = 13;
 const FUTEX_PRIVATE_FLAG: i32 = 128;
 const FUTEX_CLOCK_REALTIME: i32 = 256;
 
@@ -177,9 +182,9 @@ pub async fn sys_futex(
     let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     let use_realtime_clock = op & FUTEX_CLOCK_REALTIME != 0;
 
-    // Of the operations implemented here, Linux accepts this flag only for
-    // WAIT_BITSET. Unsupported clock/op combinations return ENOSYS, not EINVAL.
-    if use_realtime_clock && cmd != FUTEX_WAIT_BITSET {
+    // Linux accepts FUTEX_CLOCK_REALTIME for WAIT_BITSET, LOCK_PI, and LOCK_PI2.
+    // Unsupported clock/op combinations return ENOSYS, not EINVAL.
+    if use_realtime_clock && !matches!(cmd, FUTEX_WAIT_BITSET | FUTEX_LOCK_PI | FUTEX_LOCK_PI2) {
         return Err(KernelError::NotSupported);
     }
 
@@ -238,6 +243,24 @@ pub async fn sys_futex(
 
             Ok(wake_key(val as _, key, mask))
         }
+
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            let deadline = if timeout.is_null() {
+                None
+            } else {
+                let ts = Duration::from(TimeSpec::copy_from_user(timeout).await?);
+                if cmd == FUTEX_LOCK_PI || use_realtime_clock {
+                    Some(Deadline::Realtime(ts))
+                } else {
+                    Some(Deadline::Monotonic(ts))
+                }
+            };
+            pi::futex_lock_pi(ctx, key, uaddr, deadline).await
+        }
+
+        FUTEX_UNLOCK_PI => pi::futex_unlock_pi(ctx, key, uaddr).await,
+
+        FUTEX_TRYLOCK_PI => pi::futex_trylock_pi(ctx, key, uaddr).await,
 
         _ => {
             log::warn!("Unsupported futex operation: op={op:#x}, cmd={cmd:#x}");

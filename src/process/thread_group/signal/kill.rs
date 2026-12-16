@@ -106,7 +106,9 @@ pub fn sys_tgkill(ctx: &ProcessCtx, tgid: PidT, tid: PidT, signal: UserSigId) ->
         return Ok(0);
     }
     let sig: SigId = signal.try_into()?;
-    task.process.queue_signal(sig);
+    task.pending_signals.insert(sig.into());
+    task.notify_signal_waiters();
+    crate::sched::waker::create_waker(task).wake();
     Ok(0)
 }
 

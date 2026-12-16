@@ -22,7 +22,7 @@ pub const MOSS_BOOT_FLAG_UEFI: u32 = 1 << 0;
 pub const MAX_MEMMAP_ENTRIES: usize = 128;
 
 /// Maximum kernel command-line length copied during early boot.
-pub const MAX_CMDLINE_LEN: usize = 512;
+pub const MAX_CMDLINE_LEN: usize = 2048;
 
 /// Xen/Firecracker PVH `hvm_start_info` structure passed in physical `EBX` at `_start32`.
 #[repr(C)]

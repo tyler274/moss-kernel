@@ -141,6 +141,26 @@ fn yield_requested() -> bool {
     SCHED_STATE.borrow().run_q.yield_requested()
 }
 
+/// Returns the CPU affinity mask of the currently running task on this CPU.
+pub fn current_cpu_mask() -> Option<CpuMask> {
+    SCHED_STATE
+        .borrow()
+        .run_q
+        .running_task
+        .as_ref()
+        .map(|t| t.cpu_mask)
+}
+
+/// Updates the CPU affinity mask of the currently running task on this CPU.
+pub fn set_current_cpu_mask(mask: CpuMask) -> bool {
+    if let Some(running) = SCHED_STATE.borrow_mut().run_q.running_task.as_mut() {
+        running.cpu_mask = mask;
+        true
+    } else {
+        false
+    }
+}
+
 pub fn spawn_kernel_work(ctx: &mut ProcessCtx, fut: impl Future<Output = ()> + 'static + Send) {
     ctx.task_mut().ctx.set_kernel_future(fut);
 }
@@ -285,6 +305,12 @@ pub fn sched_init() {
             Arc::downgrade(&init_work),
         );
     }
+
+    init_work
+        .process
+        .tasks
+        .lock_save_irq()
+        .insert(init_work.task.tid, Arc::downgrade(&init_work));
 
     insert_work(init_work);
 

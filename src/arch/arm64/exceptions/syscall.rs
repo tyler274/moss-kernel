@@ -118,7 +118,11 @@ use crate::{
     sched::{
         self,
         sched_task::state::TaskState,
-        syscalls::{sys_sched_getaffinity, sys_sched_setaffinity, sys_sched_yield},
+        syscalls::{
+            sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getaffinity,
+            sys_sched_getparam, sys_sched_getscheduler, sys_sched_setaffinity, sys_sched_setparam,
+            sys_sched_setscheduler, sys_sched_yield,
+        },
     },
 };
 use alloc::boxed::Box;
@@ -576,9 +580,17 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        0x76 => sys_sched_setparam(&ctx, arg1 as _, TUA::from_value(arg2 as _)).await,
+        0x77 => {
+            sys_sched_setscheduler(&ctx, arg1 as _, arg2 as _, TUA::from_value(arg3 as _)).await
+        }
+        0x78 => sys_sched_getscheduler(arg1 as _),
+        0x79 => sys_sched_getparam(&ctx, arg1 as _, TUA::from_value(arg2 as _)).await,
         0x7a => sys_sched_setaffinity(&ctx, arg1 as _, arg2 as _, TUA::from_value(arg3 as _)).await,
         0x7b => sys_sched_getaffinity(&ctx, arg1 as _, arg2 as _, TUA::from_value(arg3 as _)).await,
         0x7c => sys_sched_yield(),
+        0x7d => sys_sched_get_priority_max(arg1 as _),
+        0x7e => sys_sched_get_priority_min(arg1 as _),
         0x81 => sys_kill(&ctx, arg1 as _, arg2.into()),
         0x82 => sys_tkill(&ctx, arg1 as _, arg2.into()),
         0x83 => sys_tgkill(&ctx, arg1 as _, arg2 as _, arg3.into()),

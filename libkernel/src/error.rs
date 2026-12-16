@@ -297,6 +297,10 @@ pub enum KernelError {
     #[error("Operation canceled")]
     Cancelled,
 
+    /// Resource deadlock avoided (`EDEADLK`).
+    #[error("Resource deadlock avoided")]
+    Deadlock,
+
     /// Other error with a static description.
     #[error("{0}")]
     Other(&'static str),

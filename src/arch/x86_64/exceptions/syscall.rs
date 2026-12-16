@@ -144,7 +144,11 @@ use crate::{
         self,
         sched_task::state::TaskState,
         syscall_ctx::ProcessCtx,
-        syscalls::{sys_sched_getaffinity, sys_sched_setaffinity, sys_sched_yield},
+        syscalls::{
+            sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getaffinity,
+            sys_sched_getparam, sys_sched_getscheduler, sys_sched_setaffinity, sys_sched_setparam,
+            sys_sched_setscheduler, sys_sched_yield,
+        },
     },
 };
 
@@ -708,6 +712,12 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         131 => sys_sigaltstack(&ctx, TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
         137 => sys_statfs(&ctx, TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
         138 => sys_fstatfs(&ctx, arg1.into(), TUA::from_value(arg2 as _)).await,
+        142 => sys_sched_setparam(&ctx, arg1 as _, TUA::from_value(arg2 as _)).await,
+        143 => sys_sched_getparam(&ctx, arg1 as _, TUA::from_value(arg2 as _)).await,
+        144 => sys_sched_setscheduler(&ctx, arg1 as _, arg2 as _, TUA::from_value(arg3 as _)).await,
+        145 => sys_sched_getscheduler(arg1 as _),
+        146 => sys_sched_get_priority_max(arg1 as _),
+        147 => sys_sched_get_priority_min(arg1 as _),
         157 => sys_prctl(&ctx, arg1 as _, arg2, arg3).await,
         158 => sys_arch_prctl(&mut ctx, arg1, arg2).await,
         161 => sys_chroot(&ctx, TUA::from_value(arg1 as _)).await,

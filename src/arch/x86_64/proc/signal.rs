@@ -16,8 +16,8 @@ use libkernel::{
 
 use crate::{
     arch::x86_64::{
-        cpu_ops::RFLAGS_IF,
-        exceptions::{FxSaveArea, X86_64ExceptionState},
+        cpu_ops::{self, RFLAGS_IF},
+        exceptions::{X86_64ExceptionState, XSaveArea},
         gdt::{USER_CS, USER_DS},
         memory::uaccess::USER_VA_LIMIT,
     },
@@ -128,13 +128,14 @@ struct LinuxUContext {
 
 /// On-stack `rt_sigframe` laid out immediately above the 8-byte restorer slot:
 /// `[restorer_ret_addr: u64][RtSigFrame]`.
-#[repr(C, align(16))]
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct RtSigFrame {
     info: LinuxSigInfo,
     uc: LinuxUContext,
     saved_fs_base: u64,
     saved_orig_rax: u64,
+    saved_fpu: XSaveArea,
 }
 
 const _: () = {
@@ -205,7 +206,7 @@ pub async fn do_signal(
             };
 
             if sa.flags.contains(SigActionFlags::SA_ONSTACK) && !on_alt {
-                let sp = alt_stack.top().saturating_sub(size_of::<RtSigFrame>()) & !0xF;
+                let sp = alt_stack.top().saturating_sub(size_of::<RtSigFrame>()) & !0x3F;
                 // Require room for both `RtSigFrame` and the 8-byte restorer return address.
                 if sp < alt_stack.range().start_address().value().saturating_add(8) {
                     return Err(KernelError::Fault);
@@ -215,7 +216,7 @@ pub async fn do_signal(
                 let sp = current_rsp
                     .saturating_sub(SYSV_RED_ZONE)
                     .saturating_sub(size_of::<RtSigFrame>())
-                    & !0xF;
+                    & !0x3F;
                 (stack_info, TUA::from_value(sp))
             }
         } else {
@@ -228,7 +229,7 @@ pub async fn do_signal(
             let sp = current_rsp
                 .saturating_sub(SYSV_RED_ZONE)
                 .saturating_sub(size_of::<RtSigFrame>())
-                & !0xF;
+                & !0x3F;
             (stack_info, TUA::from_value(sp))
         }
     };
@@ -300,11 +301,12 @@ pub async fn do_signal(
                 __reserved1: [0; 8],
             },
             uc_sigmask,
-            fpregs_mem: saved_state.fxsave.bytes,
+            fpregs_mem: saved_state.fpu.bytes[..512].try_into().unwrap(),
             _tail: [0; 32],
         },
         saved_fs_base: saved_state.fs_base,
         saved_orig_rax: saved_state.orig_rax,
+        saved_fpu: saved_state.fpu,
     };
 
     let restorer = sa
@@ -354,6 +356,18 @@ pub async fn do_signal_return(ctx: ProcessCtx) -> Result<X86_64ExceptionState> {
     restored_mask.remove(SigSet::UNMASKABLE_SIGNALS);
     task.sig_mask.store(restored_mask);
 
+    let restored_fs_base = if is_canonical_va(sig_frame.saved_fs_base as usize)
+        && (sig_frame.saved_fs_base as usize) < USER_VA_LIMIT
+    {
+        sig_frame.saved_fs_base
+    } else {
+        task.ctx.user().fs_base
+    };
+
+    let mut restored_fpu = sig_frame.saved_fpu;
+    restored_fpu.bytes[..512].copy_from_slice(&sig_frame.uc.fpregs_mem);
+    cpu_ops::sanitize_fpu_area(&mut restored_fpu.bytes);
+
     let restored = X86_64ExceptionState {
         r15: gregs[REG_R15],
         r14: gregs[REG_R14],
@@ -376,10 +390,9 @@ pub async fn do_signal_return(ctx: ProcessCtx) -> Result<X86_64ExceptionState> {
         rflags: (gregs[REG_EFL] & USER_RFLAGS_MASK) | RFLAGS_IF | 0x2,
         rsp: gregs[REG_RSP],
         ss: USER_DS as u64,
-        fs_base: sig_frame.saved_fs_base,
-        fxsave: FxSaveArea {
-            bytes: sig_frame.uc.fpregs_mem,
-        },
+        fs_base: restored_fs_base,
+        _fpu_pad: [0; 2],
+        fpu: restored_fpu,
     };
 
     Ok(restored)

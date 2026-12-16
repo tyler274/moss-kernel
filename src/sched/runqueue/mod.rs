@@ -108,11 +108,16 @@ impl RunQueue {
             let state = cur_task.work.state.load(Ordering::Acquire);
             match state {
                 TaskState::Running | TaskState::Woken => {
+                    cur_task.rt_priority = cur_task.work.task.effective_rt_priority();
                     if yielding {
                         cur_task.yield_slice();
                     }
-                    if cur_task.tick(now) {
-                        // Deadline exceeded — requeue for the next time slice.
+                    let higher_rt_waiting = self
+                        .eligible
+                        .peek()
+                        .is_some_and(|top| top.0.rt_priority > cur_task.rt_priority);
+                    if cur_task.tick(now) || higher_rt_waiting {
+                        // Deadline exceeded or higher-priority RT task ready — requeue.
                         self.enqueue(cur_task);
                     } else {
                         // Still has budget — keep running.

@@ -41,6 +41,7 @@ pub const EMLINK: isize = -31;
 pub const EPIPE: isize = -32;
 pub const EDOM: isize = -33;
 pub const ERANGE: isize = -34;
+pub const EDEADLK: isize = -35;
 pub const EWOULDBLOCK: isize = -EAGAIN;
 pub const ENAMETOOLONG: isize = -36;
 pub const ENOSYS: isize = -38;
@@ -84,6 +85,7 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
         KernelError::NoProcess => ESRCH,
         KernelError::AddressFamilyNotSupported => EAFNOSUPPORT,
         KernelError::Cancelled => ECANCELED,
+        KernelError::Deadlock => EDEADLK,
         e => todo!("{e}"),
     }
 }
