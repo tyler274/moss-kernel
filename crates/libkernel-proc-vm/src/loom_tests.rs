@@ -64,47 +64,56 @@ fn loom_memory_map_concurrent_mmap_mprotect_munmap() {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MappingState {
+    Unmapped,
+    Shared,
+    Private,
+}
+
 #[test]
 fn loom_cow_page_refcount_split_vs_munmap() {
     loom::model(|| {
-        // Shared physical page refcount (2 mappings sharing one CoW page) and
-        // a VMA presence flag guarded by SpinLockIrq (modeling page-table/VMA lock).
+        // Shared physical page refcount (this VMA + 1 external sibling process)
+        // and this VMA's mapping state guarded by SpinLockIrq.
         let refcount = Arc::new(AtomicUsize::new(2));
-        let mapped = Arc::new(SpinLockIrq::<bool, MockCpuOps>::new(true));
+        let mapping = Arc::new(SpinLockIrq::<MappingState, MockCpuOps>::new(
+            MappingState::Shared,
+        ));
 
         let r_fault = Arc::clone(&refcount);
-        let m_fault = Arc::clone(&mapped);
+        let m_fault = Arc::clone(&mapping);
         let fault_thread = thread::spawn(move || {
-            let is_mapped = m_fault.lock_save_irq();
-            if *is_mapped {
+            let mut state = m_fault.lock_save_irq();
+            if *state == MappingState::Shared {
+                *state = MappingState::Private;
                 let prev = r_fault.fetch_sub(1, Ordering::AcqRel);
-                assert!(prev >= 1);
-                if prev == 1 {
-                    // Sole owner: upgrade in-place without allocating a copy.
-                    r_fault.store(1, Ordering::Release);
-                } else {
-                    // Shared: split onto a new private page with refcount 1.
-                    assert!(r_fault.load(Ordering::Acquire) >= 1);
-                }
+                assert_eq!(prev, 2);
             }
         });
 
         let r_unmap = Arc::clone(&refcount);
-        let m_unmap = Arc::clone(&mapped);
+        let m_unmap = Arc::clone(&mapping);
         let unmap_thread = thread::spawn(move || {
-            let mut is_mapped = m_unmap.lock_save_irq();
-            if *is_mapped {
-                *is_mapped = false;
-                let prev = r_unmap.fetch_sub(1, Ordering::AcqRel);
-                assert!(prev >= 1);
+            let mut state = m_unmap.lock_save_irq();
+            match *state {
+                MappingState::Shared => {
+                    *state = MappingState::Unmapped;
+                    let prev = r_unmap.fetch_sub(1, Ordering::AcqRel);
+                    assert_eq!(prev, 2);
+                }
+                MappingState::Private => {
+                    *state = MappingState::Unmapped;
+                }
+                MappingState::Unmapped => {}
             }
         });
 
         fault_thread.join().unwrap();
         unmap_thread.join().unwrap();
 
-        // No underflow or double-drop of the shared CoW page refcount.
-        assert!(refcount.load(Ordering::Acquire) <= 2);
+        // Sibling's share of the CoW page must remain exactly 1 (never underflowed).
+        assert_eq!(refcount.load(Ordering::Acquire), 1);
         let _ = VirtMemoryRegion::new(VA::from_value(0x1000), PAGE_SIZE);
     });
 }

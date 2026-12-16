@@ -245,8 +245,10 @@ fn loom_kmsg_ring_concurrent_writers_and_wrap_reader() {
             r2.push(3);
         });
 
+        let mut popped_total = 0usize;
         if let Some(v) = ring.try_pop() {
             assert!(v == 1 || v == 2 || v == 3);
+            popped_total += 1;
         }
 
         w1.join().unwrap();
@@ -254,7 +256,10 @@ fn loom_kmsg_ring_concurrent_writers_and_wrap_reader() {
 
         while let Some(v) = ring.try_pop() {
             assert!(v == 1 || v == 2 || v == 3);
+            popped_total += 1;
         }
+        assert!(popped_total >= 2);
+        assert!(ring.is_empty());
         assert_eq!(ring.try_pop(), None);
     });
 }

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use libkernel_core::CpuOps;
 
 use crate::spinlock::SpinLockIrq;
-use crate::sync_prim::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use crate::sync_prim::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Scheduler task lifecycle state for the SMP sleep/wake CAS protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,13 +136,14 @@ impl TaskStateCell {
 /// Lock-free bounded `kmsg` ring buffer supporting concurrent writers and a
 /// wrap-around reader.
 ///
-/// Each slot packs a 16-bit sequence/generation tag in the upper bits and a
-/// 16-bit message payload in the lower bits so readers never observe torn or
-/// unpublished entries.
+/// Each slot packs a strictly-positive 48-bit sequence tag in the upper bits
+/// and a 16-bit message payload in the lower bits so readers never observe
+/// torn, unpublished, or epoch-0-aliased entries, and stale lapped writes
+/// never overwrite newer entries.
 pub struct KmsgRing<const N: usize> {
     head: AtomicUsize,
     tail: AtomicUsize,
-    slots: [AtomicU32; N],
+    slots: [AtomicU64; N],
 }
 
 impl<const N: usize> KmsgRing<N> {
@@ -152,16 +153,30 @@ impl<const N: usize> KmsgRing<N> {
         Self {
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
-            slots: core::array::from_fn(|_| AtomicU32::new(0)),
+            slots: core::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
-    /// Appends a 16-bit payload to the ring, overwriting older entries on wrap.
+    /// Appends a 16-bit payload to the ring, overwriting older entries on wrap
+    /// while refusing to clobber a slot already claimed by a newer sequence.
     pub fn push(&self, payload: u16) {
         let idx = self.head.fetch_add(1, Ordering::AcqRel);
-        let epoch = ((idx / N) as u32).wrapping_add(1) & 0xFFFF;
-        let encoded = (epoch << 16) | u32::from(payload);
-        self.slots[idx % N].store(encoded, Ordering::Release);
+        let seq = (idx as u64) + 1;
+        let encoded = (seq << 16) | u64::from(payload);
+        let slot = &self.slots[idx % N];
+        loop {
+            let cur = slot.load(Ordering::Acquire);
+            if (cur >> 16) > seq {
+                // A newer writer already lapped this slot; drop the stale write.
+                break;
+            }
+            if slot
+                .compare_exchange(cur, encoded, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
 
     /// Reads the oldest available payload, advancing `tail` past overwritten
@@ -180,9 +195,9 @@ impl<const N: usize> KmsgRing<N> {
                         .compare_exchange(tail, wrapped, Ordering::AcqRel, Ordering::Acquire);
                 tail = wrapped;
             }
-            let expected_gen = ((tail / N) as u32).wrapping_add(1) & 0xFFFF;
+            let expected_seq = (tail as u64) + 1;
             let raw = self.slots[tail % N].load(Ordering::Acquire);
-            if (raw >> 16) != expected_gen {
+            if (raw >> 16) != expected_seq {
                 // Writer reserved `tail` but has not finished storing yet.
                 return None;
             }
@@ -194,6 +209,11 @@ impl<const N: usize> KmsgRing<N> {
                 return Some((raw & 0xFFFF) as u16);
             }
         }
+    }
+
+    /// Returns `true` when all published entries up to `head` have been consumed.
+    pub fn is_empty(&self) -> bool {
+        self.tail.load(Ordering::Acquire) >= self.head.load(Ordering::Acquire)
     }
 }
 
