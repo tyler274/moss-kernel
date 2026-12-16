@@ -14,6 +14,9 @@ const FIONCLEX: usize = 0x5450;
 const FIOCLEX: usize = 0x5451;
 
 pub async fn sys_ioctl(ctx: &ProcessCtx, fd: Fd, request: usize, arg: usize) -> Result<usize> {
+    // Linux `ioctl(2)` takes `unsigned int cmd` (`u32`), masking any musl/C
+    // `int` sign-extension on bit-31 `_IOR`/`_IOWR` commands.
+    let request = request as u32 as usize;
     match request {
         FIOCLEX => {
             ctx.shared()

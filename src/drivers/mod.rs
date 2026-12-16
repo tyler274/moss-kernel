@@ -49,7 +49,10 @@ pub enum ReservedMajors {
     Console = 5,
     Fb = 6,
     Uart = 10,
-    End = 11,
+    Input = 13,
+    Drm = 226,
+    Uinput = 227,
+    End = 228,
 }
 
 pub trait Driver: Send + Sync + Any {

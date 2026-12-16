@@ -203,4 +203,17 @@ pub trait FileOps: Send + Sync {
     fn as_pidfd(&mut self) -> Option<&mut crate::process::pidfd::PidFile> {
         None
     }
+
+    /// Returns a `(backing, sub_offset)` pair when a device file (e.g. DRM
+    /// `/dev/dri/card0` dumb buffer) supports `MAP_SHARED` `mmap` at `offset`.
+    fn mmap_shared(
+        &mut self,
+        _offset: u64,
+        _len: usize,
+    ) -> Option<(
+        alloc::sync::Arc<crate::memory::shared_anon::SharedAnon>,
+        u64,
+    )> {
+        None
+    }
 }

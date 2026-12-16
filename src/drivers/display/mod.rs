@@ -16,6 +16,7 @@ use libkernel::fs::OpenFlags;
 use libkernel::fs::attr::FilePermissions;
 use libkernel::memory::address::UA;
 
+pub mod drm;
 pub mod virtio;
 
 /// Kernel display abstraction: a framebuffer (RGBA8888) and the
@@ -91,7 +92,11 @@ static SYS_DISPLAY: OnceLock<Arc<dyn Display>> = OnceLock::new();
 
 /// Sets the system display instance. Returns `Err(display)` if one is already set.
 pub fn set_system_display(display: Arc<dyn Display>) -> Result<(), Arc<dyn Display>> {
-    SYS_DISPLAY.set(display)
+    let res = SYS_DISPLAY.set(display);
+    if res.is_ok() {
+        drm::publish_card0();
+    }
+    res
 }
 
 /// Returns the system display, if initialised.

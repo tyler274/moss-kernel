@@ -18,6 +18,7 @@ mod sched;
 mod signalfd;
 mod signals;
 mod socket;
+mod uinput;
 
 pub struct Test {
     pub test_text: &'static str,

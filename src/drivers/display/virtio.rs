@@ -42,18 +42,17 @@ impl<T: Transport + Send> VirtioGpuDisplay<T> {
         let mut gpu = VirtIOGpu::<VirtioHal, T>::new(transport)
             .map_err(|_| KernelError::Other("virtio-gpu init failed"))?;
 
-        let (width, height) = gpu.resolution().expect("failed to get resolution");
-        let width = width as usize;
-        let height = height as usize;
+        let (width, height) = match gpu.resolution() {
+            Ok((w, h)) if w > 0 && h > 0 => (w as usize, h as usize),
+            _ => (1280, 800),
+        };
         info!("GPU resolution is {width}x{height}");
 
-        // Allocate/setup framebuffer once; keep it alive for driver lifetime.
-        let fb: &mut [u8] = gpu
-            .setup_framebuffer()
-            .map_err(|_| KernelError::Other("virtio-gpu framebuffer setup failed"))?;
-
-        let fb_addr = fb.as_mut_ptr() as usize;
-        let fb_len = fb.len();
+        // Allocate/setup framebuffer once if scanout0 supports it; keep alive for driver lifetime.
+        let (fb_addr, fb_len) = match gpu.setup_framebuffer() {
+            Ok(fb) => (fb.as_mut_ptr() as usize, fb.len()),
+            Err(_) => (0, 0),
+        };
 
         Ok(Self {
             fdt_name,
@@ -61,6 +60,24 @@ impl<T: Transport + Send> VirtioGpuDisplay<T> {
             fb_addr: crate::sync::SpinLock::new(fb_addr),
             fb_len: crate::sync::SpinLock::new(fb_len),
         })
+    }
+}
+
+/// Attaches a discovered VirtIO-GPU device (`virtio-pci` or `virtio-mmio`) as
+/// the primary system display backing `/dev/fb0` and `/dev/dri/card0`.
+#[cfg(target_arch = "x86_64")]
+pub fn attach_transport(transport: crate::drivers::virtio::StrictTransport, label: &str) {
+    match VirtioGpuDisplay::new(None, transport) {
+        Ok(disp) => {
+            let disp = Arc::new(disp);
+            let (w, h) = disp.resolution();
+            if set_system_display(disp).is_err() {
+                warn!("System display already set; skipping virtio-gpu ({label})");
+            } else {
+                info!("virtio-gpu online ({label}): {w}x{h}");
+            }
+        }
+        Err(e) => warn!("Failed to attach virtio-gpu ({label}): {e}"),
     }
 }
 
@@ -89,7 +106,11 @@ impl<T: Transport + Send + Sync + 'static> Display for VirtioGpuDisplay<T> {
 
         // SAFETY: The framebuffer was created by `setup_framebuffer()` during init and is owned
         // by `VirtIOGpu` inside `gpu_guard`. Holding `gpu_guard` ensures exclusive access.
-        let fb: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(fb_addr as *mut u8, fb_len) };
+        let fb: &mut [u8] = if fb_addr == 0 || fb_len == 0 {
+            &mut []
+        } else {
+            unsafe { core::slice::from_raw_parts_mut(fb_addr as *mut u8, fb_len) }
+        };
 
         FramebufferGuard::new(gpu_guard, fb)
     }

@@ -252,7 +252,8 @@ async fn mount_first_zfs_block_device(
 
 #[cfg(target_arch = "x86_64")]
 async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
-    let init = opts.init.unwrap_or_else(|| PathBuf::from("/bin/usertest"));
+    let explicit_init = opts.init.is_some();
+    let mut init = opts.init.unwrap_or_else(|| PathBuf::from("/bin/usertest"));
 
     let explicit_root_fs = opts.root_fs.is_some();
     let root_fs = opts.root_fs.unwrap_or_else(|| "ext4fs".to_string());
@@ -390,10 +391,22 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
         let _ = mount_first_zfs_block_device(zfs_mp, Some(mounted_root_idx), "/zfs").await;
     }
 
-    let inode = VFS
-        .resolve_path_absolute(&init, VFS.root_inode())
-        .await
-        .unwrap_or_else(|e| panic!("Unable to find init {}: {e}", init.as_str()));
+    let inode = match VFS.resolve_path_absolute(&init, VFS.root_inode()).await {
+        Ok(inode) => inode,
+        Err(e) => {
+            if !explicit_init {
+                let fallback = PathBuf::from("/sbin/init");
+                if let Ok(fb) = VFS.resolve_path_absolute(&fallback, VFS.root_inode()).await {
+                    init = fallback;
+                    fb
+                } else {
+                    panic!("Unable to find init {}: {e}", init.as_str());
+                }
+            } else {
+                panic!("Unable to find init {}: {e}", init.as_str());
+            }
+        }
+    };
 
     let task = ctx.shared().clone();
     assert!(task.process.tgid.is_init());
@@ -610,6 +623,11 @@ fn parse_args(args: &str) -> KOptions {
                 Opt::Long("debug-faults") => kopts.debug_faults = true,
                 Opt::Long("nvme-gpu-smoke") | Opt::Long("pcie-smoke") => {
                     kopts.nvme_gpu_smoke = true;
+                }
+                Opt::Long("drm-uinput-smoke") => {
+                    if kopts.init.is_none() {
+                        kopts.init = Some(PathBuf::from("/sbin/init"));
+                    }
                 }
                 Opt::Long(x) => warn!("Unknown option {x}"),
                 Opt::Short(x) => warn!("Unknown option {x}"),

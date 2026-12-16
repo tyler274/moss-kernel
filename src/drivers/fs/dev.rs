@@ -88,6 +88,88 @@ impl DevFs {
         children.insert(name.to_string(), new_inode);
         Ok(())
     }
+
+    /// Creates a character device node inside `/dev/<dir_name>/<name>`,
+    /// creating the subdirectory `/dev/<dir_name>` on demand.
+    pub fn mknod_in_dir(
+        &self,
+        dir_name: &str,
+        name: &str,
+        device_id: CharDevDescriptor,
+        permissions: FilePermissions,
+    ) -> Result<()> {
+        let InodeKind::Directory(ref root_children) = self.root.kind else {
+            return Err(FsError::InvalidFs.into());
+        };
+
+        let subdir = {
+            let mut root_map = root_children.lock_save_irq();
+            if let Some(existing) = root_map.get(dir_name) {
+                existing.clone()
+            } else {
+                let dir_id = InodeId::from_fsid_and_inodeid(
+                    DEVFS_ID,
+                    self.next_inode_id.fetch_add(1, Ordering::SeqCst),
+                );
+                let created = Arc::new(DevFsINode {
+                    id: dir_id,
+                    attr: SpinLock::new(FileAttr {
+                        id: dir_id,
+                        file_type: FileType::Directory,
+                        permissions: FilePermissions::from_bits_retain(0o755),
+                        ..FileAttr::default()
+                    }),
+                    kind: InodeKind::Directory(SpinLock::new(BTreeMap::new())),
+                });
+                root_map.insert(dir_name.to_string(), created.clone());
+                created
+            }
+        };
+
+        let InodeKind::Directory(ref dir_children) = subdir.kind else {
+            return Err(FsError::NotADirectory.into());
+        };
+
+        let mut children = dir_children.lock_save_irq();
+        if children.contains_key(name) {
+            return Err(KernelError::InUse);
+        }
+
+        let id = InodeId::from_fsid_and_inodeid(
+            DEVFS_ID,
+            self.next_inode_id.fetch_add(1, Ordering::SeqCst),
+        );
+        let new_inode = Arc::new(DevFsINode {
+            id,
+            attr: SpinLock::new(FileAttr {
+                id,
+                file_type: FileType::CharDevice(device_id),
+                permissions,
+                ..FileAttr::default()
+            }),
+            kind: InodeKind::CharDevice { device_id },
+        });
+        children.insert(name.to_string(), new_inode);
+        Ok(())
+    }
+
+    /// Removes a device node under `/dev/<dir_name>/<name>`, returning `true` if present.
+    pub fn unlink_in_dir(&self, dir_name: &str, name: &str) -> bool {
+        let InodeKind::Directory(ref root_children) = self.root.kind else {
+            return false;
+        };
+        let subdir = {
+            let root_map = root_children.lock_save_irq();
+            root_map.get(dir_name).cloned()
+        };
+        let Some(subdir) = subdir else {
+            return false;
+        };
+        let InodeKind::Directory(ref dir_children) = subdir.kind else {
+            return false;
+        };
+        dir_children.lock_save_irq().remove(name).is_some()
+    }
 }
 
 #[async_trait]

@@ -266,6 +266,7 @@ fn attach_transport(transport: SomeTransport<'static>, irq: Option<usize>, label
                 warn!("Failed to attach virtio-rng ({label}): {e}");
             }
         }
+        DeviceType::GPU => crate::drivers::display::virtio::attach_transport(transport, label),
         other => {
             debug!("Ignoring unsupported VirtIO device {other:?} ({label})");
         }
@@ -363,10 +364,18 @@ fn probe_pci_bus0() {
         return;
     }
 
+    let mut buses = alloc::vec![0u8];
+    for dev in crate::drivers::pci::devices() {
+        if !buses.contains(&dev.bdf.bus) {
+            buses.push(dev.bdf.bus);
+        }
+    }
     let mut found = Vec::new();
-    for (df, info) in pci_root.enumerate_bus(0) {
-        if virtio_device_type(&info).is_some() {
-            found.push(df);
+    for bus in buses {
+        for (df, info) in pci_root.enumerate_bus(bus) {
+            if virtio_device_type(&info).is_some() {
+                found.push(df);
+            }
         }
     }
 
