@@ -13,8 +13,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::error::ZfsError;
+use crate::metrics::ZfsTelemetryCounters;
 use crate::sync_prim::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, SpinGate, SpinRwGate,
+    Arc, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, SpinGate, SpinRwGate,
 };
 
 /// Number of TXG ring slots matching OpenZFS `TXG_SIZE` (`4`).
@@ -93,11 +94,20 @@ pub struct TxgCoordinator {
     open_txg: AtomicU64,
     committed_txg: AtomicU64,
     slots: [TxgSlot; TXG_RING_SLOTS],
+    telemetry: Arc<ZfsTelemetryCounters>,
 }
 
 impl TxgCoordinator {
     /// Create a coordinator whose next open TXG is `initial_committed_txg + 1`.
     pub fn new(initial_committed_txg: u64) -> Result<Self, ZfsError> {
+        Self::with_telemetry(initial_committed_txg, Arc::new(ZfsTelemetryCounters::new()))
+    }
+
+    /// Create a coordinator sharing caller-supplied [`ZfsTelemetryCounters`].
+    pub fn with_telemetry(
+        initial_committed_txg: u64,
+        telemetry: Arc<ZfsTelemetryCounters>,
+    ) -> Result<Self, ZfsError> {
         let first_open = initial_committed_txg
             .checked_add(1)
             .ok_or(ZfsError::InvalidConcurrencyState("initial TXG overflow"))?;
@@ -113,7 +123,14 @@ impl TxgCoordinator {
             open_txg: AtomicU64::new(first_open),
             committed_txg: AtomicU64::new(initial_committed_txg),
             slots,
+            telemetry,
         })
+    }
+
+    /// Shared observability counters for TXG syncs and aborts.
+    #[must_use]
+    pub const fn telemetry(&self) -> &Arc<ZfsTelemetryCounters> {
+        &self.telemetry
     }
 
     /// Assign an active writer to the currently open TXG (`dmu_tx_assign`).
@@ -245,6 +262,7 @@ impl TxgCoordinator {
         let dirty_bytes = slot.dirty_bytes.load(Ordering::Acquire);
         slot.phase.store(TxgPhase::Idle as usize, Ordering::Release);
         self.committed_txg.store(q_txg, Ordering::Release);
+        self.telemetry.record_txg_sync();
         Ok(TxgSyncRecord {
             txg: q_txg,
             dirty_count,
@@ -286,6 +304,7 @@ impl TxgCoordinator {
             slot.dirty_bytes.store(0, Ordering::Release);
             slot.phase.store(TxgPhase::Idle as usize, Ordering::Release);
         }
+        self.telemetry.record_txg_abort();
         Ok(())
     }
 

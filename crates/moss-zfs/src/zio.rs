@@ -489,11 +489,23 @@ pub struct ZfsArcCache {
     payloads: Box<[Vec<u8>]>,
     tags: Box<[u64]>,
     next_tag: u64,
+    telemetry: crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters>,
 }
 
 impl ZfsArcCache {
     /// Construct a `ZfsArcCache` with `capacity >= 1` resident block slots.
     pub fn new(capacity: usize) -> Result<Self, ZfsError> {
+        Self::with_telemetry(
+            capacity,
+            crate::sync_prim::Arc::new(crate::metrics::ZfsTelemetryCounters::new()),
+        )
+    }
+
+    /// Construct a `ZfsArcCache` sharing caller-supplied [`crate::metrics::ZfsTelemetryCounters`].
+    pub fn with_telemetry(
+        capacity: usize,
+        telemetry: crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters>,
+    ) -> Result<Self, ZfsError> {
         let arc = ZfsArc::new(capacity)?;
         let payloads = vec![Vec::new(); capacity].into_boxed_slice();
         let tags = vec![0u64; capacity].into_boxed_slice();
@@ -502,7 +514,14 @@ impl ZfsArcCache {
             payloads,
             tags,
             next_tag: 1,
+            telemetry,
         })
+    }
+
+    /// Shared observability counters for ARC hits, misses, and evictions.
+    #[must_use]
+    pub const fn telemetry(&self) -> &crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters> {
+        &self.telemetry
     }
 
     /// Reference to the underlying [`ZfsArc`] metadata controller.
@@ -554,6 +573,7 @@ impl ZfsArcCache {
             };
             drop(guard);
             if let Some(data) = data {
+                self.telemetry.record_arc_hit();
                 return Ok(ArcCachedRead {
                     data,
                     cache_hit: true,
@@ -562,9 +582,11 @@ impl ZfsArcCache {
             }
         }
 
+        self.telemetry.record_arc_miss();
         let res = read_block_with_accel(dev, bp, ctx, accel)?;
         let tag = self.next_tag;
         self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        let ev_before = self.arc.stats().evictions;
         if let Ok((outcome, guard)) = self.arc.insert_miss_and_pin(key, tag) {
             let slot_idx = guard.slot_idx();
             if outcome == crate::concurrent::ArcInsertOutcome::InsertedMru {
@@ -572,6 +594,9 @@ impl ZfsArcCache {
                 self.tags[slot_idx] = tag;
             }
             drop(guard);
+            let ev_after = self.arc.stats().evictions;
+            self.telemetry
+                .record_arc_evictions(ev_after.saturating_sub(ev_before));
         }
         Ok(ArcCachedRead {
             data: res.data,
@@ -593,12 +618,24 @@ pub struct ConcurrentZfsArcCache {
     arc: ZfsArc,
     slots: Box<[std::sync::RwLock<ConcurrentArcSlot>]>,
     next_tag: core::sync::atomic::AtomicU64,
+    telemetry: crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters>,
 }
 
 #[cfg(feature = "std")]
 impl ConcurrentZfsArcCache {
     /// Construct a concurrent `ConcurrentZfsArcCache` with `capacity >= 1` resident block slots.
     pub fn new(capacity: usize) -> Result<Self, ZfsError> {
+        Self::with_telemetry(
+            capacity,
+            crate::sync_prim::Arc::new(crate::metrics::ZfsTelemetryCounters::new()),
+        )
+    }
+
+    /// Construct a `ConcurrentZfsArcCache` sharing caller-supplied [`crate::metrics::ZfsTelemetryCounters`].
+    pub fn with_telemetry(
+        capacity: usize,
+        telemetry: crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters>,
+    ) -> Result<Self, ZfsError> {
         let arc = ZfsArc::new(capacity)?;
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
@@ -611,7 +648,14 @@ impl ConcurrentZfsArcCache {
             arc,
             slots: slots.into_boxed_slice(),
             next_tag: core::sync::atomic::AtomicU64::new(1),
+            telemetry,
         })
+    }
+
+    /// Shared observability counters for ARC hits, misses, and evictions.
+    #[must_use]
+    pub const fn telemetry(&self) -> &crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters> {
+        &self.telemetry
     }
 
     /// Reference to the underlying [`ZfsArc`] metadata controller.
@@ -671,6 +715,7 @@ impl ConcurrentZfsArcCache {
             };
             drop(guard);
             if let Some(data) = hit_data {
+                self.telemetry.record_arc_hit();
                 return Ok(ArcCachedRead {
                     data,
                     cache_hit: true,
@@ -679,8 +724,10 @@ impl ConcurrentZfsArcCache {
             }
         }
 
+        self.telemetry.record_arc_miss();
         let res = read_block_with_accel(dev, bp, ctx, accel)?;
         let tag = self.next_tag.fetch_add(1, Ordering::AcqRel);
+        let ev_before = self.arc.stats().evictions;
         if let Ok((outcome, guard)) = self.arc.insert_miss_and_pin(key, tag) {
             let slot_idx = guard.slot_idx();
             if outcome == ArcInsertOutcome::InsertedMru {
@@ -693,6 +740,9 @@ impl ConcurrentZfsArcCache {
                 };
             }
             drop(guard);
+            let ev_after = self.arc.stats().evictions;
+            self.telemetry
+                .record_arc_evictions(ev_after.saturating_sub(ev_before));
         }
         Ok(ArcCachedRead {
             data: res.data,

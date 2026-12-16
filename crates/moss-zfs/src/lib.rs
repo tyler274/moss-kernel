@@ -33,6 +33,7 @@ pub mod error;
 pub mod label;
 #[cfg(all(test, loom))]
 pub mod loom_tests;
+pub mod metrics;
 pub mod nvlist;
 pub mod pool;
 #[cfg(all(test, not(target_os = "none"), not(miri), not(loom)))]
@@ -83,6 +84,10 @@ pub use label::{
     VDEV_LABEL_START_SIZE, VDEV_LABELS, VdevProbe, aligned_vdev_size, probe_vdev,
     probe_vdev_with_max_txg, read_vdev_label, scan_and_elect_uberblock, vdev_label_bases,
     vdev_label_offset,
+};
+pub use metrics::{
+    ZIO_HIST_BUCKETS, ZfsTelemetryCounters, ZfsTelemetrySnapshot, ZioLatencyHistogram,
+    ZioLatencyHistogramSnapshot, zio_bucket_upper_bound, zio_latency_bucket,
 };
 pub use nvlist::{
     MAX_RECURSION_DEPTH, NvDataType, NvList, NvPair, NvValue, VdevLabelConfig, VdevTreeConfig,
@@ -205,6 +210,18 @@ pub trait BlockDeviceMut: BlockDevice {
     /// Flush / persist all previously written bytes to stable storage before uberblock commit.
     fn flush(&mut self) -> Result<(), ZfsError> {
         Ok(())
+    }
+
+    /// Whether writes are mapped as RAIDZ parity stripes (`RaidzVdev::write_at` pads/maps
+    /// columns directly without trailing single-disk zero-padding writes).
+    fn is_raidz(&self) -> bool {
+        false
+    }
+
+    /// Write an uberblock ring slot (`L0..L3`), broadcasting across child leaves for
+    /// compound vdevs (`RaidzVdev`) even when virtual DVA space overlaps `L2`/`L3` offsets.
+    fn write_uberblock(&mut self, slot_off: u64, data: &[u8]) -> Result<(), ZfsError> {
+        self.write_at(slot_off, data)
     }
 
     /// Optional column-level scrub and self-healing repair hook for compound vdevs

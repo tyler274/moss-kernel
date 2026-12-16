@@ -1,26 +1,27 @@
-//! Shared minimal OpenZFS pool image builder for host unit/proptest/crash-chaos tests.
+//! Shared minimal OpenZFS pool image builder for host unit/proptest/crash-chaos/oracle tests.
 //!
 //! Uses only public `moss_zfs` APIs (`NvList`, `DnodePhys`, `Blkptr`, `Uberblock`,
-//! `encode_micro_zap`, `encode_fat_zap`, `encode_sm1`, `format_vdev_phys`, etc.) so it
-//! works seamlessly both from unit tests inside `src/` and integration tests under `tests/`,
-//! without depending on external OpenZFS binaries or `/tmp` fixture files.
+//! `encode_micro_zap`, `encode_fat_zap`, `encode_sm1`, `format_vdev_phys`, `vdev_raidz_map_alloc`,
+//! `raidz_generate_parity`, etc.) to synthesize both single-vdev and multi-disk RAIDZ1/RAIDZ2 pools.
+
+#![allow(dead_code)]
 
 use super::zfs_root::blkptr::DMU_OT_DNODE;
 use super::zfs_root::dmu::encode_micro_zap;
 use super::zfs_root::label::{VDEV_PHYS_OFFSET, VDEV_UBERBLOCK_RING_OFFSET, format_vdev_phys};
 use super::zfs_root::{
     Blkptr, ChecksumAlgorithm, CompressionAlgo, DnodePhys, Dva, Endianness, FatZapValue, NvList,
-    NvValue, S_IFDIR, SA_MAGIC, SPA_VERSION_FEATURES, SpaceMapOp, UBERBLOCK_MAGIC, Uberblock,
-    VDEV_LABEL_START_SIZE, VDEV_LABELS, compute_block_checksum, encode_fat_zap, encode_sm_debug,
-    encode_sm1, uberblock_size_for_ashift, vdev_label_offset,
+    NvValue, RaidzParity, S_IFDIR, SA_MAGIC, SPA_VERSION_FEATURES, SpaceMapOp, UBERBLOCK_MAGIC,
+    Uberblock, VDEV_LABEL_START_SIZE, VDEV_LABELS, compute_block_checksum, encode_fat_zap,
+    encode_sm_debug, encode_sm1, raidz_generate_parity, raidz_map_geometry,
+    uberblock_size_for_ashift, vdev_label_offset, vdev_raidz_map_alloc,
 };
 
 const POOL_SIZE: usize = 8 * 1024 * 1024;
 const ASHIFT: u64 = 12;
 const BLK_SZ: usize = 4096;
 const METASLAB_SHIFT: u64 = 20; // 1 MiB
-const METASLAB_COUNT: usize = 3; // 3 MiB usable pool space (4 MiB start + 3 MiB + 512 KiB end < 8 MiB)
-const ASIZE: u64 = (METASLAB_COUNT as u64) << METASLAB_SHIFT;
+const METASLAB_COUNT: usize = 3; // 3 MiB usable on single disk (<= 3.5 MiB available after 4.5 MiB labels)
 const INIT_TXG: u64 = 4;
 
 const DMU_OT_OBJECT_DIRECTORY: u8 = 1;
@@ -43,24 +44,39 @@ const DMU_OT_DEADLIST: u8 = 50;
 const DNODE_FLAG_USED_BYTES: u8 = 1 << 0;
 
 struct PoolBuilder {
-    img: Vec<u8>,
+    disks: Vec<Vec<u8>>,
+    raidz: Option<(RaidzParity, usize)>,
     next_rel_off: u64,
     endian: Endianness,
 }
 
 impl PoolBuilder {
-    fn new() -> Self {
+    fn new(raidz: Option<(RaidzParity, usize)>) -> Self {
+        let count = raidz.map_or(1, |(_, dcols)| dcols);
         Self {
-            img: vec![0u8; POOL_SIZE],
+            disks: vec![vec![0u8; POOL_SIZE]; count],
+            raidz,
             next_rel_off: 0,
             endian: Endianness::Little,
         }
     }
 
-    fn alloc_blocks(&mut self, len: usize) -> u64 {
-        assert_eq!(len % BLK_SZ, 0);
+    fn asize_for(&self, data_len: usize) -> u64 {
+        let sector = 1u64 << ASHIFT;
+        let single = (data_len as u64).max(sector).next_multiple_of(sector);
+        if let Some((parity, dcols)) = self.raidz {
+            raidz_map_geometry(0, single, ASHIFT as u32, dcols, parity)
+                .expect("valid raidz geometry")
+                .asize
+        } else {
+            single
+        }
+    }
+
+    fn alloc_span(&mut self, asize: u64) -> u64 {
+        assert_eq!(asize % (BLK_SZ as u64), 0);
         let rel = self.next_rel_off;
-        self.next_rel_off += len as u64;
+        self.next_rel_off += asize;
         assert!(
             self.next_rel_off <= (1u64 << METASLAB_SHIFT),
             "synthetic bootstrap allocations must stay inside metaslab 0"
@@ -68,21 +84,64 @@ impl PoolBuilder {
         rel
     }
 
+    fn write_payload_at(&mut self, rel_off: u64, data: &[u8]) {
+        if let Some((parity, dcols)) = self.raidz {
+            let nparity = parity.nparity();
+            let sector = 1usize << ASHIFT;
+            let aligned_size = data.len().max(sector).next_multiple_of(sector);
+            let map =
+                vdev_raidz_map_alloc(rel_off, aligned_size as u64, ASHIFT as u32, dcols, parity)
+                    .expect("raidz map");
+            let stripe_len = map.cols[0].size as usize;
+            let mut data_cols: Vec<Vec<u8>> = Vec::with_capacity(map.cols.len() - map.firstdatacol);
+            let mut cursor = 0usize;
+            for col in map.cols.iter().skip(map.firstdatacol) {
+                let len = col.size as usize;
+                let mut col_buf = vec![0u8; len];
+                if cursor < data.len() {
+                    let take = (data.len() - cursor).min(len);
+                    col_buf[..take].copy_from_slice(&data[cursor..cursor + take]);
+                    cursor += take;
+                }
+                data_cols.push(col_buf);
+            }
+            let data_refs: Vec<&[u8]> = data_cols.iter().map(Vec::as_slice).collect();
+            let mut p_buf = vec![0u8; stripe_len];
+            let mut q_buf = (nparity == 2).then(|| vec![0u8; stripe_len]);
+            raidz_generate_parity(parity, &data_refs, &mut p_buf, q_buf.as_deref_mut())
+                .expect("raidz parity");
+            for (c_idx, col) in map.cols.iter().enumerate() {
+                let phys = (VDEV_LABEL_START_SIZE + col.offset) as usize;
+                let bytes: &[u8] = if c_idx == 0 {
+                    &p_buf
+                } else if nparity == 2 && c_idx == 1 {
+                    q_buf.as_deref().expect("q_buf")
+                } else {
+                    &data_cols[c_idx - map.firstdatacol]
+                };
+                self.disks[col.devidx][phys..phys + bytes.len()].copy_from_slice(bytes);
+            }
+        } else {
+            let phys = (VDEV_LABEL_START_SIZE + rel_off) as usize;
+            self.disks[0][phys..phys + data.len()].copy_from_slice(data);
+        }
+    }
+
     fn write_block_at(
         &mut self,
         rel_off: u64,
+        asize: u64,
         data: &[u8],
         otype: u8,
         level: u8,
         fill: u64,
     ) -> Blkptr {
-        let phys = (VDEV_LABEL_START_SIZE + rel_off) as usize;
-        self.img[phys..phys + data.len()].copy_from_slice(data);
+        self.write_payload_at(rel_off, data);
         let cksum = compute_block_checksum(ChecksumAlgorithm::Fletcher4, self.endian, data, None)
             .expect("fletcher4 checksum");
         let sz = data.len() as u64;
         let mut bp = Blkptr::zero();
-        bp.dva[0] = Dva::from_fields(0, rel_off, sz, false);
+        bp.dva[0] = Dva::from_fields(0, rel_off, asize, false);
         bp.prop = Blkptr::pack_prop(
             sz,
             sz,
@@ -101,32 +160,9 @@ impl PoolBuilder {
     }
 
     fn alloc_and_write(&mut self, data: &[u8], otype: u8, level: u8, fill: u64) -> Blkptr {
-        let padded_len = data.len().max(BLK_SZ).next_multiple_of(BLK_SZ);
-        let rel = self.alloc_blocks(padded_len);
-        // Zero-pad only if caller gave < 4 KiB; note BP lsize/psize is data.len() when >= 512.
-        let phys = (VDEV_LABEL_START_SIZE + rel) as usize;
-        self.img[phys..phys + data.len()].copy_from_slice(data);
-        let cksum = compute_block_checksum(ChecksumAlgorithm::Fletcher4, self.endian, data, None)
-            .expect("fletcher4 checksum");
-        let sz = data.len() as u64;
-        let asz = sz.next_multiple_of(1u64 << ASHIFT);
-        let mut bp = Blkptr::zero();
-        bp.dva[0] = Dva::from_fields(0, rel, asz, false);
-        bp.prop = Blkptr::pack_prop(
-            sz,
-            sz,
-            CompressionAlgo::Off,
-            ChecksumAlgorithm::Fletcher4,
-            otype,
-            level,
-            false,
-            false,
-            self.endian,
-        );
-        bp.birth_word = [0, INIT_TXG];
-        bp.fill = fill;
-        bp.cksum = cksum;
-        bp
+        let asize = self.asize_for(data.len());
+        let rel = self.alloc_span(asize);
+        self.write_block_at(rel, asize, data, otype, level, fill)
     }
 }
 
@@ -153,8 +189,6 @@ fn make_zap_dn(otype: u8, bp: Blkptr, blk_sz: usize, endian: Endianness) -> Dnod
 }
 
 fn make_root_dir_sa_bonus(endian: Endianness) -> Vec<u8> {
-    // SA header (8B): layout 2, hdr_size = 8 bytes (1 word) -> (1 << 10) | 2 = 0x0402.
-    // Followed by 7 u64 attrs (56B) + 4 [u64; 2] attrs (64B) = 128B total.
     let mut bonus = vec![0u8; 128];
     let magic_bytes = match endian {
         Endianness::Little => SA_MAGIC.to_le_bytes(),
@@ -169,12 +203,11 @@ fn make_root_dir_sa_bonus(endian: Endianness) -> Vec<u8> {
     bonus[4..6].copy_from_slice(&info_bytes);
 
     let mode = u64::from(S_IFDIR | 0o755);
-    bonus[8..16].copy_from_slice(&endian.write_u64(mode)); // ZPL_MODE
-    bonus[16..24].copy_from_slice(&endian.write_u64(2)); // ZPL_SIZE
-    bonus[24..32].copy_from_slice(&endian.write_u64(2)); // ZPL_LINKS
-    // uid=0, gid=0
-    bonus[48..56].copy_from_slice(&endian.write_u64(3)); // ZPL_PARENT (root dir is obj 3)
-    bonus[56..64].copy_from_slice(&endian.write_u64(INIT_TXG)); // ZPL_GEN
+    bonus[8..16].copy_from_slice(&endian.write_u64(mode));
+    bonus[16..24].copy_from_slice(&endian.write_u64(2));
+    bonus[24..32].copy_from_slice(&endian.write_u64(2));
+    bonus[48..56].copy_from_slice(&endian.write_u64(3));
+    bonus[56..64].copy_from_slice(&endian.write_u64(INIT_TXG));
     let ts = 1_700_000_000u64;
     for off in [64usize, 80, 96, 112] {
         bonus[off..off + 8].copy_from_slice(&endian.write_u64(ts));
@@ -213,8 +246,6 @@ fn build_sa_attr_zap_blocks(endian: Endianness) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         endian,
     )
     .expect("layouts fatzap");
-    // Patch the single entry (chunk 0 at chunks_offset = 112 for 1024B leaf) from
-    // `int_size = 1, num_ints = 22` to `int_size = 2, num_ints = 11` so `as_u16_vec` succeeds.
     let eoff = 112usize;
     lay_leaf[eoff + 1] = 2;
     let num_ints = match endian {
@@ -225,14 +256,10 @@ fn build_sa_attr_zap_blocks(endian: Endianness) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (reg_blk, lay_hdr, lay_leaf)
 }
 
-/// Build a self-contained, 100% valid 16 MiB OpenZFS pool image containing dataset `"testpool"`.
-pub fn build_minimal_synthetic_pool() -> Vec<u8> {
-    let mut b = PoolBuilder::new();
+fn build_pool_disks(raidz: Option<(RaidzParity, usize)>) -> Vec<Vec<u8>> {
+    let mut b = PoolBuilder::new(raidz);
     let e = b.endian;
 
-    // -----------------------------------------------------------------------
-    // 1. Build dataset "testpool" objects (1..=5) and dataset objset_phys_t
-    // -----------------------------------------------------------------------
     let (reg_blk, lay_hdr, lay_leaf) = build_sa_attr_zap_blocks(e);
     let reg_bp = b.alloc_and_write(&reg_blk, DMU_OT_SA_ATTR_REGISTRATION, 0, 1);
     let lay_bp0 = b.alloc_and_write(&lay_hdr, DMU_OT_SA_ATTR_LAYOUTS, 0, 1);
@@ -320,21 +347,9 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
     };
     let mut ds_objset = vec![0u8; 4096];
     ds_meta_dn.write_to(&mut ds_objset[..512]).expect("ds meta");
-    ds_objset[704..712].copy_from_slice(&e.write_u64(2)); // DMU_OST_ZFS = 2
+    ds_objset[704..712].copy_from_slice(&e.write_u64(2));
     let ds_bp = b.alloc_and_write(&ds_objset, DMU_OT_OBJSET, 0, 1);
 
-    // -----------------------------------------------------------------------
-    // 2. Build MOS objects:
-    //    1 = DMU_POOL_DIRECTORY_OBJECT ("root_dataset" -> 2)
-    //    2 = root dsl_dir (head=3, child_dir=4, props=7)
-    //    3 = root dsl_dataset ("testpool", snapnames=8, deadlist=9, ds_bp)
-    //    4 = root child_dir_zapobj (empty)
-    //    5 = metaslab_array ([10, 11, 12, 13])
-    //    7 = root props_zapobj (empty)
-    //    8 = root snapnames_zapobj (empty)
-    //    9 = root deadlist (empty microZAP)
-    //    10..=13 = metaslab 0..3 space map objects (initialized empty; ms 0 filled last!)
-    // -----------------------------------------------------------------------
     let obj_dir_blk = encode_micro_zap(
         &[("root_dataset", 2), ("empty_bpobj", 14)],
         0x5a46_5311,
@@ -343,44 +358,44 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
     )
     .unwrap();
     let obj_dir_bp = b.alloc_and_write(&obj_dir_blk, DMU_OT_OBJECT_DIRECTORY, 0, 1);
-
     let child_dir_blk = encode_micro_zap(&[], 0x5a46_5312, 512, e).unwrap();
     let child_dir_bp = b.alloc_and_write(&child_dir_blk, DMU_OT_DSL_DIR_CHILD_MAP, 0, 1);
-
     let props_blk = encode_micro_zap(&[], 0x5a46_5313, 512, e).unwrap();
     let props_bp = b.alloc_and_write(&props_blk, DMU_OT_DSL_PROPS, 0, 1);
-
     let snap_blk = encode_micro_zap(&[], 0x5a46_5314, 512, e).unwrap();
     let snap_bp = b.alloc_and_write(&snap_blk, DMU_OT_DSL_DATASET_SNAP_MAP, 0, 1);
-
     let deadlist_blk = encode_micro_zap(&[], 0x5a46_5315, 512, e).unwrap();
     let deadlist_bp = b.alloc_and_write(&deadlist_blk, DMU_OT_DEADLIST, 0, 1);
 
+    let ms_count = if let Some((_, dcols)) = raidz {
+        METASLAB_COUNT * dcols
+    } else {
+        METASLAB_COUNT
+    };
     let mut ms_arr_blk = vec![0u8; 512];
-    for i in 0..METASLAB_COUNT {
+    for i in 0..ms_count {
         let sm_obj = 10u64 + i as u64;
         ms_arr_blk[i * 8..(i + 1) * 8].copy_from_slice(&e.write_u64(sm_obj));
     }
     let ms_arr_bp = b.alloc_and_write(&ms_arr_blk, DMU_OT_OBJECT_ARRAY, 0, 1);
 
-    // Reserve exact 4 KiB blocks for sm10..sm13, MOS meta_dnode (16 KiB = 32 dnodes -> 14 used),
-    // and MOS objset (4 KiB). Nothing allocates after `mos_objset_rel`, so we know the exact
-    // allocated byte span `[0 .. b.next_rel_off)` for metaslab 0's space map!
-    let sm0_rel = b.alloc_blocks(BLK_SZ);
-    let mos_dnodes0_rel = b.alloc_blocks(16384);
-    let mos_dnodes1_rel = b.alloc_blocks(16384);
-    let mos_dnodes2_rel = b.alloc_blocks(16384);
-    let mos_objset_rel = b.alloc_blocks(BLK_SZ);
+    let sm0_asize = b.asize_for(BLK_SZ);
+    let sm0_rel = b.alloc_span(sm0_asize);
+    let mos_dn_asize = b.asize_for(16384);
+    let mos_dnodes0_rel = b.alloc_span(mos_dn_asize);
+    let mos_dnodes1_rel = b.alloc_span(mos_dn_asize);
+    let mos_dnodes2_rel = b.alloc_span(mos_dn_asize);
+    let mos_os_asize = b.asize_for(BLK_SZ);
+    let mos_objset_rel = b.alloc_span(mos_os_asize);
     let total_bootstrap_bytes = b.next_rel_off;
 
-    // Encode metaslab 0 space map with [SM_DEBUG(txg=4), SM1(Alloc, 0, blocks)].
     let blocks = total_bootstrap_bytes >> ASHIFT;
     let dbg_w = encode_sm_debug(2, 1, INIT_TXG);
     let alloc_w = encode_sm1(SpaceMapOp::Alloc, 0, blocks).expect("sm1 alloc");
     let mut sm0_blk = vec![0u8; BLK_SZ];
     sm0_blk[0..8].copy_from_slice(&e.write_u64(dbg_w));
     sm0_blk[8..16].copy_from_slice(&e.write_u64(alloc_w));
-    let sm0_bp = b.write_block_at(sm0_rel, &sm0_blk, DMU_OT_SPACE_MAP, 0, 1);
+    let sm0_bp = b.write_block_at(sm0_rel, sm0_asize, &sm0_blk, DMU_OT_SPACE_MAP, 0, 1);
 
     let mut mos_dnodes = vec![0u8; 16384];
     write_dn(
@@ -390,10 +405,10 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
     );
 
     let mut ddir_bonus = vec![0u8; 256];
-    ddir_bonus[0..8].copy_from_slice(&e.write_u64(1_700_000_000)); // creation_time
-    ddir_bonus[8..16].copy_from_slice(&e.write_u64(3)); // head_dataset_obj = 3
-    ddir_bonus[32..40].copy_from_slice(&e.write_u64(4)); // child_dir_zapobj = 4
-    ddir_bonus[80..88].copy_from_slice(&e.write_u64(7)); // props_zapobj = 7
+    ddir_bonus[0..8].copy_from_slice(&e.write_u64(1_700_000_000));
+    ddir_bonus[8..16].copy_from_slice(&e.write_u64(3));
+    ddir_bonus[32..40].copy_from_slice(&e.write_u64(4));
+    ddir_bonus[80..88].copy_from_slice(&e.write_u64(7));
     let ddir_dn = DnodePhys {
         dn_type: DMU_OT_DSL_DIR,
         dn_indblkshift: 14,
@@ -416,13 +431,13 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
     write_dn(&mut mos_dnodes, 2, &ddir_dn);
 
     let mut dset_bonus = vec![0u8; 320];
-    dset_bonus[0..8].copy_from_slice(&e.write_u64(2)); // dir_obj = 2
-    dset_bonus[32..40].copy_from_slice(&e.write_u64(8)); // snapnames_zapobj = 8
-    dset_bonus[48..56].copy_from_slice(&e.write_u64(1_700_000_000)); // creation_time
-    dset_bonus[56..64].copy_from_slice(&e.write_u64(INIT_TXG)); // creation_txg
-    dset_bonus[64..72].copy_from_slice(&e.write_u64(9)); // deadlist_obj = 9
-    dset_bonus[104..112].copy_from_slice(&e.write_u64(0x1234_5678_0000_0001)); // fsid_guid
-    dset_bonus[112..120].copy_from_slice(&e.write_u64(0x1234_5678_0000_0002)); // guid
+    dset_bonus[0..8].copy_from_slice(&e.write_u64(2));
+    dset_bonus[32..40].copy_from_slice(&e.write_u64(8));
+    dset_bonus[48..56].copy_from_slice(&e.write_u64(1_700_000_000));
+    dset_bonus[56..64].copy_from_slice(&e.write_u64(INIT_TXG));
+    dset_bonus[64..72].copy_from_slice(&e.write_u64(9));
+    dset_bonus[104..112].copy_from_slice(&e.write_u64(0x1234_5678_0000_0001));
+    dset_bonus[112..120].copy_from_slice(&e.write_u64(0x1234_5678_0000_0002));
     dset_bonus[128..256].copy_from_slice(&ds_bp.to_bytes(e));
     let dset_dn = DnodePhys {
         dn_type: DMU_OT_DSL_DATASET,
@@ -470,14 +485,13 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
         &make_zap_dn(DMU_OT_DEADLIST, deadlist_bp, 512, e),
     );
 
-    // Space map dnodes 10..=13 (metaslab 0 has 16 bytes + total_bootstrap_bytes; ms 1..=3 empty)
-    for ms_idx in 0..METASLAB_COUNT {
+    for ms_idx in 0..ms_count {
         let obj = 10u64 + ms_idx as u64;
         let mut sm_bonus = vec![0u8; 320];
-        sm_bonus[0..8].copy_from_slice(&e.write_u64(obj)); // smp_object
+        sm_bonus[0..8].copy_from_slice(&e.write_u64(obj));
         if ms_idx == 0 {
-            sm_bonus[8..16].copy_from_slice(&e.write_u64(16)); // smp_length
-            sm_bonus[16..24].copy_from_slice(&e.write_u64(total_bootstrap_bytes)); // smp_alloc
+            sm_bonus[8..16].copy_from_slice(&e.write_u64(16));
+            sm_bonus[16..24].copy_from_slice(&e.write_u64(total_bootstrap_bytes));
         }
         let sm_dn = DnodePhys {
             dn_type: DMU_OT_SPACE_MAP,
@@ -505,31 +519,52 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
         write_dn(&mut mos_dnodes, obj as usize, &sm_dn);
     }
 
-    // Object 14: empty_bpobj (DMU_OT_BPOBJ = 18 with empty 32-byte bonus)
+    // Object 14: empty_bpobj (DMU_OT_BPOBJ = 5 with empty 48-byte DMU_OT_BPOBJ_HDR = 6 bonus)
     let empty_bpobj_dn = DnodePhys {
-        dn_type: 18,
-        dn_indblkshift: 14,
+        dn_type: 5,
+        dn_indblkshift: 17,
         dn_nlevels: 1,
         dn_nblkptr: 1,
-        dn_bonustype: 18,
+        dn_bonustype: 6,
         dn_checksum: 0,
         dn_compress: 0,
         dn_flags: DNODE_FLAG_USED_BYTES,
-        dn_datablkszsec: 1,
-        dn_bonuslen: 32,
+        dn_datablkszsec: 256,
+        dn_bonuslen: 48,
         dn_extra_slots: 0,
         dn_maxblkid: 0,
         dn_used: 0,
         blkptrs: vec![Blkptr::zero()],
-        bonus: vec![0u8; 32],
+        bonus: vec![0u8; 48],
         spill_bp: None,
         endian: e,
     };
     write_dn(&mut mos_dnodes, 14, &empty_bpobj_dn);
 
-    let mos_dnodes0_bp = b.write_block_at(mos_dnodes0_rel, &mos_dnodes, DMU_OT_DNODE, 0, 15);
-    let mos_dnodes1_bp = b.write_block_at(mos_dnodes1_rel, &vec![0u8; 16384], DMU_OT_DNODE, 0, 0);
-    let mos_dnodes2_bp = b.write_block_at(mos_dnodes2_rel, &vec![0u8; 16384], DMU_OT_DNODE, 0, 0);
+    let mos_dnodes0_bp = b.write_block_at(
+        mos_dnodes0_rel,
+        mos_dn_asize,
+        &mos_dnodes,
+        DMU_OT_DNODE,
+        0,
+        (10 + ms_count) as u64,
+    );
+    let mos_dnodes1_bp = b.write_block_at(
+        mos_dnodes1_rel,
+        mos_dn_asize,
+        &vec![0u8; 16384],
+        DMU_OT_DNODE,
+        0,
+        0,
+    );
+    let mos_dnodes2_bp = b.write_block_at(
+        mos_dnodes2_rel,
+        mos_dn_asize,
+        &vec![0u8; 16384],
+        DMU_OT_DNODE,
+        0,
+        0,
+    );
     let mos_meta_dn = DnodePhys {
         dn_type: DMU_OT_DNODE,
         dn_indblkshift: 14,
@@ -553,37 +588,56 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
     };
     let mut mos_objset = vec![0u8; BLK_SZ];
     mos_meta_dn.write_to(&mut mos_objset[..512]).unwrap();
-    // DMU_OST_META = 0
-    let rootbp = b.write_block_at(mos_objset_rel, &mos_objset, DMU_OT_OBJSET, 0, 1);
+    let rootbp = b.write_block_at(
+        mos_objset_rel,
+        mos_os_asize,
+        &mos_objset,
+        DMU_OT_OBJSET,
+        0,
+        1,
+    );
 
-    // -----------------------------------------------------------------------
-    // 3. Write VDEV labels L0..L3 + initial Uberblock (txg = 4)
-    // -----------------------------------------------------------------------
-    let mut vdev_tree = NvList::new();
-    vdev_tree.insert("type", NvValue::String(String::from("file")));
-    vdev_tree.insert("id", NvValue::Uint64(0));
-    vdev_tree.insert("guid", NvValue::Uint64(0x1122_3344_5566_7788));
-    vdev_tree.insert("ashift", NvValue::Uint64(ASHIFT));
-    vdev_tree.insert("asize", NvValue::Uint64(ASIZE));
-    vdev_tree.insert("metaslab_array", NvValue::Uint64(5));
-    vdev_tree.insert("metaslab_shift", NvValue::Uint64(METASLAB_SHIFT));
-
-    let mut cfg = NvList::new();
-    cfg.insert("version", NvValue::Uint64(SPA_VERSION_FEATURES));
-    cfg.insert("name", NvValue::String(String::from("testpool")));
-    cfg.insert("state", NvValue::Uint64(0));
-    cfg.insert("txg", NvValue::Uint64(INIT_TXG));
-    cfg.insert("pool_guid", NvValue::Uint64(0x5544_3322_1100_0001));
-    cfg.insert("top_guid", NvValue::Uint64(0x1122_3344_5566_7788));
-    cfg.insert("guid", NvValue::Uint64(0x1122_3344_5566_7788));
-    cfg.insert("vdev_children", NvValue::Uint64(1));
-    cfg.insert("vdev_tree", NvValue::NvList(vdev_tree));
+    let top_guid = 0x1122_3344_5566_7700u64;
+    let total_asize = (ms_count as u64) << METASLAB_SHIFT;
+    let vdev_tree = if let Some((parity, dcols)) = raidz {
+        let mut children = Vec::with_capacity(dcols);
+        for c in 0..dcols {
+            let mut leaf = NvList::new();
+            leaf.insert("type", NvValue::String(String::from("file")));
+            leaf.insert("id", NvValue::Uint64(c as u64));
+            leaf.insert("guid", NvValue::Uint64(0x2200_0000_0000_0001 + c as u64));
+            leaf.insert("path", NvValue::String(format!("/dev/raidz{c}")));
+            leaf.insert("ashift", NvValue::Uint64(ASHIFT));
+            children.push(leaf);
+        }
+        let mut vt = NvList::new();
+        vt.insert("type", NvValue::String(String::from("raidz")));
+        vt.insert("id", NvValue::Uint64(0));
+        vt.insert("guid", NvValue::Uint64(top_guid));
+        vt.insert("nparity", NvValue::Uint64(parity.nparity() as u64));
+        vt.insert("ashift", NvValue::Uint64(ASHIFT));
+        vt.insert("asize", NvValue::Uint64(total_asize));
+        vt.insert("metaslab_array", NvValue::Uint64(5));
+        vt.insert("metaslab_shift", NvValue::Uint64(METASLAB_SHIFT));
+        vt.insert("children", NvValue::NvListArray(children));
+        vt
+    } else {
+        let mut vt = NvList::new();
+        vt.insert("type", NvValue::String(String::from("file")));
+        vt.insert("id", NvValue::Uint64(0));
+        vt.insert("guid", NvValue::Uint64(top_guid));
+        vt.insert("ashift", NvValue::Uint64(ASHIFT));
+        vt.insert("asize", NvValue::Uint64(total_asize));
+        vt.insert("metaslab_array", NvValue::Uint64(5));
+        vt.insert("metaslab_shift", NvValue::Uint64(METASLAB_SHIFT));
+        vt
+    };
 
     let ub = Uberblock {
         magic: UBERBLOCK_MAGIC,
         version: SPA_VERSION_FEATURES,
         txg: INIT_TXG,
-        guid_sum: 0x1122_3344_5566_7788,
+        guid_sum: top_guid,
         timestamp: 1_700_000_000,
         rootbp,
         software_version: SPA_VERSION_FEATURES,
@@ -596,21 +650,50 @@ pub fn build_minimal_synthetic_pool() -> Vec<u8> {
     let ub_sz = uberblock_size_for_ashift(ASHIFT);
     let slot = (INIT_TXG as usize) & 31;
 
-    for l in 0..VDEV_LABELS {
-        let phys_off = vdev_label_offset(POOL_SIZE as u64, l, VDEV_PHYS_OFFSET as u64).unwrap();
-        let phys = format_vdev_phys(&cfg, phys_off, e).unwrap();
-        b.img[phys_off as usize..phys_off as usize + phys.len()].copy_from_slice(&phys);
+    for (disk_idx, disk_img) in b.disks.iter_mut().enumerate() {
+        let leaf_guid = if raidz.is_some() {
+            0x2200_0000_0000_0001 + disk_idx as u64
+        } else {
+            top_guid
+        };
+        let mut cfg = NvList::new();
+        cfg.insert("version", NvValue::Uint64(SPA_VERSION_FEATURES));
+        cfg.insert("name", NvValue::String(String::from("testpool")));
+        cfg.insert("state", NvValue::Uint64(0));
+        cfg.insert("txg", NvValue::Uint64(INIT_TXG));
+        cfg.insert("pool_guid", NvValue::Uint64(0x5544_3322_1100_0001));
+        cfg.insert("top_guid", NvValue::Uint64(top_guid));
+        cfg.insert("guid", NvValue::Uint64(leaf_guid));
+        cfg.insert("vdev_children", NvValue::Uint64(1));
+        cfg.insert("vdev_tree", NvValue::NvList(vdev_tree.clone()));
 
-        let ub_off = vdev_label_offset(
-            POOL_SIZE as u64,
-            l,
-            (VDEV_UBERBLOCK_RING_OFFSET + slot * ub_sz) as u64,
-        )
-        .unwrap();
-        let mut slot_buf = vec![0u8; ub_sz];
-        ub.write_slot(&mut slot_buf, ub_off, e).unwrap();
-        b.img[ub_off as usize..ub_off as usize + ub_sz].copy_from_slice(&slot_buf);
+        for l in 0..VDEV_LABELS {
+            let phys_off = vdev_label_offset(POOL_SIZE as u64, l, VDEV_PHYS_OFFSET as u64).unwrap();
+            let phys = format_vdev_phys(&cfg, phys_off, e).unwrap();
+            disk_img[phys_off as usize..phys_off as usize + phys.len()].copy_from_slice(&phys);
+
+            let ub_off = vdev_label_offset(
+                POOL_SIZE as u64,
+                l,
+                (VDEV_UBERBLOCK_RING_OFFSET + slot * ub_sz) as u64,
+            )
+            .unwrap();
+            let mut slot_buf = vec![0u8; ub_sz];
+            ub.write_slot(&mut slot_buf, ub_off, e).unwrap();
+            disk_img[ub_off as usize..ub_off as usize + ub_sz].copy_from_slice(&slot_buf);
+        }
     }
 
-    b.img
+    b.disks
+}
+
+/// Build a self-contained 8 MiB single-vdev OpenZFS pool containing dataset `"testpool"`.
+pub fn build_minimal_synthetic_pool() -> Vec<u8> {
+    build_pool_disks(None).into_iter().next().unwrap()
+}
+
+/// Build a self-contained multi-disk RAIDZ1/RAIDZ2 OpenZFS pool (`8 MiB` per disk)
+/// containing dataset `"testpool"`.
+pub fn build_minimal_synthetic_raidz_pool(parity: RaidzParity, dcols: usize) -> Vec<Vec<u8>> {
+    build_pool_disks(Some((parity, dcols)))
 }

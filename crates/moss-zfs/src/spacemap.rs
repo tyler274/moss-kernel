@@ -781,6 +781,8 @@ pub struct MetaslabAllocator {
     pub metaslab_shift: u32,
     pub asize: u64,
     pub metaslab_array_obj: u64,
+    /// Optional RAIDZ geometry `(parity, dcols)` when backed by a RAIDZ top-level vdev.
+    pub raidz: Option<(crate::raidz::RaidzParity, usize)>,
     pub metaslabs: Vec<MetaslabState>,
     /// Log space map objects active in MOS (if `com.delphix:log_spacemap_zap` is present).
     pub log_spacemap_objs: Vec<u64>,
@@ -799,7 +801,17 @@ impl MetaslabAllocator {
         probe: &VdevProbe,
         mos: &ObjsetPhys,
     ) -> Result<Self, ZfsError> {
-        let vt = &probe.best_label().config.vdev_tree;
+        let root_vt = &probe.best_label().config.vdev_tree;
+        let vt = crate::raidz::extract_raidz_tree(root_vt).unwrap_or(root_vt);
+        let raidz = if vt.vdev_type == "raidz" && !vt.children.is_empty() {
+            let nparity = vt.nparity.unwrap_or(1) as usize;
+            Some((
+                crate::raidz::RaidzParity::from_nparity(nparity)?,
+                vt.children.len(),
+            ))
+        } else {
+            None
+        };
         let ashift = vt.ashift.unwrap_or(probe.ashift) as u32;
         let metaslab_shift = vt
             .metaslab_shift
@@ -962,6 +974,7 @@ impl MetaslabAllocator {
             metaslab_shift,
             asize,
             metaslab_array_obj,
+            raidz,
             metaslabs,
             log_spacemap_objs,
             next_ms: 0,
@@ -985,12 +998,20 @@ impl MetaslabAllocator {
         self.metaslabs.iter().map(|m| m.free.total_bytes()).sum()
     }
 
-    /// Round `size` up to a multiple of `1 << ashift` (`asize`).
+    /// Compute the allocated physical size (`asize`) for a `size`-byte block, including
+    /// sector rounding and OpenZFS RAIDZ parity/skip padding when backed by a RAIDZ vdev.
     #[must_use]
-    pub const fn align_asize(&self, size: u64) -> u64 {
+    pub fn align_asize(&self, size: u64) -> u64 {
         let unit = 1u64 << self.ashift;
         let mask = unit - 1;
-        size.saturating_add(mask) & !mask
+        let single = size.max(unit).saturating_add(mask) & !mask;
+        if let Some((parity, dcols)) = self.raidz
+            && let Ok(geom) =
+                crate::raidz::raidz_map_geometry(0, single, self.ashift, dcols, parity)
+        {
+            return geom.asize;
+        }
+        single
     }
 
     /// Allocate `copies` (`1..=3`) distinct CoW DVAs of physical size `psize_bytes`.

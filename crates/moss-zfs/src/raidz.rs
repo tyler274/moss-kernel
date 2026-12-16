@@ -22,7 +22,9 @@ use crate::label::{
     probe_vdev_with_max_txg, read_vdev_label, vdev_label_offset,
 };
 use crate::nvlist::{NvValue, VdevTreeConfig};
-use crate::uberblock::{Uberblock, compare_uberblocks, uberblock_size_for_ashift};
+use crate::uberblock::{
+    ElectedUberblock, Uberblock, compare_uberblocks, uberblock_size_for_ashift,
+};
 use crate::{BlockDevice, BlockDeviceMut, DvaScrubOutcome};
 
 /// Maximum data columns supported by `GF(2^8)` (`2` has multiplicative order `255`).
@@ -725,6 +727,8 @@ pub struct RaidzVdev<D: BlockDevice> {
     pool_guid: u64,
     vdev_guid: u64,
     child_guids: Vec<u64>,
+    telemetry: crate::metrics::ZfsTelemetryCounters,
+    latency_hist: crate::metrics::ZioLatencyHistogram,
 }
 
 impl<D: BlockDevice> RaidzVdev<D> {
@@ -902,7 +906,21 @@ impl<D: BlockDevice> RaidzVdev<D> {
             pool_guid,
             vdev_guid,
             child_guids,
+            telemetry: crate::metrics::ZfsTelemetryCounters::new(),
+            latency_hist: crate::metrics::ZioLatencyHistogram::new(),
         })
+    }
+
+    /// Observability counters tracking parity reconstructions, repairs, and checksum mismatches.
+    #[must_use]
+    pub const fn telemetry(&self) -> &crate::metrics::ZfsTelemetryCounters {
+        &self.telemetry
+    }
+
+    /// Lock-free log2 latency histogram covering RAIDZ read/write operations (in bytes/sectors work units).
+    #[must_use]
+    pub const fn latency_hist(&self) -> &crate::metrics::ZioLatencyHistogram {
+        &self.latency_hist
     }
 
     /// Reference to the elected leaf [`VdevProbe`] (labels + highest-TXG uberblock).
@@ -987,6 +1005,8 @@ impl<D: BlockDevice> RaidzVdev<D> {
             pool_guid: 0x5555,
             vdev_guid: 0x9999,
             child_guids: (0..dcols).map(|i| 0x1000 + i as u64).collect(),
+            telemetry: crate::metrics::ZfsTelemetryCounters::new(),
+            latency_hist: crate::metrics::ZioLatencyHistogram::new(),
         }
     }
 
@@ -1076,6 +1096,8 @@ impl<D: BlockDevice> RaidzVdev<D> {
                 if raidz_reconstruct_slices(self.parity, &mut slices, &[f]).is_ok() {
                     let cand = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
                     if check(&cand) {
+                        self.telemetry.record_scrub_checksum_errors(1);
+                        self.telemetry.record_raidz_reconstruct(1);
                         return Ok(cand);
                     }
                 }
@@ -1092,12 +1114,15 @@ impl<D: BlockDevice> RaidzVdev<D> {
                         if raidz_reconstruct_slices(self.parity, &mut slices, &[f1, f2]).is_ok() {
                             let cand = assemble_raidz_data(&cand_cols, map.firstdatacol, psize);
                             if check(&cand) {
+                                self.telemetry.record_scrub_checksum_errors(2);
+                                self.telemetry.record_raidz_reconstruct(1);
                                 return Ok(cand);
                             }
                         }
                     }
                 }
             }
+            self.telemetry.record_scrub_checksum_errors(1);
             return Err(ZfsError::RaidzReconstructionFailed);
         }
 
@@ -1110,9 +1135,11 @@ impl<D: BlockDevice> RaidzVdev<D> {
         }
         let cand = assemble_raidz_data(&reconstructed, map.firstdatacol, psize);
         let Some(check) = verify.as_mut() else {
+            self.telemetry.record_raidz_reconstruct(1);
             return Ok(cand);
         };
         if check(&cand) {
+            self.telemetry.record_raidz_reconstruct(1);
             return Ok(cand);
         }
         // Under RAIDZ2 with 1 missing disk + 1 silently corrupted disk, test pairs.
@@ -1138,7 +1165,7 @@ impl<D: BlockDevice> RaidzVdev<D> {
     }
 }
 
-fn extract_raidz_tree(vt: &VdevTreeConfig) -> Result<&VdevTreeConfig, ZfsError> {
+pub(crate) fn extract_raidz_tree(vt: &VdevTreeConfig) -> Result<&VdevTreeConfig, ZfsError> {
     if vt.vdev_type == "raidz" {
         return Ok(vt);
     }
@@ -1334,6 +1361,7 @@ impl<D: BlockDeviceMut> RaidzVdev<D> {
                         label_healed = true;
                         total_repaired_labels += 1;
                         total_repaired_bytes += VDEV_PHYS_SIZE as u64;
+                        self.telemetry.record_raidz_repair(1);
                     }
                 }
 
@@ -1396,41 +1424,74 @@ fn is_uberblock_ring_range(offset: u64, len: usize, leaf_size: u64) -> bool {
     in_l0 || in_l1 || in_l2 || in_l3
 }
 
+impl<D: BlockDeviceMut> RaidzVdev<D> {
+    fn broadcast_uberblock_write(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        let mut wrote_any = false;
+        let mut last_err = ZfsError::NoValidLabel;
+        for (idx, disk_opt) in self.disks.iter_mut().enumerate() {
+            if (self.faulted_mask & (1u32 << idx)) != 0 {
+                continue;
+            }
+            if let Some(disk) = disk_opt {
+                match disk.write_at(offset, data) {
+                    Ok(()) => wrote_any = true,
+                    Err(e) => last_err = e,
+                }
+            }
+        }
+        if wrote_any {
+            if let Ok((ub, _eck, endian)) = Uberblock::parse_and_verify_slot(data, offset)
+                && compare_uberblocks(&ub, &self.leaf_probe.active_uberblock.uberblock)
+                    != Ordering::Less
+            {
+                let ub_size = uberblock_size_for_ashift(self.leaf_probe.ashift) as u64;
+                let mut label_slot = None;
+                for l_idx in 0..VDEV_LABELS {
+                    if let Ok(ring_start) = vdev_label_offset(
+                        self.leaf_probe.aligned_psize,
+                        l_idx,
+                        VDEV_UBERBLOCK_RING_OFFSET as u64,
+                    ) {
+                        let ring_end =
+                            ring_start + (VDEV_LABEL_SIZE - VDEV_UBERBLOCK_RING_OFFSET) as u64;
+                        if offset >= ring_start && offset < ring_end {
+                            let slot_idx = ((offset - ring_start) / ub_size) as usize;
+                            label_slot = Some((l_idx, slot_idx));
+                            break;
+                        }
+                    }
+                }
+                if let Some((label_index, slot_index)) = label_slot {
+                    self.leaf_probe.active_uberblock = ElectedUberblock {
+                        label_index,
+                        slot_index,
+                        physical_offset: offset,
+                        endian,
+                        uberblock: ub,
+                    };
+                }
+            }
+            Ok(())
+        } else {
+            Err(last_err)
+        }
+    }
+}
+
 impl<D: BlockDeviceMut> BlockDeviceMut for RaidzVdev<D> {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
         if data.is_empty() {
             return Ok(());
         }
-        if self.is_label_range(offset, data.len()) {
-            // Only leaf-identical uberblock ring writes may broadcast across leaves;
-            // raw `vl_vdev_phys` carries per-leaf `guid` and must never be broadcast verbatim.
+        if offset < VDEV_LABEL_START_SIZE {
+            // Only `L0`/`L1` uberblock slots may broadcast via `write_at`; `L2`/`L3` uberblock
+            // commits use `write_uberblock` so virtual DVA offsets >= 4 MiB never collide with `L2`/`L3`.
             if !is_uberblock_ring_range(offset, data.len(), self.leaf_size) {
                 return Err(ZfsError::InvalidRaidz(
                     "vl_vdev_phys labels differ per leaf and cannot be broadcast verbatim",
                 ));
             }
-            let mut wrote_any = false;
-            let mut last_err = ZfsError::NoValidLabel;
-            for (idx, disk_opt) in self.disks.iter_mut().enumerate() {
-                if (self.faulted_mask & (1u32 << idx)) != 0 {
-                    continue;
-                }
-                if let Some(disk) = disk_opt {
-                    match disk.write_at(offset, data) {
-                        Ok(()) => wrote_any = true,
-                        Err(e) => last_err = e,
-                    }
-                }
-            }
-            return if wrote_any { Ok(()) } else { Err(last_err) };
-        }
-
-        if offset < VDEV_LABEL_START_SIZE {
-            return Err(ZfsError::OutOfBounds {
-                offset,
-                len: data.len(),
-                device_size: self.leaf_size,
-            });
+            return self.broadcast_uberblock_write(offset, data);
         }
         let nparity = self.parity.nparity();
         if (self.degraded_mask().count_ones() as usize) > nparity {
@@ -1512,7 +1573,21 @@ impl<D: BlockDeviceMut> BlockDeviceMut for RaidzVdev<D> {
         if failed_writes > nparity {
             return Err(ZfsError::RaidzReconstructionFailed);
         }
+        self.latency_hist.record(map.asize);
         Ok(())
+    }
+
+    fn is_raidz(&self) -> bool {
+        true
+    }
+
+    fn write_uberblock(&mut self, slot_off: u64, data: &[u8]) -> Result<(), ZfsError> {
+        if !is_uberblock_ring_range(slot_off, data.len(), self.leaf_size) {
+            return Err(ZfsError::InvalidRaidz(
+                "uberblock write offset outside vdev uberblock ring",
+            ));
+        }
+        self.broadcast_uberblock_write(slot_off, data)
     }
 
     fn flush(&mut self) -> Result<(), ZfsError> {
@@ -1732,6 +1807,9 @@ impl<D: BlockDeviceMut> BlockDeviceMut for RaidzVdev<D> {
                     }
                 }
             }
+            self.telemetry.record_scrub_checksum_errors(checksum_errors);
+            self.telemetry.record_raidz_reconstruct(1);
+            self.telemetry.record_raidz_repair(repaired_cols);
             return Some(Ok(DvaScrubOutcome {
                 payload,
                 io_errors: 0,
@@ -1753,6 +1831,7 @@ impl<D: BlockDeviceMut> BlockDeviceMut for RaidzVdev<D> {
         let cand = assemble_raidz_data(&reconstructed, map.firstdatacol, psize);
         let io_errors = io_failed_cols.len() as u64;
         if verify(&cand) {
+            self.telemetry.record_raidz_reconstruct(1);
             return Some(Ok(DvaScrubOutcome {
                 payload: cand,
                 io_errors,
@@ -1787,6 +1866,9 @@ impl<D: BlockDeviceMut> BlockDeviceMut for RaidzVdev<D> {
                                 Err(e) => return Some(Err(e)),
                             }
                         }
+                        self.telemetry.record_scrub_checksum_errors(1);
+                        self.telemetry.record_raidz_reconstruct(1);
+                        self.telemetry.record_raidz_repair(repaired_cols);
                         return Some(Ok(DvaScrubOutcome {
                             payload: cand2,
                             io_errors,

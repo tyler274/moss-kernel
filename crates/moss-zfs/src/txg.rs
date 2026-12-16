@@ -277,7 +277,7 @@ fn write_payload_to_dvas<D: BlockDeviceMut>(
             });
         }
         dev.write_at(phys, payload)?;
-        if asize > payload.len() {
+        if !dev.is_raidz() && asize > payload.len() {
             let pad = vec![0u8; asize - payload.len()];
             dev.write_at(phys + payload.len() as u64, &pad)?;
         }
@@ -646,6 +646,7 @@ pub struct ZfsDatasetWriter<D: BlockDeviceMut, A: ZfsAccel = ScalarAccel> {
     freed_dnodes: BTreeSet<u64>,
     pending_zil_free_bps: Vec<Blkptr>,
     next_alloc_ino_hint: u64,
+    telemetry: crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters>,
 }
 
 impl<D: BlockDeviceMut> ZfsDatasetWriter<D, ScalarAccel> {
@@ -809,6 +810,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D, ScalarAccel> {
             freed_dnodes: BTreeSet::new(),
             pending_zil_free_bps: Vec::new(),
             next_alloc_ino_hint: root_dir_ino + 1,
+            telemetry: crate::sync_prim::Arc::new(crate::metrics::ZfsTelemetryCounters::new()),
         })
     }
 }
@@ -854,7 +856,24 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             freed_dnodes: self.freed_dnodes,
             pending_zil_free_bps: self.pending_zil_free_bps,
             next_alloc_ino_hint: self.next_alloc_ino_hint,
+            telemetry: self.telemetry,
         }
+    }
+
+    /// Attach caller-supplied shared [`crate::metrics::ZfsTelemetryCounters`] to this writer.
+    #[must_use]
+    pub fn with_telemetry(
+        mut self,
+        telemetry: crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters>,
+    ) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// Shared observability counters tracking TXG syncs and aborts on this writer.
+    #[must_use]
+    pub const fn telemetry(&self) -> &crate::sync_prim::Arc<crate::metrics::ZfsTelemetryCounters> {
+        &self.telemetry
     }
 
     /// Whether the targeted dataset uses native OpenZFS encryption.
@@ -1997,6 +2016,26 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         ),
         ZfsError,
     > {
+        let res = self.commit_txg_with_action_inner(action);
+        match &res {
+            Ok(_) => self.telemetry.record_txg_sync(),
+            Err(_) => self.telemetry.record_txg_abort(),
+        }
+        res
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn commit_txg_with_action_inner(
+        &mut self,
+        action: CommitAction,
+    ) -> Result<
+        (
+            TxgCommitSummary,
+            Option<(u64, u64, u64)>,
+            Option<(u64, u64, u64)>,
+        ),
+        ZfsError,
+    > {
         let txg = self.next_txg;
         let prev_snap_txg = self.dsl_dataset.prev_snap_txg;
         let ds_ctx = ZioReadContext {
@@ -2422,14 +2461,71 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let mut snap_out: Option<(u64, u64, u64)> = None;
         let mut clone_out: Option<(u64, u64, u64)> = None;
 
-        let empty_bpobj_id = || -> Result<u64, ZfsError> {
+        let get_or_create_empty_bpobj = |dirty_dnodes: &mut BTreeMap<u64, DnodePhys>,
+                                         dirty_blocks: &mut BTreeMap<(u64, u64), Vec<u8>>,
+                                         allocated_objs: &mut BTreeSet<u64>|
+         -> Result<u64, ZfsError> {
             let dir_dn = read_dnode(
                 &self.dev,
                 &self.mos.meta_dnode,
                 DMU_POOL_DIRECTORY_OBJECT,
                 &mos_ctx,
             )?;
-            zap_lookup(&self.dev, &dir_dn, "empty_bpobj", &mos_ctx)?.as_u64()
+            match zap_lookup(&self.dev, &dir_dn, "empty_bpobj", &mos_ctx) {
+                Ok(ent) => ent.as_u64(),
+                Err(ZfsError::ZapKeyNotFound) => {
+                    let eb_obj = alloc_mos_obj(dirty_dnodes, allocated_objs)?;
+                    let eb_dn = DnodePhys {
+                        dn_type: 5, // DMU_OT_BPOBJ
+                        dn_indblkshift: 17,
+                        dn_nlevels: 1,
+                        dn_nblkptr: 1,
+                        dn_bonustype: 6, // DMU_OT_BPOBJ_HDR
+                        dn_checksum: 0,
+                        dn_compress: 0,
+                        dn_flags: DNODE_FLAG_USED_BYTES,
+                        dn_datablkszsec: 256,
+                        dn_bonuslen: 48,
+                        dn_extra_slots: 0,
+                        dn_maxblkid: 0,
+                        dn_used: 0,
+                        blkptrs: vec![Blkptr::zero(); 1],
+                        bonus: vec![0u8; 48],
+                        spill_bp: None,
+                        endian: self.mos_endian,
+                    };
+                    dirty_dnodes.insert(eb_obj, eb_dn);
+
+                    if let Ok(dir_blk) = read_dnode_block(&self.dev, &dir_dn, 0, &mos_ctx)
+                        && dir_blk.len() >= 16
+                        && dir_dn.endian.read_u64(dir_blk[0..8].try_into().unwrap()) == ZBT_MICRO
+                    {
+                        let dir_salt = dir_dn.endian.read_u64(dir_blk[8..16].try_into().unwrap());
+                        let mut pairs: Vec<(String, u64)> =
+                            parse_micro_zap(&dir_blk, dir_dn.endian)?
+                                .into_iter()
+                                .map(|e| {
+                                    let v = e.as_u64()?;
+                                    Ok((e.name, v))
+                                })
+                                .collect::<Result<Vec<_>, ZfsError>>()?;
+                        pairs.push((String::from("empty_bpobj"), eb_obj));
+                        let mut blk_sz = dir_dn.data_block_size().max(512);
+                        while (blk_sz - 64) / 64 < pairs.len() {
+                            blk_sz = blk_sz.checked_mul(2).ok_or(ZfsError::NoSpace)?;
+                        }
+                        let borrowed: Vec<(&str, u64)> =
+                            pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                        let encoded = encode_micro_zap(&borrowed, dir_salt, blk_sz, dir_dn.endian)?;
+                        let mut upd_dir_dn = dir_dn;
+                        upd_dir_dn.dn_datablkszsec = (blk_sz / SPA_MINBLOCKSIZE as usize) as u16;
+                        dirty_blocks.insert((DMU_POOL_DIRECTORY_OBJECT, 0), encoded);
+                        dirty_dnodes.insert(DMU_POOL_DIRECTORY_OBJECT, upd_dir_dn);
+                    }
+                    Ok(eb_obj)
+                }
+                Err(e) => Err(e),
+            }
         };
 
         match &action {
@@ -2463,7 +2559,11 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
 
                 let snap_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
                 let new_deadlist_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
-                let empty_bpobj = empty_bpobj_id()?;
+                let empty_bpobj = get_or_create_empty_bpobj(
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                    &mut mos_allocated_objs,
+                )?;
 
                 // Build new empty deadlist for head
                 let dl_zap = encode_micro_zap(
@@ -2697,7 +2797,11 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                 let clone_head_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
                 let clone_snap_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
                 let clone_dl_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
-                let empty_bpobj = empty_bpobj_id()?;
+                let empty_bpobj = get_or_create_empty_bpobj(
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                    &mut mos_allocated_objs,
+                )?;
 
                 let make_simple_zap_dn = |dn_type: u8, bonuslen: u16| DnodePhys {
                     dn_type,
@@ -3525,7 +3629,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             // OpenZFS uberblock verifier uses physical byte offset within the device (`slot_off`),
             // matching `Uberblock::parse_and_verify_slot`.
             new_ub.write_slot(&mut slot_buf, slot_off, self.mos_endian)?;
-            self.dev.write_at(slot_off, &slot_buf)?;
+            self.dev.write_uberblock(slot_off, &slot_buf)?;
         }
         self.dev.flush()?;
 

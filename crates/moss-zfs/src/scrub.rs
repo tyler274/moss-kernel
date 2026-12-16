@@ -596,7 +596,7 @@ fn scrub_raw_bp_dvas<D: BlockDeviceMut>(
                         good_phys = Some(out.payload);
                     }
                 }
-                Err(_) => {
+                Err(_e) => {
                     compound_checksum_errors += 1;
                     bad_dvas.push(dva);
                 }

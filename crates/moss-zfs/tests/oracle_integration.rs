@@ -3,6 +3,10 @@
 
 use std::path::PathBuf;
 
+use moss_zfs as zfs_root;
+
+mod common;
+
 use moss_zfs::{
     Blkptr, BlockDevice, ChecksumAlgorithm, CompressionAlgo, DslDatasetPhys, DslDirPhys,
     Endianness, FileDevice, NvList, NvValue, ObjsetPhys, OnDiskCryptoKey, SliceDevice, Uberblock,
@@ -2244,14 +2248,24 @@ fn oracle_m5d_arc_cache_and_txg_coordinator_integration() {
         assert!(st.evictions >= 1);
         assert_eq!(st.pinned_slots, 0);
         assert!(st.unique_resident_keys <= 2);
+
+        let tel = cache.telemetry().snapshot();
+        assert_eq!(tel.arc_hits, st.hits);
+        assert_eq!(tel.arc_misses, st.misses);
+        assert_eq!(tel.arc_evictions, st.evictions);
     }
 
     // Part B: TxgCoordinator + MetaslabTxgGuard driven by ZfsDatasetWriter::commit_txg_coordinated.
     {
         let mut mut_dev = moss_zfs::VecDevice::new(plain_bytes);
-        let mut writer = ZfsDatasetWriter::open(mut_dev, "plain").unwrap();
+        let shared_tel = std::sync::Arc::new(moss_zfs::ZfsTelemetryCounters::new());
+        let mut writer = ZfsDatasetWriter::open(mut_dev, "plain")
+            .unwrap()
+            .with_telemetry(std::sync::Arc::clone(&shared_tel));
         let committed_before = writer.next_txg() - 1;
-        let coord = TxgCoordinator::new(committed_before).unwrap();
+        let coord =
+            TxgCoordinator::with_telemetry(committed_before, std::sync::Arc::clone(&shared_tel))
+                .unwrap();
         let ms_guard = MetaslabTxgGuard::new(4, committed_before).unwrap();
         let ext0 = ms_guard.alloc_extent(committed_before + 1).unwrap();
         ms_guard.defer_free(ext0, committed_before + 1).unwrap();
@@ -2275,6 +2289,7 @@ fn oracle_m5d_arc_cache_and_txg_coordinator_integration() {
         assert_eq!(coord.committed_txg(), summary.committed_txg);
         assert!(!ms_guard.is_deferred(ext0));
         assert_eq!(ms_guard.stats().free_count, 4);
+        assert_eq!(shared_tel.snapshot().txg_syncs, 2); // 1 from writer commit + 1 from coordinator complete_sync
 
         mut_dev = writer.into_device();
         let scrub = scrub_pool(&mut mut_dev, false).unwrap();
@@ -2289,4 +2304,160 @@ fn oracle_m5d_arc_cache_and_txg_coordinator_integration() {
             b"TXG coordinated write\n"
         );
     }
+}
+
+#[test]
+fn oracle_m5f_raidz1_and_raidz2_rw_cow_txg_and_telemetry() {
+    use moss_zfs::{
+        DatasetKey, RaidzParity, RaidzVdev, VecDevice, ZfsDatasetWriter, ZfsPool,
+        ZfsTelemetryCounters, ZplFilesystem, scrub_raidz_pool,
+    };
+    use std::sync::Arc;
+
+    // 1. Self-contained 4-disk RAIDZ2 RW CoW TXG + Snapshot + Clone + Dual-Disk Failure + Scrub + Telemetry
+    //    (Always executes in CI without external fixtures).
+    {
+        let disks = common::build_minimal_synthetic_raidz_pool(RaidzParity::Raidz2, 4);
+        let tel = Arc::new(ZfsTelemetryCounters::new());
+        let rz = RaidzVdev::open(disks.into_iter().map(|b| Some(VecDevice::new(b))).collect())
+            .expect("open synthetic 4-disk RAIDZ2");
+        let mut writer = ZfsDatasetWriter::open(rz, "testpool")
+            .expect("open RAIDZ2 writer")
+            .with_telemetry(Arc::clone(&tel));
+        let root = writer.root_ino();
+
+        let dir = writer.create_dir(root, "rz2_dir", 0o755, 0, 0).unwrap();
+        let payload_a = vec![0x6au8; 8192];
+        let ino_a = writer
+            .create_file(dir, "alpha.bin", 0o644, 0, 0, &payload_a)
+            .unwrap();
+        writer.commit_txg().unwrap();
+
+        writer.write_file(ino_a, 1024, b"RAIDZ2-PATCH").unwrap();
+        writer.create_snapshot("rz2_snap").unwrap();
+        writer.create_clone("rz2_snap", "rz2_clone").unwrap();
+
+        // Trigger a preflight abort (`AlreadyExists` duplicate snapshot) and verify telemetry tracks `txg_aborts`.
+        assert!(writer.create_snapshot("rz2_snap").is_err());
+
+        let tsnap = tel.snapshot();
+        assert_eq!(tsnap.txg_syncs, 3);
+        assert_eq!(tsnap.txg_aborts, 1);
+
+        let rz_written = writer.into_device();
+        assert!(rz_written.latency_hist().snapshot().count > 0);
+        let mut final_disks: Vec<Vec<u8>> = (0..4)
+            .map(|i| rz_written.disk(i).unwrap().as_slice().to_vec())
+            .collect();
+
+        // Destroy disk 0 (`None`) AND silently zero disk 3 data region (2 simultaneous failures!).
+        let start = moss_zfs::VDEV_LABEL_START_SIZE as usize;
+        let end = final_disks[3].len() - (moss_zfs::VDEV_LABEL_END_SIZE as usize);
+        final_disks[3][start..end].fill(0);
+
+        let mut degraded_rz = RaidzVdev::open(vec![
+            None,
+            Some(VecDevice::new(final_disks[1].clone())),
+            Some(VecDevice::new(final_disks[2].clone())),
+            Some(VecDevice::new(final_disks[3].clone())),
+        ])
+        .expect("open dual-degraded RAIDZ2");
+
+        {
+            let pool = ZfsPool::open_with_probe(&degraded_rz, degraded_rz.leaf_probe().clone())
+                .expect("mount dual-degraded RAIDZ2 pool");
+            for ds_spec in ["testpool", "testpool@rz2_snap", "testpool/rz2_clone"] {
+                let ds = pool.open_dataset(ds_spec, DatasetKey::None).unwrap();
+                let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+                let p = fs
+                    .read_file_all(fs.resolve_path("/rz2_dir/alpha.bin", true).unwrap())
+                    .unwrap();
+                assert_eq!(&p[1024..1036], b"RAIDZ2-PATCH");
+                assert_eq!(&p[..1024], &vec![0x6au8; 1024][..]);
+            }
+        }
+
+        let heal = scrub_raidz_pool(&mut degraded_rz, true, &[]).expect("scrub + heal disk 3");
+        assert!(heal.repaired_bytes > 0 || heal.checksum_errors > 0);
+        assert!(heal.io_errors > 0); // disk 0 was absent (`None`)
+        let rtel = degraded_rz.telemetry().snapshot();
+        assert!(rtel.raidz_reconstructs > 0);
+        assert!(rtel.raidz_repairs > 0);
+        assert!(rtel.scrub_checksum_errors > 0);
+    }
+
+    // 2. Live 3-disk OpenZFS 2.4.5 `m5b_raidz1` RW CoW TXG + Optional Oracle Export
+    let m5b_dir = std::path::PathBuf::from("/tmp/curie-zfs-oracle-m5b");
+    if !m5b_dir.join("raidz1-d0.img").is_file() {
+        return;
+    }
+    let disks: Vec<Option<VecDevice>> = (0..3)
+        .map(|i| {
+            Some(VecDevice::new(
+                std::fs::read(m5b_dir.join(format!("raidz1-d{i}.img"))).unwrap(),
+            ))
+        })
+        .collect();
+    let rz = RaidzVdev::open(disks).expect("open m5b_raidz1 RaidzVdev");
+    let mut writer = ZfsDatasetWriter::open(rz, "m5b_raidz1").expect("open m5b_raidz1 writer");
+    let root = writer.root_ino();
+    let ino = writer
+        .create_file(
+            root,
+            "moss_m5f_raidz1.txt",
+            0o644,
+            0,
+            0,
+            b"Written natively to OpenZFS RAIDZ1 by Moss-ZFS M5f!\n",
+        )
+        .unwrap();
+    writer.write_file(ino, 52, b"Appended in TXG 2.\n").unwrap();
+    writer.commit_txg().unwrap();
+    writer.create_snapshot("m5f_snap").unwrap();
+    assert_eq!(writer.telemetry().snapshot().txg_syncs, 2);
+
+    let mut rz = writer.into_device();
+    // Optional export for live Linux OpenZFS 2.4.5 `curie-zfs-oracle verify`.
+    if let Ok(out_dir) = std::env::var("MOSS_ZFS_M5F_ORACLE_DIR") {
+        let out = std::path::Path::new(&out_dir);
+        std::fs::create_dir_all(out).unwrap();
+        for idx in 0..3 {
+            std::fs::write(
+                out.join(format!("raidz1-d{idx}.img")),
+                rz.disk(idx).unwrap().as_slice(),
+            )
+            .unwrap();
+        }
+    }
+    let report = scrub_raidz_pool(&mut rz, false, &[]).expect("scrub written m5b_raidz1");
+    assert!(
+        report.is_clean(),
+        "written m5b_raidz1 must scrub clean: {report:?}"
+    );
+
+    // Corrupt col 1 data region and prove self-healing + telemetry over freshly written TXGs!
+    if let Some(d1) = rz.disk_mut(1) {
+        let start = moss_zfs::VDEV_LABEL_START_SIZE as usize;
+        let end = d1.as_slice().len() - (moss_zfs::VDEV_LABEL_END_SIZE as usize);
+        let mut wiped = d1.as_slice().to_vec();
+        wiped[start..end].fill(0x55);
+        *d1 = VecDevice::new(wiped);
+    }
+    let heal = scrub_raidz_pool(&mut rz, true, &[]).expect("heal written m5b_raidz1");
+    assert!(heal.is_clean(), "healed m5b_raidz1 scrub failed: {heal:?}");
+    let tel = rz.telemetry().snapshot();
+    assert!(tel.raidz_reconstructs > 0);
+    assert!(tel.raidz_repairs > 0);
+    assert!(tel.scrub_checksum_errors > 0);
+
+    let pool = ZfsPool::open_with_probe(&rz, rz.leaf_probe().clone()).unwrap();
+    let ds = pool.open_dataset("m5b_raidz1", DatasetKey::None).unwrap();
+    let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+    let got = fs
+        .read_file_all(fs.resolve_path("/moss_m5f_raidz1.txt", true).unwrap())
+        .unwrap();
+    assert_eq!(
+        got,
+        b"Written natively to OpenZFS RAIDZ1 by Moss-ZFS M5f!\nAppended in TXG 2.\n"
+    );
 }

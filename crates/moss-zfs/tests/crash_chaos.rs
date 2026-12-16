@@ -285,3 +285,152 @@ fn crash_chaos_on_real_openzfs_plain_if_present() {
     let img = std::fs::read(candidate).expect("read plain.img fixture");
     run_crash_prefix_suite(img, "plain");
 }
+
+#[derive(Debug, Clone)]
+struct DiskWrite {
+    disk_idx: usize,
+    offset: u64,
+    data: Vec<u8>,
+}
+
+struct SharedRaidzRecorder {
+    disk_idx: usize,
+    inner: VecDevice,
+    log: std::sync::Arc<std::sync::Mutex<Vec<DiskWrite>>>,
+}
+
+impl BlockDevice for SharedRaidzRecorder {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+impl BlockDeviceMut for SharedRaidzRecorder {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        self.log.lock().unwrap().push(DiskWrite {
+            disk_idx: self.disk_idx,
+            offset,
+            data: data.to_vec(),
+        });
+        self.inner.write_at(offset, data)
+    }
+
+    fn flush(&mut self) -> Result<(), ZfsError> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn crash_chaos_raidz2_mid_txg_recovery() {
+    use moss_zfs::{RaidzParity, RaidzVdev, scrub_raidz_pool};
+    use std::sync::{Arc, Mutex};
+
+    let init_disks = common::build_minimal_synthetic_raidz_pool(RaidzParity::Raidz2, 4);
+    // Commit baseline TXG N+1 across 4-disk RAIDZ2 pool.
+    let mut writer = ZfsDatasetWriter::open(
+        RaidzVdev::open(
+            init_disks
+                .into_iter()
+                .map(|b| Some(VecDevice::new(b)))
+                .collect(),
+        )
+        .expect("open baseline raidz2"),
+        "testpool",
+    )
+    .expect("open baseline raidz2 writer");
+    let root = writer.root_ino();
+    let base_ino = writer
+        .create_file(root, "raidz2_stable.bin", 0o644, 0, 0, &vec![0x33u8; 4096])
+        .expect("create baseline file");
+    let snap1 = writer
+        .create_snapshot("rz2_snap1")
+        .expect("commit rz2 snap1");
+    let txg1 = snap1.txg_summary.committed_txg;
+    let rz1 = writer.into_device();
+    let stable_disks: Vec<Vec<u8>> = (0..4)
+        .map(|i| rz1.disk(i).unwrap().as_slice().to_vec())
+        .collect();
+
+    // Run TXG N+2 with ordered write recording across all 4 RAIDZ2 leaf columns.
+    let log = Arc::new(Mutex::new(Vec::<DiskWrite>::new()));
+    let rec_disks: Vec<Option<SharedRaidzRecorder>> = stable_disks
+        .iter()
+        .enumerate()
+        .map(|(disk_idx, bytes)| {
+            Some(SharedRaidzRecorder {
+                disk_idx,
+                inner: VecDevice::new(bytes.clone()),
+                log: Arc::clone(&log),
+            })
+        })
+        .collect();
+    let mut writer2 = ZfsDatasetWriter::open(
+        RaidzVdev::open(rec_disks).expect("open recorded raidz2"),
+        "testpool",
+    )
+    .expect("open raidz2 writer2");
+    let root2 = writer2.root_ino();
+    writer2
+        .write_file(base_ino, 0, b"RAIDZ2-TXG2-OVERWRITE")
+        .expect("overwrite file");
+    writer2
+        .create_file(root2, "rz2_new.bin", 0o644, 0, 0, &vec![0x99u8; 8192])
+        .expect("create rz2_new");
+    let sum2 = writer2.commit_txg().expect("commit rz2 TXG2");
+    assert_eq!(sum2.committed_txg, txg1 + 1);
+
+    let writes = log.lock().unwrap().clone();
+    assert!(!writes.is_empty());
+    let dev_size = stable_disks[0].len() as u64;
+    let first_ub_idx = writes
+        .iter()
+        .position(|w| is_uberblock_ring_write(dev_size, w.offset))
+        .expect("raidz2 TXG2 must write uberblocks");
+    assert!(first_ub_idx > 0);
+
+    // Sample pre-uberblock write prefixes (0, every 4th write, last pre-UB, + torn half strip)
+    // verifying intact TXG N+1 recovery across all 4 RAIDZ2 parity columns + clean scrub.
+    let mut sample_prefixes: Vec<usize> = (0..=first_ub_idx).step_by(4).collect();
+    if *sample_prefixes.last().unwrap() != first_ub_idx {
+        sample_prefixes.push(first_ub_idx);
+    }
+    for prefix in sample_prefixes {
+        let mut crashed: Vec<Vec<u8>> = stable_disks.clone();
+        for w in &writes[..prefix] {
+            let off = w.offset as usize;
+            crashed[w.disk_idx][off..off + w.data.len()].copy_from_slice(&w.data);
+        }
+        if prefix < first_ub_idx {
+            let w = &writes[prefix];
+            let cut = (w.data.len() / 2).max(1).min(w.data.len() - 1);
+            let off = w.offset as usize;
+            crashed[w.disk_idx][off..off + cut].copy_from_slice(&w.data[..cut]);
+        }
+
+        let mut rz = RaidzVdev::open(
+            crashed
+                .into_iter()
+                .map(|b| Some(VecDevice::new(b)))
+                .collect(),
+        )
+        .expect("open crashed raidz2");
+        assert_eq!(rz.leaf_probe().active_uberblock.uberblock.txg, txg1);
+        {
+            let pool = ZfsPool::open_with_probe(&rz, rz.leaf_probe().clone()).unwrap();
+            let ds = pool.open_dataset("testpool", DatasetKey::None).unwrap();
+            let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+            let ino = fs.resolve_path("/raidz2_stable.bin", true).unwrap();
+            assert_eq!(fs.read_file_all(ino).unwrap(), vec![0x33u8; 4096]);
+            assert!(fs.resolve_path("/rz2_new.bin", true).is_err());
+        }
+        let report = scrub_raidz_pool(&mut rz, false, &[]).expect("scrub crashed raidz2");
+        assert!(
+            report.is_clean(),
+            "crashed raidz2 prefix {prefix} must scrub clean: {report:?}"
+        );
+    }
+}
