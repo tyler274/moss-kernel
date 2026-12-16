@@ -2461,3 +2461,363 @@ fn oracle_m5f_raidz1_and_raidz2_rw_cow_txg_and_telemetry() {
         b"Written natively to OpenZFS RAIDZ1 by Moss-ZFS M5f!\nAppended in TXG 2.\n"
     );
 }
+
+#[test]
+fn oracle_m5h_encrypted_raidz1_and_raidz2_rw_cow_txg_clones_self_heal() {
+    use moss_zfs::{
+        DatasetKey, OnDiskCryptoKey, RaidzParity, RaidzVdev, VecDevice, ZfsDatasetWriter, ZfsPool,
+        ZioReadContext, ZplFilesystem, scrub_pool_with_keys, scrub_raidz_pool,
+    };
+
+    // -------------------------------------------------------------------------
+    // Part 1: 3-disk Encrypted RAIDZ1 (`DatasetKey::Raw`) RW CoW TXGs, sibling
+    // clones (unique DSL_CRYPTO_IV), `change_key` epoch rotation, & self-heal.
+    // -------------------------------------------------------------------------
+    let key1 = [0x42u8; 32];
+    let key2 = [0x84u8; 32];
+    let wrong_key = [0xeeu8; 32];
+    let rz1_disks = common::build_minimal_synthetic_encrypted_raidz_pool(
+        RaidzParity::Raidz1,
+        3,
+        DatasetKey::Raw(&key1),
+    );
+
+    // Fail-closed before mutating anything on wrong or missing key.
+    assert!(
+        ZfsDatasetWriter::open_with_key(
+            RaidzVdev::open(
+                rz1_disks
+                    .iter()
+                    .map(|b| Some(VecDevice::new(b.clone())))
+                    .collect()
+            )
+            .unwrap(),
+            "testpool",
+            DatasetKey::None,
+        )
+        .is_err()
+    );
+    assert!(
+        ZfsDatasetWriter::open_with_key(
+            RaidzVdev::open(
+                rz1_disks
+                    .iter()
+                    .map(|b| Some(VecDevice::new(b.clone())))
+                    .collect()
+            )
+            .unwrap(),
+            "testpool",
+            DatasetKey::Raw(&wrong_key),
+        )
+        .is_err()
+    );
+
+    let secret_marker = b"M5H-ENCRYPTED-RAIDZ1-SECRET-PAYLOAD!";
+    let clone_marker = b"M5H-CLONE1-ENCRYPTED-LINEAGE!";
+    let rz1 = RaidzVdev::open(
+        rz1_disks
+            .into_iter()
+            .map(|b| Some(VecDevice::new(b)))
+            .collect(),
+    )
+    .expect("open encrypted 3-disk RAIDZ1");
+    let mut writer =
+        ZfsDatasetWriter::open_with_key(rz1, "testpool", DatasetKey::Raw(&key1)).unwrap();
+    assert!(writer.is_encrypted());
+    assert_eq!(writer.key_epoch(), 1);
+
+    let root = writer.root_ino();
+    let dir = writer.create_dir(root, "vault", 0o700, 0, 0).unwrap();
+    let mut large_enc = vec![0u8; 10_240];
+    large_enc[..secret_marker.len()].copy_from_slice(secret_marker);
+    for (i, b) in large_enc[secret_marker.len()..].iter_mut().enumerate() {
+        *b = ((i * 31 + 7) & 0xff) as u8;
+    }
+    let fin = writer
+        .create_file(dir, "secret.bin", 0o600, 0, 0, &large_enc)
+        .unwrap();
+    writer.commit_txg().unwrap();
+
+    writer.create_snapshot("m5h_s1").unwrap();
+    writer.create_clone("m5h_s1", "m5h_c1").unwrap();
+    writer.create_clone("m5h_s1", "m5h_c2").unwrap();
+
+    // Key rotation: Raw(key1) -> Passphrase -> Raw(key2)
+    let kc1 = writer
+        .change_key(DatasetKey::Passphrase(b"raidz1-m5h-pass"))
+        .unwrap();
+    assert_eq!(kc1.key_epoch, 2);
+    assert_eq!(kc1.new_keyformat, 2);
+    let kc2 = writer.change_key(DatasetKey::Raw(&key2)).unwrap();
+    assert_eq!(kc2.key_epoch, 3);
+    assert_eq!(kc2.new_keyformat, 1);
+    assert_ne!(kc1.new_wrap_iv, kc2.new_wrap_iv);
+
+    // Mutate encrypted clone `testpool/m5h_c1` (still wrapped with `key1`).
+    let mut rz1 = writer.into_device();
+    // Old root key must fail closed while rotated `key2` succeeds.
+    assert!(
+        ZfsDatasetWriter::open_with_key(
+            RaidzVdev::open(
+                (0..3)
+                    .map(|i| Some(VecDevice::new(rz1.disk(i).unwrap().as_slice().to_vec())))
+                    .collect()
+            )
+            .unwrap(),
+            "testpool",
+            DatasetKey::Raw(&key1),
+        )
+        .is_err()
+    );
+    {
+        let mut clone_w =
+            ZfsDatasetWriter::open_with_key(rz1, "testpool/m5h_c1", DatasetKey::Raw(&key1))
+                .unwrap();
+        let croot = clone_w.root_ino();
+        clone_w
+            .create_file(croot, "clone_note.txt", 0o600, 0, 0, clone_marker)
+            .unwrap();
+        clone_w.commit_txg().unwrap();
+        rz1 = clone_w.into_device();
+    }
+
+    // Verify ciphertext differs from plaintext on every leaf disk (`zero plaintext fallback`).
+    for idx in 0..3 {
+        let raw_disk = rz1.disk(idx).unwrap().as_slice();
+        assert!(
+            !raw_disk
+                .windows(secret_marker.len())
+                .any(|w| w == secret_marker),
+            "plaintext leaked onto leaf disk {idx}"
+        );
+    }
+
+    // Verify DSL_CRYPTO_IV wrapping nonce separation across parent (`key2`) & sibling clones (`key1`).
+    {
+        let pool = ZfsPool::open_with_probe(&rz1, rz1.leaf_probe().clone()).unwrap();
+        let mos_ctx = ZioReadContext::default();
+        let d_root = pool
+            .open_dataset("testpool", DatasetKey::Raw(&key2))
+            .unwrap();
+        let d_c1 = pool
+            .open_dataset("testpool/m5h_c1", DatasetKey::Raw(&key1))
+            .unwrap();
+        let d_c2 = pool
+            .open_dataset("testpool/m5h_c2", DatasetKey::Raw(&key1))
+            .unwrap();
+        let iv_root = OnDiskCryptoKey::load_for_dsl_dir(
+            &rz1,
+            pool.mos(),
+            d_root.dsl_dataset.dir_obj,
+            &mos_ctx,
+        )
+        .unwrap()
+        .wrapped
+        .iv;
+        let iv_c1 =
+            OnDiskCryptoKey::load_for_dsl_dir(&rz1, pool.mos(), d_c1.dsl_dataset.dir_obj, &mos_ctx)
+                .unwrap()
+                .wrapped
+                .iv;
+        let iv_c2 =
+            OnDiskCryptoKey::load_for_dsl_dir(&rz1, pool.mos(), d_c2.dsl_dataset.dir_obj, &mos_ctx)
+                .unwrap()
+                .wrapped
+                .iv;
+        assert_ne!(iv_root, iv_c1);
+        assert_ne!(iv_root, iv_c2);
+        assert_ne!(iv_c1, iv_c2);
+        assert_ne!(iv_root, kc1.new_wrap_iv);
+        assert_eq!(iv_root, kc2.new_wrap_iv);
+    }
+
+    // Wipe disk 1 data region completely -> self-heal encrypted RAIDZ1 via scrub_raidz_pool!
+    if let Some(d1) = rz1.disk_mut(1) {
+        let start = moss_zfs::VDEV_LABEL_START_SIZE as usize;
+        let end = d1.as_slice().len() - (moss_zfs::VDEV_LABEL_END_SIZE as usize);
+        let mut wiped = d1.as_slice().to_vec();
+        wiped[start..end].fill(0x5A);
+        *d1 = VecDevice::new(wiped);
+    }
+    let keys_rz1 = [
+        ("testpool", DatasetKey::Raw(&key2)),
+        ("testpool/m5h_c1", DatasetKey::Raw(&key1)),
+        ("testpool/m5h_c2", DatasetKey::Raw(&key1)),
+    ];
+    let heal1 = scrub_raidz_pool(&mut rz1, true, &keys_rz1).expect("heal encrypted RAIDZ1");
+    assert!(heal1.repaired_bytes > 0);
+    assert_eq!(heal1.unrecoverable_errors, 0);
+    assert_eq!(heal1.io_errors, 0);
+    let tel1 = rz1.telemetry().snapshot();
+    assert!(tel1.raidz_reconstructs > 0);
+    assert!(tel1.raidz_repairs > 0);
+
+    // Re-scrub clean & read back files from root, snapshot, and clone.
+    let rescrub1 = scrub_raidz_pool(&mut rz1, false, &keys_rz1).unwrap();
+    assert!(
+        rescrub1.is_clean(),
+        "healed encrypted RAIDZ1 not clean: {rescrub1:?}"
+    );
+    let _ = fin;
+    {
+        let pool = ZfsPool::open_with_probe(&rz1, rz1.leaf_probe().clone()).unwrap();
+        let ds_r = pool
+            .open_dataset("testpool", DatasetKey::Raw(&key2))
+            .unwrap();
+        let fs_r = ZplFilesystem::open(pool.device(), &ds_r).unwrap();
+        assert_eq!(
+            fs_r.read_file_all(fs_r.resolve_path("/vault/secret.bin", true).unwrap())
+                .unwrap(),
+            large_enc
+        );
+        let ds_c = pool
+            .open_dataset("testpool/m5h_c1", DatasetKey::Raw(&key1))
+            .unwrap();
+        let fs_c = ZplFilesystem::open(pool.device(), &ds_c).unwrap();
+        assert_eq!(
+            fs_c.read_file_all(fs_c.resolve_path("/clone_note.txt", true).unwrap())
+                .unwrap(),
+            clone_marker
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2: 4-disk Encrypted RAIDZ2 (`DatasetKey::Passphrase`) + Dual-Disk Failure
+    // -------------------------------------------------------------------------
+    let pass1 = b"moss-zfs-m5h-raidz2-pass1";
+    let pass2 = b"moss-zfs-m5h-raidz2-pass2";
+    let rz2_disks = common::build_minimal_synthetic_encrypted_raidz_pool(
+        RaidzParity::Raidz2,
+        4,
+        DatasetKey::Passphrase(pass1),
+    );
+    let rz2 = RaidzVdev::open(
+        rz2_disks
+            .into_iter()
+            .map(|b| Some(VecDevice::new(b)))
+            .collect(),
+    )
+    .expect("open encrypted 4-disk RAIDZ2");
+    let mut w2 =
+        ZfsDatasetWriter::open_with_key(rz2, "testpool", DatasetKey::Passphrase(pass1)).unwrap();
+    let r2 = w2.root_ino();
+    w2.create_file(
+        r2,
+        "rz2_enc.txt",
+        0o644,
+        0,
+        0,
+        b"Encrypted RAIDZ2 M5h OK!\n",
+    )
+    .unwrap();
+    w2.commit_txg().unwrap();
+    w2.create_snapshot("rz2_snap").unwrap();
+    w2.change_key(DatasetKey::Passphrase(pass2)).unwrap();
+    let rz2 = w2.into_device();
+
+    let mut rz2_final: Vec<Vec<u8>> = (0..4)
+        .map(|i| rz2.disk(i).unwrap().as_slice().to_vec())
+        .collect();
+    // Destroy disk 0 (`None`) AND silently zero disk 2 data region (2 simultaneous failures!).
+    let start = moss_zfs::VDEV_LABEL_START_SIZE as usize;
+    let end = rz2_final[2].len() - (moss_zfs::VDEV_LABEL_END_SIZE as usize);
+    rz2_final[2][start..end].fill(0);
+
+    let mut deg_rz2 = RaidzVdev::open(vec![
+        None,
+        Some(VecDevice::new(rz2_final[1].clone())),
+        Some(VecDevice::new(rz2_final[2].clone())),
+        Some(VecDevice::new(rz2_final[3].clone())),
+    ])
+    .expect("open dual-degraded encrypted RAIDZ2");
+    {
+        let pool = ZfsPool::open_with_probe(&deg_rz2, deg_rz2.leaf_probe().clone()).unwrap();
+        assert!(
+            pool.open_dataset("testpool", DatasetKey::Passphrase(pass1))
+                .is_err()
+        );
+        for spec in ["testpool", "testpool@rz2_snap"] {
+            let ds = pool
+                .open_dataset(spec, DatasetKey::Passphrase(pass2))
+                .unwrap();
+            let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+            assert_eq!(
+                fs.read_file_all(fs.resolve_path("/rz2_enc.txt", true).unwrap())
+                    .unwrap(),
+                b"Encrypted RAIDZ2 M5h OK!\n"
+            );
+        }
+    }
+    let heal2 = scrub_raidz_pool(
+        &mut deg_rz2,
+        true,
+        &[("testpool", DatasetKey::Passphrase(pass2))],
+    )
+    .expect("heal dual-degraded encrypted RAIDZ2");
+    assert_eq!(heal2.unrecoverable_errors, 0);
+    assert!(heal2.repaired_bytes > 0 || heal2.checksum_errors > 0);
+    assert!(heal2.io_errors > 0);
+    assert!(deg_rz2.telemetry().snapshot().raidz_reconstructs > 0);
+
+    // -------------------------------------------------------------------------
+    // Part 3: Live OpenZFS 2.4.5 `encraw.img` key rotation (`change_key`) + scrub
+    // -------------------------------------------------------------------------
+    let v2_dir = PathBuf::from("/tmp/curie-zfs-oracle-fixtures-v2");
+    if v2_dir.join("encraw.img").is_file() {
+        let orig_raw_key = std::fs::read(v2_dir.join("encrypted-raw.key")).unwrap();
+        let encraw_bytes = std::fs::read(v2_dir.join("encraw.img")).unwrap();
+        let rotated_key = [0x6du8; 32];
+        let mut ew = ZfsDatasetWriter::open_with_key(
+            VecDevice::new(encraw_bytes),
+            "encraw",
+            DatasetKey::Raw(&orig_raw_key),
+        )
+        .unwrap();
+        let e_root = ew.root_ino();
+        ew.create_file(
+            e_root,
+            "m5h_rotated.txt",
+            0o600,
+            0,
+            0,
+            b"OpenZFS 2.4.5 encraw rotated via change_key!\n",
+        )
+        .unwrap();
+        let kc = ew.change_key(DatasetKey::Raw(&rotated_key)).unwrap();
+        assert_eq!(kc.key_epoch, 2);
+        let mut edev = ew.into_device();
+
+        if let (Ok(out_img), Ok(out_key)) = (
+            std::env::var("MOSS_ZFS_M5H_ENCRAW_OUT"),
+            std::env::var("MOSS_ZFS_M5H_KEY_OUT"),
+        ) {
+            std::fs::write(&out_img, edev.as_slice()).unwrap();
+            std::fs::write(&out_key, rotated_key).unwrap();
+        }
+
+        let sc = scrub_pool_with_keys(
+            &mut edev,
+            false,
+            &[
+                ("encraw", DatasetKey::Raw(&rotated_key)),
+                ("encraw/child", DatasetKey::Raw(&orig_raw_key)),
+            ],
+        )
+        .unwrap();
+        assert!(sc.is_clean(), "rotated encraw scrub failed: {sc:?}");
+        let pool = ZfsPool::open(moss_zfs::SliceDevice::new(edev.as_slice())).unwrap();
+        assert!(
+            pool.open_dataset("encraw", DatasetKey::Raw(&orig_raw_key))
+                .is_err()
+        );
+        let ds = pool
+            .open_dataset("encraw", DatasetKey::Raw(&rotated_key))
+            .unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        assert_eq!(
+            fs.read_file_all(fs.resolve_path("/m5h_rotated.txt", true).unwrap())
+                .unwrap(),
+            b"OpenZFS 2.4.5 encraw rotated via change_key!\n"
+        );
+    }
+}

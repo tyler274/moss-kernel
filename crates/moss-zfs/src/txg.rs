@@ -24,8 +24,8 @@ use crate::blkptr::{
 use crate::checksum::{ChecksumAlgorithm, Endianness, ZioCksum, compute_block_checksum_with_accel};
 use crate::concurrent::{MetaslabTxgGuard, TxgCoordinator};
 use crate::crypto::{
-    IvNonceGenerator, WrappingKey, ZIO_DATA_MAC_LEN, ZioCryptKey, encode_bp_crypt_params,
-    encode_bp_mac,
+    IvNonceGenerator, WrappedKeyParams, WrappingKey, ZIO_DATA_IV_LEN, ZIO_DATA_MAC_LEN,
+    ZioCryptKey, encode_bp_crypt_params, encode_bp_mac,
 };
 use crate::dmu::{
     DMU_POOL_DIRECTORY_OBJECT, DNODE_SIZE, DnodePhys, DslDatasetPhys, DslDirPhys, FatZapValue,
@@ -589,6 +589,21 @@ pub struct ZilReplaySummary {
     pub zil_blocks_freed: usize,
 }
 
+/// Summary returned by [`ZfsDatasetWriter::change_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyChangeSummary {
+    /// Committed TXG summary carrying the rewrapped `DSL_CRYPTO_KEY`.
+    pub txg_summary: TxgCommitSummary,
+    /// MOS object ID of the updated `DSL_CRYPTO_KEY` FatZAP.
+    pub dck_obj: u64,
+    /// Monotonically incremented key-change epoch for this session.
+    pub key_epoch: u64,
+    /// OpenZFS keyformat (`1` = raw, `2` = passphrase).
+    pub new_keyformat: u64,
+    /// Fresh 96-bit AES-GCM wrapping IV stored in `DSL_CRYPTO_IV`.
+    pub new_wrap_iv: [u8; ZIO_DATA_IV_LEN],
+}
+
 /// Internal commit hook passed through [`ZfsDatasetWriter::commit_txg_with_action`].
 enum CommitAction {
     Normal,
@@ -599,6 +614,14 @@ enum CommitAction {
     CreateClone {
         snap_name: String,
         clone_name: String,
+    },
+    ChangeKey {
+        new_wkey: WrappingKey,
+        new_keyformat: u64,
+        new_pbkdf2_salt: Option<u64>,
+        new_pbkdf2_iters: Option<u64>,
+        new_wrap_iv: [u8; ZIO_DATA_IV_LEN],
+        dck_obj: u64,
     },
 }
 
@@ -637,6 +660,7 @@ pub struct ZfsDatasetWriter<D: BlockDeviceMut, A: ZfsAccel = ScalarAccel> {
     crypto_keyformat: u64,
     crypto_pbkdf2_salt: Option<u64>,
     crypto_pbkdf2_iters: Option<u64>,
+    key_epoch: u64,
     iv_gen: IvNonceGenerator,
 
     // Open TXG staging buffers (dataset-level)
@@ -803,6 +827,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D, ScalarAccel> {
             crypto_keyformat,
             crypto_pbkdf2_salt,
             crypto_pbkdf2_iters,
+            key_epoch: 1,
             iv_gen,
             next_txg,
             dirty_dnodes: BTreeMap::new(),
@@ -849,6 +874,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             crypto_keyformat: self.crypto_keyformat,
             crypto_pbkdf2_salt: self.crypto_pbkdf2_salt,
             crypto_pbkdf2_iters: self.crypto_pbkdf2_iters,
+            key_epoch: self.key_epoch,
             iv_gen: self.iv_gen,
             next_txg: self.next_txg,
             dirty_dnodes: self.dirty_dnodes,
@@ -886,6 +912,12 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
     #[must_use]
     pub const fn iv_nonce_generator(&self) -> IvNonceGenerator {
         self.iv_gen
+    }
+
+    /// Monotonic key-wrapping epoch (`1` on open, incremented atomically on [`Self::change_key`]).
+    #[must_use]
+    pub const fn key_epoch(&self) -> u64 {
+        self.key_epoch
     }
 
     /// Root directory inode number (`ROOT` in ZPL Master Node).
@@ -2004,6 +2036,95 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         })
     }
 
+    /// Re-wrap this encrypted dataset's master and HMAC keys under `new_key` with a strictly
+    /// fresh 96-bit `DSL_CRYPTO_IV`, atomically committing the updated `DSL_CRYPTO_KEY` FatZAP
+    /// and advancing [`Self::key_epoch`].
+    pub fn change_key(&mut self, new_key: DatasetKey<'_>) -> Result<KeyChangeSummary, ZfsError> {
+        if self.crypt_key.is_none() {
+            return Err(ZfsError::MissingEncryptionKey);
+        }
+        let mos_ctx = ZioReadContext::default();
+        let on_disk =
+            OnDiskCryptoKey::load_for_dsl_dir(&self.dev, &self.mos, self.dsl_dir_obj, &mos_ctx)?;
+        let (new_wkey, new_keyformat, new_pbkdf2_salt, new_pbkdf2_iters) = match new_key {
+            DatasetKey::None => return Err(ZfsError::MissingEncryptionKey),
+            DatasetKey::Raw(raw) => (WrappingKey::from_raw_slice(raw)?, 1u64, None, None),
+            DatasetKey::Wrapping(wk) => (
+                (*wk).clone(),
+                self.crypto_keyformat,
+                self.crypto_pbkdf2_salt,
+                self.crypto_pbkdf2_iters,
+            ),
+            DatasetKey::Passphrase(pass) => {
+                let (s_bytes, _) = self.iv_gen.next_salt_and_iv()?;
+                let s_u64 = u64::from_le_bytes(s_bytes);
+                let pb_salt =
+                    mix64(s_u64 ^ self.dsl_dataset.guid ^ self.next_txg ^ self.key_epoch) | 1;
+                let pb_iters = self
+                    .crypto_pbkdf2_iters
+                    .filter(|&it| it >= 100_000 && it <= u32::MAX as u64)
+                    .unwrap_or(100_000);
+                (
+                    WrappingKey::from_passphrase(pass, pb_salt, pb_iters)?,
+                    2u64,
+                    Some(pb_salt),
+                    Some(pb_iters),
+                )
+            }
+        };
+
+        let mut new_wrap_iv = [0u8; ZIO_DATA_IV_LEN];
+        for attempt in 0u64..8 {
+            let (ws, wi) = self.iv_gen.next_salt_and_iv()?;
+            let lo = mix64(
+                u64::from_le_bytes(ws)
+                    ^ u64::from_le_bytes(wi[0..8].try_into().unwrap())
+                    ^ self.key_epoch.rotate_left(17)
+                    ^ self.next_txg.rotate_left(29)
+                    ^ attempt,
+            ) | 1;
+            let hi = mix64(
+                self.dsl_dataset.guid
+                    ^ on_disk.dck_obj.rotate_left(11)
+                    ^ u64::from(u32::from_le_bytes(wi[8..12].try_into().unwrap()))
+                    ^ lo,
+            );
+            new_wrap_iv[0..8].copy_from_slice(&lo.to_le_bytes());
+            new_wrap_iv[8..12].copy_from_slice(&(hi as u32).to_le_bytes());
+            if new_wrap_iv != on_disk.wrapped.iv {
+                break;
+            }
+        }
+        if new_wrap_iv == on_disk.wrapped.iv {
+            return Err(ZfsError::InvalidDmuObject(
+                "failed to derive distinct wrapping IV",
+            ));
+        }
+
+        let (txg_summary, _, _) = self.commit_txg_with_action(CommitAction::ChangeKey {
+            new_wkey: new_wkey.clone(),
+            new_keyformat,
+            new_pbkdf2_salt,
+            new_pbkdf2_iters,
+            new_wrap_iv,
+            dck_obj: on_disk.dck_obj,
+        })?;
+        self.wrapping_key = Some(new_wkey);
+        self.crypto_root_ddobj = self.dsl_dir_obj;
+        self.crypto_keyformat = new_keyformat;
+        self.crypto_pbkdf2_salt = new_pbkdf2_salt;
+        self.crypto_pbkdf2_iters = new_pbkdf2_iters;
+        self.key_epoch += 1;
+
+        Ok(KeyChangeSummary {
+            txg_summary,
+            dck_obj: on_disk.dck_obj,
+            key_epoch: self.key_epoch,
+            new_keyformat,
+            new_wrap_iv,
+        })
+    }
+
     #[allow(clippy::type_complexity)]
     fn commit_txg_with_action(
         &mut self,
@@ -2048,7 +2169,9 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         // Preflight validate snapshot/clone preconditions before mutating dataset state
         // or writing Phase 1 blocks so duplicate/missing-name failures remain atomic.
         match &action {
-            CommitAction::Normal | CommitAction::WriteDirtyZil(_) => {}
+            CommitAction::Normal
+            | CommitAction::WriteDirtyZil(_)
+            | CommitAction::ChangeKey { .. } => {}
             CommitAction::CreateSnapshot { snap_name } => {
                 if self.dsl_dataset.snapnames_zapobj == 0 {
                     return Err(ZfsError::SnapshotNotFound);
@@ -2530,6 +2653,41 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
 
         match &action {
             CommitAction::Normal | CommitAction::WriteDirtyZil(_) => {}
+            CommitAction::ChangeKey {
+                new_wkey,
+                new_keyformat,
+                new_pbkdf2_salt,
+                new_pbkdf2_iters,
+                new_wrap_iv,
+                dck_obj,
+            } => {
+                let key = self
+                    .crypt_key
+                    .as_ref()
+                    .ok_or(ZfsError::MissingEncryptionKey)?;
+                let mut dck_dn = read_dnode(&self.dev, &self.mos.meta_dnode, *dck_obj, &mos_ctx)?;
+                let blk_sz = dck_dn.data_block_size().max(16384);
+                let wrapped = key.wrap_with_accel(new_wkey, *new_wrap_iv, &self.accel)?;
+                let (dck_hdr, dck_leaf) = encode_dsl_crypto_key_zap(
+                    &wrapped,
+                    self.dsl_dir_obj,
+                    *new_keyformat,
+                    new_pbkdf2_salt.unwrap_or(0),
+                    new_pbkdf2_iters.unwrap_or(0),
+                    mix64(*dck_obj ^ txg ^ self.key_epoch),
+                    blk_sz,
+                    self.mos_endian,
+                )?;
+                if dck_dn.blkptrs.len() < 2 {
+                    dck_dn.blkptrs.resize(3, Blkptr::zero());
+                    dck_dn.dn_nblkptr = 3;
+                }
+                dck_dn.dn_datablkszsec = (blk_sz / SPA_MINBLOCKSIZE as usize) as u16;
+                dck_dn.dn_maxblkid = dck_dn.dn_maxblkid.max(1);
+                mos_dirty_dnodes.insert(*dck_obj, dck_dn);
+                mos_dirty_blocks.insert((*dck_obj, 0), dck_hdr);
+                mos_dirty_blocks.insert((*dck_obj, 1), dck_leaf);
+            }
             CommitAction::CreateSnapshot { snap_name } => {
                 let snap_zap_dn = read_dnode(
                     &self.dev,
@@ -2946,32 +3104,12 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     wrap_iv[0..8].copy_from_slice(&(lo | 1).to_le_bytes());
                     wrap_iv[8..12].copy_from_slice(&(hi as u32).to_le_bytes());
                     let wrapped = key.wrap_with_accel(wkey, wrap_iv, &self.accel)?;
-                    let pbkdf2_salt_val = self.crypto_pbkdf2_salt.unwrap_or(0);
-                    let pbkdf2_iters_val = self.crypto_pbkdf2_iters.unwrap_or(0);
-                    let (dck_hdr, dck_leaf) = encode_fat_zap(
-                        &[
-                            ("DSL_CRYPTO_SUITE", FatZapValue::U64(wrapped.suite as u64)),
-                            ("DSL_CRYPTO_GUID", FatZapValue::U64(wrapped.guid)),
-                            ("DSL_CRYPTO_VERSION", FatZapValue::U64(wrapped.version)),
-                            (
-                                "DSL_CRYPTO_ROOT_DDOBJ",
-                                FatZapValue::U64(self.crypto_root_ddobj),
-                            ),
-                            ("DSL_CRYPTO_REFCOUNT", FatZapValue::U64(1)),
-                            (
-                                "DSL_CRYPTO_MASTER_KEY_1",
-                                FatZapValue::Bytes(&wrapped.master_key_enc),
-                            ),
-                            (
-                                "DSL_CRYPTO_HMAC_KEY_1",
-                                FatZapValue::Bytes(&wrapped.hmac_key_enc),
-                            ),
-                            ("DSL_CRYPTO_IV", FatZapValue::Bytes(&wrapped.iv)),
-                            ("DSL_CRYPTO_MAC", FatZapValue::Bytes(&wrapped.mac)),
-                            ("keyformat", FatZapValue::U64(self.crypto_keyformat)),
-                            ("pbkdf2salt", FatZapValue::U64(pbkdf2_salt_val)),
-                            ("pbkdf2iters", FatZapValue::U64(pbkdf2_iters_val)),
-                        ],
+                    let (dck_hdr, dck_leaf) = encode_dsl_crypto_key_zap(
+                        &wrapped,
+                        self.crypto_root_ddobj,
+                        self.crypto_keyformat,
+                        self.crypto_pbkdf2_salt.unwrap_or(0),
+                        self.crypto_pbkdf2_iters.unwrap_or(0),
                         mix64(clone_dck_obj ^ txg),
                         16384,
                         self.mos_endian,
@@ -3658,4 +3796,42 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
     pub fn dataset_name(&self) -> &str {
         &self.dataset_name
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_dsl_crypto_key_zap(
+    wrapped: &WrappedKeyParams,
+    root_ddobj: u64,
+    keyformat: u64,
+    pbkdf2_salt: u64,
+    pbkdf2_iters: u64,
+    zap_salt: u64,
+    blk_sz: usize,
+    endian: Endianness,
+) -> Result<(Vec<u8>, Vec<u8>), ZfsError> {
+    encode_fat_zap(
+        &[
+            ("DSL_CRYPTO_SUITE", FatZapValue::U64(wrapped.suite as u64)),
+            ("DSL_CRYPTO_GUID", FatZapValue::U64(wrapped.guid)),
+            ("DSL_CRYPTO_VERSION", FatZapValue::U64(wrapped.version)),
+            ("DSL_CRYPTO_ROOT_DDOBJ", FatZapValue::U64(root_ddobj)),
+            ("DSL_CRYPTO_REFCOUNT", FatZapValue::U64(1)),
+            (
+                "DSL_CRYPTO_MASTER_KEY_1",
+                FatZapValue::Bytes(&wrapped.master_key_enc),
+            ),
+            (
+                "DSL_CRYPTO_HMAC_KEY_1",
+                FatZapValue::Bytes(&wrapped.hmac_key_enc),
+            ),
+            ("DSL_CRYPTO_IV", FatZapValue::Bytes(&wrapped.iv)),
+            ("DSL_CRYPTO_MAC", FatZapValue::Bytes(&wrapped.mac)),
+            ("keyformat", FatZapValue::U64(keyformat)),
+            ("pbkdf2salt", FatZapValue::U64(pbkdf2_salt)),
+            ("pbkdf2iters", FatZapValue::U64(pbkdf2_iters)),
+        ],
+        zap_salt,
+        blk_sz,
+        endian,
+    )
 }
