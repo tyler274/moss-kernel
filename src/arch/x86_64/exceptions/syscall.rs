@@ -83,7 +83,7 @@ use crate::{
         brk::sys_brk,
         mincore::sys_mincore,
         mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munmap},
-        process_vm::sys_process_vm_readv,
+        process_vm::{sys_process_vm_readv, sys_process_vm_writev},
         uaccess::copy_to_user,
         userfaultfd::sys_userfaultfd,
     },
@@ -1165,6 +1165,17 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         309 => sys_getcpu(TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
         310 => {
             sys_process_vm_readv(
+                arg1 as _,
+                TUA::from_value(arg2 as _),
+                arg3 as _,
+                TUA::from_value(arg4 as _),
+                arg5 as _,
+                arg6 as _,
+            )
+            .await
+        }
+        311 => {
+            sys_process_vm_writev(
                 arg1 as _,
                 TUA::from_value(arg2 as _),
                 arg3 as _,

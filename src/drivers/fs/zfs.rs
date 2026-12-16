@@ -1,27 +1,30 @@
-//! OpenZFS (`Moss-ZFS`) VFS filesystem driver (`ZFS-M3b`).
+//! OpenZFS (`Moss-ZFS`) VFS filesystem driver (`ZFS-M3b` / `ZFS-M3c`).
 //!
 //! Bridges `moss-zfs`'s `#![no_std]` + `#![forbid(unsafe_code)]` pool/DMU/ZPL
 //! stack to Moss's `libkernel::fs::{Filesystem, Inode, BlockDevice}` VFS
-//! traits, enabling live kernel mounting of OpenZFS pools (`--rootfs=zfs`,
-//! `mount -t zfs`, `--automount=/zfs,zfs`, and secondary ZFS disk auto-mount).
+//! traits, enabling live read-write kernel mounting of OpenZFS pools
+//! (`--rootfs=zfs`, `mount -t zfs`, `--automount=/zfs,zfs`, and secondary ZFS
+//! disk auto-mount) with Copy-on-Write TXG commits.
 
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
     string::String,
-    sync::Arc,
+    sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 use async_trait::async_trait;
 use core::{
     any::Any,
     future::Future,
+    sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     time::Duration,
 };
 use libkernel::{
     driver::CharDevDescriptor,
-    error::{FsError, IoError, KernelError, Result},
+    error::{FsError, KernelError, Result},
     fs::{
         BlockDevice as VfsBlockDevice, DirStream, Dirent, FileType, Filesystem, Inode, InodeId,
         SimpleDirStream,
@@ -34,8 +37,8 @@ use libkernel::{
 };
 use log::{info, warn};
 use moss_zfs::{
-    BlockDevice as ZfsBlockDevice, DatasetKey, OpenedDataset, ZfsError, ZfsPool, ZplFilesystem,
-    ZplNodeType, ZplStat,
+    BlockDevice as ZfsBlockDevice, BlockDeviceMut as ZfsBlockDeviceMut, DatasetKey, OpenedDataset,
+    ScalarAccel, ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem, ZplNodeType, ZplStat,
 };
 
 use crate::{drivers::Driver, fs::FilesystemDriver, sync::SpinLock};
@@ -45,6 +48,26 @@ pub const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
 
 const CACHE_BLOCK_SIZE: usize = 4096;
 const CACHE_MAX_BLOCKS: usize = 256;
+const TRUNCATE_ZERO_CHUNK: usize = 64 * 1024;
+
+static MOUNTED_ZFS: SpinLock<Vec<Weak<ZfsMountState>>> = SpinLock::new(Vec::new());
+
+/// Flushes any dirty Copy-on-Write TXGs across all live mounted ZFS instances.
+///
+/// Called on clean init exit and poweroff/restart paths so staged file/directory
+/// mutations hit disk atomically even if userspace omits `umount`/`sync`.
+pub fn sync_all_mounted_zfs() {
+    let states: Vec<Arc<ZfsMountState>> = {
+        let mut mounts = MOUNTED_ZFS.lock_save_irq();
+        mounts.retain(|w| w.strong_count() > 0);
+        mounts.iter().filter_map(Weak::upgrade).collect()
+    };
+    for state in states {
+        if let Err(err) = state.flush_if_dirty() {
+            warn!("zfs: failed to flush dirty TXG on shutdown: {err}");
+        }
+    }
+}
 
 fn poll_sync_block<F: Future<Output = Result<()>>>(fut: F) -> Result<()> {
     fn raw_clone(ptr: *const ()) -> RawWaker {
@@ -64,6 +87,8 @@ fn poll_sync_block<F: Future<Output = Result<()>>>(fut: F) -> Result<()> {
 }
 
 fn zfs_err_to_kernel(err: ZfsError) -> KernelError {
+    // Only return `KernelError` variants explicitly mapped in `kern_err_to_syscall`
+    // so syscall exits never hit the fallback `todo!`.
     match err {
         ZfsError::PathNotFound | ZfsError::DatasetNotFound | ZfsError::SnapshotNotFound => {
             FsError::NotFound.into()
@@ -74,13 +99,13 @@ fn zfs_err_to_kernel(err: ZfsError) -> KernelError {
         ZfsError::SymlinkLoop => FsError::Loop.into(),
         ZfsError::AlreadyExists => FsError::AlreadyExists.into(),
         ZfsError::DirectoryNotEmpty => FsError::DirectoryNotEmpty.into(),
-        ZfsError::OutOfBounds { .. } => IoError::OutOfBounds.into(),
+        ZfsError::OutOfBounds { .. } => FsError::InvalidInput.into(),
         ZfsError::NoSpace => KernelError::NoMemory,
         ZfsError::ReadOnlyDataset => FsError::PermissionDenied.into(),
         ZfsError::MissingEncryptionKey | ZfsError::MacVerificationFailed => {
             FsError::PermissionDenied.into()
         }
-        _ => FsError::InvalidFs.into(),
+        _ => FsError::InvalidInput.into(),
     }
 }
 
@@ -113,6 +138,18 @@ impl BlockCache {
         self.entries.insert(block_idx, data);
         self.order.push_back(block_idx);
     }
+
+    fn invalidate_range(&mut self, offset: u64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let start_blk = offset / CACHE_BLOCK_SIZE as u64;
+        let end_blk = (offset + len as u64 - 1) / CACHE_BLOCK_SIZE as u64;
+        for blk in start_blk..=end_blk {
+            self.entries.remove(&blk);
+        }
+        self.order.retain(|b| !(*b >= start_blk && *b <= end_blk));
+    }
 }
 
 struct MossZfsBlockAdapter {
@@ -130,14 +167,8 @@ impl MossZfsBlockAdapter {
             cache: SpinLock::new(BlockCache::new()),
         })
     }
-}
 
-impl ZfsBlockDevice for MossZfsBlockAdapter {
-    fn size(&self) -> u64 {
-        self.size_bytes
-    }
-
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), ZfsError> {
+    fn read_at_inner(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), ZfsError> {
         let end = offset
             .checked_add(out.len() as u64)
             .ok_or(ZfsError::OutOfBounds {
@@ -188,21 +219,124 @@ impl ZfsBlockDevice for MossZfsBlockAdapter {
 
         poll_sync_block(self.buf.read_at(offset, out)).map_err(|_| ZfsError::IoError(-5))
     }
+
+    fn write_at_inner(&self, offset: u64, data: &[u8]) -> core::result::Result<(), ZfsError> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size: self.size_bytes,
+            })?;
+        if end > self.size_bytes {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size: self.size_bytes,
+            });
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        self.cache
+            .lock_save_irq()
+            .invalidate_range(offset, data.len());
+        poll_sync_block(self.buf.write_at(offset, data)).map_err(|_| ZfsError::IoError(-5))
+    }
+
+    fn flush_inner(&self) -> core::result::Result<(), ZfsError> {
+        poll_sync_block(self.buf.sync()).map_err(|_| ZfsError::IoError(-5))
+    }
+}
+
+#[derive(Clone)]
+struct SharedZfsDev(Arc<MossZfsBlockAdapter>);
+
+impl ZfsBlockDevice for SharedZfsDev {
+    fn size(&self) -> u64 {
+        self.0.size_bytes
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), ZfsError> {
+        self.0.read_at_inner(offset, out)
+    }
+}
+
+impl ZfsBlockDeviceMut for SharedZfsDev {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> core::result::Result<(), ZfsError> {
+        self.0.write_at_inner(offset, data)
+    }
+
+    fn flush(&mut self) -> core::result::Result<(), ZfsError> {
+        self.0.flush_inner()
+    }
+}
+
+struct ZfsRwState {
+    dataset: OpenedDataset,
+    writer: Option<ZfsDatasetWriter<SharedZfsDev, ScalarAccel>>,
+    dirty: bool,
 }
 
 struct ZfsMountState {
     fs_id: u64,
-    pool: ZfsPool<MossZfsBlockAdapter>,
-    dataset: OpenedDataset,
+    pool_name: String,
+    dev: SharedZfsDev,
+    rw: SpinLock<ZfsRwState>,
 }
 
 impl ZfsMountState {
-    fn zpl(&self) -> Result<ZplFilesystem<'_, MossZfsBlockAdapter>> {
-        ZplFilesystem::open(self.pool.device(), &self.dataset).map_err(zfs_err_to_kernel)
+    /// Commits any pending TXG mutations and refreshes the committed `OpenedDataset`
+    /// snapshot so subsequent ZPL reads see the newly committed uberblock and blocks.
+    fn flush_locked(&self, rw: &mut ZfsRwState) -> Result<()> {
+        if !rw.dirty {
+            return Ok(());
+        }
+        let writer = rw
+            .writer
+            .as_mut()
+            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+        writer.commit_txg().map_err(zfs_err_to_kernel)?;
+        let pool = ZfsPool::open(self.dev.clone()).map_err(zfs_err_to_kernel)?;
+        rw.dataset = pool
+            .open_dataset(&self.pool_name, DatasetKey::None)
+            .map_err(zfs_err_to_kernel)?;
+        rw.dirty = false;
+        Ok(())
+    }
+
+    fn flush_if_dirty(&self) -> Result<()> {
+        let mut rw = self.rw.lock_save_irq();
+        self.flush_locked(&mut rw)
+    }
+
+    fn with_zpl<R>(
+        &self,
+        f: impl FnOnce(&ZplFilesystem<'_, SharedZfsDev>) -> Result<R>,
+    ) -> Result<R> {
+        let mut rw = self.rw.lock_save_irq();
+        self.flush_locked(&mut rw)?;
+        let zpl = ZplFilesystem::open(&self.dev, &rw.dataset).map_err(zfs_err_to_kernel)?;
+        f(&zpl)
+    }
+
+    fn with_writer<R>(
+        &self,
+        f: impl FnOnce(&mut ZfsDatasetWriter<SharedZfsDev, ScalarAccel>) -> Result<R>,
+    ) -> Result<R> {
+        let mut rw = self.rw.lock_save_irq();
+        let writer = rw
+            .writer
+            .as_mut()
+            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+        let out = f(writer)?;
+        rw.dirty = true;
+        Ok(out)
     }
 }
 
-/// Live mounted OpenZFS filesystem (`ZFS-M3b`).
+/// Live mounted OpenZFS filesystem (`ZFS-M3b` / `ZFS-M3c`).
 pub struct MossZfsFilesystem {
     state: Arc<ZfsMountState>,
     root_ino: u64,
@@ -211,36 +345,59 @@ pub struct MossZfsFilesystem {
 impl MossZfsFilesystem {
     /// Opens an OpenZFS pool on `dev` and mounts its root dataset via ZPL.
     pub fn mount(dev: Box<dyn VfsBlockDevice>, fs_id: u64) -> Result<Arc<Self>> {
-        let adapter = MossZfsBlockAdapter::new(dev)?;
-        let pool = ZfsPool::open(adapter).map_err(zfs_err_to_kernel)?;
+        let adapter = SharedZfsDev(Arc::new(MossZfsBlockAdapter::new(dev)?));
+        let pool = ZfsPool::open(adapter.clone()).map_err(zfs_err_to_kernel)?;
         let pool_name = String::from(pool.name());
         let txg = pool.txg();
         let dataset = pool
             .open_dataset(&pool_name, DatasetKey::None)
             .map_err(zfs_err_to_kernel)?;
         let root_ino = {
-            let zpl = ZplFilesystem::open(pool.device(), &dataset).map_err(zfs_err_to_kernel)?;
+            let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
             zpl.root_ino()
         };
-        info!("zfs: mounted pool \"{pool_name}\" (txg={txg}, root_ino={root_ino})");
-        Ok(Arc::new(Self {
-            state: Arc::new(ZfsMountState {
-                fs_id,
-                pool,
+        let writer = match ZfsDatasetWriter::open(adapter.clone(), &pool_name) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                info!("zfs: pool \"{pool_name}\" mounted read-only ({err})");
+                None
+            }
+        };
+        let rw_mode = if writer.is_some() { "rw" } else { "ro" };
+        info!("zfs: mounted pool \"{pool_name}\" (txg={txg}, root_ino={root_ino}, mode={rw_mode})");
+
+        let state = Arc::new(ZfsMountState {
+            fs_id,
+            pool_name,
+            dev: adapter,
+            rw: SpinLock::new(ZfsRwState {
                 dataset,
+                writer,
+                dirty: false,
             }),
-            root_ino,
-        }))
+        });
+        MOUNTED_ZFS.lock_save_irq().push(Arc::downgrade(&state));
+
+        Ok(Arc::new(Self { state, root_ino }))
+    }
+}
+
+impl Drop for MossZfsFilesystem {
+    fn drop(&mut self) {
+        if let Err(err) = self.state.flush_if_dirty() {
+            warn!("zfs: failed to flush dirty TXG on drop: {err}");
+        }
     }
 }
 
 #[async_trait]
 impl Filesystem for MossZfsFilesystem {
     async fn root_inode(&self) -> Result<Arc<dyn Inode>> {
-        Ok(Arc::new(MossZfsInode {
-            state: Arc::clone(&self.state),
-            ino: self.root_ino,
-        }))
+        Ok(Arc::new(MossZfsInode::new(
+            Arc::clone(&self.state),
+            self.root_ino,
+            None,
+        )))
     }
 
     fn id(&self) -> u64 {
@@ -252,20 +409,32 @@ impl Filesystem for MossZfsFilesystem {
     }
 
     async fn statfs(&self) -> Result<FilesystemStats> {
-        let total_blocks = self.state.pool.device().size() / CACHE_BLOCK_SIZE as u64;
+        let total_blocks = self.state.dev.size() / CACHE_BLOCK_SIZE as u64;
+        let free_blocks = self
+            .state
+            .rw
+            .lock_save_irq()
+            .writer
+            .as_ref()
+            .map(|w| w.allocator().total_free_bytes() / CACHE_BLOCK_SIZE as u64)
+            .unwrap_or(0);
         Ok(FilesystemStats {
             magic: ZFS_SUPER_MAGIC,
             id: self.state.fs_id,
             block_size: CACHE_BLOCK_SIZE as u64,
             blocks: total_blocks,
-            blocks_free: 0,
-            blocks_available: 0,
+            blocks_free: free_blocks,
+            blocks_available: free_blocks,
             files: 0,
             files_free: 0,
             name_length: 255,
             fragment_size: CACHE_BLOCK_SIZE as u64,
             flags: 0,
         })
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.state.flush_if_dirty()
     }
 }
 
@@ -306,24 +475,119 @@ fn zfs_time(ts: [u64; 2]) -> Duration {
 /// VFS `Inode` adapter backed by an OpenZFS ZPL object ID.
 pub struct MossZfsInode {
     state: Arc<ZfsMountState>,
-    ino: u64,
+    ino: AtomicU64,
+    parent_and_name: SpinLock<Option<(u64, String)>>,
+}
+
+impl MossZfsInode {
+    fn new(state: Arc<ZfsMountState>, ino: u64, parent_and_name: Option<(u64, String)>) -> Self {
+        Self {
+            state,
+            ino: AtomicU64::new(ino),
+            parent_and_name: SpinLock::new(parent_and_name),
+        }
+    }
+
+    fn ino(&self) -> u64 {
+        self.ino.load(Ordering::Acquire)
+    }
 }
 
 #[async_trait]
 impl Inode for MossZfsInode {
     fn id(&self) -> InodeId {
-        InodeId::from_fsid_and_inodeid(self.state.fs_id, self.ino)
+        InodeId::from_fsid_and_inodeid(self.state.fs_id, self.ino())
     }
 
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let zpl = self.state.zpl()?;
-        zpl.read_file(self.ino, offset, buf)
-            .map_err(zfs_err_to_kernel)
+        let ino = self.ino();
+        self.state
+            .with_zpl(|zpl| zpl.read_file(ino, offset, buf).map_err(zfs_err_to_kernel))
+    }
+
+    async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        let ino = self.ino();
+        self.state.with_writer(|writer| {
+            writer
+                .write_file(ino, offset, buf)
+                .map_err(zfs_err_to_kernel)?;
+            Ok(buf.len())
+        })
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        let ino = self.ino();
+        let st = self
+            .state
+            .with_zpl(|zpl| zpl.stat(ino).map_err(zfs_err_to_kernel))?;
+        if st.node_type != ZplNodeType::RegularFile {
+            return Err(FsError::IsADirectory.into());
+        }
+        if size == st.size {
+            return Ok(());
+        }
+        if size > st.size {
+            let mut pos = st.size;
+            let zeros = vec![0u8; TRUNCATE_ZERO_CHUNK];
+            return self.state.with_writer(|writer| {
+                while pos < size {
+                    let take = ((size - pos) as usize).min(TRUNCATE_ZERO_CHUNK);
+                    writer
+                        .write_file(ino, pos, &zeros[..take])
+                        .map_err(zfs_err_to_kernel)?;
+                    pos += take as u64;
+                }
+                Ok(())
+            });
+        }
+
+        // `ZfsDatasetWriter` does not shrink dnode size in place; replace the
+        // regular file in its parent directory and preserve its leading bytes.
+        let parent_name = self.parent_and_name.lock_save_irq().clone();
+        let Some((parent_ino, name)) = parent_name else {
+            return Err(KernelError::NotSupported);
+        };
+        let keep_len = usize::try_from(size).map_err(|_| KernelError::InvalidValue)?;
+        let mut kept = vec![0u8; keep_len];
+        if keep_len > 0 {
+            let mut read_off = 0usize;
+            self.state.with_zpl(|zpl| {
+                while read_off < keep_len {
+                    let n = zpl
+                        .read_file(ino, read_off as u64, &mut kept[read_off..])
+                        .map_err(zfs_err_to_kernel)?;
+                    if n == 0 {
+                        break;
+                    }
+                    read_off += n;
+                }
+                Ok(())
+            })?;
+        }
+        let new_ino = self.state.with_writer(|writer| {
+            writer
+                .unlink(parent_ino, &name)
+                .map_err(zfs_err_to_kernel)?;
+            writer
+                .create_file(
+                    parent_ino,
+                    &name,
+                    st.mode & 0o7777,
+                    u64::from(st.uid),
+                    u64::from(st.gid),
+                    &kept,
+                )
+                .map_err(zfs_err_to_kernel)
+        })?;
+        self.ino.store(new_ino, Ordering::Release);
+        Ok(())
     }
 
     async fn getattr(&self) -> Result<FileAttr> {
-        let zpl = self.state.zpl()?;
-        let st = zpl.stat(self.ino).map_err(zfs_err_to_kernel)?;
+        let ino = self.ino();
+        let st = self
+            .state
+            .with_zpl(|zpl| zpl.stat(ino).map_err(zfs_err_to_kernel))?;
         Ok(FileAttr {
             id: self.id(),
             size: st.size,
@@ -342,68 +606,149 @@ impl Inode for MossZfsInode {
     }
 
     async fn getxattr(&self, name: &str) -> Result<Vec<u8>> {
-        let zpl = self.state.zpl()?;
-        match zpl.get_xattr(self.ino, name).map_err(zfs_err_to_kernel)? {
-            Some(val) => Ok(val),
-            None => Err(FsError::NotFound.into()),
-        }
+        let ino = self.ino();
+        self.state.with_zpl(
+            |zpl| match zpl.get_xattr(ino, name).map_err(zfs_err_to_kernel)? {
+                Some(val) => Ok(val),
+                None => Err(FsError::NotFound.into()),
+            },
+        )
     }
 
     async fn listxattr(&self) -> Result<Vec<String>> {
-        let zpl = self.state.zpl()?;
-        zpl.list_xattrs(self.ino).map_err(zfs_err_to_kernel)
+        let ino = self.ino();
+        self.state
+            .with_zpl(|zpl| zpl.list_xattrs(ino).map_err(zfs_err_to_kernel))
     }
 
     async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
-        let zpl = self.state.zpl()?;
-        let entry = zpl.lookup(self.ino, name).map_err(zfs_err_to_kernel)?;
-        Ok(Arc::new(MossZfsInode {
-            state: Arc::clone(&self.state),
-            ino: entry.ino,
-        }))
+        let parent_ino = self.ino();
+        let child_ino = self.state.with_zpl(|zpl| {
+            let entry = zpl.lookup(parent_ino, name).map_err(zfs_err_to_kernel)?;
+            Ok(entry.ino)
+        })?;
+        Ok(Arc::new(MossZfsInode::new(
+            Arc::clone(&self.state),
+            child_ino,
+            Some((parent_ino, String::from(name))),
+        )))
+    }
+
+    async fn create(
+        &self,
+        name: &str,
+        file_type: FileType,
+        permissions: FilePermissions,
+        _time: Option<Duration>,
+    ) -> Result<Arc<dyn Inode>> {
+        let parent_ino = self.ino();
+        let mode_perms = u32::from(permissions.bits() & 0o7777);
+        let child_ino = self.state.with_writer(|writer| match file_type {
+            FileType::File => writer
+                .create_file(parent_ino, name, mode_perms, 0, 0, &[])
+                .map_err(zfs_err_to_kernel),
+            FileType::Directory => writer
+                .create_dir(parent_ino, name, mode_perms, 0, 0)
+                .map_err(zfs_err_to_kernel),
+            _ => Err(KernelError::NotSupported),
+        })?;
+        Ok(Arc::new(MossZfsInode::new(
+            Arc::clone(&self.state),
+            child_ino,
+            Some((parent_ino, String::from(name))),
+        )))
+    }
+
+    async fn unlink(&self, name: &str) -> Result<()> {
+        let parent_ino = self.ino();
+        self.state.with_writer(|writer| {
+            writer.unlink(parent_ino, name).map_err(zfs_err_to_kernel)?;
+            Ok(())
+        })
+    }
+
+    async fn rename_from(
+        &self,
+        old_parent: Arc<dyn Inode>,
+        old_name: &str,
+        new_name: &str,
+        no_replace: bool,
+    ) -> Result<()> {
+        let old_zfs = old_parent
+            .as_any()
+            .downcast_ref::<MossZfsInode>()
+            .ok_or(KernelError::Fs(FsError::InvalidInput))?;
+        if self.state.fs_id != old_zfs.state.fs_id {
+            return Err(FsError::InvalidInput.into());
+        }
+        let old_parent_ino = old_zfs.ino();
+        let new_parent_ino = self.ino();
+        if no_replace {
+            let exists = self
+                .state
+                .with_zpl(|zpl| Ok(zpl.lookup(new_parent_ino, new_name).is_ok()))?;
+            if exists {
+                return Err(FsError::AlreadyExists.into());
+            }
+        }
+        self.state.with_writer(|writer| {
+            writer
+                .rename(old_parent_ino, old_name, new_parent_ino, new_name)
+                .map(|_| ())
+                .map_err(zfs_err_to_kernel)
+        })
     }
 
     async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
-        let zpl = self.state.zpl()?;
-        let st = zpl.stat(self.ino).map_err(zfs_err_to_kernel)?;
-        if st.node_type != ZplNodeType::Directory {
-            return Err(FsError::NotADirectory.into());
-        }
-        let parent_ino = if st.parent == 0 {
-            zpl.root_ino()
-        } else {
-            st.parent
-        };
+        let ino = self.ino();
+        let all = self.state.with_zpl(|zpl| {
+            let st = zpl.stat(ino).map_err(zfs_err_to_kernel)?;
+            if st.node_type != ZplNodeType::Directory {
+                return Err(FsError::NotADirectory.into());
+            }
+            let parent_ino = if st.parent == 0 {
+                zpl.root_ino()
+            } else {
+                st.parent
+            };
 
-        let entries_raw = zpl.readdir(self.ino).map_err(zfs_err_to_kernel)?;
-        let mut all = Vec::with_capacity(entries_raw.len() + 2);
-        all.push(Dirent::new(
-            String::from("."),
-            InodeId::from_fsid_and_inodeid(self.state.fs_id, self.ino),
-            FileType::Directory,
-            1,
-        ));
-        all.push(Dirent::new(
-            String::from(".."),
-            InodeId::from_fsid_and_inodeid(self.state.fs_id, parent_ino),
-            FileType::Directory,
-            2,
-        ));
-        for (idx, entry) in entries_raw.into_iter().enumerate() {
+            let entries_raw = zpl.readdir(ino).map_err(zfs_err_to_kernel)?;
+            let mut all = Vec::with_capacity(entries_raw.len() + 2);
             all.push(Dirent::new(
-                entry.name,
-                InodeId::from_fsid_and_inodeid(self.state.fs_id, entry.ino),
-                zpl_dtype_to_vfs(entry.d_type),
-                (idx + 3) as u64,
+                String::from("."),
+                InodeId::from_fsid_and_inodeid(self.state.fs_id, ino),
+                FileType::Directory,
+                1,
             ));
-        }
+            all.push(Dirent::new(
+                String::from(".."),
+                InodeId::from_fsid_and_inodeid(self.state.fs_id, parent_ino),
+                FileType::Directory,
+                2,
+            ));
+            for (idx, entry) in entries_raw.into_iter().enumerate() {
+                all.push(Dirent::new(
+                    entry.name,
+                    InodeId::from_fsid_and_inodeid(self.state.fs_id, entry.ino),
+                    zpl_dtype_to_vfs(entry.d_type),
+                    (idx + 3) as u64,
+                ));
+            }
+            Ok(all)
+        })?;
         Ok(Box::new(SimpleDirStream::new(all, start_offset)))
     }
 
     async fn readlink(&self) -> Result<PathBuf> {
-        let zpl = self.state.zpl()?;
-        let target = zpl.readlink(self.ino).map_err(zfs_err_to_kernel)?;
+        let ino = self.ino();
+        let target = self
+            .state
+            .with_zpl(|zpl| zpl.readlink(ino).map_err(zfs_err_to_kernel))?;
         Ok(PathBuf::from(target))
+    }
+
+    async fn datasync(&self) -> Result<()> {
+        self.state.flush_if_dirty()
     }
 
     fn as_any(&self) -> &dyn Any {

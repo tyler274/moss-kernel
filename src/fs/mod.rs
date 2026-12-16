@@ -333,6 +333,7 @@ impl VFS {
 
     /// Unmounts a filesystem or bind mount matching `target_inode`.
     pub async fn unmount(&self, target_inode: Arc<dyn Inode>, task: &Arc<Task>) -> Result<()> {
+        let _ = self.sync(target_inode.clone()).await;
         let target_id = target_inode.id();
         let ns_opt = task.mount_ns.lock_save_irq().as_ref().cloned();
         if let Some(ns) = ns_opt {

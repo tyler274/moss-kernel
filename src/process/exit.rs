@@ -17,6 +17,7 @@ pub fn do_exit_group(task: &Arc<Task>, exit_code: ChildState) {
     let process = Arc::clone(&task.process);
 
     if process.tgid.is_init() {
+        crate::drivers::fs::zfs::sync_all_mounted_zfs();
         #[cfg(target_arch = "x86_64")]
         if let ChildState::NormalExit { code } = exit_code {
             log::info!("Init process (PID 1) exited cleanly with status {code}");

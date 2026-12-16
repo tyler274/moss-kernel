@@ -43,10 +43,13 @@ pub async fn sys_reboot(
     }
     match op {
         LINUX_REBOOT_CMD_POWER_OFF => {
-            // User is supposed to sync first.
+            let _ = crate::fs::VFS.sync_all().await;
             ArchImpl::power_off()
         }
-        LINUX_REBOOT_CMD_RESTART => ArchImpl::restart(),
+        LINUX_REBOOT_CMD_RESTART => {
+            let _ = crate::fs::VFS.sync_all().await;
+            ArchImpl::restart()
+        }
         LINUX_REBOOT_CMD_CAD_ON => {
             CAD_ENABLED.store(true, core::sync::atomic::Ordering::SeqCst);
             Ok(0)

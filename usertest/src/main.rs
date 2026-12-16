@@ -13,6 +13,7 @@ mod fs;
 mod futex;
 mod futex2;
 mod inotify;
+mod ntsync;
 mod pidfd;
 mod sched;
 mod signalfd;

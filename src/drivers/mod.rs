@@ -52,7 +52,8 @@ pub enum ReservedMajors {
     Input = 13,
     Drm = 226,
     Uinput = 227,
-    End = 228,
+    Ntsync = 228,
+    End = 229,
 }
 
 pub trait Driver: Send + Sync + Any {

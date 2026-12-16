@@ -2,7 +2,7 @@ use core::{cmp::min, slice};
 
 use super::{
     PageOffsetTranslator,
-    uaccess::{copy_obj_array_from_user, copy_to_user_slice},
+    uaccess::{copy_from_user_slice, copy_obj_array_from_user, copy_to_user_slice},
 };
 use crate::process::{Tid, find_task_by_tid};
 use crate::{fs::syscalls::iov::IoVec, process::thread_group::pid::PidT};
@@ -11,13 +11,13 @@ use libkernel::{
     memory::{PAGE_SIZE, address::TUA, address_space::AccessKind},
 };
 
-pub async fn sys_process_vm_readv(
+async fn process_vm_rw(
     pid: PidT,
     local_iov: TUA<IoVec>,
     liov_count: usize,
     remote_iov: TUA<IoVec>,
     riov_count: usize,
-    _flags: usize,
+    write: bool,
 ) -> Result<usize> {
     let tgid = Tid::from_pid_t(pid);
     let remote_proc = find_task_by_tid(tgid).ok_or(KernelError::NoProcess)?;
@@ -31,6 +31,8 @@ pub async fn sys_process_vm_readv(
 
     let mut remote_iov_idx = 0;
     let mut remote_iov_curr_offset = 0;
+
+    let mut kbuf = [0u8; PAGE_SIZE];
 
     while let Some(remote_iov) = remote_iovs.get(remote_iov_idx)
         && let Some(local_iov) = local_iovs.get(local_iov_idx)
@@ -60,33 +62,57 @@ pub async fn sys_process_vm_readv(
             continue;
         }
 
-        let copy_result = async {
-            // Get the page (pins it)
-            // SAFETY: We only read.
-            let remote_page = unsafe { remote_proc.get_page(remote_va, AccessKind::Read).await? };
+        let local_va = local_iov.iov_base.add_bytes(local_iov_curr_offset);
 
-            // Map physical page to kernel virtual address (Direct Map)
-            let remote_pg_slice = unsafe {
-                slice::from_raw_parts(
-                    remote_page
-                        .region()
-                        .start_address()
-                        .to_va::<PageOffsetTranslator>()
-                        .cast::<u8>()
-                        .add_bytes(remote_va.page_offset())
-                        .as_ptr(),
-                    chunk_sz,
-                )
-            };
+        let copy_result = if write {
+            async {
+                copy_from_user_slice(local_va, &mut kbuf[..chunk_sz]).await?;
 
-            // Copy to local user memory
-            copy_to_user_slice(
-                remote_pg_slice,
-                local_iov.iov_base.add_bytes(local_iov_curr_offset),
-            )
+                // Pin the remote page for write (resolving CoW if shared).
+                // SAFETY: We exclusively copy `chunk_sz` bytes within one page frame.
+                let remote_page =
+                    unsafe { remote_proc.get_page(remote_va, AccessKind::Write).await? };
+
+                let remote_pg_slice = unsafe {
+                    slice::from_raw_parts_mut(
+                        remote_page
+                            .region()
+                            .start_address()
+                            .to_va::<PageOffsetTranslator>()
+                            .cast::<u8>()
+                            .add_bytes(remote_va.page_offset())
+                            .as_ptr()
+                            .cast_mut(),
+                        chunk_sz,
+                    )
+                };
+                remote_pg_slice.copy_from_slice(&kbuf[..chunk_sz]);
+                Ok(())
+            }
             .await
-        }
-        .await;
+        } else {
+            async {
+                // SAFETY: We only read within the pinned remote page bounds.
+                let remote_page =
+                    unsafe { remote_proc.get_page(remote_va, AccessKind::Read).await? };
+
+                let remote_pg_slice = unsafe {
+                    slice::from_raw_parts(
+                        remote_page
+                            .region()
+                            .start_address()
+                            .to_va::<PageOffsetTranslator>()
+                            .cast::<u8>()
+                            .add_bytes(remote_va.page_offset())
+                            .as_ptr(),
+                        chunk_sz,
+                    )
+                };
+
+                copy_to_user_slice(remote_pg_slice, local_va).await
+            }
+            .await
+        };
 
         match copy_result {
             Ok(_) => {
@@ -96,10 +122,9 @@ pub async fn sys_process_vm_readv(
             }
             Err(e) => {
                 if total_bytes_copied > 0 {
-                    // Partial success: return what we got so far.
+                    // Partial success: return what we transferred so far.
                     return Ok(total_bytes_copied);
                 } else {
-                    // No data copied at all: return the error.
                     return Err(e);
                 }
             }
@@ -107,4 +132,26 @@ pub async fn sys_process_vm_readv(
     }
 
     Ok(total_bytes_copied)
+}
+
+pub async fn sys_process_vm_readv(
+    pid: PidT,
+    local_iov: TUA<IoVec>,
+    liov_count: usize,
+    remote_iov: TUA<IoVec>,
+    riov_count: usize,
+    _flags: usize,
+) -> Result<usize> {
+    process_vm_rw(pid, local_iov, liov_count, remote_iov, riov_count, false).await
+}
+
+pub async fn sys_process_vm_writev(
+    pid: PidT,
+    local_iov: TUA<IoVec>,
+    liov_count: usize,
+    remote_iov: TUA<IoVec>,
+    riov_count: usize,
+    _flags: usize,
+) -> Result<usize> {
+    process_vm_rw(pid, local_iov, liov_count, remote_iov, riov_count, true).await
 }

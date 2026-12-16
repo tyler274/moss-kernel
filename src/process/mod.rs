@@ -6,7 +6,7 @@ use crate::{
     kernel::cpu_id::CpuId,
     memory::{
         PAGE_ALLOC,
-        fault::{FaultResolution, handle_demand_fault},
+        fault::{FaultResolution, handle_demand_fault, handle_protection_fault},
     },
     sync::SpinLock,
 };
@@ -382,7 +382,7 @@ impl Task {
 
             let proc_vm = self.vm.shared_vm();
 
-            {
+            let fut_or_err = {
                 let mut vm = proc_vm.lock_save_irq();
 
                 if let Some(pa) = vm.mm_mut().address_space_mut().translate(va) {
@@ -404,11 +404,22 @@ impl Task {
 
                         return Ok(ret);
                     }
-                }
-            }
 
-            // Try to handle the fault.
-            match handle_demand_fault(proc_vm.clone(), va, access_kind)? {
+                    // Page is present but lacks the requested permission (e.g. CoW write):
+                    // resolve the protection fault before looping instead of re-entering
+                    // demand faulting indefinitely.
+                    Some(handle_protection_fault(&mut vm, va, access_kind, pa)?)
+                } else {
+                    None
+                }
+            };
+
+            let fault_res = match fut_or_err {
+                Some(res) => res,
+                None => handle_demand_fault(proc_vm.clone(), va, access_kind)?,
+            };
+
+            match fault_res {
                 // Resolved the fault.   Try again
                 FaultResolution::Resolved => continue,
                 FaultResolution::Denied => return Err(KernelError::Fault),
