@@ -391,6 +391,8 @@ pub fn configure_fault_policy(
             } else {
                 u32::try_from(arg4.min(1024)).unwrap_or(1024)
             };
+            #[cfg(target_arch = "x86_64")]
+            crate::arch::x86_64::cpu_ops::sanitize_fpu_area(&mut snapshot.fpu.bytes);
             fr.policy = policy;
             fr.explicit = true;
             fr.checkpoint = Some(snapshot);
@@ -411,6 +413,8 @@ pub fn configure_fault_policy(
             } else {
                 u32::try_from(arg4.min(256)).unwrap_or(256)
             };
+            #[cfg(target_arch = "x86_64")]
+            crate::arch::x86_64::cpu_ops::sanitize_fpu_area(&mut snapshot.fpu.bytes);
             fr.policy = policy;
             fr.explicit = true;
             fr.checkpoint = Some(snapshot);
@@ -495,6 +499,8 @@ pub fn arm_checkpoint(
         return Err(KernelError::NotPermitted);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::cpu_ops::sanitize_fpu_area(&mut snapshot.fpu.bytes);
     let mut fr = task.fault_recovery.lock_save_irq();
     fr.checkpoint = Some(snapshot);
     Ok(0)

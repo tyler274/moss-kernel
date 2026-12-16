@@ -392,6 +392,12 @@ impl SysTimer {
 /// Convenience function for obtaining the current system time. If no
 /// `SYS_TIMER` has been setup by the kernel yet, returns a zero duration.
 pub fn uptime() -> Duration {
+    #[cfg(target_arch = "x86_64")]
+    if SYS_TIMER.get().is_some()
+        && let Some(ns) = x86_64_apic::monotonic_uptime_ns()
+    {
+        return Duration::from_nanos(ns);
+    }
     SYS_TIMER
         .get()
         .map(|timer| timer.uptime())

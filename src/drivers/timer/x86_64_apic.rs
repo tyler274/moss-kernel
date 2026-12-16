@@ -9,6 +9,10 @@ use core::{
 };
 
 use libkernel::{
+    arch::x86_64::tsc::{
+        Cpuid15Leaf, Cpuid16Leaf, MonotonicClockGuard, TscFreqSource, clamp_tsc_delta,
+        cycles_to_ns_sat, resolve_tsc_frequency,
+    },
     cpu_features::{CpuFeatureFlags, OneShotTimerMode},
     error::{KernelError, Result},
 };
@@ -60,11 +64,28 @@ static KVM_PVCLOCK: SyncUnsafeCell<KvmPvclockVcpuTimeInfo> =
     });
 
 static CALIBRATED_TSC_HZ: AtomicU64 = AtomicU64::new(DEFAULT_TSC_FREQ_HZ);
+static BOOT_TSC_ANCHOR: AtomicU64 = AtomicU64::new(0);
+static MONOTONIC_NS_GUARD: MonotonicClockGuard = MonotonicClockGuard::new(0);
 
 /// Returns the calibrated TSC frequency in Hz.
 #[inline]
 pub fn tsc_freq_hz() -> u64 {
     CALIBRATED_TSC_HZ.load(Ordering::Acquire)
+}
+
+/// Returns the monotonically clamped uptime in nanoseconds computed from `rdtsc`
+/// using `libkernel_arch::x86_64::tsc` (`clamp_tsc_delta`, `cycles_to_ns_sat`,
+/// `MonotonicClockGuard`).
+#[inline]
+pub fn monotonic_uptime_ns() -> Option<u64> {
+    let anchor = BOOT_TSC_ANCHOR.load(Ordering::Acquire);
+    if anchor == 0 {
+        return None;
+    }
+    let freq = tsc_freq_hz();
+    let sample = clamp_tsc_delta(cpu_ops::rdtsc(), anchor, u64::MAX);
+    let candidate_ns = cycles_to_ns_sat(sample.delta_cycles, freq);
+    Some(MONOTONIC_NS_GUARD.advance_ns(candidate_ns))
 }
 
 /// Busy-waits for approximately `us` microseconds using the calibrated TSC.
@@ -151,29 +172,44 @@ fn detect_frequencies() -> (u64, Option<u64>, &'static str) {
     }
 
     let max_leaf = cpu_ops::cpuid(0, 0).eax;
-    if max_leaf >= 0x15 {
-        let l15 = cpu_ops::cpuid(0x15, 0);
-        if l15.eax != 0 && l15.ebx != 0 && l15.ecx != 0 {
-            let tsc_hz = ((l15.ecx as u128 * l15.ebx as u128) / l15.eax as u128) as u64;
-            if is_sane_tsc_hz(tsc_hz) {
-                return (tsc_hz, hv_apic_bus_hz, "CPUID 0x15");
-            }
+    let l15 = if max_leaf >= 0x15 {
+        let r = cpu_ops::cpuid(0x15, 0);
+        Cpuid15Leaf {
+            denom_art: r.eax,
+            num_tsc: r.ebx,
+            crystal_hz: r.ecx,
         }
+    } else {
+        Cpuid15Leaf::default()
+    };
+    if let Some(cal) =
+        resolve_tsc_frequency(l15, Cpuid16Leaf::default(), probe_kvm_pvclock_tsc_hz())
+    {
+        let label = match cal.source {
+            TscFreqSource::Cpuid15Crystal => "CPUID 0x15",
+            TscFreqSource::CalibratedFallback => "KVM pvclock MSR",
+            TscFreqSource::Cpuid16Nominal => "CPUID 0x16",
+        };
+        return (cal.freq_hz, hv_apic_bus_hz, label);
     }
 
-    if let Some(kvm_hz) = probe_kvm_pvclock_tsc_hz() {
-        return (kvm_hz, hv_apic_bus_hz, "KVM pvclock MSR");
-    }
-
-    if max_leaf >= 0x16 {
-        let l16 = cpu_ops::cpuid(0x16, 0);
-        let mhz = (l16.eax & 0xFFFF) as u64;
-        if mhz != 0 {
-            let tsc_hz = mhz * 1_000_000;
-            if is_sane_tsc_hz(tsc_hz) {
-                return (tsc_hz, hv_apic_bus_hz, "CPUID 0x16");
-            }
+    let l16 = if max_leaf >= 0x16 {
+        let r = cpu_ops::cpuid(0x16, 0);
+        Cpuid16Leaf {
+            base_mhz: r.eax & 0xFFFF,
+            ..Cpuid16Leaf::default()
         }
+    } else {
+        Cpuid16Leaf::default()
+    };
+    if let Some(cal) = resolve_tsc_frequency(Cpuid15Leaf::default(), l16, Some(DEFAULT_TSC_FREQ_HZ))
+    {
+        let label = match cal.source {
+            TscFreqSource::Cpuid16Nominal => "CPUID 0x16",
+            TscFreqSource::CalibratedFallback => "default 2GHz fallback",
+            TscFreqSource::Cpuid15Crystal => "CPUID 0x15",
+        };
+        return (cal.freq_hz, hv_apic_bus_hz, label);
     }
 
     (DEFAULT_TSC_FREQ_HZ, hv_apic_bus_hz, "default 2GHz fallback")
@@ -285,6 +321,8 @@ pub fn init_bsp() -> Result<()> {
                 _interrupt: claimed_interrupt,
             });
             // Arm an initial 10 ms preemption tick on the BSP.
+            let anchor_ticks = base_driver.now().ticks().max(1);
+            BOOT_TSC_ANCHOR.store(anchor_ticks, Ordering::Release);
             base_driver.schedule_interrupt(Some(base_driver.now() + Duration::from_millis(10)));
             SysTimer::from_driver(base_driver)
         },
@@ -295,7 +333,7 @@ pub fn init_bsp() -> Result<()> {
     }
 
     info!(
-        "x86_64 timer online: mode={:?}, TSC={} MHz ({}, invariant={}), APIC(div16)={} kHz, xsave={:?} (xcr0=0x{:x})",
+        "x86_64 timer online: mode={:?}, TSC={} MHz ({}, invariant={}), APIC(div16)={} kHz, xsave={:?} (xcr0=0x{:x}, bytes={})",
         timer_mode,
         tsc_freq_hz / 1_000_000,
         tsc_source,
@@ -303,6 +341,7 @@ pub fn init_bsp() -> Result<()> {
         apic_ticks_per_sec / 1_000,
         cpu_ops::active_xsave_mode(),
         cpu_ops::active_xcr0(),
+        cpu_ops::active_xsave_bytes(),
     );
 
     Ok(())

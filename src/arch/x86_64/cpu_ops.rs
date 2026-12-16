@@ -1,10 +1,17 @@
 //! Low-level x86_64 CPU interrupt, MSR, CPUID, TSC, and I/O port primitives.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use libkernel::cpu_features::{
-    CpuFeatureFlags, CpuFeatures, CpuidRaw, MAX_XSAVE_SIZE, XCR0_SSE, XCR0_X87, XsaveMode,
+use libkernel::{
+    arch::x86_64::xsave::{
+        Cpuid0dSubleaf0, DEFAULT_MXCSR, DEFAULT_MXCSR_MASK, MOSS_MAX_XSAVE_BYTES,
+        XCOMP_BV_COMPACTED_FLAG, ZEN5_USER_COMPONENTS, calc_compacted_area_size, derive_zen5_xcr0,
+        prepare_user_restore_frame, sanitize_mxcsr,
+    },
+    cpu_features::{
+        CpuFeatureFlags, CpuFeatures, CpuidRaw, MAX_XSAVE_SIZE, XCR0_SSE, XCR0_X87, XsaveMode,
+    },
 };
 
 use crate::sync::OnceLock;
@@ -349,6 +356,7 @@ const XSAVE_MODE_XSAVES: u8 = 3;
 static CPU_FEATURES: OnceLock<CpuFeatures> = OnceLock::new();
 static ACTIVE_XCR0: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_XSAVE_MODE: AtomicU8 = AtomicU8::new(XSAVE_MODE_FXSAVE);
+static ACTIVE_XSAVE_BYTES: AtomicUsize = AtomicUsize::new(512);
 static LAST_PQR_ASSOC: [AtomicU64; crate::arch::x86_64::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; crate::arch::x86_64::percpu::MAX_CPUS];
 
@@ -474,6 +482,12 @@ pub fn active_xsave_mode() -> XsaveMode {
     f.active_xsave_mode(active_xcr0())
 }
 
+/// Returns the computed XSAVE save-area byte budget from `libkernel_arch::x86_64::xsave`.
+#[inline]
+pub fn active_xsave_bytes() -> usize {
+    ACTIVE_XSAVE_BYTES.load(Ordering::Relaxed)
+}
+
 /// Enables x87/SSE/AVX/AVX-512 (`CR0`/`CR4.OSXSAVE`/`XCR0`/`IA32_XSS`),
 /// `CR4.FSGSBASE`/`UMIP`/`SMEP` (gated by `CPUID`), and `IA32_TSC_AUX = cpu_id`
 /// on the current CPU.
@@ -488,10 +502,23 @@ pub fn enable_cpu_features(cpu_id: usize) {
     const CR4_FSGSBASE: u64 = 1 << 16;
     const CR4_OSXSAVE: u64 = 1 << 18;
     const CR4_SMEP: u64 = 1 << 20;
-    let default_mxcsr: u32 = 0x1F80;
+    let default_mxcsr: u32 = sanitize_mxcsr(DEFAULT_MXCSR, DEFAULT_MXCSR_MASK);
 
     let features = cpu_features();
-    let desired_xcr0 = features.desired_xcr0();
+    let hw_desired = features.desired_xcr0();
+    let desired_xcr0 = if hw_desired != 0 && cpuid(0, 0).eax >= 0x0D {
+        let l0 = cpuid(0x0D, 0);
+        let sub0 = Cpuid0dSubleaf0 {
+            eax: l0.eax,
+            ebx: l0.ebx,
+            ecx: l0.ecx,
+            edx: l0.edx,
+        };
+        let derived = derive_zen5_xcr0(sub0.supported_xcr0(), 0) & hw_desired;
+        if derived != 0 { derived } else { hw_desired }
+    } else {
+        derive_zen5_xcr0(hw_desired, 0)
+    };
 
     unsafe {
         let mut cr0: u64;
@@ -563,6 +590,20 @@ pub fn enable_cpu_features(cpu_id: usize) {
             XsaveMode::XSaveS { .. } => XSAVE_MODE_XSAVES,
         };
         ACTIVE_XSAVE_MODE.store(mode_code, Ordering::Release);
+        let xsave_bytes = if live_xcr0 != 0 {
+            calc_compacted_area_size(
+                live_xcr0,
+                live_xcr0,
+                0,
+                &ZEN5_USER_COMPONENTS,
+                MOSS_MAX_XSAVE_BYTES,
+            )
+            .unwrap_or(features.xsave_max_size)
+            .min(MAX_XSAVE_SIZE)
+        } else {
+            512
+        };
+        ACTIVE_XSAVE_BYTES.store(xsave_bytes, Ordering::Release);
     }
 }
 
@@ -628,40 +669,44 @@ pub fn prepare_fpu_save_buffer(bytes: &mut [u8; MAX_XSAVE_SIZE]) {
 pub fn init_fpu_area(bytes: &mut [u8; MAX_XSAVE_SIZE]) {
     bytes.fill(0);
     bytes[0..2].copy_from_slice(&0x037F_u16.to_le_bytes());
-    bytes[24..28].copy_from_slice(&0x1F80_u32.to_le_bytes());
+    let mxcsr = sanitize_mxcsr(DEFAULT_MXCSR, DEFAULT_MXCSR_MASK);
+    bytes[24..28].copy_from_slice(&mxcsr.to_le_bytes());
 
     let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
     if mode != XSAVE_MODE_FXSAVE {
         let xstate_bv: u64 = XCR0_X87 | XCR0_SSE;
         bytes[512..520].copy_from_slice(&xstate_bv.to_le_bytes());
         if mode == XSAVE_MODE_XSAVES {
-            let xcomp_bv: u64 = (1u64 << 63) | ACTIVE_XCR0.load(Ordering::Relaxed);
+            let xcomp_bv: u64 = XCOMP_BV_COMPACTED_FLAG | ACTIVE_XCR0.load(Ordering::Relaxed);
             bytes[520..528].copy_from_slice(&xcomp_bv.to_le_bytes());
         }
     }
 }
 
-/// Sanitizes a userspace-supplied FPU/XSAVE buffer (e.g., from `rt_sigreturn`)
-/// so `XRSTORS`/`XRSTOR`/`FXRSTOR` can never `#GP` in Ring 0.
+/// Sanitizes a userspace-supplied FPU/XSAVE buffer (e.g., from `rt_sigreturn` or
+/// `PR_MOSS_SET_FAULT_POLICY`) via `libkernel_arch::x86_64::xsave` so
+/// `XRSTORS`/`XRSTOR`/`FXRSTOR` can never `#GP` in Ring 0.
 pub fn sanitize_fpu_area(bytes: &mut [u8; MAX_XSAVE_SIZE]) {
-    // Clamp MXCSR to architectural non-reserved bits (0..15).
-    let mxcsr = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) & 0xFFFF;
-    bytes[24..28].copy_from_slice(&mxcsr.to_le_bytes());
-
     let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
-    if mode != XSAVE_MODE_FXSAVE {
-        let active_xcr0 = ACTIVE_XCR0.load(Ordering::Relaxed);
-        let raw_xstate_bv = u64::from_le_bytes(bytes[512..520].try_into().unwrap());
-        let clean_xstate_bv = raw_xstate_bv & active_xcr0;
-        bytes[512..520].copy_from_slice(&clean_xstate_bv.to_le_bytes());
-        if mode == XSAVE_MODE_XSAVES {
-            let xcomp_bv: u64 = (1u64 << 63) | active_xcr0;
-            bytes[520..528].copy_from_slice(&xcomp_bv.to_le_bytes());
-        } else {
-            bytes[520..528].fill(0);
-        }
-        // Bytes 528..576 of the XSAVE header are reserved and must be zero.
-        bytes[528..576].fill(0);
+    if mode == XSAVE_MODE_FXSAVE {
+        let raw_mxcsr = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let mxcsr = sanitize_mxcsr(raw_mxcsr, DEFAULT_MXCSR_MASK);
+        bytes[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        return;
+    }
+
+    let active_xcr0 = ACTIVE_XCR0.load(Ordering::Relaxed);
+    let compacted_mode = mode == XSAVE_MODE_XSAVES;
+    match prepare_user_restore_frame(
+        bytes,
+        active_xcr0,
+        0,
+        DEFAULT_MXCSR_MASK,
+        compacted_mode,
+        true,
+    ) {
+        Ok(hdr) if !compacted_mode || hdr.compacted => {}
+        _ => init_fpu_area(bytes),
     }
 }
 
