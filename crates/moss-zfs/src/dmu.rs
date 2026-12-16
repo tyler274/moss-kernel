@@ -35,11 +35,13 @@ pub const ZAP_MAGIC: u64 = 0x0002_F52A_B2AB_u64;
 /// `ZAP_LEAF_MAGIC`.
 pub const ZAP_LEAF_MAGIC: u32 = 0x02AB_1EAF;
 
+const ZAP_CHUNK_FREE: u8 = 253;
 const ZAP_CHUNK_ENTRY: u8 = 252;
 const ZAP_CHUNK_ARRAY: u8 = 251;
 const ZAP_LEAF_CHUNKSIZE: usize = 24;
 const ZAP_LEAF_ARRAY_BYTES: usize = 21;
 const CHAIN_END: u16 = 0xffff;
+const ZFS_CRC64_POLY: u64 = 0xC96C_5795_D787_0F42;
 
 /// Decoded on-disk `dnode_phys_t` (512 bytes or `(extra_slots + 1) * 512` bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -658,6 +660,207 @@ pub fn parse_fat_zap_leaf(
     Ok(())
 }
 
+/// Compute OpenZFS `zap_hash(salt, key)` using `ZFS_CRC64_POLY` (`0xC96C5795D7870F42`),
+/// masked to the top 28 bits (`ZAP_HASHBITS = 28`).
+#[must_use]
+pub fn zap_hash(salt: u64, key: &str) -> u64 {
+    let mut crc = salt;
+    for &byte in key.as_bytes() {
+        let mut x = (crc ^ u64::from(byte)) & 0xff;
+        for _ in 0..8 {
+            x = (x >> 1) ^ if (x & 1) != 0 { ZFS_CRC64_POLY } else { 0 };
+        }
+        crc = (crc >> 8) ^ x;
+    }
+    crc & !((1u64 << (64 - 28)) - 1)
+}
+
+/// A typed entry for [`encode_fat_zap`].
+#[derive(Debug, Clone, Copy)]
+pub enum FatZapValue<'a> {
+    /// Single 64-bit unsigned integer (`int_size = 8`, `num_ints = 1`).
+    U64(u64),
+    /// Raw byte array (`int_size = 1`, `num_ints = bytes.len()`).
+    Bytes(&'a [u8]),
+}
+
+/// Encode `(name, FatZapValue)` entries into a 2-block FatZAP (`header_block`, `leaf_block`)
+/// of size `block_size` (typically `16384` bytes, power of two in `1024..=16384`).
+///
+/// Uses OpenZFS's embedded pointer table in block 0 (`zt_numblks = 0`, all `2^(bs-4)`
+/// slots pointing to leaf block `1`) and exact `zap_hash` bucket chains in block 1.
+pub fn encode_fat_zap(
+    entries: &[(&str, FatZapValue<'_>)],
+    salt: u64,
+    block_size: usize,
+    endian: Endianness,
+) -> Result<(Vec<u8>, Vec<u8>), ZfsError> {
+    if !(1024..=16384).contains(&block_size) || !block_size.is_power_of_two() {
+        return Err(ZfsError::InvalidDmuObject("invalid fatZAP block size"));
+    }
+
+    let bs = block_size.trailing_zeros() as usize;
+    let ptrtbl_shift = (bs - 4) as u64;
+    let ptrtbl_entries = 1usize << (bs - 4);
+    let hash_entries = 1usize << (bs - 5);
+    let chunks_offset = 48 + hash_entries * 2;
+    let num_chunks = (block_size - chunks_offset) / ZAP_LEAF_CHUNKSIZE;
+
+    let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+        let b = match endian {
+            Endianness::Little => v.to_le_bytes(),
+            Endianness::Big => v.to_be_bytes(),
+        };
+        buf[off..off + 2].copy_from_slice(&b);
+    };
+    let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        let b = match endian {
+            Endianness::Little => v.to_le_bytes(),
+            Endianness::Big => v.to_be_bytes(),
+        };
+        buf[off..off + 4].copy_from_slice(&b);
+    };
+
+    // Build block 0: zap_phys_t + embedded pointer table (every slot = leaf block 1).
+    let mut hdr = alloc::vec![0u8; block_size];
+    hdr[0..8].copy_from_slice(&endian.write_u64(ZBT_HEADER));
+    hdr[8..16].copy_from_slice(&endian.write_u64(ZAP_MAGIC));
+    // zt_blk = 0, zt_numblks = 0, zt_shift = bs - 4, zt_nextblk = 0, zt_blks_copied = 0
+    hdr[32..40].copy_from_slice(&endian.write_u64(ptrtbl_shift));
+    hdr[56..64].copy_from_slice(&endian.write_u64(2)); // zap_freeblk = 2
+    hdr[64..72].copy_from_slice(&endian.write_u64(1)); // zap_num_leafs = 1
+    hdr[72..80].copy_from_slice(&endian.write_u64(entries.len() as u64)); // zap_num_entries
+    hdr[80..88].copy_from_slice(&endian.write_u64(salt));
+    let half = block_size / 2;
+    for i in 0..ptrtbl_entries {
+        let off = half + i * 8;
+        hdr[off..off + 8].copy_from_slice(&endian.write_u64(1));
+    }
+
+    // Build block 1: zap_leaf_phys_t.
+    let mut leaf = alloc::vec![0u8; block_size];
+    leaf[0..8].copy_from_slice(&endian.write_u64(ZBT_LEAF));
+    write_u32(&mut leaf, 24, ZAP_LEAF_MAGIC);
+    write_u16(&mut leaf, 30, entries.len() as u16); // lh_nentries
+    for i in 0..hash_entries {
+        write_u16(&mut leaf, 48 + i * 2, CHAIN_END);
+    }
+
+    let mut next_free = 0usize;
+    let alloc_chain =
+        |leaf: &mut [u8], next_free: &mut usize, raw: &[u8]| -> Result<u16, ZfsError> {
+            let nchunks = if raw.is_empty() {
+                1
+            } else {
+                raw.len().div_ceil(ZAP_LEAF_ARRAY_BYTES)
+            };
+            if *next_free + nchunks > num_chunks {
+                return Err(ZfsError::InvalidDmuObject("fatZAP leaf capacity exceeded"));
+            }
+            let first = *next_free as u16;
+            for idx in 0..nchunks {
+                let c_idx = *next_free + idx;
+                let off = chunks_offset + c_idx * ZAP_LEAF_CHUNKSIZE;
+                leaf[off] = ZAP_CHUNK_ARRAY;
+                let start = idx * ZAP_LEAF_ARRAY_BYTES;
+                if start < raw.len() {
+                    let take = ZAP_LEAF_ARRAY_BYTES.min(raw.len() - start);
+                    leaf[off + 1..off + 1 + take].copy_from_slice(&raw[start..start + take]);
+                }
+                let next = if idx + 1 < nchunks {
+                    (c_idx + 1) as u16
+                } else {
+                    CHAIN_END
+                };
+                write_u16(leaf, off + 22, next);
+            }
+            *next_free += nchunks;
+            Ok(first)
+        };
+
+    for &(name, val) in entries {
+        if name.is_empty() {
+            return Err(ZfsError::InvalidDmuObject("fatZAP key must not be empty"));
+        }
+        if next_free >= num_chunks {
+            return Err(ZfsError::InvalidDmuObject("fatZAP leaf capacity exceeded"));
+        }
+        let entry_chunk = next_free;
+        next_free += 1;
+
+        let mut name_nul = Vec::with_capacity(name.len() + 1);
+        name_nul.extend_from_slice(name.as_bytes());
+        name_nul.push(0);
+        let name_chunk = alloc_chain(&mut leaf, &mut next_free, &name_nul)?;
+
+        let (int_size, val_numints, val_bytes): (u8, u16, Vec<u8>) = match val {
+            FatZapValue::U64(v) => (8, 1, v.to_be_bytes().to_vec()),
+            FatZapValue::Bytes(b) => (1, b.len() as u16, b.to_vec()),
+        };
+        let value_chunk = alloc_chain(&mut leaf, &mut next_free, &val_bytes)?;
+
+        let h = zap_hash(salt, name);
+        let bucket = (h >> (64 - (bs - 5))) as usize;
+        let bucket_off = 48 + bucket * 2;
+        let old_head = match endian {
+            Endianness::Little => u16::from_le_bytes([leaf[bucket_off], leaf[bucket_off + 1]]),
+            Endianness::Big => u16::from_be_bytes([leaf[bucket_off], leaf[bucket_off + 1]]),
+        };
+
+        // Compute collision differentiator (cd) if another entry in the bucket shares `h`.
+        let mut cd = 0u16;
+        let mut cur = old_head;
+        while cur != CHAIN_END {
+            let coff = chunks_offset + (cur as usize) * ZAP_LEAF_CHUNKSIZE;
+            let ch = endian.read_u64(leaf[coff + 16..coff + 24].try_into().unwrap());
+            if ch == h {
+                let c_cd = match endian {
+                    Endianness::Little => u16::from_le_bytes([leaf[coff + 12], leaf[coff + 13]]),
+                    Endianness::Big => u16::from_be_bytes([leaf[coff + 12], leaf[coff + 13]]),
+                };
+                cd = cd.max(c_cd.saturating_add(1));
+            }
+            cur = match endian {
+                Endianness::Little => u16::from_le_bytes([leaf[coff + 2], leaf[coff + 3]]),
+                Endianness::Big => u16::from_be_bytes([leaf[coff + 2], leaf[coff + 3]]),
+            };
+        }
+
+        let eoff = chunks_offset + entry_chunk * ZAP_LEAF_CHUNKSIZE;
+        leaf[eoff] = ZAP_CHUNK_ENTRY;
+        leaf[eoff + 1] = int_size;
+        write_u16(&mut leaf, eoff + 2, old_head);
+        write_u16(&mut leaf, eoff + 4, name_chunk);
+        write_u16(&mut leaf, eoff + 6, name_nul.len() as u16);
+        write_u16(&mut leaf, eoff + 8, value_chunk);
+        write_u16(&mut leaf, eoff + 10, val_numints);
+        write_u16(&mut leaf, eoff + 12, cd);
+        leaf[eoff + 16..eoff + 24].copy_from_slice(&endian.write_u64(h));
+        write_u16(&mut leaf, bucket_off, entry_chunk as u16);
+    }
+
+    // Link remaining chunks onto freelist.
+    let nfree = num_chunks - next_free;
+    write_u16(&mut leaf, 28, nfree as u16);
+    if nfree == 0 {
+        write_u16(&mut leaf, 34, CHAIN_END);
+    } else {
+        write_u16(&mut leaf, 34, next_free as u16);
+        for c_idx in next_free..num_chunks {
+            let off = chunks_offset + c_idx * ZAP_LEAF_CHUNKSIZE;
+            leaf[off] = ZAP_CHUNK_FREE;
+            let next = if c_idx + 1 < num_chunks {
+                (c_idx + 1) as u16
+            } else {
+                CHAIN_END
+            };
+            write_u16(&mut leaf, off + 22, next);
+        }
+    }
+
+    Ok((hdr, leaf))
+}
+
 // ---------------------------------------------------------------------------
 // High-level MOS & Dataset Crypto-Key Helpers
 // ---------------------------------------------------------------------------
@@ -814,6 +1017,7 @@ pub fn read_mos_directory_info<D: BlockDevice>(
 /// `com.datto:crypto_key_obj` ZAP in the MOS.
 pub struct OnDiskCryptoKey {
     pub dck_obj: u64,
+    pub root_ddobj: u64,
     pub keyformat: u64,
     pub pbkdf2_salt: Option<u64>,
     pub pbkdf2_iters: Option<u64>,
@@ -892,9 +1096,11 @@ impl OnDiskCryptoKey {
         let keyformat = lookup_prop("keyformat").unwrap_or(1);
         let pbkdf2_salt = lookup_prop("pbkdf2salt");
         let pbkdf2_iters = lookup_prop("pbkdf2iters");
+        let root_ddobj = lookup_prop("DSL_CRYPTO_ROOT_DDOBJ").unwrap_or(dsl_dir_obj);
 
         Ok(Self {
             dck_obj,
+            root_ddobj,
             keyformat,
             pbkdf2_salt,
             pbkdf2_iters,
@@ -926,5 +1132,48 @@ impl OnDiskCryptoKey {
             .ok_or(ZfsError::MissingConfigField("pbkdf2iters"))?;
         let wkey = WrappingKey::from_passphrase(passphrase, salt, iters)?;
         ZioCryptKey::unwrap(&wkey, &self.wrapped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FatZapValue, encode_fat_zap, parse_fat_zap_leaf, zap_hash};
+    use crate::checksum::Endianness;
+
+    #[test]
+    fn zap_hash_matches_openzfs_object_60() {
+        let salt = 0x0155_cec9u64;
+        assert_eq!(zap_hash(salt, "DSL_CRYPTO_SUITE"), 0x04b3_eb60_0000_0000);
+        assert_eq!(
+            zap_hash(salt, "DSL_CRYPTO_ROOT_DDOBJ"),
+            0x2ce7_3ff0_0000_0000
+        );
+        assert_eq!(zap_hash(salt, "DSL_CRYPTO_GUID"), 0x09f1_a950_0000_0000);
+    }
+
+    #[test]
+    fn encode_fat_zap_roundtrips_through_parse_fat_zap_leaf() {
+        let key_bytes = [0xabu8; 32];
+        let hmac_bytes = [0xcdu8; 64];
+        let (_hdr, leaf) = encode_fat_zap(
+            &[
+                ("DSL_CRYPTO_SUITE", FatZapValue::U64(8)),
+                ("DSL_CRYPTO_MASTER_KEY_1", FatZapValue::Bytes(&key_bytes)),
+                ("DSL_CRYPTO_HMAC_KEY_1", FatZapValue::Bytes(&hmac_bytes)),
+            ],
+            0x1234_5678,
+            16384,
+            Endianness::Little,
+        )
+        .unwrap();
+        let mut parsed = alloc::vec::Vec::new();
+        parse_fat_zap_leaf(&leaf, Endianness::Little, &mut parsed).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "DSL_CRYPTO_SUITE");
+        assert_eq!(parsed[0].as_u64().unwrap(), 8);
+        assert_eq!(parsed[1].name, "DSL_CRYPTO_MASTER_KEY_1");
+        assert_eq!(parsed[1].as_bytes().unwrap(), &key_bytes);
+        assert_eq!(parsed[2].name, "DSL_CRYPTO_HMAC_KEY_1");
+        assert_eq!(parsed[2].as_bytes().unwrap(), &hmac_bytes);
     }
 }

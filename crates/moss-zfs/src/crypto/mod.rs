@@ -12,6 +12,7 @@ pub mod sha512;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::accel::{ScalarAccel, ZfsAccel};
 use crate::blkptr::{Blkptr, DMU_OT_OBJSET, SPA_MINBLOCKSIZE, dmu_ot_is_encrypted};
 use crate::checksum::Endianness;
 use crate::error::ZfsError;
@@ -251,6 +252,15 @@ impl ZioCryptKey {
     /// Fails closed with [`ZfsError::MacVerificationFailed`] on wrong wrapping key
     /// or any tampered key/AAD/MAC byte.
     pub fn unwrap(wkey: &WrappingKey, params: &WrappedKeyParams) -> Result<Self, ZfsError> {
+        Self::unwrap_with_accel(wkey, params, &ScalarAccel)
+    }
+
+    /// Unwrap an on-disk `DSL_CRYPTO_KEY` using `wkey` and a caller-supplied [`ZfsAccel`].
+    pub fn unwrap_with_accel<A: ZfsAccel + ?Sized>(
+        wkey: &WrappingKey,
+        params: &WrappedKeyParams,
+        accel: &A,
+    ) -> Result<Self, ZfsError> {
         let key_len = params.suite.key_len();
         if params.master_key_enc.len() != key_len {
             return Err(ZfsError::InvalidKeyLength {
@@ -282,7 +292,7 @@ impl ZioCryptKey {
         };
 
         let mut plain = vec![0u8; cipher.len()];
-        aes_gcm_decrypt(
+        accel.aes_gcm_decrypt(
             wkey.key_for_suite(params.suite),
             &params.iv,
             &aad[..aad_len],
@@ -311,6 +321,16 @@ impl ZioCryptKey {
         wkey: &WrappingKey,
         iv: [u8; ZIO_DATA_IV_LEN],
     ) -> Result<WrappedKeyParams, ZfsError> {
+        self.wrap_with_accel(wkey, iv, &ScalarAccel)
+    }
+
+    /// Wrap this key with `wkey` and `iv` using a caller-supplied [`ZfsAccel`].
+    pub fn wrap_with_accel<A: ZfsAccel + ?Sized>(
+        &self,
+        wkey: &WrappingKey,
+        iv: [u8; ZIO_DATA_IV_LEN],
+        accel: &A,
+    ) -> Result<WrappedKeyParams, ZfsError> {
         let key_len = self.suite.key_len();
         let mut plain = Vec::with_capacity(key_len + SHA512_HMAC_KEYLEN);
         plain.extend_from_slice(&self.master_key[..key_len]);
@@ -328,7 +348,7 @@ impl ZioCryptKey {
         };
 
         let mut cipher = vec![0u8; plain.len()];
-        let mac = aes_gcm_encrypt(
+        let mac = accel.aes_gcm_encrypt(
             wkey.key_for_suite(self.suite),
             &iv,
             &aad[..aad_len],
@@ -369,9 +389,21 @@ impl ZioCryptKey {
         mac: &[u8; ZIO_DATA_MAC_LEN],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, ZfsError> {
+        self.decrypt_normal_block_with_accel(salt, iv, mac, ciphertext, &ScalarAccel)
+    }
+
+    /// Decrypt and authenticate a normal level-0 encrypted block using a caller-supplied [`ZfsAccel`].
+    pub fn decrypt_normal_block_with_accel<A: ZfsAccel + ?Sized>(
+        &self,
+        salt: &[u8; ZIO_DATA_SALT_LEN],
+        iv: &[u8; ZIO_DATA_IV_LEN],
+        mac: &[u8; ZIO_DATA_MAC_LEN],
+        ciphertext: &[u8],
+        accel: &A,
+    ) -> Result<Vec<u8>, ZfsError> {
         let data_key = self.derive_data_key(salt)?;
         let mut plain = vec![0u8; ciphertext.len()];
-        aes_gcm_decrypt(
+        accel.aes_gcm_decrypt(
             &data_key[..self.suite.key_len()],
             iv,
             &[],
@@ -389,9 +421,20 @@ impl ZioCryptKey {
         iv: &[u8; ZIO_DATA_IV_LEN],
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, [u8; ZIO_DATA_MAC_LEN]), ZfsError> {
+        self.encrypt_normal_block_with_accel(salt, iv, plaintext, &ScalarAccel)
+    }
+
+    /// Encrypt a normal level-0 block (empty AAD) using a caller-supplied [`ZfsAccel`].
+    pub fn encrypt_normal_block_with_accel<A: ZfsAccel + ?Sized>(
+        &self,
+        salt: &[u8; ZIO_DATA_SALT_LEN],
+        iv: &[u8; ZIO_DATA_IV_LEN],
+        plaintext: &[u8],
+        accel: &A,
+    ) -> Result<(Vec<u8>, [u8; ZIO_DATA_MAC_LEN]), ZfsError> {
         let data_key = self.derive_data_key(salt)?;
         let mut cipher = vec![0u8; plaintext.len()];
-        let mac = aes_gcm_encrypt(
+        let mac = accel.aes_gcm_encrypt(
             &data_key[..self.suite.key_len()],
             iv,
             &[],
@@ -401,6 +444,16 @@ impl ZioCryptKey {
         Ok((cipher, mac))
     }
 
+    /// Compute the 16-byte HMAC-SHA512 MAC for an authenticated (unencrypted) metadata block
+    /// (`BP_IS_AUTHENTICATED`), matching `zio_crypt_do_hmac`.
+    #[must_use]
+    pub fn compute_authenticated_mac(&self, data: &[u8]) -> [u8; ZIO_DATA_MAC_LEN] {
+        let digest = hmac_sha512(&self.hmac_key, data);
+        let mut actual = [0u8; ZIO_DATA_MAC_LEN];
+        actual.copy_from_slice(&digest[..ZIO_DATA_MAC_LEN]);
+        actual
+    }
+
     /// Verify an HMAC-SHA512 authenticated (unencrypted) metadata block (`BP_IS_AUTHENTICATED`),
     /// such as `DMU_OT_MASTER_NODE` (truncated to first 16 bytes in `bp.blk_cksum[2..4]`).
     pub fn verify_authenticated_block(
@@ -408,9 +461,53 @@ impl ZioCryptKey {
         data: &[u8],
         expected_mac: &[u8; ZIO_DATA_MAC_LEN],
     ) -> Result<(), ZfsError> {
-        let digest = hmac_sha512(&self.hmac_key, data);
-        let mut actual = [0u8; ZIO_DATA_MAC_LEN];
-        actual.copy_from_slice(&digest[..ZIO_DATA_MAC_LEN]);
+        let actual = self.compute_authenticated_mac(data);
+        if !ct_eq_16(&actual, expected_mac) {
+            return Err(ZfsError::MacVerificationFailed);
+        }
+        Ok(())
+    }
+
+    /// Compute the 16-byte indirect block MAC (`BP_HAS_INDIRECT_MAC_CKSUM`) over an
+    /// uncompressed array of child [`Blkptr`] entries (`zio_crypt_do_indirect_mac_checksum_impl`).
+    ///
+    /// OpenZFS hashes all `blkptr_auth_buf_t` slots (including holes) with unkeyed
+    /// `SHA-512` (forming a Merkle tree anchored at the dataset's HMAC-SHA512 objset MACs)
+    /// and truncates to 16 bytes.
+    pub fn compute_indirect_mac(
+        &self,
+        ind_bytes: &[u8],
+        block_endian: Endianness,
+    ) -> Result<[u8; ZIO_DATA_MAC_LEN], ZfsError> {
+        if !ind_bytes.len().is_multiple_of(128) {
+            return Err(ZfsError::InvalidBufferLength {
+                expected: (ind_bytes.len() + 127) & !127,
+                actual: ind_bytes.len(),
+            });
+        }
+        let mut hasher = Sha512::new();
+        let mut auth_buf = Vec::with_capacity(32);
+        let (chunks, _) = ind_bytes.as_chunks::<128>();
+        for raw in chunks {
+            let bp = Blkptr::from_bytes(raw, block_endian);
+            auth_buf.clear();
+            append_bp_auth_buf(&mut auth_buf, self.version, &bp);
+            hasher.update(&auth_buf);
+        }
+        let digest = hasher.finalize();
+        let mut mac = [0u8; ZIO_DATA_MAC_LEN];
+        mac.copy_from_slice(&digest[..ZIO_DATA_MAC_LEN]);
+        Ok(mac)
+    }
+
+    /// Verify the 16-byte indirect block MAC (`BP_HAS_INDIRECT_MAC_CKSUM`) stored in `bp.cksum[2..4]`.
+    pub fn verify_indirect_mac(
+        &self,
+        ind_bytes: &[u8],
+        block_endian: Endianness,
+        expected_mac: &[u8; ZIO_DATA_MAC_LEN],
+    ) -> Result<(), ZfsError> {
+        let actual = self.compute_indirect_mac(ind_bytes, block_endian)?;
         if !ct_eq_16(&actual, expected_mac) {
             return Err(ZfsError::MacVerificationFailed);
         }
@@ -430,84 +527,24 @@ impl ZioCryptKey {
         block_endian: Endianness,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, ZfsError> {
-        if !ciphertext.len().is_multiple_of(DNODE_SIZE) {
-            return Err(ZfsError::InvalidDmuObject("dnode block not 512B aligned"));
-        }
-        let max_dnp = ciphertext.len() / DNODE_SIZE;
-        let mut plain = ciphertext.to_vec();
-        let mut aad = Vec::with_capacity(ciphertext.len());
-        let mut enc_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut enc_concat = Vec::new();
+        self.decrypt_dnode_block_with_accel(salt, iv, mac, block_endian, ciphertext, &ScalarAccel)
+    }
 
-        let mut i = 0usize;
-        while i < max_dnp {
-            let base = i * DNODE_SIZE;
-            let extra_slots = ciphertext[base + 12] as usize;
-            let num_slots = extra_slots + 1;
-            if i + num_slots > max_dnp {
-                return Err(ZfsError::InvalidDmuObject(
-                    "dnode extra_slots out of bounds",
-                ));
-            }
-            let dn_size = num_slots * DNODE_SIZE;
-            let dn_type = ciphertext[base];
-            let dn_nblkptr = ciphertext[base + 3] as usize;
-            let dn_bonustype = ciphertext[base + 4];
-            let dn_flags = ciphertext[base + 7];
-            let dn_bonuslen = u16::from_le_bytes([ciphertext[base + 10], ciphertext[base + 11]]);
-
-            // Authenticate core 64 bytes with non-portable flags & dn_used zeroed.
-            let mut core_aad = [0u8; DNODE_CORE_SIZE];
-            core_aad.copy_from_slice(&ciphertext[base..base + DNODE_CORE_SIZE]);
-            core_aad[7] &= DNODE_CRYPT_PORTABLE_FLAGS_MASK;
-            core_aad[24..32].fill(0); // dn_used = 0
-            aad.extend_from_slice(&core_aad);
-
-            let bp_area_end = DNODE_CORE_SIZE + dn_nblkptr * 128;
-            let spill_bytes = if (dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0 {
-                128
-            } else {
-                0
-            };
-            if bp_area_end + spill_bytes > dn_size {
-                return Err(ZfsError::InvalidDmuObject("dnode nblkptr overflows dnode"));
-            }
-
-            // Authenticate each blkptr in dn_blkptr[0..dn_nblkptr].
-            for j in 0..dn_nblkptr {
-                let bp_off = base + DNODE_CORE_SIZE + j * 128;
-                let mut bp_raw = [0u8; 128];
-                bp_raw.copy_from_slice(&ciphertext[bp_off..bp_off + 128]);
-                let bp = Blkptr::from_bytes(&bp_raw, block_endian);
-                append_bp_auth_buf(&mut aad, self.version, &bp);
-            }
-
-            // Authenticate spill blkptr if present.
-            if spill_bytes != 0 {
-                let spill_off = base + dn_size - 128;
-                let mut bp_raw = [0u8; 128];
-                bp_raw.copy_from_slice(&ciphertext[spill_off..spill_off + 128]);
-                let bp = Blkptr::from_bytes(&bp_raw, block_endian);
-                append_bp_auth_buf(&mut aad, self.version, &bp);
-            }
-
-            let bonus_start = base + bp_area_end;
-            let bonus_max_len = dn_size - bp_area_end - spill_bytes;
-            let bonus_encrypted =
-                dn_type != 0 && dmu_ot_is_encrypted(dn_bonustype) && dn_bonuslen != 0;
-            if bonus_encrypted {
-                enc_ranges.push((bonus_start, bonus_max_len));
-                enc_concat.extend_from_slice(&ciphertext[bonus_start..bonus_start + bonus_max_len]);
-            } else {
-                aad.extend_from_slice(&ciphertext[bonus_start..bonus_start + bonus_max_len]);
-            }
-
-            i += num_slots;
-        }
-
+    /// Decrypt and authenticate a `DMU_OT_DNODE` block using a caller-supplied [`ZfsAccel`].
+    pub fn decrypt_dnode_block_with_accel<A: ZfsAccel + ?Sized>(
+        &self,
+        salt: &[u8; ZIO_DATA_SALT_LEN],
+        iv: &[u8; ZIO_DATA_IV_LEN],
+        mac: &[u8; ZIO_DATA_MAC_LEN],
+        block_endian: Endianness,
+        ciphertext: &[u8],
+        accel: &A,
+    ) -> Result<Vec<u8>, ZfsError> {
+        let (aad, enc_ranges, enc_concat) =
+            collect_dnode_crypt_layout(ciphertext, block_endian, self.version)?;
         let data_key = self.derive_data_key(salt)?;
         let mut dec_concat = vec![0u8; enc_concat.len()];
-        aes_gcm_decrypt(
+        accel.aes_gcm_decrypt(
             &data_key[..self.suite.key_len()],
             iv,
             &aad,
@@ -516,6 +553,7 @@ impl ZioCryptKey {
             &mut dec_concat,
         )?;
 
+        let mut plain = ciphertext.to_vec();
         let mut cursor = 0usize;
         for (start, len) in enc_ranges {
             plain[start..start + len].copy_from_slice(&dec_concat[cursor..cursor + len]);
@@ -524,47 +562,70 @@ impl ZioCryptKey {
         Ok(plain)
     }
 
-    /// Compute and verify `os_portable_mac` and `os_local_mac` on a decrypted/read
-    /// `objset_phys_t` block (`zio_crypt_do_objset_hmacs`).
-    pub fn verify_objset_hmacs(
+    /// Encrypt and authenticate a `DMU_OT_DNODE` block (`zio_crypt_init_uios_dnode`),
+    /// returning `(ciphertext_block, mac)`.
+    pub fn encrypt_dnode_block(
+        &self,
+        salt: &[u8; ZIO_DATA_SALT_LEN],
+        iv: &[u8; ZIO_DATA_IV_LEN],
+        block_endian: Endianness,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, [u8; ZIO_DATA_MAC_LEN]), ZfsError> {
+        self.encrypt_dnode_block_with_accel(salt, iv, block_endian, plaintext, &ScalarAccel)
+    }
+
+    /// Encrypt and authenticate a `DMU_OT_DNODE` block using a caller-supplied [`ZfsAccel`].
+    pub fn encrypt_dnode_block_with_accel<A: ZfsAccel + ?Sized>(
+        &self,
+        salt: &[u8; ZIO_DATA_SALT_LEN],
+        iv: &[u8; ZIO_DATA_IV_LEN],
+        block_endian: Endianness,
+        plaintext: &[u8],
+        accel: &A,
+    ) -> Result<(Vec<u8>, [u8; ZIO_DATA_MAC_LEN]), ZfsError> {
+        let (aad, enc_ranges, plain_concat) =
+            collect_dnode_crypt_layout(plaintext, block_endian, self.version)?;
+        let data_key = self.derive_data_key(salt)?;
+        let mut enc_concat = vec![0u8; plain_concat.len()];
+        let mac = accel.aes_gcm_encrypt(
+            &data_key[..self.suite.key_len()],
+            iv,
+            &aad,
+            &plain_concat,
+            &mut enc_concat,
+        )?;
+
+        let mut cipher = plaintext.to_vec();
+        let mut cursor = 0usize;
+        for (start, len) in enc_ranges {
+            cipher[start..start + len].copy_from_slice(&enc_concat[cursor..cursor + len]);
+            cursor += len;
+        }
+        Ok((cipher, mac))
+    }
+
+    /// Compute `(os_portable_mac, os_local_mac)` for an `objset_phys_t` block
+    /// (`zio_crypt_do_objset_hmacs`).
+    pub fn compute_objset_hmacs(
         &self,
         objset_bytes: &[u8],
         block_endian: Endianness,
-    ) -> Result<(), ZfsError> {
+    ) -> Result<([u8; 32], [u8; 32]), ZfsError> {
         if objset_bytes.len() < 1024 {
             return Err(ZfsError::InvalidDmuObject(
                 "objset_phys_t shorter than 1024 bytes",
             ));
         }
 
-        // Field offsets in objset_phys_t (include/sys/dmu_objset.h):
-        //   0..512:   os_meta_dnode (512B)
-        //   512..704: os_zil_header (192B)
-        //   704..712: os_type (u64)
-        //   712..720: os_flags (u64)
-        //   720..752: os_portable_mac (32B)
-        //   752..784: os_local_mac (32B)
-        //   1024..1536: os_userused_dnode (512B, if len >= 2048)
-        //   1536..2048: os_groupused_dnode (512B, if len >= 2048)
-        //   2048..2560: os_projectused_dnode (512B, if len >= 4096)
         let os_type = block_endian.read_u64(objset_bytes[704..712].try_into().unwrap());
         let os_flags = block_endian.read_u64(objset_bytes[712..720].try_into().unwrap());
-        let stored_portable: [u8; 32] = objset_bytes[720..752].try_into().unwrap();
-        let stored_local: [u8; 32] = objset_bytes[752..784].try_into().unwrap();
 
-        // Portable MAC = HMAC-SHA512(hmac_key, BE(os_type) || LE(0) || meta_dnode_hmac)[..32].
-        // Note: OpenZFS `zio_crypt_do_objset_hmacs` has `(le_bswap) ? os_type : BSWAP_64(os_type)`
-        // which hashes `os_type` in big-endian byte order on little-endian pools!
         let mut pmac = HmacSha512::new(&self.hmac_key);
         pmac.update(&os_type.to_be_bytes());
         pmac.update(&0u64.to_le_bytes()); // OBJSET_CRYPT_PORTABLE_FLAGS_MASK == 0
         hmac_update_dnode(&mut pmac, self.version, block_endian, &objset_bytes[0..512])?;
         let computed_portable: [u8; 32] = pmac.finalize()[..32].try_into().unwrap();
-        if !ct_eq_32(&computed_portable, &stored_portable) {
-            return Err(ZfsError::MacVerificationFailed);
-        }
 
-        // Local MAC covers user/group/project accounting dnodes when complete & present.
         let uacct_incomplete = (os_flags & OBJSET_FLAG_USERACCOUNTING_COMPLETE) == 0;
         let has_v2 = objset_bytes.len() >= 2048;
         let has_v3 = objset_bytes.len() >= 4096;
@@ -605,11 +666,127 @@ impl ZioCryptKey {
                 lmac.finalize()[..32].try_into().unwrap()
             };
 
+        Ok((computed_portable, computed_local))
+    }
+
+    /// Recompute and write `os_portable_mac` (`720..752`) and `os_local_mac` (`752..784`)
+    /// into a mutable `objset_phys_t` buffer prior to computing its `Blkptr` checksum.
+    pub fn update_objset_hmacs(
+        &self,
+        objset_bytes: &mut [u8],
+        block_endian: Endianness,
+    ) -> Result<(), ZfsError> {
+        let (portable, local) = self.compute_objset_hmacs(objset_bytes, block_endian)?;
+        objset_bytes[720..752].copy_from_slice(&portable);
+        objset_bytes[752..784].copy_from_slice(&local);
+        Ok(())
+    }
+
+    /// Compute and verify `os_portable_mac` and `os_local_mac` on a decrypted/read
+    /// `objset_phys_t` block (`zio_crypt_do_objset_hmacs`).
+    pub fn verify_objset_hmacs(
+        &self,
+        objset_bytes: &[u8],
+        block_endian: Endianness,
+    ) -> Result<(), ZfsError> {
+        let (computed_portable, computed_local) =
+            self.compute_objset_hmacs(objset_bytes, block_endian)?;
+        let stored_portable: [u8; 32] = objset_bytes[720..752].try_into().unwrap();
+        let stored_local: [u8; 32] = objset_bytes[752..784].try_into().unwrap();
+        if !ct_eq_32(&computed_portable, &stored_portable) {
+            return Err(ZfsError::MacVerificationFailed);
+        }
         if !ct_eq_32(&computed_local, &stored_local) {
             return Err(ZfsError::MacVerificationFailed);
         }
         Ok(())
     }
+}
+
+type DnodeCryptLayout = (Vec<u8>, Vec<(usize, usize)>, Vec<u8>);
+
+fn collect_dnode_crypt_layout(
+    bytes: &[u8],
+    block_endian: Endianness,
+    version: u64,
+) -> Result<DnodeCryptLayout, ZfsError> {
+    if !bytes.len().is_multiple_of(DNODE_SIZE) {
+        return Err(ZfsError::InvalidDmuObject("dnode block not 512B aligned"));
+    }
+    let max_dnp = bytes.len() / DNODE_SIZE;
+    let mut aad = Vec::with_capacity(bytes.len());
+    let mut enc_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut enc_concat = Vec::new();
+
+    let mut i = 0usize;
+    while i < max_dnp {
+        let base = i * DNODE_SIZE;
+        let extra_slots = bytes[base + 12] as usize;
+        let num_slots = extra_slots + 1;
+        if i + num_slots > max_dnp {
+            return Err(ZfsError::InvalidDmuObject(
+                "dnode extra_slots out of bounds",
+            ));
+        }
+        let dn_size = num_slots * DNODE_SIZE;
+        let dn_type = bytes[base];
+        let dn_nblkptr = bytes[base + 3] as usize;
+        let dn_bonustype = bytes[base + 4];
+        let dn_flags = bytes[base + 7];
+        let dn_bonuslen = match block_endian {
+            Endianness::Little => u16::from_le_bytes([bytes[base + 10], bytes[base + 11]]),
+            Endianness::Big => u16::from_be_bytes([bytes[base + 10], bytes[base + 11]]),
+        };
+
+        // Authenticate core 64 bytes with non-portable flags & dn_used zeroed.
+        let mut core_aad = [0u8; DNODE_CORE_SIZE];
+        core_aad.copy_from_slice(&bytes[base..base + DNODE_CORE_SIZE]);
+        core_aad[7] &= DNODE_CRYPT_PORTABLE_FLAGS_MASK;
+        core_aad[24..32].fill(0); // dn_used = 0
+        aad.extend_from_slice(&core_aad);
+
+        let bp_area_end = DNODE_CORE_SIZE + dn_nblkptr * 128;
+        let spill_bytes = if (dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0 {
+            128
+        } else {
+            0
+        };
+        if bp_area_end + spill_bytes > dn_size {
+            return Err(ZfsError::InvalidDmuObject("dnode nblkptr overflows dnode"));
+        }
+
+        // Authenticate each blkptr in dn_blkptr[0..dn_nblkptr].
+        for j in 0..dn_nblkptr {
+            let bp_off = base + DNODE_CORE_SIZE + j * 128;
+            let mut bp_raw = [0u8; 128];
+            bp_raw.copy_from_slice(&bytes[bp_off..bp_off + 128]);
+            let bp = Blkptr::from_bytes(&bp_raw, block_endian);
+            append_bp_auth_buf(&mut aad, version, &bp);
+        }
+
+        // Authenticate spill blkptr if present.
+        if spill_bytes != 0 {
+            let spill_off = base + dn_size - 128;
+            let mut bp_raw = [0u8; 128];
+            bp_raw.copy_from_slice(&bytes[spill_off..spill_off + 128]);
+            let bp = Blkptr::from_bytes(&bp_raw, block_endian);
+            append_bp_auth_buf(&mut aad, version, &bp);
+        }
+
+        let bonus_start = base + bp_area_end;
+        let bonus_max_len = dn_size - bp_area_end - spill_bytes;
+        let bonus_encrypted = dn_type != 0 && dmu_ot_is_encrypted(dn_bonustype) && dn_bonuslen != 0;
+        if bonus_encrypted {
+            enc_ranges.push((bonus_start, bonus_max_len));
+            enc_concat.extend_from_slice(&bytes[bonus_start..bonus_start + bonus_max_len]);
+        } else {
+            aad.extend_from_slice(&bytes[bonus_start..bonus_start + bonus_max_len]);
+        }
+
+        i += num_slots;
+    }
+
+    Ok((aad, enc_ranges, enc_concat))
 }
 
 /// Extract `(salt[8], iv[12], mac[16])` from an encrypted `Blkptr` matching
@@ -655,6 +832,20 @@ pub fn encode_bp_crypt_params(
         Endianness::Big => u32::from_be_bytes(iv2),
     };
     bp.fill = (bp.fill & 0xffff_ffff) | (u64::from(iv2_u32) << 32);
+    let m0: [u8; 8] = [
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7],
+    ];
+    let m1: [u8; 8] = [
+        mac[8], mac[9], mac[10], mac[11], mac[12], mac[13], mac[14], mac[15],
+    ];
+    bp.cksum.words[2] = bp_endian.read_u64(m0);
+    bp.cksum.words[3] = bp_endian.read_u64(m1);
+}
+
+/// Encode a 16-byte MAC into `bp.cksum.words[2..4]` (`zio_crypt_encode_mac_bp`),
+/// without overwriting `bp.dva[2]` or `bp.fill` (used for authenticated and indirect blocks).
+pub fn encode_bp_mac(bp: &mut Blkptr, mac: &[u8; ZIO_DATA_MAC_LEN]) {
+    let bp_endian = bp.byte_order();
     let m0: [u8; 8] = [
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7],
     ];

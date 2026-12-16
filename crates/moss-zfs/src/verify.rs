@@ -15,10 +15,16 @@ mod kani_proofs {
     };
     use crate::compress::{lz4_decompress_block, zfs_zle_decompress};
     use crate::crypto::aes_gcm::verify_tag_or_zero;
-    use crate::crypto::ct_eq_16;
-    use crate::crypto::{IvNonceGenerator, MAX_GCM_IV_96};
+    use crate::crypto::{
+        IvNonceGenerator, MAX_GCM_IV_96, ct_eq_16, decode_bp_crypt_params, decode_bp_mac,
+        encode_bp_crypt_params, encode_bp_mac,
+    };
     use crate::error::ZfsError;
     use crate::nvlist::{parse_nvlist_stream_header, parse_nvpair_header};
+    use crate::raidz::{
+        RaidzFailurePattern, RaidzParity, gf256_inv, gf256_mul, gf256_mul2,
+        raidz_generate_byte_parity, raidz_map_geometry, raidz_reconstruct_byte_stripe,
+    };
     use crate::sa::{SA_HDR_MIN_SIZE, SA_MAGIC, parse_sa_header, step_sa_attr};
     use crate::scrub::{ScrubReport, evaluate_bp_scrub_outcome};
     use crate::spacemap::{
@@ -840,6 +846,312 @@ mod kani_proofs {
         {
             assert!(report.is_clean());
         }
+    }
+
+    #[kani::proof]
+    fn kani_fv_gf256_field_axioms_and_inv() {
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+
+        assert_eq!(gf256_mul(a, 0), 0);
+        assert_eq!(gf256_mul(0, a), 0);
+        assert_eq!(gf256_mul(a, 1), a);
+        assert_eq!(gf256_mul(1, a), a);
+        assert_eq!(gf256_mul(a, 2), gf256_mul2(a));
+        assert_eq!(gf256_mul(a, b), gf256_mul(b, a));
+        if a != 0 {
+            let inv = gf256_inv(a);
+            assert_eq!(gf256_mul(a, inv), 1);
+            assert_eq!(gf256_mul(inv, a), 1);
+        } else {
+            assert_eq!(gf256_inv(0), 0);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_fv_raidz1_reconstruction_bijection() {
+        let data: [u8; 3] = kani::any();
+        let fail_col: usize = kani::any();
+        kani::assume(fail_col < 4);
+        let corrupt: u8 = kani::any();
+
+        let (p_orig, _) = raidz_generate_byte_parity(data);
+        let mut p = p_orig;
+        let mut q = 0u8;
+        let mut d = data;
+
+        if fail_col == 0 {
+            p = corrupt;
+        } else {
+            d[fail_col - 1] = corrupt;
+        }
+
+        let pat = RaidzFailurePattern::from_failed_cols(RaidzParity::Raidz1, 3, &[fail_col])
+            .expect("valid single RAIDZ1 failure");
+        raidz_reconstruct_byte_stripe(RaidzParity::Raidz1, &mut p, &mut q, &mut d, pat)
+            .expect("single RAIDZ1 reconstruction succeeds");
+        assert_eq!(d, data);
+        assert_eq!(p, p_orig);
+
+        let f1: usize = kani::any();
+        let f2: usize = kani::any();
+        kani::assume(f1 < f2 && f2 < 4);
+        assert_eq!(
+            RaidzFailurePattern::from_failed_cols(RaidzParity::Raidz1, 3, &[f1, f2]),
+            Err(ZfsError::RaidzReconstructionFailed)
+        );
+    }
+
+    #[kani::proof]
+    fn kani_fv_raidz2_single_and_double_reconstruction_bijection() {
+        let data: [u8; 3] = kani::any();
+        let f1: usize = kani::any();
+        let f2: usize = kani::any();
+        kani::assume(f1 < 5 && f2 < 5);
+        let corrupt1: u8 = kani::any();
+        let corrupt2: u8 = kani::any();
+
+        let (p_orig, q_orig) = raidz_generate_byte_parity(data);
+
+        // Single-disk reconstruction across P, Q, and D0..D2.
+        {
+            let mut p = p_orig;
+            let mut q = q_orig;
+            let mut d = data;
+            match f1 {
+                0 => p = corrupt1,
+                1 => q = corrupt1,
+                idx => d[idx - 2] = corrupt1,
+            }
+            let pat = RaidzFailurePattern::from_failed_cols(RaidzParity::Raidz2, 3, &[f1])
+                .expect("valid single RAIDZ2 failure");
+            raidz_reconstruct_byte_stripe(RaidzParity::Raidz2, &mut p, &mut q, &mut d, pat)
+                .expect("single RAIDZ2 reconstruction succeeds");
+            assert_eq!(d, data);
+            assert_eq!(p, p_orig);
+            assert_eq!(q, q_orig);
+        }
+
+        // Double-disk reconstruction across all 2-of-5 pairs: (P,Q), (P,Dx), (Q,Dx), (Dx,Dy).
+        if f1 < f2 {
+            let mut p = p_orig;
+            let mut q = q_orig;
+            let mut d = data;
+            for (fc, cval) in [(f1, corrupt1), (f2, corrupt2)] {
+                match fc {
+                    0 => p = cval,
+                    1 => q = cval,
+                    idx => d[idx - 2] = cval,
+                }
+            }
+            let pat = RaidzFailurePattern::from_failed_cols(RaidzParity::Raidz2, 3, &[f1, f2])
+                .expect("valid double RAIDZ2 failure");
+            raidz_reconstruct_byte_stripe(RaidzParity::Raidz2, &mut p, &mut q, &mut d, pat)
+                .expect("double RAIDZ2 reconstruction succeeds");
+            assert_eq!(d, data);
+            assert_eq!(p, p_orig);
+            assert_eq!(q, q_orig);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_fv_raidz_map_geometry_disjoint_and_aligned() {
+        let is_z2: bool = kani::any();
+        let parity = if is_z2 {
+            RaidzParity::Raidz2
+        } else {
+            RaidzParity::Raidz1
+        };
+        let extra_col: bool = kani::any();
+        let dcols = if is_z2 {
+            if extra_col { 5 } else { 4 }
+        } else if extra_col {
+            4
+        } else {
+            3
+        };
+        let ashift_off: u32 = kani::any();
+        kani::assume(ashift_off <= 3);
+        let ashift = 9 + ashift_off;
+        let odd_mib: bool = kani::any();
+        let off_sec: u64 = kani::any();
+        let sz_sec: u64 = kani::any();
+        kani::assume(off_sec <= 15);
+        kani::assume((1..=8).contains(&sz_sec));
+
+        let offset = (if odd_mib { 1u64 << 20 } else { 0u64 }) + (off_sec << ashift);
+        let size = sz_sec << ashift;
+        let geom = raidz_map_geometry(offset, size, ashift, dcols, parity)
+            .expect("valid bounded RAIDZ geometry");
+        let unit = ((parity.nparity() as u64) + 1) << ashift;
+        assert_eq!(geom.asize % unit, 0);
+        assert!(geom.scols <= dcols);
+        assert!(geom.nskip <= parity.nparity());
+        assert_eq!(
+            geom.swap_p_d0,
+            matches!(parity, RaidzParity::Raidz1) && odd_mib
+        );
+
+        let col0 = geom.col_at(0).expect("col 0");
+        let col1 = geom.col_at(1).expect("col 1");
+        let b = offset >> ashift;
+        let first_col = match dcols {
+            3 => (b % 3) as usize,
+            4 => (b % 4) as usize,
+            _ => (b % 5) as usize,
+        };
+        let second_col = match dcols {
+            3 => (first_col + 1) % 3,
+            4 => (first_col + 1) % 4,
+            _ => (first_col + 1) % 5,
+        };
+        if matches!(parity, RaidzParity::Raidz1) && odd_mib {
+            // Odd-1 MiB RAIDZ1 swaps (devidx, offset) of col 0 (P) and col 1 (D0).
+            assert_eq!(col0.devidx, second_col);
+            assert_eq!(col1.devidx, first_col);
+            assert_eq!(col0.size, col1.size);
+        } else {
+            assert_eq!(col0.devidx, first_col);
+            assert_eq!(col1.devidx, second_col);
+        }
+
+        let mut data_bytes = 0u64;
+        let mut dev_mask = 0u32;
+        let mut c = 0usize;
+        while c < 5 {
+            if c < geom.scols {
+                let col = geom.col_at(c).expect("col within scols");
+                assert!(col.devidx < dcols);
+                let bit = 1u32 << col.devidx;
+                assert_eq!(dev_mask & bit, 0);
+                dev_mask |= bit;
+                assert_eq!(col.size & ((1u64 << ashift) - 1), 0);
+                if c >= geom.firstdatacol {
+                    data_bytes += col.size;
+                }
+            }
+            c += 1;
+        }
+        assert_eq!(data_bytes, size);
+    }
+
+    #[kani::proof]
+    fn kani_fv_encrypted_bp_dva2_and_fill_invariants() {
+        let asize_w = (8u64 << 24) | 8; // 1 sector = 512B + 1 sector
+        let d0 = Dva {
+            words: [asize_w, 0x100],
+        };
+        let d1 = Dva {
+            words: [asize_w, 0x200],
+        };
+        let salt: [u8; 8] = kani::any();
+        let iv: [u8; 12] = kani::any();
+        let mac: [u8; 16] = kani::any();
+        let fill_low: u32 = kani::any();
+        kani::assume(fill_low > 0);
+        let le: bool = kani::any();
+
+        let endian = if le {
+            Endianness::Little
+        } else {
+            Endianness::Big
+        };
+        let prop = Blkptr::pack_prop(
+            4096,
+            4096,
+            CompressionAlgo::Off,
+            ChecksumAlgorithm::Sha256,
+            19, // DMU_OT_PLAIN_FILE_CONTENTS (encrypted L0 data)
+            0,
+            true,
+            false,
+            endian,
+        );
+        let mut bp = Blkptr {
+            dva: [d0, d1, Dva::new(0, 0)],
+            prop,
+            prop2: 0,
+            pad: 0,
+            birth_word: [10, 10],
+            fill: u64::from(fill_low),
+            cksum: ZioCksum::new([0x1111_2222, 0x3333_4444, 0, 0]),
+        };
+
+        assert!(bp.is_encrypted());
+        assert_eq!(bp.ndvas(true), 2);
+        assert_eq!(bp.asize(true), d0.asize() + d1.asize());
+
+        encode_bp_crypt_params(&mut bp, &salt, &iv, &mac);
+        assert_eq!(decode_bp_crypt_params(&bp), (salt, iv, mac));
+        assert_eq!(bp.fill_count(true), u64::from(fill_low));
+        assert_eq!(bp.ndvas(true), 2);
+        assert_eq!(bp.asize(true), d0.asize() + d1.asize());
+    }
+
+    #[kani::proof]
+    fn kani_fv_encrypted_bp_mac_and_fill_non_enc_roundtrip() {
+        let d2 = Dva {
+            words: [0x1234, 0x5678],
+        };
+        let mac: [u8; 16] = kani::any();
+        let fill64: u64 = kani::any();
+        let le: bool = kani::any();
+        let level: u8 = kani::any();
+        kani::assume(level <= 7);
+
+        let prop = (u64::from(le) << 63) | (u64::from(level) << 56);
+        let mut bp = Blkptr {
+            dva: [Dva { words: [8, 0x40] }, Dva::new(0, 0), d2],
+            prop,
+            prop2: 0,
+            pad: 0,
+            birth_word: [20, 20],
+            fill: fill64,
+            cksum: ZioCksum::new([0xaaaa, 0xbbbb, 0, 0]),
+        };
+
+        assert!(!bp.is_encrypted());
+        encode_bp_mac(&mut bp, &mac);
+        assert_eq!(decode_bp_mac(&bp), mac);
+        assert_eq!(bp.fill_count(false), fill64);
+        assert_eq!(bp.dva[2], d2);
+        assert_eq!(bp.cksum.words[0], 0xaaaa);
+        assert_eq!(bp.cksum.words[1], 0xbbbb);
+    }
+
+    #[kani::proof]
+    fn kani_fv_raidz_failure_pattern_rejects_excess_and_dups() {
+        let is_z2: bool = kani::any();
+        let parity = if is_z2 {
+            RaidzParity::Raidz2
+        } else {
+            RaidzParity::Raidz1
+        };
+        let dcols: usize = kani::any();
+        kani::assume((3..=6).contains(&dcols) && dcols > parity.nparity());
+        let ndata = dcols - parity.nparity();
+
+        assert_eq!(
+            RaidzFailurePattern::from_failed_cols(parity, ndata, &[]),
+            Ok(RaidzFailurePattern::Healthy)
+        );
+
+        let c0: usize = kani::any();
+        let c1: usize = kani::any();
+        let c2: usize = kani::any();
+        kani::assume(c0 < dcols && c1 < dcols && c2 < dcols);
+
+        if c0 == c1 {
+            assert!(RaidzFailurePattern::from_failed_cols(parity, ndata, &[c0, c1]).is_err());
+        }
+        assert_eq!(
+            RaidzFailurePattern::from_failed_cols(parity, ndata, &[c0, c1, c2]),
+            Err(ZfsError::RaidzReconstructionFailed)
+        );
+
+        let oob: usize = kani::any();
+        kani::assume(oob >= dcols && oob <= 16);
+        assert!(RaidzFailurePattern::from_failed_cols(parity, ndata, &[oob]).is_err());
     }
 }
 
@@ -1945,5 +2257,242 @@ mod host_twins {
         assert!(report.invariants_hold());
         assert!(!report.is_clean());
         assert_eq!(report.unrecoverable_errors, 1);
+    }
+
+    #[test]
+    fn twin_gf256_field_axioms_and_inv() {
+        use crate::raidz::{gf256_inv, gf256_mul, gf256_mul2};
+
+        for a in 0u8..=255 {
+            assert_eq!(gf256_mul(a, 0), 0);
+            assert_eq!(gf256_mul(a, 1), a);
+            assert_eq!(gf256_mul(a, 2), gf256_mul2(a));
+            if a != 0 {
+                let inv = gf256_inv(a);
+                assert_eq!(gf256_mul(a, inv), 1);
+                assert_eq!(gf256_mul(inv, a), 1);
+            } else {
+                assert_eq!(gf256_inv(0), 0);
+            }
+            for b in [0u8, 1, 2, 3, 0x1d, 0x55, 0xa5, 0xff] {
+                assert_eq!(gf256_mul(a, b), gf256_mul(b, a));
+            }
+        }
+    }
+
+    #[test]
+    fn twin_raidz1_and_raidz2_reconstruction_bijection() {
+        use crate::raidz::{
+            RaidzFailurePattern, RaidzParity, raidz_generate_byte_parity,
+            raidz_reconstruct_byte_stripe,
+        };
+
+        let samples: [[u8; 3]; 4] = [
+            [0x00, 0x00, 0x00],
+            [0xff, 0xff, 0xff],
+            [0x12, 0x34, 0x56],
+            [0x80, 0x55, 0x01],
+        ];
+        for data in samples {
+            let (p_orig, q_orig) = raidz_generate_byte_parity(data);
+
+            // RAIDZ1 single failures across P + D0..D2
+            for f in 0..4usize {
+                let mut p = p_orig;
+                let mut q = 0u8;
+                let mut d = data;
+                if f == 0 {
+                    p ^= 0x5a;
+                } else {
+                    d[f - 1] ^= 0x5a;
+                }
+                let pat =
+                    RaidzFailurePattern::from_failed_cols(RaidzParity::Raidz1, 3, &[f]).unwrap();
+                raidz_reconstruct_byte_stripe(RaidzParity::Raidz1, &mut p, &mut q, &mut d, pat)
+                    .unwrap();
+                assert_eq!(d, data);
+                assert_eq!(p, p_orig);
+            }
+
+            // RAIDZ2 single + all double failures across P, Q, D0..D2
+            for f1 in 0..5usize {
+                let mut p = p_orig;
+                let mut q = q_orig;
+                let mut d = data;
+                match f1 {
+                    0 => p ^= 0xa5,
+                    1 => q ^= 0xa5,
+                    idx => d[idx - 2] ^= 0xa5,
+                }
+                let pat =
+                    RaidzFailurePattern::from_failed_cols(RaidzParity::Raidz2, 3, &[f1]).unwrap();
+                raidz_reconstruct_byte_stripe(RaidzParity::Raidz2, &mut p, &mut q, &mut d, pat)
+                    .unwrap();
+                assert_eq!(d, data);
+                assert_eq!(p, p_orig);
+                assert_eq!(q, q_orig);
+
+                for f2 in (f1 + 1)..5usize {
+                    let mut p = p_orig;
+                    let mut q = q_orig;
+                    let mut d = data;
+                    for fc in [f1, f2] {
+                        match fc {
+                            0 => p ^= 0xc3,
+                            1 => q ^= 0xc3,
+                            idx => d[idx - 2] ^= 0xc3,
+                        }
+                    }
+                    let pat =
+                        RaidzFailurePattern::from_failed_cols(RaidzParity::Raidz2, 3, &[f1, f2])
+                            .unwrap();
+                    raidz_reconstruct_byte_stripe(RaidzParity::Raidz2, &mut p, &mut q, &mut d, pat)
+                        .unwrap();
+                    assert_eq!(d, data);
+                    assert_eq!(p, p_orig);
+                    assert_eq!(q, q_orig);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn twin_raidz_map_geometry_and_failure_pattern_guards() {
+        use crate::raidz::{RaidzFailurePattern, RaidzParity, raidz_map_geometry};
+
+        for (parity, dcols) in [
+            (RaidzParity::Raidz1, 3usize),
+            (RaidzParity::Raidz1, 4),
+            (RaidzParity::Raidz2, 4),
+            (RaidzParity::Raidz2, 5),
+        ] {
+            for odd_mib in [false, true] {
+                for off_sec in 0u64..=12 {
+                    for sz_sec in 1u64..=8 {
+                        let ashift = 12u32;
+                        let base_off = off_sec << ashift;
+                        let offset = if odd_mib {
+                            (1u64 << 20) + base_off
+                        } else {
+                            base_off
+                        };
+                        let size = sz_sec << ashift;
+                        let geom = raidz_map_geometry(offset, size, ashift, dcols, parity).unwrap();
+                        let unit = ((parity.nparity() as u64) + 1) << ashift;
+                        assert_eq!(geom.asize % unit, 0);
+                        assert!(geom.scols <= dcols);
+                        assert!(geom.nskip <= parity.nparity());
+                        assert_eq!(
+                            geom.swap_p_d0,
+                            matches!(parity, RaidzParity::Raidz1) && odd_mib
+                        );
+                        let c0 = geom.col_at(0).unwrap();
+                        let c1 = geom.col_at(1).unwrap();
+                        let first_col = ((offset >> ashift) % (dcols as u64)) as usize;
+                        let second_col = (first_col + 1) % dcols;
+                        if matches!(parity, RaidzParity::Raidz1) && odd_mib {
+                            assert_eq!(c0.devidx, second_col);
+                            assert_eq!(c1.devidx, first_col);
+                            assert_eq!(c0.size, c1.size);
+                        } else {
+                            assert_eq!(c0.devidx, first_col);
+                            assert_eq!(c1.devidx, second_col);
+                        }
+                        let mut data_bytes = 0u64;
+                        let mut dev_mask = 0u32;
+                        for c in 0..geom.scols {
+                            let col = geom.col_at(c).unwrap();
+                            assert!(col.devidx < dcols);
+                            let bit = 1u32 << col.devidx;
+                            assert_eq!(dev_mask & bit, 0);
+                            dev_mask |= bit;
+                            if c >= geom.firstdatacol {
+                                data_bytes += col.size;
+                            }
+                        }
+                        assert_eq!(data_bytes, size);
+                    }
+                }
+            }
+            let ndata = dcols - parity.nparity();
+            assert_eq!(
+                RaidzFailurePattern::from_failed_cols(parity, ndata, &[]),
+                Ok(RaidzFailurePattern::Healthy)
+            );
+            assert!(RaidzFailurePattern::from_failed_cols(parity, ndata, &[0, 0]).is_err());
+            assert!(RaidzFailurePattern::from_failed_cols(parity, ndata, &[dcols]).is_err());
+            assert_eq!(
+                RaidzFailurePattern::from_failed_cols(parity, ndata, &[0, 1, 2]),
+                Err(ZfsError::RaidzReconstructionFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn twin_encrypted_bp_dva2_mac_and_fill_invariants() {
+        use crate::crypto::{
+            decode_bp_crypt_params, decode_bp_mac, encode_bp_crypt_params, encode_bp_mac,
+        };
+
+        let asize_w = (8u64 << 24) | 8;
+        let d0 = Dva {
+            words: [asize_w, 0x100],
+        };
+        let d1 = Dva {
+            words: [asize_w, 0x200],
+        };
+        let salt = [1, 2, 3, 4, 5, 6, 7, 8];
+        let iv = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
+        let mac = [0xa1u8; 16];
+
+        for le in [true, false] {
+            let endian = if le {
+                Endianness::Little
+            } else {
+                Endianness::Big
+            };
+            let prop = Blkptr::pack_prop(
+                4096,
+                4096,
+                CompressionAlgo::Off,
+                ChecksumAlgorithm::Sha256,
+                19, // DMU_OT_PLAIN_FILE_CONTENTS (encrypted L0 data)
+                0,
+                true,
+                false,
+                endian,
+            );
+            let mut bp = Blkptr {
+                dva: [d0, d1, Dva::new(0, 0)],
+                prop,
+                prop2: 0,
+                pad: 0,
+                birth_word: [10, 10],
+                fill: 42,
+                cksum: ZioCksum::new([0x1111_2222, 0x3333_4444, 0, 0]),
+            };
+            encode_bp_crypt_params(&mut bp, &salt, &iv, &mac);
+            assert_eq!(decode_bp_crypt_params(&bp), (salt, iv, mac));
+            assert_eq!(bp.fill_count(true), 42);
+            assert_eq!(bp.ndvas(true), 2);
+            assert_eq!(bp.asize(true), d0.asize() + d1.asize());
+
+            let d2 = Dva {
+                words: [0x1234, 0x5678],
+            };
+            let mut auth_bp = Blkptr {
+                dva: [d0, Dva::new(0, 0), d2],
+                prop: u64::from(le) << 63,
+                prop2: 0,
+                pad: 0,
+                birth_word: [20, 20],
+                fill: 0x1234_5678_9abc_def0,
+                cksum: ZioCksum::new([0xaaaa, 0xbbbb, 0, 0]),
+            };
+            encode_bp_mac(&mut auth_bp, &mac);
+            assert_eq!(decode_bp_mac(&auth_bp), mac);
+            assert_eq!(auth_bp.fill_count(false), 0x1234_5678_9abc_def0);
+            assert_eq!(auth_bp.dva[2], d2);
+        }
     }
 }

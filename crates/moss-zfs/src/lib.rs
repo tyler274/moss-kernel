@@ -22,6 +22,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod accel;
 pub mod blkptr;
 pub mod checksum;
 pub mod compress;
@@ -31,6 +32,7 @@ pub mod error;
 pub mod label;
 pub mod nvlist;
 pub mod pool;
+pub mod raidz;
 pub mod sa;
 pub mod scrub;
 pub mod spacemap;
@@ -41,11 +43,12 @@ pub mod zil;
 pub mod zio;
 pub mod zpl;
 
+pub use accel::{ScalarAccel, ZfsAccel};
 pub use blkptr::{Blkptr, CompressionAlgo, Dva, EmbeddedType, dmu_ot_is_encrypted};
 pub use checksum::{
     ChecksumAlgorithm, Endianness, ZEC_MAGIC, ZioCksum, ZioEck, compute_block_checksum,
-    fletcher2_byteswap, fletcher2_native, fletcher4_byteswap, fletcher4_native,
-    verify_embedded_tail, verify_label_eck, zio_checksum_blake3_byteswap,
+    compute_block_checksum_with_accel, fletcher2_byteswap, fletcher2_native, fletcher4_byteswap,
+    fletcher4_native, verify_embedded_tail, verify_label_eck, zio_checksum_blake3_byteswap,
     zio_checksum_blake3_native, zio_checksum_sha256,
 };
 pub use compress::{
@@ -54,13 +57,14 @@ pub use compress::{
 };
 pub use crypto::{
     IvNonceGenerator, WrappedKeyParams, WrappingKey, ZioCryptKey, ZioCryptSuite, aes_gcm_decrypt,
-    aes_gcm_encrypt, decode_bp_crypt_params, encode_bp_crypt_params, hkdf_sha256, hkdf_sha512,
-    hmac_sha1, hmac_sha256, hmac_sha512, pbkdf2_hmac_sha1,
+    aes_gcm_encrypt, decode_bp_crypt_params, encode_bp_crypt_params, encode_bp_mac, hkdf_sha256,
+    hkdf_sha512, hmac_sha1, hmac_sha256, hmac_sha512, pbkdf2_hmac_sha1,
 };
 pub use dmu::{
-    DnodePhys, DslDatasetPhys, DslDirPhys, ObjsetPhys, OnDiskCryptoKey, ZapEntry,
-    parse_fat_zap_leaf, parse_micro_zap, read_dnode, read_dnode_block, read_dnode_spill,
-    read_mos_directory_info, read_zap_entries, resolve_dnode_blkptr, zap_lookup,
+    DnodePhys, DslDatasetPhys, DslDirPhys, FatZapValue, ObjsetPhys, OnDiskCryptoKey, ZapEntry,
+    encode_fat_zap, parse_fat_zap_leaf, parse_micro_zap, read_dnode, read_dnode_block,
+    read_dnode_spill, read_mos_directory_info, read_zap_entries, resolve_dnode_blkptr, zap_hash,
+    zap_lookup,
 };
 pub use error::ZfsError;
 pub use label::{
@@ -74,6 +78,12 @@ pub use nvlist::{
     decode_xdr_nvlist, encode_xdr_nvlist,
 };
 pub use pool::{DatasetInfo, DatasetKey, OpenedDataset, SnapshotInfo, ZfsPool};
+pub use raidz::{
+    MAX_RAIDZ_DATA_COLS, RaidzCol, RaidzFailurePattern, RaidzGeometry, RaidzMap, RaidzParity,
+    gf256_inv, gf256_mul, gf256_mul2, gf256_pow2, raidz_generate_byte_parity,
+    raidz_generate_parity, raidz_map_geometry, raidz_reconstruct_byte_stripe,
+    raidz_reconstruct_slices, vdev_raidz_map_alloc,
+};
 pub use sa::{
     DMU_OT_SA, DMU_OT_ZNODE, SA_HDR_MIN_SIZE, SA_MAGIC, SaAttrDef, SaDecoded, SaTable, ZplSaAttrs,
     decode_sa_dxattrs,
@@ -101,7 +111,7 @@ pub use zil::{
 };
 pub use zio::{
     MAX_GANG_DEPTH, ZioReadContext, ZioReadResult, format_gang_header, read_block,
-    read_embedded_bp, verify_bp_checksum,
+    read_block_with_accel, read_embedded_bp, verify_bp_checksum, verify_bp_checksum_with_accel,
 };
 pub use zpl::{
     DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN, MAX_SYMLINK_DEPTH,

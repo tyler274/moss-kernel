@@ -31,3 +31,97 @@ pub use blake3::{
 pub use cpuid::{CpuSimdCaps, XCR0_AVX_MASK, XCR0_AVX512_MASK};
 pub use fletcher4::{fletcher4_byteswap_simd, fletcher4_native_simd, reduce_fletcher4_8lanes};
 pub use sha256::{sha256_digest_simd, zio_checksum_sha256_simd};
+
+/// Hardware-accelerated [`moss_zfs::ZfsAccel`] backend backed by runtime-probed
+/// `CPUID` + `XGETBV` capabilities ([`CpuSimdCaps`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimdAccel {
+    caps: CpuSimdCaps,
+}
+
+impl SimdAccel {
+    /// Probe the current CPU's SIMD features at runtime via `CPUID` + `XGETBV`.
+    #[must_use]
+    pub fn detect() -> Self {
+        Self {
+            caps: CpuSimdCaps::detect(),
+        }
+    }
+
+    /// Construct a backend with explicit capabilities (e.g. [`CpuSimdCaps::scalar()`] in IRQ context).
+    #[must_use]
+    pub const fn new(caps: CpuSimdCaps) -> Self {
+        Self { caps }
+    }
+
+    /// Portable scalar-only backend (safe in IRQ / no-FPU context).
+    #[must_use]
+    pub const fn scalar() -> Self {
+        Self {
+            caps: CpuSimdCaps::scalar(),
+        }
+    }
+
+    /// Active CPU SIMD capability flags.
+    #[must_use]
+    pub const fn caps(self) -> CpuSimdCaps {
+        self.caps
+    }
+}
+
+impl moss_zfs::ZfsAccel for SimdAccel {
+    fn fletcher4_native(&self, data: &[u8]) -> Result<moss_zfs::ZioCksum, moss_zfs::ZfsError> {
+        fletcher4_native_simd(data, self.caps)
+    }
+
+    fn fletcher4_byteswap(&self, data: &[u8]) -> Result<moss_zfs::ZioCksum, moss_zfs::ZfsError> {
+        fletcher4_byteswap_simd(data, self.caps)
+    }
+
+    fn sha256_digest(&self, data: &[u8]) -> [u8; 32] {
+        sha256_digest_simd(data, self.caps)
+    }
+
+    fn zio_checksum_sha256(&self, data: &[u8]) -> moss_zfs::ZioCksum {
+        zio_checksum_sha256_simd(data, self.caps)
+    }
+
+    fn blake3_hash(&self, data: &[u8]) -> [u8; 32] {
+        blake3_hash_simd(data, self.caps)
+    }
+
+    fn blake3_keyed_hash(&self, key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+        blake3_keyed_hash_simd(key, data, self.caps)
+    }
+
+    fn zio_checksum_blake3_native(&self, salt: &[u8; 32], data: &[u8]) -> moss_zfs::ZioCksum {
+        zio_checksum_blake3_native_simd(salt, data, self.caps)
+    }
+
+    fn zio_checksum_blake3_byteswap(&self, salt: &[u8; 32], data: &[u8]) -> moss_zfs::ZioCksum {
+        zio_checksum_blake3_byteswap_simd(salt, data, self.caps)
+    }
+
+    fn aes_gcm_encrypt(
+        &self,
+        key: &[u8],
+        iv: &[u8; 12],
+        aad: &[u8],
+        plaintext: &[u8],
+        ciphertext_out: &mut [u8],
+    ) -> Result<[u8; 16], moss_zfs::ZfsError> {
+        aes_gcm_encrypt_simd(key, iv, aad, plaintext, ciphertext_out, self.caps)
+    }
+
+    fn aes_gcm_decrypt(
+        &self,
+        key: &[u8],
+        iv: &[u8; 12],
+        aad: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+        plaintext_out: &mut [u8],
+    ) -> Result<(), moss_zfs::ZfsError> {
+        aes_gcm_decrypt_simd(key, iv, aad, ciphertext, tag, plaintext_out, self.caps)
+    }
+}

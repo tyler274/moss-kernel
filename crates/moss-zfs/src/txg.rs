@@ -16,15 +16,20 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::accel::{ScalarAccel, ZfsAccel};
 use crate::blkptr::{
     BLKPTR_SIZE, Blkptr, CompressionAlgo, DMU_OT_DNODE, DMU_OT_INTENT_LOG, DMU_OT_OBJSET, Dva,
-    SPA_MINBLOCKSIZE,
+    SPA_MINBLOCKSIZE, dmu_ot_is_encrypted,
 };
-use crate::checksum::{ChecksumAlgorithm, Endianness, ZioCksum, compute_block_checksum};
+use crate::checksum::{ChecksumAlgorithm, Endianness, ZioCksum, compute_block_checksum_with_accel};
+use crate::crypto::{
+    IvNonceGenerator, WrappingKey, ZIO_DATA_MAC_LEN, ZioCryptKey, encode_bp_crypt_params,
+    encode_bp_mac,
+};
 use crate::dmu::{
-    DMU_POOL_DIRECTORY_OBJECT, DNODE_SIZE, DnodePhys, DslDatasetPhys, DslDirPhys, ObjsetPhys,
-    ZBT_MICRO, encode_micro_zap, parse_micro_zap, read_dnode, read_dnode_block,
-    resolve_dnode_blkptr, zap_lookup,
+    DMU_POOL_DIRECTORY_OBJECT, DNODE_SIZE, DnodePhys, DslDatasetPhys, DslDirPhys, FatZapValue,
+    ObjsetPhys, OnDiskCryptoKey, ZBT_MICRO, encode_fat_zap, encode_micro_zap, parse_micro_zap,
+    read_dnode, read_dnode_block, resolve_dnode_blkptr, zap_lookup,
 };
 use crate::error::ZfsError;
 use crate::label::{VdevProbe, probe_vdev, vdev_label_bases};
@@ -36,7 +41,7 @@ use crate::zil::{
     OBJSET_ZIL_HEADER_OFFSET, ZIL_CLAIM_LR_SEQ_VALID, ZIL_HEADER_SIZE, ZIL_REPLAY_NEEDED,
     ZilHeader, ZilIntent, ZilRecord, format_zil_block, parse_and_verify_zil_block,
 };
-use crate::zio::{ZioReadContext, read_block};
+use crate::zio::{ZioReadContext, read_block_with_accel};
 use crate::zpl::{DT_DIR, DT_REG, S_IFDIR, S_IFREG, decode_zpl_dirent, encode_zpl_dirent};
 use crate::{BlockDevice, BlockDeviceMut};
 
@@ -60,6 +65,8 @@ const DMU_OT_DEADLIST: u8 = 50;
 const DMU_OT_DEADLIST_HDR: u8 = 51;
 /// `DMU_OT_DSL_CLONES` (`52`).
 const DMU_OT_DSL_CLONES: u8 = 52;
+/// `DMU_OTN_ZAP_METADATA` (`0xC4 = 196`), used by MOS `DSL_CRYPTO_KEY` and encrypted `DSL_DIR` ZAPs.
+const DMU_OTN_ZAP_METADATA: u8 = 196;
 /// `DNODE_FLAG_USED_BYTES` (`1 << 0`).
 const DNODE_FLAG_USED_BYTES: u8 = 1 << 0;
 /// `VDEV_LABEL_UBERBLOCK_OFFSET` (`128 KiB` inside each 256 KiB vdev label).
@@ -200,29 +207,23 @@ impl AtomicTxgCrashModel {
 }
 
 /// Count total allocated physical bytes across all valid DVAs of `bp`.
+///
+/// Respects `bp.is_encrypted()` so `dva[2]` (`salt`/`iv1`) is never counted as a DVA.
 fn bp_asize_total(bp: &Blkptr) -> u64 {
-    if bp.is_hole() || bp.is_embedded() {
-        return 0;
-    }
-    let mut sum = 0u64;
-    for dva in &bp.dva {
-        if dva.is_valid() {
-            sum += dva.asize();
-        }
-    }
-    sum
+    bp.asize(bp.is_encrypted())
 }
 
-/// Count number of valid DVA copies in `bp` (clamped to `1..=3`, defaulting to `default_copies`).
+/// Count number of valid DVA copies in `bp` (`1..=2` for encrypted level-0 blocks, `1..=3` otherwise).
 fn bp_copy_count(bp: &Blkptr, default_copies: usize) -> usize {
+    let max_copies = if bp.is_encrypted() { 2 } else { 3 };
     if bp.is_hole() || bp.is_embedded() {
-        return default_copies.clamp(1, 3);
+        return default_copies.clamp(1, max_copies);
     }
-    let n = bp.dva.iter().filter(|d| d.is_valid()).count();
+    let n = bp.ndvas(bp.is_encrypted());
     if n == 0 {
-        default_copies.clamp(1, 3)
+        default_copies.clamp(1, max_copies)
     } else {
-        n.min(3)
+        n.min(max_copies)
     }
 }
 
@@ -240,12 +241,13 @@ fn alloc_dva_array(
     Ok(arr)
 }
 
-/// Queue deferred CoW frees for all valid DVAs in `dvas`.
-fn queue_free_dva_array(
-    allocator: &mut MetaslabAllocator,
-    dvas: &[Dva; 3],
-) -> Result<(), ZfsError> {
-    for &dva in dvas {
+/// Queue deferred CoW frees for all valid DVAs in `bp` (skipping `dva[2]` when `bp.is_encrypted()`).
+fn queue_free_bp_dvas(allocator: &mut MetaslabAllocator, bp: &Blkptr) -> Result<(), ZfsError> {
+    if bp.is_hole() || bp.is_embedded() {
+        return Ok(());
+    }
+    let max_dvas = if bp.is_encrypted() { 2 } else { 3 };
+    for &dva in &bp.dva[..max_dvas] {
         allocator.defer_free_dva(dva)?;
     }
     Ok(())
@@ -282,9 +284,18 @@ fn write_payload_to_dvas<D: BlockDeviceMut>(
     Ok(())
 }
 
+/// Mix a 64-bit integer deterministically (SplitMix64) for non-zero per-session HKDF salts.
+#[must_use]
+const fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 /// Build an uncompressed `Blkptr` for `payload` already written to `dvas`.
 #[allow(clippy::too_many_arguments)]
-fn build_blkptr(
+fn build_blkptr<A: ZfsAccel + ?Sized>(
     dvas: [Dva; 3],
     payload: &[u8],
     otype: u8,
@@ -294,9 +305,11 @@ fn build_blkptr(
     fill: u64,
     endian: Endianness,
     checksum_salt: Option<&[u8; 32]>,
+    accel: &A,
 ) -> Result<Blkptr, ZfsError> {
     let lsize = payload.len() as u64;
-    let cksum = compute_block_checksum(cksum_algo, endian, payload, checksum_salt)?;
+    let cksum =
+        compute_block_checksum_with_accel(cksum_algo, endian, payload, checksum_salt, accel)?;
     let mut bp = Blkptr::zero();
     bp.dva = dvas;
     bp.prop = Blkptr::pack_prop(
@@ -314,6 +327,190 @@ fn build_blkptr(
     bp.fill = fill;
     bp.cksum = cksum;
     Ok(bp)
+}
+
+/// Build a `BP_USES_CRYPT` `Blkptr` (encrypted level-0, authenticated level-0,
+/// indirect MAC block, or `DMU_OT_OBJSET`) for `on_disk_payload` already written to `dvas`.
+#[allow(clippy::too_many_arguments)]
+fn build_crypt_blkptr<A: ZfsAccel + ?Sized>(
+    dvas: [Dva; 3],
+    on_disk_payload: &[u8],
+    otype: u8,
+    level: u8,
+    cksum_algo: ChecksumAlgorithm,
+    txg: u64,
+    fill: u64,
+    endian: Endianness,
+    checksum_salt: Option<&[u8; 32]>,
+    accel: &A,
+    crypt_params: Option<(&[u8; 8], &[u8; 12], &[u8; ZIO_DATA_MAC_LEN])>,
+    mac_only: Option<&[u8; ZIO_DATA_MAC_LEN]>,
+) -> Result<Blkptr, ZfsError> {
+    let lsize = on_disk_payload.len() as u64;
+    let mut cksum = compute_block_checksum_with_accel(
+        cksum_algo,
+        endian,
+        on_disk_payload,
+        checksum_salt,
+        accel,
+    )?;
+    if otype != DMU_OT_OBJSET {
+        let is_dedup_strong = matches!(
+            cksum_algo,
+            ChecksumAlgorithm::Sha256
+                | ChecksumAlgorithm::Sha512
+                | ChecksumAlgorithm::Skein
+                | ChecksumAlgorithm::Blake3
+        );
+        if !is_dedup_strong {
+            cksum.words[0] ^= cksum.words[2];
+            cksum.words[1] ^= cksum.words[3];
+        }
+        cksum.words[2] = 0;
+        cksum.words[3] = 0;
+    }
+
+    let mut bp = Blkptr::zero();
+    bp.dva = dvas;
+    bp.prop = Blkptr::pack_prop(
+        lsize,
+        lsize,
+        CompressionAlgo::Off,
+        cksum_algo,
+        otype,
+        level,
+        true,
+        false,
+        endian,
+    );
+    bp.birth_word = [0, txg];
+    bp.fill = fill;
+    bp.cksum = cksum;
+    if let Some((salt, iv, mac)) = crypt_params {
+        encode_bp_crypt_params(&mut bp, salt, iv, mac);
+    } else if let Some(mac) = mac_only {
+        encode_bp_mac(&mut bp, mac);
+    }
+    Ok(bp)
+}
+
+/// Write `plaintext` as an unencrypted or encrypted/authenticated dataset block, returning its `Blkptr`.
+#[allow(clippy::too_many_arguments)]
+fn write_dataset_block_raw<D: BlockDeviceMut, A: ZfsAccel + ?Sized>(
+    dev: &mut D,
+    allocator: &mut MetaslabAllocator,
+    crypt_key: Option<&ZioCryptKey>,
+    iv_gen: &mut IvNonceGenerator,
+    accel: &A,
+    payload: &[u8],
+    otype: u8,
+    level: u8,
+    cksum_algo: ChecksumAlgorithm,
+    copies: usize,
+    txg: u64,
+    fill: u64,
+    endian: Endianness,
+    checksum_salt: Option<&[u8; 32]>,
+) -> Result<Blkptr, ZfsError> {
+    let Some(key) = crypt_key else {
+        let dvas = alloc_dva_array(allocator, payload.len() as u64, copies.clamp(1, 3))?;
+        write_payload_to_dvas(dev, &dvas, payload)?;
+        return build_blkptr(
+            dvas,
+            payload,
+            otype,
+            level,
+            cksum_algo,
+            txg,
+            fill,
+            endian,
+            checksum_salt,
+            accel,
+        );
+    };
+
+    if otype == DMU_OT_OBJSET {
+        let dvas = alloc_dva_array(allocator, payload.len() as u64, copies.clamp(1, 3))?;
+        write_payload_to_dvas(dev, &dvas, payload)?;
+        return build_crypt_blkptr(
+            dvas,
+            payload,
+            otype,
+            level,
+            cksum_algo,
+            txg,
+            fill,
+            endian,
+            checksum_salt,
+            accel,
+            None,
+            None,
+        );
+    }
+
+    if level > 0 {
+        let mac = key.compute_indirect_mac(payload, endian)?;
+        let dvas = alloc_dva_array(allocator, payload.len() as u64, copies.clamp(1, 3))?;
+        write_payload_to_dvas(dev, &dvas, payload)?;
+        return build_crypt_blkptr(
+            dvas,
+            payload,
+            otype,
+            level,
+            cksum_algo,
+            txg,
+            fill,
+            endian,
+            checksum_salt,
+            accel,
+            None,
+            Some(&mac),
+        );
+    }
+
+    if dmu_ot_is_encrypted(otype) {
+        let (salt, iv) = iv_gen.next_salt_and_iv()?;
+        let (cipher, mac) = if otype == DMU_OT_DNODE {
+            key.encrypt_dnode_block_with_accel(&salt, &iv, endian, payload, accel)?
+        } else {
+            key.encrypt_normal_block_with_accel(&salt, &iv, payload, accel)?
+        };
+        let dvas = alloc_dva_array(allocator, cipher.len() as u64, copies.clamp(1, 2))?;
+        write_payload_to_dvas(dev, &dvas, &cipher)?;
+        return build_crypt_blkptr(
+            dvas,
+            &cipher,
+            otype,
+            0,
+            cksum_algo,
+            txg,
+            fill,
+            endian,
+            checksum_salt,
+            accel,
+            Some((&salt, &iv, &mac)),
+            None,
+        );
+    }
+
+    // Level-0 unencrypted authenticated metadata block (`BP_IS_AUTHENTICATED`).
+    let mac = key.compute_authenticated_mac(payload);
+    let dvas = alloc_dva_array(allocator, payload.len() as u64, copies.clamp(1, 3))?;
+    write_payload_to_dvas(dev, &dvas, payload)?;
+    build_crypt_blkptr(
+        dvas,
+        payload,
+        otype,
+        0,
+        cksum_algo,
+        txg,
+        fill,
+        endian,
+        checksum_salt,
+        accel,
+        None,
+        Some(&mac),
+    )
 }
 
 /// Accounting deltas accumulated during a single TXG on a dataset.
@@ -404,14 +601,16 @@ enum CommitAction {
     },
 }
 
-/// Mutable Copy-on-Write TXG session targeting a single unencrypted ZPL dataset
-/// inside an OpenZFS pool.
-pub struct ZfsDatasetWriter<D: BlockDeviceMut> {
+/// Mutable Copy-on-Write TXG session targeting a ZPL dataset (unencrypted or
+/// native `AES-*-GCM` encrypted) inside an OpenZFS pool.
+pub struct ZfsDatasetWriter<D: BlockDeviceMut, A: ZfsAccel = ScalarAccel> {
     dev: D,
+    accel: A,
     probe: VdevProbe,
     mos_raw: Vec<u8>,
     mos: ObjsetPhys,
     mos_endian: Endianness,
+    mos_cksum_algo: ChecksumAlgorithm,
     checksum_salt: Option<[u8; 32]>,
     allocator: MetaslabAllocator,
 
@@ -423,11 +622,21 @@ pub struct ZfsDatasetWriter<D: BlockDeviceMut> {
     ds_raw: Vec<u8>,
     ds_objset: ObjsetPhys,
     ds_endian: Endianness,
+    ds_cksum_algo: ChecksumAlgorithm,
     ds_copies: usize,
     sa_table: SaTable,
     root_dir_ino: u64,
     template_file_bonus: Vec<u8>,
     template_dir_bonus: Vec<u8>,
+
+    // Native encryption state (`None` for unencrypted datasets)
+    crypt_key: Option<ZioCryptKey>,
+    wrapping_key: Option<WrappingKey>,
+    crypto_root_ddobj: u64,
+    crypto_keyformat: u64,
+    crypto_pbkdf2_salt: Option<u64>,
+    crypto_pbkdf2_iters: Option<u64>,
+    iv_gen: IvNonceGenerator,
 
     // Open TXG staging buffers (dataset-level)
     next_txg: u64,
@@ -438,34 +647,94 @@ pub struct ZfsDatasetWriter<D: BlockDeviceMut> {
     next_alloc_ino_hint: u64,
 }
 
-impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
+impl<D: BlockDeviceMut> ZfsDatasetWriter<D, ScalarAccel> {
     /// Open an existing unencrypted ZPL dataset (`dataset_name`, e.g. `"plain"`)
     /// for atomic Copy-on-Write TXG mutations.
     pub fn open(dev: D, dataset_name: &str) -> Result<Self, ZfsError> {
+        Self::open_with_key(dev, dataset_name, DatasetKey::None)
+    }
+
+    /// Open an existing ZPL dataset (unencrypted or encrypted with `key`) for
+    /// atomic Copy-on-Write TXG mutations.
+    pub fn open_with_key(
+        dev: D,
+        dataset_name: &str,
+        key: DatasetKey<'_>,
+    ) -> Result<Self, ZfsError> {
         let probe = probe_vdev(&dev)?;
         let rootbp = probe.active_uberblock.uberblock.rootbp;
         let mos_endian = rootbp.byte_order();
+        let mos_cksum_algo = rootbp.checksum().unwrap_or(ChecksumAlgorithm::Fletcher4);
         let base_ctx = ZioReadContext::default();
-        let mos_raw = read_block(&dev, &rootbp, &base_ctx)?.data;
+        let mos_raw = read_block_with_accel(&dev, &rootbp, &base_ctx, &ScalarAccel)?.data;
         let mos = ObjsetPhys::parse(&mos_raw, mos_endian)?;
 
         let allocator = MetaslabAllocator::load(&dev, &probe, &mos)?;
 
-        // Use ZfsPool to locate the dataset & verify it is not a snapshot or encrypted.
+        // Locate dataset via ZfsPool (handles encryption-root PBKDF2 inheritance & HMAC checks).
         let pool = ZfsPool::open(&dev)?;
-        let opened = pool.open_dataset(dataset_name, DatasetKey::None)?;
+        let opened = pool.open_dataset(dataset_name, key)?;
         if opened.is_snapshot() {
             return Err(ZfsError::ReadOnlyDataset);
         }
-        if opened.crypt_key.is_some() || opened.dsl_dataset.bp.uses_crypt() {
-            return Err(ZfsError::ReadOnlyDataset);
+
+        let checksum_salt = opened.checksum_salt;
+        let dsl_dir_obj = opened.dsl_dir_obj;
+        let dataset_obj = opened.dataset_obj;
+        let dsl_dataset = opened.dsl_dataset;
+        let crypt_key = opened.crypt_key.clone();
+
+        // Derive/retain wrapping key & on-disk crypto metadata when dataset is encrypted.
+        let mut wrapping_key = None;
+        let mut crypto_root_ddobj = dsl_dir_obj;
+        let mut crypto_keyformat = 1u64;
+        let mut crypto_pbkdf2_salt = None;
+        let mut crypto_pbkdf2_iters = None;
+        if crypt_key.is_some() {
+            let mos_ctx = pool.mos_context();
+            let on_disk = OnDiskCryptoKey::load_for_dsl_dir(&dev, &mos, dsl_dir_obj, &mos_ctx)?;
+            crypto_root_ddobj = on_disk.root_ddobj;
+            crypto_keyformat = on_disk.keyformat;
+            crypto_pbkdf2_salt = on_disk.pbkdf2_salt;
+            crypto_pbkdf2_iters = on_disk.pbkdf2_iters;
+            if (crypto_pbkdf2_salt.is_none() || crypto_pbkdf2_iters.is_none())
+                && crypto_root_ddobj != dsl_dir_obj
+                && let Ok(root_on_disk) =
+                    OnDiskCryptoKey::load_for_dsl_dir(&dev, &mos, crypto_root_ddobj, &mos_ctx)
+            {
+                if crypto_pbkdf2_salt.is_none() {
+                    crypto_pbkdf2_salt = root_on_disk.pbkdf2_salt;
+                }
+                if crypto_pbkdf2_iters.is_none() {
+                    crypto_pbkdf2_iters = root_on_disk.pbkdf2_iters;
+                }
+            }
+            wrapping_key = match key {
+                DatasetKey::None => return Err(ZfsError::MissingEncryptionKey),
+                DatasetKey::Raw(raw) => Some(WrappingKey::from_raw_slice(raw)?),
+                DatasetKey::Wrapping(wk) => Some((*wk).clone()),
+                DatasetKey::Passphrase(pass) => {
+                    let s = crypto_pbkdf2_salt.ok_or(ZfsError::MissingConfigField("pbkdf2salt"))?;
+                    let it =
+                        crypto_pbkdf2_iters.ok_or(ZfsError::MissingConfigField("pbkdf2iters"))?;
+                    Some(WrappingKey::from_passphrase(pass, s, it)?)
+                }
+            };
         }
 
-        let ds_bp = opened.dsl_dataset.bp;
+        let ds_bp = dsl_dataset.bp;
         let ds_endian = ds_bp.byte_order();
+        let ds_cksum_algo = ds_bp.checksum().unwrap_or(if crypt_key.is_some() {
+            ChecksumAlgorithm::Sha256
+        } else {
+            ChecksumAlgorithm::Fletcher4
+        });
         let ds_copies = bp_copy_count(&ds_bp, 2);
-        let ds_ctx = opened.zio_context();
-        let ds_raw = read_block(&dev, &ds_bp, &ds_ctx)?.data;
+        let ds_ctx = ZioReadContext {
+            checksum_salt,
+            crypt_key: crypt_key.as_ref(),
+        };
+        let ds_raw = read_block_with_accel(&dev, &ds_bp, &ds_ctx, &ScalarAccel)?.data;
         let ds_objset = ObjsetPhys::parse(&ds_raw, ds_endian)?;
         let sa_table = SaTable::load(&dev, &ds_objset, &ds_ctx)?;
 
@@ -474,7 +743,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         let root_dn = read_dnode(&dev, &ds_objset.meta_dnode, root_dir_ino, &ds_ctx)?;
         let template_dir_bonus = root_dn.bonus.clone();
 
-        // Find an existing regular file in ROOT (or fall back to root_dn bonus) as SA template.
+        // Find a plain regular file in ROOT without xattr/symlink SA fields (else fall back to root_dn bonus).
         let mut template_file_bonus = template_dir_bonus.clone();
         if let Ok(entries) = crate::dmu::read_zap_entries(&dev, &root_dn, &ds_ctx) {
             for ent in entries {
@@ -484,6 +753,9 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                         && let Ok(fdn) = read_dnode(&dev, &ds_objset.meta_dnode, ino, &ds_ctx)
                         && fdn.dn_bonustype == DMU_OT_SA
                         && !fdn.bonus.is_empty()
+                        && let Ok(attrs) = sa_table.decode_dnode_zpl_attrs(&dev, &fdn, &ds_ctx)
+                        && attrs.dxattr_raw.is_none()
+                        && attrs.symlink.is_none()
                     {
                         template_file_bonus = fdn.bonus;
                         break;
@@ -493,19 +765,21 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         }
 
         let next_txg = probe.active_uberblock.uberblock.txg + 1;
-        let checksum_salt = opened.checksum_salt;
-        let dsl_dir_obj = opened.dsl_dir_obj;
-        let dataset_obj = opened.dataset_obj;
-        let dsl_dataset = opened.dsl_dataset;
+        // Derive a non-zero per-(dataset_guid, session_start_txg) salt so (salt, iv)
+        // never repeats across separate writer sessions on the same dataset.
+        let initial_salt = mix64(next_txg ^ dsl_dataset.guid.rotate_left(17)) | 1;
+        let iv_gen = IvNonceGenerator::new(initial_salt, 1)?;
 
         drop(pool);
 
         Ok(Self {
             dev,
+            accel: ScalarAccel,
             probe,
             mos_raw,
             mos,
             mos_endian,
+            mos_cksum_algo,
             checksum_salt,
             allocator,
             dataset_name: String::from(dataset_name),
@@ -515,11 +789,19 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             ds_raw,
             ds_objset,
             ds_endian,
+            ds_cksum_algo,
             ds_copies,
             sa_table,
             root_dir_ino,
             template_file_bonus,
             template_dir_bonus,
+            crypt_key,
+            wrapping_key,
+            crypto_root_ddobj,
+            crypto_keyformat,
+            crypto_pbkdf2_salt,
+            crypto_pbkdf2_iters,
+            iv_gen,
             next_txg,
             dirty_dnodes: BTreeMap::new(),
             dirty_blocks: BTreeMap::new(),
@@ -527,6 +809,63 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             pending_zil_free_bps: Vec::new(),
             next_alloc_ino_hint: root_dir_ino + 1,
         })
+    }
+}
+
+impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
+    /// Attach a [`ZfsAccel`] backend (such as `moss_zfs_simd::SimdAccel`) to accelerate
+    /// checksums and AES-256-GCM encryption/decryption during TXG commits.
+    #[must_use]
+    pub fn with_accel<B: ZfsAccel>(self, accel: B) -> ZfsDatasetWriter<D, B> {
+        ZfsDatasetWriter {
+            dev: self.dev,
+            accel,
+            probe: self.probe,
+            mos_raw: self.mos_raw,
+            mos: self.mos,
+            mos_endian: self.mos_endian,
+            mos_cksum_algo: self.mos_cksum_algo,
+            checksum_salt: self.checksum_salt,
+            allocator: self.allocator,
+            dataset_name: self.dataset_name,
+            dsl_dir_obj: self.dsl_dir_obj,
+            dataset_obj: self.dataset_obj,
+            dsl_dataset: self.dsl_dataset,
+            ds_raw: self.ds_raw,
+            ds_objset: self.ds_objset,
+            ds_endian: self.ds_endian,
+            ds_cksum_algo: self.ds_cksum_algo,
+            ds_copies: self.ds_copies,
+            sa_table: self.sa_table,
+            root_dir_ino: self.root_dir_ino,
+            template_file_bonus: self.template_file_bonus,
+            template_dir_bonus: self.template_dir_bonus,
+            crypt_key: self.crypt_key,
+            wrapping_key: self.wrapping_key,
+            crypto_root_ddobj: self.crypto_root_ddobj,
+            crypto_keyformat: self.crypto_keyformat,
+            crypto_pbkdf2_salt: self.crypto_pbkdf2_salt,
+            crypto_pbkdf2_iters: self.crypto_pbkdf2_iters,
+            iv_gen: self.iv_gen,
+            next_txg: self.next_txg,
+            dirty_dnodes: self.dirty_dnodes,
+            dirty_blocks: self.dirty_blocks,
+            freed_dnodes: self.freed_dnodes,
+            pending_zil_free_bps: self.pending_zil_free_bps,
+            next_alloc_ino_hint: self.next_alloc_ino_hint,
+        }
+    }
+
+    /// Whether the targeted dataset uses native OpenZFS encryption.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.crypt_key.is_some()
+    }
+
+    /// Current monotonic AES-GCM `(salt, IV)` nonce generator state.
+    #[must_use]
+    pub const fn iv_nonce_generator(&self) -> IvNonceGenerator {
+        self.iv_gen
     }
 
     /// Root directory inode number (`ROOT` in ZPL Master Node).
@@ -556,7 +895,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
     fn ds_zio_ctx(&self) -> ZioReadContext<'_> {
         ZioReadContext {
             checksum_salt: self.checksum_salt,
-            crypt_key: None,
+            crypt_key: self.crypt_key.as_ref(),
         }
     }
 
@@ -588,6 +927,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         let dnodes_per_blk = (blk_sz / DNODE_SIZE) as u64;
         let max_blkid = self.ds_objset.meta_dnode.dn_maxblkid;
         let max_ino = (max_blkid + 1) * dnodes_per_blk;
+        let ctx = self.ds_zio_ctx();
 
         if let Some(p) = preferred
             && p >= 2
@@ -596,14 +936,9 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             && !self.freed_dnodes.contains(&p)
         {
             let blkid = p / dnodes_per_blk;
-            let bp = resolve_dnode_blkptr(
-                &self.dev,
-                &self.ds_objset.meta_dnode,
-                blkid,
-                &self.ds_zio_ctx(),
-            )?;
+            let bp = resolve_dnode_blkptr(&self.dev, &self.ds_objset.meta_dnode, blkid, &ctx)?;
             if !bp.is_hole() {
-                let dn = read_dnode(&self.dev, &self.ds_objset.meta_dnode, p, &self.ds_zio_ctx())?;
+                let dn = read_dnode(&self.dev, &self.ds_objset.meta_dnode, p, &ctx)?;
                 if dn.dn_type == 0 {
                     if p >= self.next_alloc_ino_hint {
                         self.next_alloc_ino_hint = p + 1;
@@ -613,32 +948,33 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             }
         }
 
-        let mut candidate = self.next_alloc_ino_hint.max(2);
-        while candidate < max_ino {
-            if !self.dirty_dnodes.contains_key(&candidate)
-                && !self.freed_dnodes.contains(&candidate)
-            {
-                let blkid = candidate / dnodes_per_blk;
-                let bp = resolve_dnode_blkptr(
-                    &self.dev,
-                    &self.ds_objset.meta_dnode,
-                    blkid,
-                    &self.ds_zio_ctx(),
-                )?;
-                if !bp.is_hole() {
-                    let dn = read_dnode(
-                        &self.dev,
-                        &self.ds_objset.meta_dnode,
-                        candidate,
-                        &self.ds_zio_ctx(),
-                    )?;
-                    if dn.dn_type == 0 {
-                        self.next_alloc_ino_hint = candidate + 1;
-                        return Ok(candidate);
-                    }
-                }
+        let start_ino = self.next_alloc_ino_hint.max(2);
+        let start_blkid = start_ino / dnodes_per_blk;
+        for blkid in start_blkid..=max_blkid {
+            let bp = resolve_dnode_blkptr(&self.dev, &self.ds_objset.meta_dnode, blkid, &ctx)?;
+            if bp.is_hole() {
+                continue;
             }
-            candidate += 1;
+            let blk = read_block_with_accel(&self.dev, &bp, &ctx, &self.accel)?.data;
+            let mut slot = 0usize;
+            while slot < dnodes_per_blk as usize {
+                let off = slot * DNODE_SIZE;
+                let on_disk_type = blk[off];
+                if on_disk_type != 0 {
+                    let extra = blk[off + 12] as usize;
+                    slot += 1 + extra;
+                    continue;
+                }
+                let candidate = blkid * dnodes_per_blk + slot as u64;
+                if candidate >= start_ino
+                    && !self.dirty_dnodes.contains_key(&candidate)
+                    && !self.freed_dnodes.contains(&candidate)
+                {
+                    self.next_alloc_ino_hint = candidate + 1;
+                    return Ok(candidate);
+                }
+                slot += 1;
+            }
         }
         Err(ZfsError::NoSpace)
     }
@@ -1109,7 +1445,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         let is_unique = should_free_replaced_bp(bp.logical_birth(), prev_snap_txg);
         delta.record_free(bp, is_unique);
         if is_unique {
-            queue_free_dva_array(allocator, &bp.dva)?;
+            queue_free_bp_dvas(allocator, bp)?;
         }
         Ok(())
     }
@@ -1121,28 +1457,30 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         dn: &DnodePhys,
         prev_snap_txg: u64,
         ctx: &ZioReadContext<'_>,
+        accel: &A,
         delta: &mut SpaceDelta,
     ) -> Result<(), ZfsError> {
-        fn free_bp_recursive<D: BlockDevice>(
+        fn free_bp_recursive<D: BlockDevice, A: ZfsAccel>(
             dev: &D,
             allocator: &mut MetaslabAllocator,
             bp: &Blkptr,
             prev_snap_txg: u64,
             ctx: &ZioReadContext<'_>,
+            accel: &A,
             delta: &mut SpaceDelta,
         ) -> Result<(), ZfsError> {
             if bp.is_hole() || bp.is_embedded() {
                 return Ok(());
             }
             if bp.level() > 0 {
-                let ind = read_block(dev, bp, ctx)?.data;
+                let ind = read_block_with_accel(dev, bp, ctx, accel)?.data;
                 let bo = bp.byte_order();
                 for chunk in ind.as_chunks::<BLKPTR_SIZE>().0 {
                     let child = Blkptr::from_bytes(chunk, bo);
-                    free_bp_recursive(dev, allocator, &child, prev_snap_txg, ctx, delta)?;
+                    free_bp_recursive(dev, allocator, &child, prev_snap_txg, ctx, accel, delta)?;
                 }
             }
-            ZfsDatasetWriter::<crate::VecDevice>::maybe_free_dataset_bp_static(
+            ZfsDatasetWriter::<crate::VecDevice, ScalarAccel>::maybe_free_dataset_bp_static(
                 allocator,
                 bp,
                 prev_snap_txg,
@@ -1151,7 +1489,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         }
 
         for bp in &dn.blkptrs {
-            free_bp_recursive(dev, allocator, bp, prev_snap_txg, ctx, delta)?;
+            free_bp_recursive(dev, allocator, bp, prev_snap_txg, ctx, accel, delta)?;
         }
         if let Some(spill) = &dn.spill_bp {
             Self::maybe_free_dataset_bp(allocator, spill, prev_snap_txg, delta)?;
@@ -1174,6 +1512,9 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
     fn cow_update_dnode_bp(
         dev: &mut D,
         allocator: &mut MetaslabAllocator,
+        crypt_key: Option<&ZioCryptKey>,
+        iv_gen: &mut IvNonceGenerator,
+        accel: &A,
         dn: &mut DnodePhys,
         blkid: u64,
         new_leaf_bp: Blkptr,
@@ -1237,7 +1578,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             let data = if cur_bp.is_hole() {
                 vec![0u8; ind_sz]
             } else {
-                read_block(dev, &cur_bp, ctx)?.data
+                read_block_with_accel(dev, &cur_bp, ctx, accel)?.data
             };
             let off = idx * BLKPTR_SIZE;
             let mut raw = [0u8; BLKPTR_SIZE];
@@ -1262,24 +1603,27 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             let off = idx * BLKPTR_SIZE;
             ind_bytes[off..off + BLKPTR_SIZE].copy_from_slice(&child_bp.to_bytes(dn.endian));
 
-            // Recompute exact indirect bp_fill = sum of child fills
+            // Recompute exact indirect bp_fill = sum of child logical fill counts
             let mut fill_sum = 0u64;
             for chunk in ind_bytes.as_chunks::<BLKPTR_SIZE>().0 {
                 let cbp = Blkptr::from_bytes(chunk, dn.endian);
                 if !cbp.is_hole() {
-                    fill_sum += cbp.fill;
+                    fill_sum += cbp.fill_count(cbp.is_encrypted());
                 }
             }
 
             let copies = bp_copy_count(&old_ind_bp, 2);
-            let dvas = alloc_dva_array(allocator, ind_bytes.len() as u64, copies)?;
-            write_payload_to_dvas(dev, &dvas, &ind_bytes)?;
-            let new_ind_bp = build_blkptr(
-                dvas,
+            let new_ind_bp = write_dataset_block_raw(
+                dev,
+                allocator,
+                crypt_key,
+                iv_gen,
+                accel,
                 &ind_bytes,
                 dn.dn_type,
                 lvl,
                 cksum_algo,
+                copies,
                 txg,
                 fill_sum,
                 dn.endian,
@@ -1618,7 +1962,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         let prev_snap_txg = self.dsl_dataset.prev_snap_txg;
         let ds_ctx = ZioReadContext {
             checksum_salt: self.checksum_salt,
-            crypt_key: None,
+            crypt_key: self.crypt_key.as_ref(),
         };
         let mos_ctx = ZioReadContext::default();
         let mut ds_delta = SpaceDelta::default();
@@ -1653,14 +1997,17 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                     1
                 };
                 let copies = bp_copy_count(&old_bp, default_copies);
-                let dvas = alloc_dva_array(&mut self.allocator, payload.len() as u64, copies)?;
-                write_payload_to_dvas(&mut self.dev, &dvas, &payload)?;
-                let new_bp = build_blkptr(
-                    dvas,
+                let new_bp = write_dataset_block_raw(
+                    &mut self.dev,
+                    &mut self.allocator,
+                    self.crypt_key.as_ref(),
+                    &mut self.iv_gen,
+                    &self.accel,
                     &payload,
                     dn.dn_type,
                     0,
-                    ChecksumAlgorithm::Fletcher4,
+                    self.ds_cksum_algo,
+                    copies,
                     txg,
                     1,
                     self.ds_endian,
@@ -1671,12 +2018,15 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 Self::cow_update_dnode_bp(
                     &mut self.dev,
                     &mut self.allocator,
+                    self.crypt_key.as_ref(),
+                    &mut self.iv_gen,
+                    &self.accel,
                     &mut dn,
                     blkid,
                     new_bp,
                     prev_snap_txg,
                     txg,
-                    ChecksumAlgorithm::Fletcher4,
+                    self.ds_cksum_algo,
                     self.checksum_salt.as_ref(),
                     &ds_ctx,
                     &mut ds_delta,
@@ -1695,6 +2045,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                         &old_dn,
                         prev_snap_txg,
                         &ds_ctx,
+                        &self.accel,
                         &mut ds_delta,
                     )?;
                 }
@@ -1702,9 +2053,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
 
             // Free replayed ZIL chain block DVAs cleanly via deferred CoW freeing
             for zil_bp in core::mem::take(&mut self.pending_zil_free_bps) {
-                if !zil_bp.is_hole() && !zil_bp.is_embedded() {
-                    queue_free_dva_array(&mut self.allocator, &zil_bp.dva)?;
-                }
+                queue_free_bp_dvas(&mut self.allocator, &zil_bp)?;
             }
 
             // Group modified + freed dataset dnodes by meta_dnode block ID
@@ -1728,9 +2077,12 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                     meta_blkid,
                     &ds_ctx,
                 )?;
-                let mut blk =
-                    read_dnode_block(&self.dev, &self.ds_objset.meta_dnode, meta_blkid, &ds_ctx)?;
-                let old_fill = old_meta_bp.fill as i64;
+                let mut blk = if old_meta_bp.is_hole() {
+                    vec![0u8; ds_meta_blk_sz]
+                } else {
+                    read_block_with_accel(&self.dev, &old_meta_bp, &ds_ctx, &self.accel)?.data
+                };
+                let old_fill = old_meta_bp.fill_count(old_meta_bp.is_encrypted()) as i64;
 
                 for ino in inos {
                     let slot = (ino % ds_dnodes_per_blk) as usize;
@@ -1758,14 +2110,17 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 ds_fill_delta += (new_fill as i64) - old_fill;
 
                 let copies = bp_copy_count(&old_meta_bp, 2);
-                let dvas = alloc_dva_array(&mut self.allocator, blk.len() as u64, copies)?;
-                write_payload_to_dvas(&mut self.dev, &dvas, &blk)?;
-                let new_meta_bp = build_blkptr(
-                    dvas,
+                let new_meta_bp = write_dataset_block_raw(
+                    &mut self.dev,
+                    &mut self.allocator,
+                    self.crypt_key.as_ref(),
+                    &mut self.iv_gen,
+                    &self.accel,
                     &blk,
                     DMU_OT_DNODE,
                     0,
-                    ChecksumAlgorithm::Fletcher4,
+                    self.ds_cksum_algo,
+                    copies,
                     txg,
                     new_fill,
                     self.ds_endian,
@@ -1776,12 +2131,15 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 Self::cow_update_dnode_bp(
                     &mut self.dev,
                     &mut self.allocator,
+                    self.crypt_key.as_ref(),
+                    &mut self.iv_gen,
+                    &self.accel,
                     &mut self.ds_objset.meta_dnode,
                     meta_blkid,
                     new_meta_bp,
                     prev_snap_txg,
                     txg,
-                    ChecksumAlgorithm::Fletcher4,
+                    self.ds_cksum_algo,
                     self.checksum_salt.as_ref(),
                     &ds_ctx,
                     &mut ds_delta,
@@ -1798,21 +2156,23 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             };
             self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE]
                 .copy_from_slice(&zh_bytes);
+            if let Some(ref key) = self.crypt_key {
+                key.update_objset_hmacs(&mut self.ds_raw, self.ds_endian)?;
+            }
 
             let old_ds_bp = self.dsl_dataset.bp;
             let new_ds_fill = ((old_ds_bp.fill as i64) + ds_fill_delta).max(1) as u64;
-            let ds_dvas = alloc_dva_array(
+            let bp = write_dataset_block_raw(
+                &mut self.dev,
                 &mut self.allocator,
-                self.ds_raw.len() as u64,
-                self.ds_copies,
-            )?;
-            write_payload_to_dvas(&mut self.dev, &ds_dvas, &self.ds_raw)?;
-            let bp = build_blkptr(
-                ds_dvas,
+                self.crypt_key.as_ref(),
+                &mut self.iv_gen,
+                &self.accel,
                 &self.ds_raw,
                 DMU_OT_OBJSET,
                 0,
-                ChecksumAlgorithm::Fletcher4,
+                self.ds_cksum_algo,
+                self.ds_copies,
                 txg,
                 new_ds_fill,
                 self.ds_endian,
@@ -2031,10 +2391,40 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
 
                 // Clone head dataset dnode for snapshot dnode & clone any dataset ZAP metadata block
                 let mut snap_dn = ds_mos_dn.clone();
+                let ts = self.probe.active_uberblock.uberblock.timestamp + 1;
+                let snap_fsid = self.dsl_dataset.fsid_guid ^ 0x534e_4150_0000_0000 ^ txg ^ snap_obj;
+                let snap_guid = self.dsl_dataset.guid.rotate_left(13)
+                    ^ 0x9e37_79b9_7f4a_7c15
+                    ^ snap_obj
+                    ^ (txg << 32);
                 if let Some(bp0) = ds_mos_dn.blkptrs.first()
                     && !bp0.is_hole()
                 {
-                    let zblk = read_block(&self.dev, bp0, &mos_ctx)?.data;
+                    let mut zblk =
+                        read_block_with_accel(&self.dev, bp0, &mos_ctx, &self.accel)?.data;
+                    if self.crypt_key.is_some()
+                        && zblk.len() >= 64
+                        && snap_dn.endian.read_u64(zblk[0..8].try_into().unwrap()) == ZBT_MICRO
+                    {
+                        let zsalt = snap_dn.endian.read_u64(zblk[8..16].try_into().unwrap());
+                        let parsed = parse_micro_zap(&zblk, snap_dn.endian)?;
+                        let mut zpairs: Vec<(String, u64)> = parsed
+                            .into_iter()
+                            .map(|e| Ok((e.name.clone(), e.as_u64()?)))
+                            .collect::<Result<Vec<_>, ZfsError>>()?;
+                        if !zpairs.iter().any(|(k, _)| k == "com.datto:ivset_guid") {
+                            let ivset_guid = (mix64(snap_guid ^ txg) & ((1u64 << 56) - 1)) | 1;
+                            zpairs.push((String::from("com.datto:ivset_guid"), ivset_guid));
+                            let mut zsz = zblk.len().max(512);
+                            while (zsz - 64) / 64 < zpairs.len() {
+                                zsz = zsz.checked_mul(2).ok_or(ZfsError::NoSpace)?;
+                            }
+                            let borrowed: Vec<(&str, u64)> =
+                                zpairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                            zblk = encode_micro_zap(&borrowed, zsalt, zsz, snap_dn.endian)?;
+                            snap_dn.dn_datablkszsec = (zsz / SPA_MINBLOCKSIZE as usize) as u16;
+                        }
+                    }
                     snap_dn.dn_used = 0;
                     snap_dn.blkptrs = vec![Blkptr::zero(); 1];
                     snap_dn.dn_nblkptr = 1;
@@ -2048,12 +2438,6 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 if snap_dn.bonus.len() < 272 {
                     snap_dn.bonus.resize(320, 0);
                 }
-                let ts = self.probe.active_uberblock.uberblock.timestamp + 1;
-                let snap_fsid = self.dsl_dataset.fsid_guid ^ 0x534e_4150_0000_0000 ^ txg ^ snap_obj;
-                let snap_guid = self.dsl_dataset.guid.rotate_left(13)
-                    ^ 0x9e37_79b9_7f4a_7c15
-                    ^ snap_obj
-                    ^ (txg << 32);
                 let old_prev_snap_obj = self.dsl_dataset.prev_snap_obj;
                 let old_prev_snap_txg = self.dsl_dataset.prev_snap_txg;
                 let old_head_deadlist_obj = self.dsl_dataset.deadlist_obj;
@@ -2273,7 +2657,28 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 if let Some(bp0) = snap_dn.blkptrs.first()
                     && !bp0.is_hole()
                 {
-                    let zblk = read_block(&self.dev, bp0, &mos_ctx)?.data;
+                    let mut zblk =
+                        read_block_with_accel(&self.dev, bp0, &mos_ctx, &self.accel)?.data;
+                    if self.crypt_key.is_some()
+                        && zblk.len() >= 64
+                        && chead_dn.endian.read_u64(zblk[0..8].try_into().unwrap()) == ZBT_MICRO
+                    {
+                        let zsalt = chead_dn.endian.read_u64(zblk[8..16].try_into().unwrap());
+                        let parsed = parse_micro_zap(&zblk, chead_dn.endian)?;
+                        let zpairs: Vec<(String, u64)> = parsed
+                            .into_iter()
+                            .filter(|e| e.name != "com.datto:ivset_guid")
+                            .map(|e| Ok((e.name.clone(), e.as_u64()?)))
+                            .collect::<Result<Vec<_>, ZfsError>>()?;
+                        let borrowed: Vec<(&str, u64)> =
+                            zpairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                        zblk = encode_micro_zap(
+                            &borrowed,
+                            zsalt,
+                            zblk.len().max(512),
+                            chead_dn.endian,
+                        )?;
+                    }
                     mos_dirty_blocks.insert((clone_head_obj, 0), zblk);
                 }
                 chead_dn.dn_used = 0;
@@ -2310,6 +2715,90 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 chead_dn.bonus[264..272].copy_from_slice(&ce.write_u64(0));
                 mos_dirty_dnodes.insert(clone_head_obj, chead_dn);
 
+                // If cloning an encrypted dataset, create & wrap a DSL_CRYPTO_KEY FatZAP for the clone
+                // and point `clone_dir_obj`'s ZAP at `com.datto:crypto_key_obj`.
+                let clone_is_encrypted = self.crypt_key.is_some();
+                if let (Some(key), Some(wkey)) = (&self.crypt_key, &self.wrapping_key) {
+                    let clone_dck_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                    // Derive a globally unique 96-bit wrapping IV across sessions & sibling
+                    // datasets sharing `wkey` (per-session `iv_gen` counter resets to 1, which is
+                    // only safe for data blocks that also pass an HKDF `salt`).
+                    let (wrap_salt, wrap_iv_seed) = self.iv_gen.next_salt_and_iv()?;
+                    let salt_u64 = u64::from_le_bytes(wrap_salt);
+                    let seed_lo = u64::from_le_bytes(wrap_iv_seed[0..8].try_into().unwrap());
+                    let seed_hi =
+                        u64::from(u32::from_le_bytes(wrap_iv_seed[8..12].try_into().unwrap()));
+                    let lo = mix64(
+                        salt_u64 ^ seed_lo ^ clone_dck_obj.rotate_left(13) ^ txg.rotate_left(29),
+                    );
+                    let hi =
+                        mix64(clone_guid ^ self.dsl_dataset.guid.rotate_left(19) ^ seed_hi ^ lo);
+                    let mut wrap_iv = [0u8; 12];
+                    wrap_iv[0..8].copy_from_slice(&(lo | 1).to_le_bytes());
+                    wrap_iv[8..12].copy_from_slice(&(hi as u32).to_le_bytes());
+                    let wrapped = key.wrap_with_accel(wkey, wrap_iv, &self.accel)?;
+                    let pbkdf2_salt_val = self.crypto_pbkdf2_salt.unwrap_or(0);
+                    let pbkdf2_iters_val = self.crypto_pbkdf2_iters.unwrap_or(0);
+                    let (dck_hdr, dck_leaf) = encode_fat_zap(
+                        &[
+                            ("DSL_CRYPTO_SUITE", FatZapValue::U64(wrapped.suite as u64)),
+                            ("DSL_CRYPTO_GUID", FatZapValue::U64(wrapped.guid)),
+                            ("DSL_CRYPTO_VERSION", FatZapValue::U64(wrapped.version)),
+                            (
+                                "DSL_CRYPTO_ROOT_DDOBJ",
+                                FatZapValue::U64(self.crypto_root_ddobj),
+                            ),
+                            ("DSL_CRYPTO_REFCOUNT", FatZapValue::U64(1)),
+                            (
+                                "DSL_CRYPTO_MASTER_KEY_1",
+                                FatZapValue::Bytes(&wrapped.master_key_enc),
+                            ),
+                            (
+                                "DSL_CRYPTO_HMAC_KEY_1",
+                                FatZapValue::Bytes(&wrapped.hmac_key_enc),
+                            ),
+                            ("DSL_CRYPTO_IV", FatZapValue::Bytes(&wrapped.iv)),
+                            ("DSL_CRYPTO_MAC", FatZapValue::Bytes(&wrapped.mac)),
+                            ("keyformat", FatZapValue::U64(self.crypto_keyformat)),
+                            ("pbkdf2salt", FatZapValue::U64(pbkdf2_salt_val)),
+                            ("pbkdf2iters", FatZapValue::U64(pbkdf2_iters_val)),
+                        ],
+                        mix64(clone_dck_obj ^ txg),
+                        16384,
+                        self.mos_endian,
+                    )?;
+                    let dck_dn = DnodePhys {
+                        dn_type: DMU_OTN_ZAP_METADATA,
+                        dn_indblkshift: 17,
+                        dn_nlevels: 1,
+                        dn_nblkptr: 3,
+                        dn_bonustype: 0,
+                        dn_checksum: 0,
+                        dn_compress: 0,
+                        dn_flags: DNODE_FLAG_USED_BYTES,
+                        dn_datablkszsec: 32, // 16 KiB
+                        dn_bonuslen: 0,
+                        dn_extra_slots: 0,
+                        dn_maxblkid: 1,
+                        dn_used: 0,
+                        blkptrs: vec![Blkptr::zero(); 3],
+                        bonus: Vec::new(),
+                        spill_bp: None,
+                        endian: self.mos_endian,
+                    };
+                    mos_dirty_dnodes.insert(clone_dck_obj, dck_dn);
+                    mos_dirty_blocks.insert((clone_dck_obj, 0), dck_hdr);
+                    mos_dirty_blocks.insert((clone_dck_obj, 1), dck_leaf);
+
+                    let cdir_zap = encode_micro_zap(
+                        &[("com.datto:crypto_key_obj", clone_dck_obj)],
+                        0x5a46_5335_0007 ^ clone_dir_obj,
+                        512,
+                        self.mos_endian,
+                    )?;
+                    mos_dirty_blocks.insert((clone_dir_obj, 0), cdir_zap);
+                }
+
                 // Clone DSL directory dnode
                 let mut cdir_bonus = vec![0u8; 256];
                 cdir_bonus[0..8].copy_from_slice(&self.mos_endian.write_u64(ts));
@@ -2320,14 +2809,22 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 cdir_bonus[80..88].copy_from_slice(&self.mos_endian.write_u64(clone_props_obj));
                 cdir_bonus[96..104].copy_from_slice(&self.mos_endian.write_u64(1)); // DD_FLAG_USED_BREAKDOWN
                 let cdir_dn = DnodePhys {
-                    dn_type: DMU_OT_DSL_DIR,
+                    dn_type: if clone_is_encrypted {
+                        DMU_OTN_ZAP_METADATA
+                    } else {
+                        DMU_OT_DSL_DIR
+                    },
                     dn_indblkshift: 17,
                     dn_nlevels: 1,
                     dn_nblkptr: 1,
                     dn_bonustype: DMU_OT_DSL_DIR,
                     dn_checksum: 0,
                     dn_compress: 0,
-                    dn_flags: 0,
+                    dn_flags: if clone_is_encrypted {
+                        DNODE_FLAG_USED_BYTES
+                    } else {
+                        0
+                    },
                     dn_datablkszsec: 1,
                     dn_bonuslen: 256,
                     dn_extra_slots: 0,
@@ -2475,17 +2972,16 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 &payload,
                 dn.dn_type,
                 0,
-                ChecksumAlgorithm::Fletcher4,
+                self.mos_cksum_algo,
                 txg,
                 1,
                 dn.endian,
                 None,
+                &self.accel,
             )?;
             let old_used = bp_asize_total(&old_bp);
             let new_used = bp_asize_total(&new_bp);
-            if !old_bp.is_hole() && !old_bp.is_embedded() {
-                queue_free_dva_array(&mut self.allocator, &old_bp.dva)?;
-            }
+            queue_free_bp_dvas(&mut self.allocator, &old_bp)?;
             dn.blkptrs[blkid as usize] = new_bp;
             if blkid > dn.dn_maxblkid {
                 dn.dn_maxblkid = blkid;
@@ -2552,7 +3048,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             let tail_blk = if old_tail_bp.is_hole() {
                 vec![0u8; blk_sz]
             } else {
-                read_block(&self.dev, &old_tail_bp, &mos_ctx)?.data
+                read_block_with_accel(&self.dev, &old_tail_bp, &mos_ctx, &self.accel)?.data
             };
             let copies = bp_copy_count(&old_tail_bp, 3);
             let new_tail_dvas = alloc_dva_array(&mut self.allocator, blk_sz as u64, copies)?;
@@ -2642,29 +3138,18 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
 
         // Queue ALL old MOS/space-map/rootbp frees NOW before encoding space maps!
         for plan in &sm_plans {
-            if !plan.old_tail_bp.is_hole() && !plan.old_tail_bp.is_embedded() {
-                queue_free_dva_array(&mut self.allocator, &plan.old_tail_bp.dva)?;
-            }
-            if let Some(oibp) = &plan.old_ind_bp
-                && !oibp.is_hole()
-                && !oibp.is_embedded()
-            {
-                queue_free_dva_array(&mut self.allocator, &oibp.dva)?;
+            queue_free_bp_dvas(&mut self.allocator, &plan.old_tail_bp)?;
+            if let Some(oibp) = &plan.old_ind_bp {
+                queue_free_bp_dvas(&mut self.allocator, oibp)?;
             }
         }
         for mplan in &mos_blk_plans {
-            if !mplan.old_bp.is_hole() && !mplan.old_bp.is_embedded() {
-                queue_free_dva_array(&mut self.allocator, &mplan.old_bp.dva)?;
-            }
+            queue_free_bp_dvas(&mut self.allocator, &mplan.old_bp)?;
         }
         for (old_ibp, _) in mos_ind_plans.values() {
-            if !old_ibp.is_hole() && !old_ibp.is_embedded() {
-                queue_free_dva_array(&mut self.allocator, &old_ibp.dva)?;
-            }
+            queue_free_bp_dvas(&mut self.allocator, old_ibp)?;
         }
-        if !old_rootbp.is_hole() && !old_rootbp.is_embedded() {
-            queue_free_dva_array(&mut self.allocator, &old_rootbp.dva)?;
-        }
+        queue_free_bp_dvas(&mut self.allocator, &old_rootbp)?;
 
         // -------------------------------------------------------------------
         // Phase 4: Serialize space maps, write to pre-allocated DVAs, then
@@ -2694,11 +3179,12 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 &plan.tail_blk,
                 plan.sm_dn.dn_type,
                 0,
-                ChecksumAlgorithm::Fletcher4,
+                self.mos_cksum_algo,
                 txg,
                 1,
                 endian,
                 None,
+                &self.accel,
             )?;
 
             let mut used_added = bp_asize_total(&new_tail_bp);
@@ -2717,7 +3203,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 let mut ind_bytes = if old_ibp.is_hole() {
                     vec![0u8; ind_sz]
                 } else {
-                    read_block(&self.dev, &old_ibp, &mos_ctx)?.data
+                    read_block_with_accel(&self.dev, &old_ibp, &mos_ctx, &self.accel)?.data
                 };
                 ind_bytes[slot_idx * BLKPTR_SIZE..(slot_idx + 1) * BLKPTR_SIZE]
                     .copy_from_slice(&new_tail_bp.to_bytes(endian));
@@ -2734,11 +3220,12 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                     &ind_bytes,
                     plan.sm_dn.dn_type,
                     1,
-                    ChecksumAlgorithm::Fletcher4,
+                    self.mos_cksum_algo,
                     txg,
                     fill_sum,
                     endian,
                     None,
+                    &self.accel,
                 )?;
                 used_added += bp_asize_total(&new_ibp);
                 used_freed += bp_asize_total(&old_ibp);
@@ -2810,11 +3297,12 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 &blk,
                 DMU_OT_DNODE,
                 0,
-                ChecksumAlgorithm::Fletcher4,
+                self.mos_cksum_algo,
                 txg,
                 new_fill,
                 self.mos_endian,
                 None,
+                &self.accel,
             )?;
             updated_mos_leaf_bps.insert(mplan.meta_blkid, (mplan.old_bp, new_bp));
         }
@@ -2836,7 +3324,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 let mut ind_bytes = if old_ibp.is_hole() {
                     vec![0u8; ind_sz]
                 } else {
-                    read_block(&self.dev, &old_ibp, &mos_ctx)?.data
+                    read_block_with_accel(&self.dev, &old_ibp, &mos_ctx, &self.accel)?.data
                 };
                 for (&meta_blkid, &(old_bp, new_bp)) in &updated_mos_leaf_bps {
                     if (meta_blkid >> shift) as usize == top_idx {
@@ -2860,11 +3348,12 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                     &ind_bytes,
                     DMU_OT_DNODE,
                     1,
-                    ChecksumAlgorithm::Fletcher4,
+                    self.mos_cksum_algo,
                     txg,
                     fill_sum,
                     self.mos_endian,
                     None,
+                    &self.accel,
                 )?;
                 mos_used_added += bp_asize_total(&new_ibp);
                 mos_used_freed += bp_asize_total(&old_ibp);
@@ -2899,11 +3388,12 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             &self.mos_raw,
             DMU_OT_OBJSET,
             0,
-            ChecksumAlgorithm::Fletcher4,
+            self.mos_cksum_algo,
             txg,
             new_root_fill,
             self.mos_endian,
             None,
+            &self.accel,
         )?;
 
         // Flush all data, metadata, space maps, and MOS blocks BEFORE touching uberblocks!

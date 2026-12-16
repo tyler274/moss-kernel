@@ -1365,3 +1365,478 @@ fn oracle_m5_snapshots_clones_zil_replay_and_self_healing_scrub() {
         std::fs::write(&out_path, damaged.as_slice()).expect("write MOSS_ZFS_M5_HEALED_OUT");
     }
 }
+
+#[test]
+fn oracle_m5b_encrypted_cow_txg_snapshots_clones_and_raidz() {
+    use moss_zfs::{
+        BlockDeviceMut, DatasetKey, MetaslabAllocator, RaidzParity, ZfsDatasetWriter, ZfsPool,
+        ZplFilesystem, raidz_generate_parity, raidz_reconstruct_slices, scrub_pool_with_keys,
+        vdev_raidz_map_alloc,
+    };
+
+    // Prefer v2 fixtures when present because they include `encraw.img` and `encpass.img`.
+    let dir = if let Ok(p) = std::env::var("MOSS_ZFS_ORACLE_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() { Some(pb) } else { None }
+    } else if PathBuf::from("/tmp/curie-zfs-oracle-fixtures-v2").is_dir() {
+        Some(PathBuf::from("/tmp/curie-zfs-oracle-fixtures-v2"))
+    } else {
+        oracle_dir()
+    };
+
+    let Some(dir) = dir else {
+        return;
+    };
+
+    // -------------------------------------------------------------------------
+    // Part A: Encrypted CoW TXG writes, snapshots, clones & scrub on `encraw.img`
+    // -------------------------------------------------------------------------
+    let raw_key = std::fs::read(dir.join("encrypted-raw.key")).expect("read encrypted-raw.key");
+    let raw_img = std::fs::read(dir.join("encraw.img")).expect("read encraw.img");
+
+    // Wrong / missing key must fail closed before mutating anything.
+    assert!(
+        ZfsDatasetWriter::open_with_key(
+            moss_zfs::VecDevice::new(raw_img.clone()),
+            "encraw",
+            DatasetKey::None,
+        )
+        .is_err()
+    );
+    let wrong_key = [0xaau8; 32];
+    assert!(
+        ZfsDatasetWriter::open_with_key(
+            moss_zfs::VecDevice::new(raw_img.clone()),
+            "encraw",
+            DatasetKey::Raw(&wrong_key),
+        )
+        .is_err()
+    );
+
+    let mut dev = moss_zfs::VecDevice::new(raw_img);
+    let multi_payload: Vec<u8> = (0..16_384u32)
+        .map(|i| (i.wrapping_mul(17) ^ 0x5c) as u8)
+        .collect();
+    let cloned_payload = b"Hello from encraw/clone_m5b encrypted CoW TXG!\n";
+    let child_payload = b"Child dataset with dn_nlevels=6 encrypted write!\n";
+
+    {
+        let mut writer =
+            ZfsDatasetWriter::open_with_key(dev, "encraw", DatasetKey::Raw(&raw_key)).unwrap();
+        assert!(writer.is_encrypted());
+        let root = writer.root_ino();
+
+        let f_ino = writer
+            .create_file(
+                root,
+                "moss_m5b_raw.txt",
+                0o644,
+                0,
+                0,
+                b"Hello from Moss-ZFS M5b encrypted TXG! ",
+            )
+            .unwrap();
+        writer
+            .write_file(f_ino, 39, b"Appended under AES-256-GCM.\n")
+            .unwrap();
+
+        let dir_ino = writer
+            .create_dir(root, "moss_m5b_dir", 0o755, 0, 0)
+            .unwrap();
+        let _nested = writer
+            .create_file(dir_ino, "nested.bin", 0o600, 0, 0, &multi_payload)
+            .unwrap();
+
+        let ephem_ino = writer
+            .create_file(root, "ephemeral_enc.tmp", 0o644, 0, 0, b"unlink-me")
+            .unwrap();
+        let mv_ino = writer
+            .create_file(root, "move_me.txt", 0o644, 0, 0, b"moved encrypted file")
+            .unwrap();
+        let s1 = writer.commit_txg().unwrap();
+        assert!(s1.committed_txg >= 1);
+
+        // TXG 2: rename + unlink
+        writer
+            .rename(root, "move_me.txt", dir_ino, "moved.txt")
+            .unwrap();
+        writer.unlink(root, "ephemeral_enc.tmp").unwrap();
+        let _ = ephem_ino;
+        let _ = mv_ino;
+        let s2 = writer.commit_txg().unwrap();
+        assert!(s2.committed_txg > s1.committed_txg);
+
+        // TXG 3: snapshot `encraw@m5b_snap`
+        let snap_sum = writer.create_snapshot("m5b_snap").unwrap();
+        assert!(snap_sum.txg_summary.committed_txg > s2.committed_txg);
+
+        // TXG 4: clone `encraw@m5b_snap` -> `encraw/clone_m5b`
+        let clone_sum = writer.create_clone("m5b_snap", "clone_m5b").unwrap();
+        assert_eq!(clone_sum.origin_snap_obj, snap_sum.snap_obj);
+        dev = writer.into_device();
+    }
+
+    // TXG 4: Write into the newly created encrypted clone `encraw/clone_m5b`!
+    {
+        let mut clone_writer =
+            ZfsDatasetWriter::open_with_key(dev, "encraw/clone_m5b", DatasetKey::Raw(&raw_key))
+                .unwrap();
+        assert!(clone_writer.is_encrypted());
+        let croot = clone_writer.root_ino();
+        clone_writer
+            .create_file(croot, "clone_only.txt", 0o644, 0, 0, cloned_payload)
+            .unwrap();
+        clone_writer.commit_txg().unwrap();
+        dev = clone_writer.into_device();
+    }
+
+    // TXG 5: Write into existing encrypted child `encraw/child` (`dn_nlevels = 6`)
+    // AND clone `encraw/child@enc1` -> `encraw/child/child_clone_m5b` in a separate session
+    // to verify wrapping IVs never collide across sibling clones under the same `wkey`.
+    {
+        let mut child_writer =
+            ZfsDatasetWriter::open_with_key(dev, "encraw/child", DatasetKey::Raw(&raw_key))
+                .unwrap();
+        assert!(child_writer.is_encrypted());
+        let chroot = child_writer.root_ino();
+        child_writer
+            .create_file(chroot, "child_m5b.txt", 0o644, 0, 0, child_payload)
+            .unwrap();
+        child_writer.commit_txg().unwrap();
+        child_writer
+            .create_clone("enc1", "child_clone_m5b")
+            .unwrap();
+        dev = child_writer.into_device();
+    }
+
+    if let Ok(out_path) = std::env::var("MOSS_ZFS_M5B_ENCRAW_OUT") {
+        std::fs::write(&out_path, dev.as_slice()).expect("write MOSS_ZFS_M5B_ENCRAW_OUT");
+    }
+
+    // Read back everything cleanly, verify space maps, and verify wrong key fails on clone!
+    {
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        let ds = pool
+            .open_dataset("encraw", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        assert_eq!(
+            fs.read_file_all(fs.resolve_path("/moss_m5b_raw.txt", true).unwrap())
+                .unwrap(),
+            b"Hello from Moss-ZFS M5b encrypted TXG! Appended under AES-256-GCM.\n"
+        );
+        assert_eq!(
+            fs.read_file_all(fs.resolve_path("/moss_m5b_dir/nested.bin", true).unwrap())
+                .unwrap(),
+            multi_payload
+        );
+        assert_eq!(
+            fs.read_file_all(fs.resolve_path("/moss_m5b_dir/moved.txt", true).unwrap())
+                .unwrap(),
+            b"moved encrypted file"
+        );
+        assert!(fs.resolve_path("/ephemeral_enc.tmp", true).is_err());
+        assert_eq!(
+            fs.read_file_all(fs.resolve_path("/secret.txt", true).unwrap())
+                .unwrap(),
+            b"encrypted payload (raw)\n"
+        );
+
+        let snap_ds = pool
+            .open_dataset("encraw@m5b_snap", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let snap_fs = ZplFilesystem::open(pool.device(), &snap_ds).unwrap();
+        assert!(snap_fs.resolve_path("/moss_m5b_raw.txt", true).is_ok());
+
+        assert!(
+            pool.open_dataset("encraw/clone_m5b", DatasetKey::Raw(&wrong_key))
+                .is_err()
+        );
+        let clone_ds = pool
+            .open_dataset("encraw/clone_m5b", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let clone_fs = ZplFilesystem::open(pool.device(), &clone_ds).unwrap();
+        assert_eq!(
+            clone_fs
+                .read_file_all(clone_fs.resolve_path("/clone_only.txt", true).unwrap())
+                .unwrap(),
+            cloned_payload
+        );
+        assert_eq!(
+            clone_fs
+                .read_file_all(
+                    clone_fs
+                        .resolve_path("/moss_m5b_dir/nested.bin", true)
+                        .unwrap()
+                )
+                .unwrap(),
+            multi_payload
+        );
+
+        let child_ds = pool
+            .open_dataset("encraw/child", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let child_fs = ZplFilesystem::open(pool.device(), &child_ds).unwrap();
+        assert_eq!(
+            child_fs
+                .read_file_all(child_fs.resolve_path("/child_m5b.txt", true).unwrap())
+                .unwrap(),
+            child_payload
+        );
+        assert!(child_fs.resolve_path("/child_secret.bin", true).is_ok());
+
+        let child_clone_ds = pool
+            .open_dataset("encraw/child/child_clone_m5b", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let child_clone_fs = ZplFilesystem::open(pool.device(), &child_clone_ds).unwrap();
+        assert!(
+            child_clone_fs
+                .resolve_path("/child_secret.bin", true)
+                .is_ok()
+        );
+
+        // Verify distinct `DSL_CRYPTO_IV` wrapping nonces across sibling clones under the same `wkey`.
+        let mos_ctx = ZioReadContext::default();
+        let read_dck_iv = |ds_info: &moss_zfs::DslDatasetPhys| -> [u8; 12] {
+            OnDiskCryptoKey::load_for_dsl_dir(pool.device(), pool.mos(), ds_info.dir_obj, &mos_ctx)
+                .unwrap()
+                .wrapped
+                .iv
+        };
+        let iv_root = read_dck_iv(&ds.dsl_dataset);
+        let iv_clone1 = read_dck_iv(&clone_ds.dsl_dataset);
+        let iv_clone2 = read_dck_iv(&child_clone_ds.dsl_dataset);
+        assert_ne!(iv_clone1, [0u8; 12]);
+        assert_ne!(iv_clone2, [0u8; 12]);
+        assert_ne!(iv_clone1, iv_root);
+        assert_ne!(iv_clone2, iv_root);
+        assert_ne!(iv_clone1, iv_clone2);
+
+        MetaslabAllocator::load(pool.device(), pool.probe(), pool.mos()).unwrap();
+    }
+
+    // Encrypted scrub + self-healing repair of corrupted MOS rootbp DVA[0]
+    let keys_raw = [
+        ("encraw", DatasetKey::Raw(&raw_key)),
+        ("encraw@m5b_snap", DatasetKey::Raw(&raw_key)),
+        ("encraw/clone_m5b", DatasetKey::Raw(&raw_key)),
+        ("encraw/child", DatasetKey::Raw(&raw_key)),
+        ("encraw/child@enc1", DatasetKey::Raw(&raw_key)),
+        ("encraw/child/child_clone_m5b", DatasetKey::Raw(&raw_key)),
+    ];
+    let enc_scrub = scrub_pool_with_keys(&mut dev, false, &keys_raw).unwrap();
+    assert!(enc_scrub.is_clean(), "encraw scrub errors: {enc_scrub:?}");
+
+    let mut damaged_enc = moss_zfs::VecDevice::new(dev.as_slice().to_vec());
+    let root_dva0_phys = {
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        pool.probe().active_uberblock.uberblock.rootbp.dva[0]
+            .physical_offset()
+            .unwrap()
+    };
+    damaged_enc
+        .write_at(root_dva0_phys, &[0xba, 0xad, 0xf0, 0x0d])
+        .unwrap();
+    let healed_enc = scrub_pool_with_keys(&mut damaged_enc, true, &keys_raw).unwrap();
+    assert!(healed_enc.repaired_dvas >= 1);
+    assert!(healed_enc.is_clean());
+    let post_enc = scrub_pool_with_keys(&mut damaged_enc, false, &keys_raw).unwrap();
+    assert!(post_enc.is_clean());
+
+    // -------------------------------------------------------------------------
+    // Part B: Passphrase-wrapped encrypted TXGs + clone on `encpass.img`
+    // -------------------------------------------------------------------------
+    let pass_raw = std::fs::read_to_string(dir.join("encrypted-passphrase.txt"))
+        .expect("read encrypted-passphrase.txt");
+    let pass = pass_raw.trim_end_matches(['\r', '\n']).as_bytes();
+    let pass_img = std::fs::read(dir.join("encpass.img")).expect("read encpass.img");
+    let mut pass_dev = moss_zfs::VecDevice::new(pass_img);
+    let pass_multi = vec![0x3du8; 12_288];
+
+    {
+        let mut pw =
+            ZfsDatasetWriter::open_with_key(pass_dev, "encpass", DatasetKey::Passphrase(pass))
+                .unwrap();
+        let proot = pw.root_ino();
+        pw.create_file(
+            proot,
+            "moss_m5b_pass.txt",
+            0o644,
+            0,
+            0,
+            b"Passphrase encrypted TXG\n",
+        )
+        .unwrap();
+        pw.create_file(proot, "pass_multi.bin", 0o600, 0, 0, &pass_multi)
+            .unwrap();
+        pw.commit_txg().unwrap();
+        pw.create_snapshot("m5b_pass_snap").unwrap();
+        pw.create_clone("m5b_pass_snap", "clone_pass").unwrap();
+        pass_dev = pw.into_device();
+    }
+    {
+        let mut cpw = ZfsDatasetWriter::open_with_key(
+            pass_dev,
+            "encpass/clone_pass",
+            DatasetKey::Passphrase(pass),
+        )
+        .unwrap();
+        let cproot = cpw.root_ino();
+        cpw.create_file(
+            cproot,
+            "pass_clone.txt",
+            0o644,
+            0,
+            0,
+            b"Inside passphrase clone\n",
+        )
+        .unwrap();
+        cpw.commit_txg().unwrap();
+        pass_dev = cpw.into_device();
+    }
+
+    if let Ok(out_path) = std::env::var("MOSS_ZFS_M5B_ENCPASS_OUT") {
+        std::fs::write(&out_path, pass_dev.as_slice()).expect("write MOSS_ZFS_M5B_ENCPASS_OUT");
+    }
+
+    {
+        let pool = ZfsPool::open(SliceDevice::new(pass_dev.as_slice())).unwrap();
+        let pclone = pool
+            .open_dataset("encpass/clone_pass", DatasetKey::Passphrase(pass))
+            .unwrap();
+        let pfs = ZplFilesystem::open(pool.device(), &pclone).unwrap();
+        assert_eq!(
+            pfs.read_file_all(pfs.resolve_path("/pass_clone.txt", true).unwrap())
+                .unwrap(),
+            b"Inside passphrase clone\n"
+        );
+        assert_eq!(
+            pfs.read_file_all(pfs.resolve_path("/pass_multi.bin", true).unwrap())
+                .unwrap(),
+            pass_multi
+        );
+        MetaslabAllocator::load(pool.device(), pool.probe(), pool.mos()).unwrap();
+    }
+    let keys_pass = [
+        ("encpass", DatasetKey::Passphrase(pass)),
+        ("encpass@m5b_pass_snap", DatasetKey::Passphrase(pass)),
+        ("encpass/clone_pass", DatasetKey::Passphrase(pass)),
+        ("encpass/child", DatasetKey::Passphrase(pass)),
+        ("encpass/child@enc1", DatasetKey::Passphrase(pass)),
+    ];
+    let pass_scrub = scrub_pool_with_keys(&mut pass_dev, false, &keys_pass).unwrap();
+    assert!(
+        pass_scrub.is_clean(),
+        "encpass scrub errors: {pass_scrub:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part C: Pure-Rust RAIDZ1 & RAIDZ2 sector mapping, parity & reconstruction
+    // -------------------------------------------------------------------------
+    for (parity, dcols) in [
+        (RaidzParity::Raidz1, 3usize),
+        (RaidzParity::Raidz1, 4usize),
+        (RaidzParity::Raidz2, 4usize),
+        (RaidzParity::Raidz2, 5usize),
+        (RaidzParity::Raidz2, 6usize),
+    ] {
+        for (offset, size) in [
+            (0u64, 512u64),
+            (4096, 4096),
+            (8192, 32_768),
+            (1u64 << 20, 4096),
+            ((1u64 << 20) + 4096, 8192),
+        ] {
+            let map = vdev_raidz_map_alloc(offset, size, 9, dcols, parity).unwrap();
+            let unit = (parity.nparity() + 1) << 9;
+            assert_eq!(map.asize % unit as u64, 0);
+            let data_sum: u64 = map.cols.iter().skip(map.firstdatacol).map(|c| c.size).sum();
+            assert_eq!(data_sum, size);
+            let mut seen_devs = Vec::new();
+            for col in &map.cols {
+                assert!(col.devidx < dcols);
+                assert!(!seen_devs.contains(&col.devidx));
+                seen_devs.push(col.devidx);
+            }
+            let first_col = ((offset >> 9) % (dcols as u64)) as usize;
+            let second_col = (first_col + 1) % dcols;
+            if (offset & (1u64 << 20)) != 0 {
+                match parity {
+                    RaidzParity::Raidz1 => {
+                        assert_eq!(map.cols[0].devidx, second_col);
+                        assert_eq!(map.cols[1].devidx, first_col);
+                        assert_eq!(map.cols[0].size, map.cols[1].size);
+                    }
+                    RaidzParity::Raidz2 => {
+                        assert_eq!(map.cols[0].devidx, first_col);
+                        assert_eq!(map.cols[1].devidx, second_col);
+                    }
+                }
+            } else {
+                assert_eq!(map.cols[0].devidx, first_col);
+                assert_eq!(map.cols[1].devidx, second_col);
+            }
+        }
+
+        // Full stripe parity + exhaustive 1-disk & 2-disk erasure reconstruction
+        let stripe_len = 4096usize;
+        let nparity = parity.nparity();
+        let ndata = dcols - nparity;
+        let orig_data: Vec<Vec<u8>> = (0..ndata)
+            .map(|col| {
+                (0..stripe_len)
+                    .map(|i| ((col * 53 + i * 19 + 7) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let data_refs: Vec<&[u8]> = orig_data.iter().map(Vec::as_slice).collect();
+        let mut p = vec![0u8; stripe_len];
+        let mut q = vec![0u8; stripe_len];
+        raidz_generate_parity(
+            parity,
+            &data_refs,
+            &mut p,
+            if nparity == 2 { Some(&mut q) } else { None },
+        )
+        .unwrap();
+
+        let orig_all: Vec<Vec<u8>> = match parity {
+            RaidzParity::Raidz1 => std::iter::once(p.clone())
+                .chain(orig_data.iter().cloned())
+                .collect(),
+            RaidzParity::Raidz2 => [p.clone(), q.clone()]
+                .into_iter()
+                .chain(orig_data.iter().cloned())
+                .collect(),
+        };
+
+        // Single-column failures
+        for f in 0..dcols {
+            let mut cols = orig_all.clone();
+            cols[f].fill(0xA5);
+            let mut slices: Vec<&mut [u8]> = cols.iter_mut().map(Vec::as_mut_slice).collect();
+            raidz_reconstruct_slices(parity, &mut slices, &[f]).unwrap();
+            assert_eq!(cols, orig_all, "single fail col {f} parity {parity:?}");
+        }
+
+        // Double-column failures (RAIDZ2 succeeds; RAIDZ1 rejects fail-closed)
+        for f1 in 0..dcols {
+            for f2 in (f1 + 1)..dcols {
+                let mut cols = orig_all.clone();
+                cols[f1].fill(0x5A);
+                cols[f2].fill(0xC3);
+                let mut slices: Vec<&mut [u8]> = cols.iter_mut().map(Vec::as_mut_slice).collect();
+                let res = raidz_reconstruct_slices(parity, &mut slices, &[f1, f2]);
+                match parity {
+                    RaidzParity::Raidz1 => {
+                        assert_eq!(res, Err(moss_zfs::ZfsError::RaidzReconstructionFailed));
+                    }
+                    RaidzParity::Raidz2 => {
+                        res.unwrap();
+                        assert_eq!(cols, orig_all, "double fail ({f1},{f2}) dcols {dcols}");
+                    }
+                }
+            }
+        }
+    }
+}

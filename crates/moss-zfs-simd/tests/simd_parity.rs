@@ -98,3 +98,68 @@ fn simd_parity_on_real_openzfs_blocks() {
         assert_eq!(pt, secret);
     }
 }
+
+#[test]
+fn simd_accel_trait_drives_encrypted_txg_writer_and_reader() {
+    use moss_zfs::{SliceDevice, VecDevice, ZfsDatasetWriter, scrub_pool_with_keys};
+    use moss_zfs_simd::SimdAccel;
+
+    let Some(dir) = oracle_dir() else {
+        return;
+    };
+    let raw_key = std::fs::read(dir.join("encrypted-raw.key")).unwrap();
+    let encraw_img = std::fs::read(dir.join("encraw.img")).unwrap();
+    let accel = SimdAccel::detect();
+
+    let payload: Vec<u8> = (0..16_384u32)
+        .map(|i| (i.wrapping_mul(31) ^ 0xa7) as u8)
+        .collect();
+
+    let mut dev = {
+        let mut writer = ZfsDatasetWriter::open_with_key(
+            VecDevice::new(encraw_img),
+            "encraw",
+            DatasetKey::Raw(&raw_key),
+        )
+        .unwrap()
+        .with_accel(accel);
+        let root = writer.root_ino();
+        let ino = writer
+            .create_file(root, "simd_txg.bin", 0o644, 0, 0, &payload)
+            .unwrap();
+        writer.write_file(ino, 16_384, b"simd-tail").unwrap();
+        writer.commit_txg().unwrap();
+        writer.create_snapshot("simd_snap").unwrap();
+        writer.create_clone("simd_snap", "simd_clone").unwrap();
+        writer.into_device()
+    };
+
+    let mut expected = payload;
+    expected.extend_from_slice(b"simd-tail");
+
+    {
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        let ds = pool
+            .open_dataset("encraw/simd_clone", DatasetKey::Raw(&raw_key))
+            .unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        let ino = fs.resolve_path("/simd_txg.bin", true).unwrap();
+        assert_eq!(fs.read_file_all(ino).unwrap(), expected);
+    }
+
+    let report = scrub_pool_with_keys(
+        &mut dev,
+        false,
+        &[
+            ("encraw", DatasetKey::Raw(&raw_key)),
+            ("encraw@simd_snap", DatasetKey::Raw(&raw_key)),
+            ("encraw/simd_clone", DatasetKey::Raw(&raw_key)),
+            ("encraw/child", DatasetKey::Raw(&raw_key)),
+        ],
+    )
+    .unwrap();
+    assert!(
+        report.is_clean(),
+        "SIMD encrypted TXG scrub errors: {report:?}"
+    );
+}

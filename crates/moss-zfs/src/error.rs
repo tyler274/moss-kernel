@@ -108,6 +108,10 @@ pub enum ZfsError {
     InvalidSpaceMap(&'static str),
     /// Malformed or invalid OpenZFS ZIL header, chain block, or log record.
     InvalidZil(&'static str),
+    /// Invalid RAIDZ geometry, parity level, or stripe buffer configuration.
+    InvalidRaidz(&'static str),
+    /// RAIDZ erasure count exceeds parity tolerance (`1` for RAIDZ1, `2` for RAIDZ2).
+    RaidzReconstructionFailed,
 }
 
 impl fmt::Display for ZfsError {
@@ -214,6 +218,10 @@ impl fmt::Display for ZfsError {
             Self::DirectoryNotEmpty => write!(f, "directory is not empty"),
             Self::InvalidSpaceMap(msg) => write!(f, "invalid OpenZFS space map: {msg}"),
             Self::InvalidZil(msg) => write!(f, "invalid OpenZFS ZIL: {msg}"),
+            Self::InvalidRaidz(msg) => write!(f, "invalid OpenZFS RAIDZ geometry: {msg}"),
+            Self::RaidzReconstructionFailed => {
+                write!(f, "RAIDZ failure count exceeds parity tolerance")
+            }
         }
     }
 }

@@ -5,12 +5,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::BlockDevice;
+use crate::accel::{ScalarAccel, ZfsAccel};
 use crate::blkptr::{
     BLKPTR_SIZE, Blkptr, CompressionAlgo, DMU_OT_DNODE, DMU_OT_OBJSET, Dva, EmbeddedType,
     SPA_MINBLOCKSIZE,
 };
 use crate::checksum::{
-    ChecksumAlgorithm, Endianness, ZIO_ECK_SIZE, ZioCksum, compute_block_checksum,
+    ChecksumAlgorithm, Endianness, ZIO_ECK_SIZE, ZioCksum, compute_block_checksum_with_accel,
     verify_embedded_tail,
 };
 use crate::compress::{decompress, decompress_basic_into};
@@ -62,13 +63,25 @@ pub fn read_block<D: BlockDevice>(
     bp: &Blkptr,
     ctx: &ZioReadContext<'_>,
 ) -> Result<ZioReadResult, ZfsError> {
-    read_block_inner(dev, bp, ctx, 0)
+    read_block_with_accel(dev, bp, ctx, &ScalarAccel)
 }
 
-fn read_block_inner<D: BlockDevice>(
+/// Read, verify, decrypt, and decompress the logical block described by `bp` using
+/// a caller-supplied [`ZfsAccel`] backend.
+pub fn read_block_with_accel<D: BlockDevice, A: ZfsAccel + ?Sized>(
     dev: &D,
     bp: &Blkptr,
     ctx: &ZioReadContext<'_>,
+    accel: &A,
+) -> Result<ZioReadResult, ZfsError> {
+    read_block_inner(dev, bp, ctx, accel, 0)
+}
+
+fn read_block_inner<D: BlockDevice, A: ZfsAccel + ?Sized>(
+    dev: &D,
+    bp: &Blkptr,
+    ctx: &ZioReadContext<'_>,
+    accel: &A,
     gang_depth: usize,
 ) -> Result<ZioReadResult, ZfsError> {
     if bp.is_hole() {
@@ -120,7 +133,13 @@ fn read_block_inner<D: BlockDevice>(
             }
         };
 
-        if let Err(e) = verify_bp_checksum(bp, cksum_algo, &raw_phys, ctx.checksum_salt.as_ref()) {
+        if let Err(e) = verify_bp_checksum_with_accel(
+            bp,
+            cksum_algo,
+            &raw_phys,
+            ctx.checksum_salt.as_ref(),
+            accel,
+        ) {
             failover_count += 1;
             last_err = Some(e);
             continue;
@@ -140,12 +159,18 @@ fn read_block_inner<D: BlockDevice>(
         let key = ctx.crypt_key.ok_or(ZfsError::MissingEncryptionKey)?;
         let (salt, iv, mac) = decode_bp_crypt_params(bp);
         if bp.object_type() == DMU_OT_DNODE {
-            // Note: OpenZFS compresses dnode blocks BEFORE encrypting? Wait: dnode blocks in
-            // encrypted datasets are NEVER compressed (compression is forced off for encrypted
-            // dnode blocks so core dnode headers remain readable in plaintext for AAD!).
-            key.decrypt_dnode_block(&salt, &iv, &mac, bp.byte_order(), &phys_bytes)?
+            // Note: dnode blocks in encrypted datasets are never compressed so core
+            // dnode headers remain readable in plaintext for GCM AAD.
+            key.decrypt_dnode_block_with_accel(
+                &salt,
+                &iv,
+                &mac,
+                bp.byte_order(),
+                &phys_bytes,
+                accel,
+            )?
         } else {
-            key.decrypt_normal_block(&salt, &iv, &mac, &phys_bytes)?
+            key.decrypt_normal_block_with_accel(&salt, &iv, &mac, &phys_bytes, accel)?
         }
     } else if bp.is_authenticated() && bp.object_type() != DMU_OT_OBJSET {
         let key = ctx.crypt_key.ok_or(ZfsError::MissingEncryptionKey)?;
@@ -158,6 +183,15 @@ fn read_block_inner<D: BlockDevice>(
 
     // Decompress into logical block size.
     let data = decompress(comp_algo, &post_crypt, lsize)?;
+
+    // For encrypted indirect blocks (`BP_HAS_INDIRECT_MAC_CKSUM`) and objsets, verify MACs
+    // if a key is provided.
+    if bp.has_indirect_mac_cksum()
+        && let Some(key) = ctx.crypt_key
+    {
+        let mac = decode_bp_mac(bp);
+        key.verify_indirect_mac(&data, bp.byte_order(), &mac)?;
+    }
 
     // For encrypted objset_phys_t blocks, verify portable & local HMAC-SHA512 if key is provided.
     if bp.object_type() == DMU_OT_OBJSET
@@ -332,7 +366,18 @@ pub fn verify_bp_checksum(
     data: &[u8],
     salt: Option<&[u8; 32]>,
 ) -> Result<(), ZfsError> {
-    let mut actual = compute_block_checksum(algo, bp.byte_order(), data, salt)?;
+    verify_bp_checksum_with_accel(bp, algo, data, salt, &ScalarAccel)
+}
+
+/// Verify `data` against `bp.cksum` using a caller-supplied [`ZfsAccel`] backend.
+pub fn verify_bp_checksum_with_accel<A: ZfsAccel + ?Sized>(
+    bp: &Blkptr,
+    algo: ChecksumAlgorithm,
+    data: &[u8],
+    salt: Option<&[u8; 32]>,
+    accel: &A,
+) -> Result<(), ZfsError> {
+    let mut actual = compute_block_checksum_with_accel(algo, bp.byte_order(), data, salt, accel)?;
     let mut expected = bp.cksum;
 
     if bp.uses_crypt() && bp.object_type() != DMU_OT_OBJSET {

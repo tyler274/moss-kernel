@@ -7,6 +7,7 @@ pub mod sha256;
 
 use core::mem::{offset_of, size_of};
 
+use crate::accel::{ScalarAccel, ZfsAccel};
 use crate::error::ZfsError;
 
 pub use self::blake3::{
@@ -322,6 +323,17 @@ pub fn compute_block_checksum(
     data: &[u8],
     salt: Option<&[u8; 32]>,
 ) -> Result<ZioCksum, ZfsError> {
+    compute_block_checksum_with_accel(algo, endian, data, salt, &ScalarAccel)
+}
+
+/// Compute a non-embedded block checksum using a caller-supplied [`ZfsAccel`] backend.
+pub fn compute_block_checksum_with_accel<A: ZfsAccel + ?Sized>(
+    algo: ChecksumAlgorithm,
+    endian: Endianness,
+    data: &[u8],
+    salt: Option<&[u8; 32]>,
+    accel: &A,
+) -> Result<ZioCksum, ZfsError> {
     let byteswap = endian.needs_byteswap();
     match algo {
         ChecksumAlgorithm::Off | ChecksumAlgorithm::NoParity => Ok(ZioCksum::zero()),
@@ -334,20 +346,20 @@ pub fn compute_block_checksum(
         }
         ChecksumAlgorithm::Fletcher4 => {
             if byteswap {
-                fletcher4_byteswap(data)
+                accel.fletcher4_byteswap(data)
             } else {
-                fletcher4_native(data)
+                accel.fletcher4_native(data)
             }
         }
         ChecksumAlgorithm::Sha256 | ChecksumAlgorithm::Label | ChecksumAlgorithm::GangHeader => {
-            Ok(zio_checksum_sha256(data))
+            Ok(accel.zio_checksum_sha256(data))
         }
         ChecksumAlgorithm::Blake3 => {
             let salt = salt.ok_or(ZfsError::MissingChecksumSalt)?;
             if byteswap {
-                Ok(zio_checksum_blake3_byteswap(salt, data))
+                Ok(accel.zio_checksum_blake3_byteswap(salt, data))
             } else {
-                Ok(zio_checksum_blake3_native(salt, data))
+                Ok(accel.zio_checksum_blake3_native(salt, data))
             }
         }
         other => Err(ZfsError::UnsupportedChecksum(other as u8)),
