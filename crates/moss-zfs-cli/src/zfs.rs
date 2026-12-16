@@ -758,7 +758,45 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
 }
 
 fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    type DiffMeta = (u64, u32, u64, [u64; 2], u64);
+
+    fn walk_dir(
+        zpl: &ZplFilesystem<'_, &FileDevice>,
+        dir_ino: u64,
+        prefix: &str,
+        visited: &mut BTreeSet<u64>,
+        map: &mut BTreeMap<String, DiffMeta>,
+    ) -> Result<(), String> {
+        if !visited.insert(dir_ino) {
+            return Ok(());
+        }
+        let entries = zpl
+            .readdir(dir_ino)
+            .map_err(|e| format!("readdir ino={dir_ino}: {e}"))?;
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                format!("/{}", entry.name)
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            let st = zpl
+                .stat(entry.ino)
+                .map_err(|e| format!("stat `{rel}`: {e}"))?;
+            map.insert(
+                rel.clone(),
+                (st.ino, st.mode, st.size, st.mtime, st.generation),
+            );
+            if entry.d_type == 4 {
+                walk_dir(zpl, entry.ino, &rel, visited, map)?;
+            }
+        }
+        Ok(())
+    }
 
     let (key_mat, pos) = parse_key_and_positionals(args)?;
     if pos.len() < 2 {
@@ -776,43 +814,33 @@ fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
 
-    let collect_entries = |spec: &str| -> Result<BTreeMap<String, (u64, [u64; 2])>, String> {
+    let collect_entries = |spec: &str| -> Result<BTreeMap<String, DiffMeta>, String> {
         let opened = pool
             .open_dataset(spec, key_mat.as_dataset_key())
             .map_err(|e| format!("open `{spec}`: {e}"))?;
         let zpl =
             ZplFilesystem::open(&dev, &opened).map_err(|e| format!("open ZPL `{spec}`: {e}"))?;
-        let entries = zpl
-            .readdir(zpl.root_ino())
-            .map_err(|e| format!("readdir `{spec}`: {e}"))?;
         let mut map = BTreeMap::new();
-        for entry in entries {
-            if entry.name == "." || entry.name == ".." {
-                continue;
-            }
-            let st = zpl
-                .stat(entry.ino)
-                .map_err(|e| format!("stat `{}`: {e}", entry.name))?;
-            map.insert(entry.name, (st.size, st.mtime));
-        }
+        let mut visited = BTreeSet::new();
+        walk_dir(&zpl, zpl.root_ino(), "", &mut visited, &mut map)?;
         Ok(map)
     };
 
     let base = collect_entries(spec1)?;
     let target = collect_entries(spec2)?;
 
-    for name in base.keys() {
-        if !target.contains_key(name) {
-            let _ = writeln!(out, "-\t/{name}");
+    for path in base.keys() {
+        if !target.contains_key(path) {
+            let _ = writeln!(out, "-\t{path}");
         }
     }
-    for (name, meta2) in &target {
-        match base.get(name) {
+    for (path, meta2) in &target {
+        match base.get(path) {
             None => {
-                let _ = writeln!(out, "+\t/{name}");
+                let _ = writeln!(out, "+\t{path}");
             }
             Some(meta1) if meta1 != meta2 => {
-                let _ = writeln!(out, "M\t/{name}");
+                let _ = writeln!(out, "M\t{path}");
             }
             Some(_) => {}
         }

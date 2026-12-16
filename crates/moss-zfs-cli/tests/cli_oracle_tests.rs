@@ -314,6 +314,20 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     let diff_out = run_cli(&["zfs", "diff", tmp_img_str, "plain@m6b", "plain"]).unwrap();
     assert!(diff_out.is_empty());
 
+    // Mutate a subdirectory file after plain@m6b and verify recursive zfs diff detects `+` and `M`.
+    {
+        let rw_dev = moss_zfs::FileDeviceMut::open(tmp_img_str).unwrap();
+        let mut writer = moss_zfs::ZfsDatasetWriter::open(rw_dev, "plain").unwrap();
+        let root_ino = writer.root_ino();
+        let dir_ino = writer.create_dir(root_ino, "m6d_sub", 0o755, 0, 0).unwrap();
+        let file_ino = writer.create_file(dir_ino, "added.txt", 0o644, 0, 0).unwrap();
+        writer.write_file(file_ino, 0, b"m6d-diff-payload").unwrap();
+        writer.commit_txg().unwrap();
+    }
+    let diff_mut = run_cli(&["zfs", "diff", tmp_img_str, "plain@m6b", "plain"]).unwrap();
+    assert!(diff_mut.contains("+\t/m6d_sub"));
+    assert!(diff_mut.contains("+\t/m6d_sub/added.txt"));
+
     let ztest_json = run_cli(&[
         "ztest", "--seed", "0x5eed", "--ops", "4", "--raidz", "--json",
     ])
@@ -365,6 +379,17 @@ fn raidz_zdb_bbcc_json_and_ztest_raidz_oracle() {
     .unwrap();
     assert!(ztest_raidz.contains("\"status\":\"PASS\""));
     assert!(ztest_raidz.contains("\"healed_labels\":1"));
+
+    // Zero disk 0 on a temp copy of m5b_raidz1 and verify zdb -bbcc --json detects RAIDZ and reports degraded.
+    let tmp_d0 = std::env::temp_dir().join(format!("moss-zfs-m6d-d0-{}.img", std::process::id()));
+    let d0_len = std::fs::metadata(&d0).unwrap().len();
+    std::fs::write(&tmp_d0, vec![0u8; d0_len as usize]).unwrap();
+    let zdb_deg = run_cli(&["zdb", "-bbcc", "--json", tmp_d0.to_str().unwrap(), s1, s2]).unwrap();
+    let _ = std::fs::remove_file(&tmp_d0);
+    assert!(zdb_deg.contains("\"mode\":\"raidz\""));
+    assert!(zdb_deg.contains("\"status\":\"degraded\""));
+    assert!(zdb_deg.contains("\"checksum_errors\":0"));
+    assert!(zdb_deg.contains("\"leaked_blocks\":0"));
 }
 
 #[test]

@@ -131,6 +131,10 @@ fn key_load_and_snapshot_validation_rules() {
             pool_name: "tank".into(),
             mode: ScanMode::ScrubRepair,
         }),
+        ZfsIoctlRequest::PoolScrub(PoolScanReq {
+            pool_name: "tank".into(),
+            mode: ScanMode::ScrubVerify,
+        }),
         ZfsIoctlRequest::ObjsetStats("tank/fs".into()),
         ZfsIoctlRequest::DatasetListNext("tank".into()),
         ZfsIoctlRequest::SnapshotListNext("tank/fs".into()),

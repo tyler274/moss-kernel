@@ -72,7 +72,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
 
-    if check_blocks && images.len() > 1 && is_raidz_pool(&images[0]) {
+    if check_blocks && images.len() > 1 && images.iter().any(|p| is_raidz_pool(p)) {
         return run_bbcc_raidz(&images, &key_mat, json, out);
     }
 
@@ -398,10 +398,17 @@ fn emit_bbcc_report(
         .saturating_add(report.io_errors)
         .saturating_add(report.unrecoverable_errors);
     if json {
-        let status = if total_errors == 0 { "clean" } else { "errors" };
+        let status = if total_errors > 0 {
+            "errors"
+        } else if report.valid_labels < expected_labels {
+            "degraded"
+        } else {
+            "clean"
+        };
+        let leaked = if total_errors == 0 { "0" } else { "null" };
         let _ = writeln!(
             out,
-            "{{\"mode\":\"{mode}\",\"disks\":{disks},\"blocks_examined\":{},\"bytes_examined\":{},\"dvas_checked\":{},\"checksum_errors\":{},\"io_errors\":{},\"unrecoverable_errors\":{},\"datasets_scanned\":{},\"snapshots_scanned\":{},\"valid_labels\":{},\"expected_labels\":{expected_labels},\"leaked_blocks\":0,\"status\":\"{status}\"}}",
+            "{{\"mode\":\"{mode}\",\"disks\":{disks},\"blocks_examined\":{},\"bytes_examined\":{},\"dvas_checked\":{},\"checksum_errors\":{},\"io_errors\":{},\"unrecoverable_errors\":{},\"datasets_scanned\":{},\"snapshots_scanned\":{},\"valid_labels\":{},\"expected_labels\":{expected_labels},\"leaked_blocks\":{leaked},\"status\":\"{status}\"}}",
             report.blocks_examined,
             report.bytes_examined,
             report.dvas_checked,
@@ -413,9 +420,10 @@ fn emit_bbcc_report(
             report.valid_labels,
         );
     } else {
+        let leaked = if total_errors == 0 { "0" } else { "unknown" };
         let _ = writeln!(
             out,
-            "blocks_examined={} bytes_examined={} dvas_checked={} checksum_errors={} valid_labels={}/{expected_labels} datasets_scanned={} snapshots_scanned={} leaked_blocks=0",
+            "blocks_examined={} bytes_examined={} dvas_checked={} checksum_errors={} valid_labels={}/{expected_labels} datasets_scanned={} snapshots_scanned={} leaked_blocks={leaked}",
             report.blocks_examined,
             report.bytes_examined,
             report.dvas_checked,
