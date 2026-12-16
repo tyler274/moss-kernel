@@ -68,6 +68,28 @@ impl Credentials {
     pub fn caps(&self) -> Capabilities {
         self.caps
     }
+
+    pub fn snapshot_for_security(
+        &self,
+        partition_id: u32,
+    ) -> libkernel_security::ptrace::CredSnapshot {
+        let uid: u32 = self.uid.into();
+        let euid: u32 = self.euid.into();
+        let suid: u32 = self.suid.into();
+        let gid: u32 = self.gid.into();
+        let egid: u32 = self.egid.into();
+        let sgid: u32 = self.sgid.into();
+        libkernel_security::ptrace::CredSnapshot {
+            uid,
+            euid,
+            suid,
+            gid,
+            egid,
+            sgid,
+            cap_sys_ptrace: self.caps.is_capable(CapabilitiesFlags::CAP_SYS_PTRACE),
+            partition_id,
+        }
+    }
 }
 
 pub fn sys_getuid(ctx: &ProcessCtx) -> core::result::Result<usize, Infallible> {
@@ -94,7 +116,12 @@ pub fn sys_getegid(ctx: &ProcessCtx) -> core::result::Result<usize, Infallible> 
     Ok(gid as _)
 }
 
-fn adjust_caps_on_uid_change(creds: &mut Credentials, old_euid: Uid, had_root: bool) {
+fn adjust_caps_on_uid_change(
+    task: &crate::process::Task,
+    creds: &mut Credentials,
+    old_euid: Uid,
+    had_root: bool,
+) {
     let root_uid = Uid::new_root();
     let has_root = creds.uid == root_uid || creds.euid == root_uid || creds.suid == root_uid;
     if had_root && !has_root {
@@ -105,6 +132,8 @@ fn adjust_caps_on_uid_change(creds: &mut Credentials, old_euid: Uid, had_root: b
             CapabilitiesFlags::empty(),
             creds.caps.bounding(),
         );
+        task.dumpable
+            .store(0, core::sync::atomic::Ordering::Release);
     } else if old_euid == root_uid && creds.euid != root_uid {
         creds.caps = Capabilities::new(
             CapabilitiesFlags::empty(),
@@ -113,6 +142,8 @@ fn adjust_caps_on_uid_change(creds: &mut Credentials, old_euid: Uid, had_root: b
             creds.caps.ambient(),
             creds.caps.bounding(),
         );
+        task.dumpable
+            .store(0, core::sync::atomic::Ordering::Release);
     } else if old_euid != root_uid && creds.euid == root_uid {
         creds.caps = Capabilities::new(
             creds.caps.permitted(),
@@ -141,7 +172,7 @@ pub fn sys_setuid(ctx: &ProcessCtx, uid: usize) -> Result<usize> {
         return Err(KernelError::NotPermitted);
     }
 
-    adjust_caps_on_uid_change(&mut creds, old_euid, had_root);
+    adjust_caps_on_uid_change(ctx.shared(), &mut creds, old_euid, had_root);
 
     Ok(0)
 }
@@ -207,7 +238,7 @@ pub fn sys_setreuid(ctx: &ProcessCtx, ruid: usize, euid: usize) -> Result<usize>
 
     creds.uid = new_ruid;
     creds.euid = new_euid;
-    adjust_caps_on_uid_change(&mut creds, old_euid, had_root);
+    adjust_caps_on_uid_change(ctx.shared(), &mut creds, old_euid, had_root);
 
     Ok(0)
 }
@@ -305,7 +336,7 @@ pub fn sys_setresuid(ctx: &ProcessCtx, ruid: usize, euid: usize, suid: usize) ->
     creds.uid = new_ruid;
     creds.euid = new_euid;
     creds.suid = new_suid;
-    adjust_caps_on_uid_change(&mut creds, old_euid, had_root);
+    adjust_caps_on_uid_change(ctx.shared(), &mut creds, old_euid, had_root);
 
     Ok(0)
 }

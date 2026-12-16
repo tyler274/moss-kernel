@@ -27,8 +27,10 @@ pub async fn sys_unshare(ctx: &ProcessCtx, unshare_flags: u32) -> Result<usize> 
     let task = ctx.shared();
 
     if flags.contains(CloneFlags::CLONE_NEWUSER) {
-        // Record user-namespace membership without elevating global root caps.
+        // Allocate a fresh user namespace mapping table without elevating global root caps.
         task.in_user_ns.store(true, Ordering::Release);
+        *task.user_ns.lock_save_irq() =
+            Arc::new(SpinLock::new(crate::process::UserNsState::default()));
     }
 
     if flags.contains(CloneFlags::CLONE_NEWUTS) {

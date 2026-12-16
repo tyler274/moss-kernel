@@ -228,7 +228,8 @@ enum PtraceOperation {
     // GetFpRegs = 14,
     // SetFpRegs = 15,
     // Attach = 16,
-    // Detach = 17,
+    Attach = 16,
+    Detach = 17,
     Syscall = 24,
     SetOptions = 0x4200,
     GetRegSet = 0x4204,
@@ -243,6 +244,8 @@ impl TryFrom<i32> for PtraceOperation {
             1 => Ok(PtraceOperation::PeekText),
             2 => Ok(PtraceOperation::PeekData),
             7 => Ok(PtraceOperation::Cont),
+            16 => Ok(PtraceOperation::Attach),
+            17 => Ok(PtraceOperation::Detach),
             24 => Ok(PtraceOperation::Syscall),
             0x4200 => Ok(PtraceOperation::SetOptions),
             0x4204 => Ok(PtraceOperation::GetRegSet),
@@ -250,6 +253,34 @@ impl TryFrom<i32> for PtraceOperation {
             _ => Err(KernelError::InvalidValue),
         }
     }
+}
+
+/// Evaluates `ptrace_may_access` (`CAP_SYS_PTRACE`, dumpable state, UID/GID match,
+/// and `INTEGRITY` partition confinement) via `libkernel_security::ptrace`.
+pub fn check_ptrace_or_vm_access(
+    caller: &Task,
+    target: &Task,
+    mode: libkernel_security::ptrace::PtraceMode,
+) -> Result<()> {
+    if caller.process.tgid == target.process.tgid {
+        return Ok(());
+    }
+    let caller_part = caller.partition_handle.lock_save_irq().id.raw();
+    let target_part = target.partition_handle.lock_save_irq().id.raw();
+    let caller_snap = caller
+        .creds
+        .lock_save_irq()
+        .snapshot_for_security(caller_part);
+    let target_snap = target
+        .creds
+        .lock_save_irq()
+        .snapshot_for_security(target_part);
+    let dumpable = libkernel_security::ptrace::DumpableState::from_raw(
+        target.dumpable.load(core::sync::atomic::Ordering::Acquire) as u32,
+    )
+    .unwrap_or(libkernel_security::ptrace::DumpableState::NotDumpable);
+    libkernel_security::ptrace::can_ptrace_or_vm_access(&caller_snap, &target_snap, dumpable, mode)
+        .map_err(|_| KernelError::NotPermitted)
 }
 
 pub async fn ptrace_stop(ctx: &ProcessCtx, point: TracePoint) -> bool {
@@ -306,11 +337,30 @@ pub async fn sys_ptrace(ctx: &ProcessCtx, op: i32, pid: PidT, addr: UA, data: UA
     }
 
     let target_task = { find_task_by_tid(Tid::from_pid_t(pid)).ok_or(KernelError::NoProcess)? };
+    check_ptrace_or_vm_access(
+        ctx.shared(),
+        &target_task,
+        libkernel_security::ptrace::PtraceMode::Attach,
+    )?;
 
-    // TODO: Check CAP_SYS_PTRACE & security
     match op {
         PtraceOperation::TraceMe => {
             unreachable!();
+        }
+        PtraceOperation::Attach => {
+            let mut ptrace = target_task.ptrace.lock_save_irq();
+            ptrace.state = Some(PTraceState::Running);
+            ptrace.tracer = Some(ctx.shared().process.clone());
+            Ok(0)
+        }
+        PtraceOperation::Detach => {
+            let mut ptrace = target_task.ptrace.lock_save_irq();
+            ptrace.state = None;
+            ptrace.tracer = None;
+            if let Some(waker) = ptrace.waker.take() {
+                waker.wake();
+            }
+            Ok(0)
         }
         PtraceOperation::GetRegSet => {
             let regs = target_task.ptrace.lock_save_irq().regset();

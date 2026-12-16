@@ -1,11 +1,51 @@
 use core::mem::MaybeUninit;
 
 use crate::arch::{Arch, ArchImpl};
+use crate::fs::syscalls::iov::IoVec;
 use alloc::vec::Vec;
-use libkernel::error::Result;
+use libkernel::error::{KernelError, Result};
 use libkernel::memory::address::{TUA, UA};
+use libkernel_security::{
+    SecurityError,
+    uaccess::{UserIovec, validate_user_iovecs, validate_user_slice},
+};
 
 pub mod cstr;
+
+fn map_sec_err(err: SecurityError) -> KernelError {
+    match err {
+        SecurityError::Efault => KernelError::Fault,
+        SecurityError::Einval => KernelError::InvalidValue,
+        SecurityError::Eperm => KernelError::NotPermitted,
+    }
+}
+
+/// Validates a userspace buffer range `[addr, addr + len)` via
+/// `libkernel_security::uaccess::validate_user_slice` before reading or writing.
+#[inline]
+pub fn validate_user_buf(addr: UA, len: usize) -> Result<()> {
+    if addr.is_null() && len == 0 {
+        return Ok(());
+    }
+    validate_user_slice(addr.value() as u64, len)
+        .map(|_| ())
+        .map_err(map_sec_err)
+}
+
+/// Validates a userspace `iovec` scatter-gather array via
+/// `libkernel_security::uaccess::validate_user_iovecs`.
+pub fn validate_user_iovs(iovs: &[IoVec]) -> Result<()> {
+    let mut mapped = Vec::with_capacity(iovs.len());
+    for iov in iovs {
+        mapped.push(UserIovec {
+            base: iov.iov_base.value() as u64,
+            len: iov.iov_len,
+        });
+    }
+    validate_user_iovecs(&mapped)
+        .map(|_| ())
+        .map_err(map_sec_err)
+}
 
 /// A marker trait for types that are safe to copy to or from userspace.
 ///

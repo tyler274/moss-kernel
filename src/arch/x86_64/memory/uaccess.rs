@@ -26,14 +26,10 @@ type Fut = dyn Future<Output = Result<()>> + Send;
 /// Returns `true` iff `[addr, addr + len)` lies completely within canonical user space.
 #[inline]
 pub fn user_range_valid(addr: usize, len: usize) -> bool {
-    if len == 0 {
-        return addr < USER_VA_LIMIT;
+    if addr == 0 && len == 0 {
+        return true;
     }
-    addr != 0
-        && addr < USER_VA_LIMIT
-        && addr
-            .checked_add(len)
-            .is_some_and(|end| end <= USER_VA_LIMIT)
+    libkernel_security::uaccess::validate_user_slice(addr as u64, len).is_ok()
 }
 
 #[derive(Debug)]

@@ -271,12 +271,24 @@ pub struct Task {
     pub in_user_ns: AtomicBool,
     /// Optional per-task private mount namespace table (`unshare(CLONE_NEWNS)`).
     pub mount_ns: SpinLock<Option<Arc<SpinLock<crate::fs::MountNamespace>>>>,
+    /// Shared user-namespace ID-mapping & `setgroups` state (`CLONE_NEWUSER`).
+    pub user_ns: SpinLock<Arc<SpinLock<UserNsState>>>,
+    /// Linux `PR_GET_DUMPABLE` / `PR_SET_DUMPABLE` state (`0` = disabled, `1` = user, `2` = suidsafe).
+    pub dumpable: AtomicU8,
     /// Shared INTEGRITY-style isolation partition record (`PartitionId(0)` = root).
     pub partition_handle: SpinLock<Arc<partition::PartitionRecord>>,
     /// Lock-free packed `(clos_id << 16) | rmid` for `context_switch` (`M6.5d`).
     pub qos_packed: core::sync::atomic::AtomicU32,
     /// Per-task `RT-M6.4` fault recovery policy, checkpoint, and budget.
     pub fault_recovery: SpinLock<partition::TaskFaultRecovery>,
+}
+
+/// Per-user-namespace UID/GID mapping and `setgroups` denial state (`M7.3`).
+#[derive(Clone, Debug, Default)]
+pub struct UserNsState {
+    pub setgroups_deny: bool,
+    pub uid_map: Option<(u32, u32, u32)>,
+    pub gid_map: Option<(u32, u32, u32)>,
 }
 
 /// Per-task `SCHED_DEADLINE` (EDF) runtime/deadline/period state.

@@ -1,6 +1,8 @@
 use crate::{
     fs::syscalls::chmod::clear_suid_sgid_if_needed,
-    memory::uaccess::{UserCopyable, copy_obj_array_from_user},
+    memory::uaccess::{
+        UserCopyable, copy_obj_array_from_user, validate_user_buf, validate_user_iovs,
+    },
     process::fd_table::Fd,
     sched::syscall_ctx::ProcessCtx,
 };
@@ -32,7 +34,15 @@ pub async fn sys_writev(
         .get(fd)
         .ok_or(KernelError::BadFd)?;
 
+    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
+        return Err(KernelError::InvalidValue);
+    }
+    validate_user_buf(
+        iov_ptr.to_untyped(),
+        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
+    )?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
+    validate_user_iovs(&iovs)?;
 
     let written = {
         let (ops, state) = &mut *file.lock().await;
@@ -59,7 +69,15 @@ pub async fn sys_readv(
         .get(fd)
         .ok_or(KernelError::BadFd)?;
 
+    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
+        return Err(KernelError::InvalidValue);
+    }
+    validate_user_buf(
+        iov_ptr.to_untyped(),
+        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
+    )?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
+    validate_user_iovs(&iovs)?;
 
     let (ops, state) = &mut *file.lock().await;
 
@@ -101,7 +119,15 @@ pub async fn sys_pwritev2(
         .get(fd)
         .ok_or(KernelError::BadFd)?;
 
+    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
+        return Err(KernelError::InvalidValue);
+    }
+    validate_user_buf(
+        iov_ptr.to_untyped(),
+        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
+    )?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
+    validate_user_iovs(&iovs)?;
 
     let written = {
         let (ops, _state) = &mut *file.lock().await;
@@ -130,7 +156,15 @@ pub async fn sys_preadv2(
         .get(fd)
         .ok_or(KernelError::BadFd)?;
 
+    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
+        return Err(KernelError::InvalidValue);
+    }
+    validate_user_buf(
+        iov_ptr.to_untyped(),
+        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
+    )?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
+    validate_user_iovs(&iovs)?;
 
     let (ops, _state) = &mut *file.lock().await;
 

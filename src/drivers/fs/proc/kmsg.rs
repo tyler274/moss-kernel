@@ -1,11 +1,13 @@
+use crate::{kernel::kmsg, sched::current_work};
 use alloc::{boxed::Box, vec::Vec};
 use async_trait::async_trait;
-use libkernel::fs::{
-    FileType, InodeId, SimpleFile,
-    attr::{FileAttr, FilePermissions},
+use libkernel::{
+    fs::{
+        FileType, InodeId, SimpleFile,
+        attr::{FileAttr, FilePermissions},
+    },
+    proc::caps::CapabilitiesFlags,
 };
-
-use crate::kernel::kmsg;
 
 pub struct ProcKmsgInode {
     id: InodeId,
@@ -36,6 +38,12 @@ impl SimpleFile for ProcKmsgInode {
     }
 
     async fn read(&self) -> libkernel::error::Result<Vec<u8>> {
-        Ok(kmsg::snapshot())
+        let has_cap_syslog = current_work()
+            .creds
+            .lock_save_irq()
+            .caps()
+            .is_capable(CapabilitiesFlags::CAP_SYSLOG);
+        let raw = kmsg::snapshot();
+        Ok(kmsg::scrub_kmsg_bytes(&raw, has_cap_syslog))
     }
 }

@@ -142,8 +142,18 @@ pub async fn sys_prctl(
             .await?;
             Ok(0)
         }
-        PR_GET_DUMPABLE => Ok(1),
-        PR_SET_DUMPABLE => Ok(0),
+        PR_GET_DUMPABLE => Ok(ctx
+            .shared()
+            .dumpable
+            .load(core::sync::atomic::Ordering::Acquire) as usize),
+        PR_SET_DUMPABLE => {
+            let state = libkernel_security::ptrace::DumpableState::from_raw(arg1 as u32)
+                .ok_or(KernelError::InvalidValue)?;
+            ctx.shared()
+                .dumpable
+                .store(state as u8, core::sync::atomic::Ordering::Release);
+            Ok(0)
+        }
         PR_SET_NAME => pr_set_name(ctx, TUA::from_value(arg1 as usize)).await,
         PR_GET_NAME => pr_get_name(ctx, TUA::from_value(arg1 as usize)).await,
         PR_CAPBSET_READ => pr_read_capbset(ctx, arg1 as usize),

@@ -930,10 +930,14 @@ dependencies = [
  "futures",
  "getargs",
  "libkernel",
+ "libkernel-perf",
+ "libkernel-security",
+ "libkernel-ttd",
  "libkernel-vmm",
  "log",
  "moss-macros",
  "moss-zfs",
+ "moss-zfs-ioctl",
  "object",
  "paste",
  "rand",
@@ -969,6 +973,10 @@ version = "0.1.0"
 
 [[package]]
 name = "moss-zfs"
+version = "0.1.0"
+
+[[package]]
+name = "moss-zfs-ioctl"
 version = "0.1.0"
 
 [[package]]

@@ -252,6 +252,12 @@ pub async fn sys_clone(
                 ),
                 fault_recovery: SpinLock::new(super::partition::TaskFaultRecovery::default()),
                 mount_ns: SpinLock::new(current_task.mount_ns.lock_save_irq().clone()),
+                user_ns: SpinLock::new(current_task.user_ns.lock_save_irq().clone()),
+                dumpable: core::sync::atomic::AtomicU8::new(
+                    current_task
+                        .dumpable
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
             }),
             in_syscall: false,
         }

@@ -5,49 +5,26 @@ use super::{
     PageOffsetTranslator,
     uaccess::{copy_from_user_slice, copy_obj_array_from_user, copy_to_user_slice},
 };
-use crate::process::{Tid, find_task_by_tid, thread_group::pid::PidT};
+use crate::process::{
+    Tid, find_task_by_tid, ptrace::check_ptrace_or_vm_access, thread_group::pid::PidT,
+};
 use crate::sched::current_work;
 use crate::{fs::syscalls::iov::IoVec, process::Task};
 use libkernel::{
     error::{KernelError, Result},
     memory::{PAGE_SIZE, address::TUA, address_space::AccessKind},
-    proc::caps::CapabilitiesFlags,
 };
 
 const UIO_MAXIOV: usize = 1024;
 
-fn check_ptrace_access(remote_proc: &Task) -> Result<()> {
+fn check_ptrace_access(remote_proc: &Task, write: bool) -> Result<()> {
     let caller = current_work();
-    if caller.process.tgid == remote_proc.process.tgid {
-        return Ok(());
-    }
-
-    // Clone credentials sequentially so neither process lock is nested under the other.
-    let caller_creds = caller.creds.lock_save_irq().clone();
-    let target_creds = remote_proc.creds.lock_save_irq().clone();
-
-    if caller_creds
-        .caps()
-        .is_capable(CapabilitiesFlags::CAP_SYS_PTRACE)
-        || caller_creds.euid().is_root()
-    {
-        return Ok(());
-    }
-
-    let uid_match = (caller_creds.uid() == target_creds.uid()
-        || caller_creds.euid() == target_creds.uid())
-        && caller_creds.uid() == target_creds.euid()
-        && caller_creds.uid() == target_creds.suid();
-    let gid_match = (caller_creds.gid() == target_creds.gid()
-        || caller_creds.egid() == target_creds.gid())
-        && caller_creds.gid() == target_creds.egid()
-        && caller_creds.gid() == target_creds.sgid();
-
-    if uid_match && gid_match {
-        Ok(())
+    let mode = if write {
+        libkernel_security::ptrace::PtraceMode::Attach
     } else {
-        Err(KernelError::NotPermitted)
-    }
+        libkernel_security::ptrace::PtraceMode::Read
+    };
+    check_ptrace_or_vm_access(&caller, remote_proc, mode)
 }
 
 async fn process_vm_rw(
@@ -65,7 +42,7 @@ async fn process_vm_rw(
 
     let tgid = Tid::from_pid_t(pid);
     let remote_proc = find_task_by_tid(tgid).ok_or(KernelError::NoProcess)?;
-    check_ptrace_access(&remote_proc)?;
+    check_ptrace_access(&remote_proc, write)?;
 
     let local_iovs = copy_obj_array_from_user(local_iov, liov_count).await?;
     let remote_iovs = copy_obj_array_from_user(remote_iov, riov_count).await?;

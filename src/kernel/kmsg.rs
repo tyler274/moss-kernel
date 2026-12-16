@@ -130,6 +130,81 @@ pub fn snapshot() -> Vec<u8> {
     out
 }
 
+pub fn scrub_kmsg_bytes(raw: &[u8], has_cap_syslog: bool) -> Vec<u8> {
+    if has_cap_syslog {
+        return raw.to_vec();
+    }
+    let Ok(text) = core::str::from_utf8(raw) else {
+        return raw.to_vec();
+    };
+    let mut out = alloc::string::String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 10 < bytes.len()
+            && bytes[i] == b'0'
+            && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+            && bytes[i + 2..i + 6]
+                .iter()
+                .all(|b| b.eq_ignore_ascii_case(&b'f'))
+            && bytes[i + 6].is_ascii_hexdigit()
+        {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() && end - (i + 2) < 16 {
+                end += 1;
+            }
+            if let Ok(hex) = core::str::from_utf8(&bytes[i + 2..end])
+                && let Ok(val) = u64::from_str_radix(hex, 16)
+            {
+                let masked = libkernel_security::mitigations::scrub_kptr(
+                    val,
+                    libkernel_security::mitigations::KptrRestrict::CapSyslogOnly,
+                    false,
+                );
+                out.push_str(&alloc::format!("{masked:#018x}"));
+                i = end;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out.into_bytes()
+}
+
+pub async fn sys_syslog(
+    ctx: &crate::sched::syscall_ctx::ProcessCtx,
+    action: i32,
+    buf: libkernel::memory::address::UA,
+    len: usize,
+) -> libkernel::error::Result<usize> {
+    use libkernel::{error::KernelError, proc::caps::CapabilitiesFlags};
+    let has_cap = ctx
+        .shared()
+        .creds
+        .lock_save_irq()
+        .caps()
+        .is_capable(CapabilitiesFlags::CAP_SYSLOG);
+    if !has_cap {
+        return Err(KernelError::NotPermitted);
+    }
+    match action {
+        // SYSLOG_ACTION_READ_ALL (3) | SYSLOG_ACTION_SIZE_BUFFER (10)
+        10 => Ok(KMSG_CAPACITY),
+        2 | 3 => {
+            crate::memory::uaccess::validate_user_buf(buf, len)?;
+            let snap = snapshot();
+            let n = snap.len().min(len);
+            if n > 0 {
+                crate::memory::uaccess::copy_to_user_slice(&snap[snap.len() - n..], buf).await?;
+            }
+            Ok(n)
+        }
+        0 | 1 | 4 | 5 => Ok(0),
+        _ => Err(KernelError::InvalidValue),
+    }
+}
+
 /// Emergency zero-allocation tail dump (up to `max_bytes`) for panic/fault
 /// diagnostics. Never blocks on locks or allocates heap memory.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]

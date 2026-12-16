@@ -140,12 +140,30 @@ impl Inode for ProcTaskInode {
             FileType::File,
             10,
         ));
+        entries.push(Dirent::new(
+            "setgroups".to_string(),
+            InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&[&initial_str, "setgroups"])),
+            FileType::File,
+            11,
+        ));
+        entries.push(Dirent::new(
+            "uid_map".to_string(),
+            InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&[&initial_str, "uid_map"])),
+            FileType::File,
+            12,
+        ));
+        entries.push(Dirent::new(
+            "gid_map".to_string(),
+            InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&[&initial_str, "gid_map"])),
+            FileType::File,
+            13,
+        ));
         if !self.is_task_dir {
             entries.push(Dirent::new(
                 "task".to_string(),
                 InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&[&initial_str, "task"])),
                 FileType::Directory,
-                11,
+                14,
             ));
         }
 

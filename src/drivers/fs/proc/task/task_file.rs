@@ -1,17 +1,20 @@
 use crate::{
     drivers::fs::cgroup::cgroup_path_for_thread_group,
     process::{Tid, find_task_by_tid},
+    sched::current_work,
 };
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
-use core::{str::FromStr, sync::atomic::Ordering};
+use core::{any::Any, str::FromStr, sync::atomic::Ordering};
 use libkernel::error::{FsError, KernelError};
 use libkernel::fs::attr::{FileAttr, FilePermissions};
 use libkernel::fs::pathbuf::PathBuf;
-use libkernel::fs::{FileType, InodeId, SimpleFile};
+use libkernel::fs::{DirStream, FileType, Inode, InodeId};
+use libkernel::proc::caps::CapabilitiesFlags;
 
 pub enum TaskFileType {
     Status,
@@ -23,6 +26,9 @@ pub enum TaskFileType {
     Maps,
     Exe,
     Cgroup,
+    Setgroups,
+    UidMap,
+    GidMap,
 }
 
 impl FromStr for TaskFileType {
@@ -39,6 +45,9 @@ impl FromStr for TaskFileType {
             "maps" => Ok(TaskFileType::Maps),
             "exe" => Ok(TaskFileType::Exe),
             "cgroup" => Ok(TaskFileType::Cgroup),
+            "setgroups" => Ok(TaskFileType::Setgroups),
+            "uid_map" => Ok(TaskFileType::UidMap),
+            "gid_map" => Ok(TaskFileType::GidMap),
             _ => Err(()),
         }
     }
@@ -54,6 +63,10 @@ pub struct ProcTaskFileInode {
 
 impl ProcTaskFileInode {
     pub fn new(tid: Tid, file_type: TaskFileType, process_stats: bool, inode_id: InodeId) -> Self {
+        let mode = match file_type {
+            TaskFileType::Setgroups | TaskFileType::UidMap | TaskFileType::GidMap => 0o644,
+            _ => 0o444,
+        };
         Self {
             id: inode_id,
             attr: FileAttr {
@@ -63,10 +76,13 @@ impl ProcTaskFileInode {
                     | TaskFileType::State
                     | TaskFileType::Maps
                     | TaskFileType::Stat
-                    | TaskFileType::Cgroup => FileType::File,
+                    | TaskFileType::Cgroup
+                    | TaskFileType::Setgroups
+                    | TaskFileType::UidMap
+                    | TaskFileType::GidMap => FileType::File,
                     TaskFileType::Cwd | TaskFileType::Root | TaskFileType::Exe => FileType::Symlink,
                 },
-                permissions: FilePermissions::from_bits_retain(0o444),
+                permissions: FilePermissions::from_bits_retain(mode),
                 ..FileAttr::default()
             },
             process_stats,
@@ -74,19 +90,8 @@ impl ProcTaskFileInode {
             file_type,
         }
     }
-}
 
-#[async_trait]
-impl SimpleFile for ProcTaskFileInode {
-    fn id(&self) -> InodeId {
-        self.id
-    }
-
-    async fn getattr(&self) -> libkernel::error::Result<FileAttr> {
-        Ok(self.attr.clone())
-    }
-
-    async fn read(&self) -> libkernel::error::Result<Vec<u8>> {
+    async fn read_contents(&self) -> libkernel::error::Result<Vec<u8>> {
         let task_details = find_task_by_tid(self.tid);
 
         let status_string = if let Some(task) = task_details {
@@ -248,11 +253,163 @@ Threads:\t{tasks}\n",
                 TaskFileType::Cgroup => {
                     format!("0::{}\n", cgroup_path_for_thread_group(task.process.tgid))
                 }
+                TaskFileType::Setgroups => {
+                    let ns = task.user_ns.lock_save_irq().clone();
+                    let deny = ns.lock_save_irq().setgroups_deny;
+                    if deny {
+                        "deny\n".to_string()
+                    } else {
+                        "allow\n".to_string()
+                    }
+                }
+                TaskFileType::UidMap => {
+                    let ns = task.user_ns.lock_save_irq().clone();
+                    if let Some((ins, out, cnt)) = ns.lock_save_irq().uid_map {
+                        format!("{ins:10} {out:10} {cnt:10}\n")
+                    } else {
+                        "         0          0 4294967295\n".to_string()
+                    }
+                }
+                TaskFileType::GidMap => {
+                    let ns = task.user_ns.lock_save_irq().clone();
+                    if let Some((ins, out, cnt)) = ns.lock_save_irq().gid_map {
+                        format!("{ins:10} {out:10} {cnt:10}\n")
+                    } else {
+                        "         0          0 4294967295\n".to_string()
+                    }
+                }
             }
         } else {
             "State:\tGone\n".to_string()
         };
         Ok(status_string.into_bytes())
+    }
+
+    fn write_userns_file(&self, buf: &[u8]) -> libkernel::error::Result<usize> {
+        let target = find_task_by_tid(self.tid).ok_or(FsError::NotFound)?;
+        let caller = current_work();
+        let text = core::str::from_utf8(buf).map_err(|_| KernelError::InvalidValue)?;
+        let ns = target.user_ns.lock_save_irq().clone();
+        let mut st = ns.lock_save_irq();
+
+        match self.file_type {
+            TaskFileType::Setgroups => {
+                let word = text.trim();
+                if word == "deny" {
+                    if st.gid_map.is_some() {
+                        return Err(KernelError::NotPermitted);
+                    }
+                    st.setgroups_deny = true;
+                    Ok(buf.len())
+                } else if word == "allow" {
+                    if st.setgroups_deny {
+                        return Err(KernelError::NotPermitted);
+                    }
+                    Ok(buf.len())
+                } else {
+                    Err(KernelError::InvalidValue)
+                }
+            }
+            TaskFileType::UidMap | TaskFileType::GidMap => {
+                let is_uid = matches!(self.file_type, TaskFileType::UidMap);
+                let mut parts = text.split_whitespace();
+                let inside: u32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(KernelError::InvalidValue)?;
+                let outside: u32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(KernelError::InvalidValue)?;
+                let count: u32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(KernelError::InvalidValue)?;
+                if count == 0 || parts.next().is_some() {
+                    return Err(KernelError::InvalidValue);
+                }
+
+                let caller_creds = caller.creds.lock_save_irq();
+                let caller_euid: u32 = caller_creds.euid().into();
+                let caller_egid: u32 = caller_creds.egid().into();
+                if is_uid {
+                    if st.uid_map.is_some() {
+                        return Err(KernelError::NotPermitted);
+                    }
+                    let cap_ok = caller_creds
+                        .caps()
+                        .is_capable(CapabilitiesFlags::CAP_SETUID);
+                    if !cap_ok && (count != 1 || outside != caller_euid) {
+                        return Err(KernelError::NotPermitted);
+                    }
+                    st.uid_map = Some((inside, outside, count));
+                } else {
+                    if st.gid_map.is_some() {
+                        return Err(KernelError::NotPermitted);
+                    }
+                    let cap_ok = caller_creds
+                        .caps()
+                        .is_capable(CapabilitiesFlags::CAP_SETGID);
+                    if !cap_ok && (!st.setgroups_deny || count != 1 || outside != caller_egid) {
+                        return Err(KernelError::NotPermitted);
+                    }
+                    st.gid_map = Some((inside, outside, count));
+                }
+                Ok(buf.len())
+            }
+            _ => Err(KernelError::NotPermitted),
+        }
+    }
+}
+
+#[async_trait]
+impl Inode for ProcTaskFileInode {
+    fn id(&self) -> InodeId {
+        self.id
+    }
+
+    async fn read_at(&self, offset: u64, buf: &mut [u8]) -> libkernel::error::Result<usize> {
+        let bytes = self.read_contents().await?;
+        let end = usize::min(bytes.len().saturating_sub(offset as usize), buf.len());
+        if end == 0 {
+            return Ok(0);
+        }
+        let slice = &bytes[offset as usize..offset as usize + end];
+        buf[..end].copy_from_slice(slice);
+        Ok(end)
+    }
+
+    async fn write_at(&self, _offset: u64, buf: &[u8]) -> libkernel::error::Result<usize> {
+        self.write_userns_file(buf)
+    }
+
+    async fn truncate(&self, _len: u64) -> libkernel::error::Result<()> {
+        match self.file_type {
+            TaskFileType::Setgroups | TaskFileType::UidMap | TaskFileType::GidMap => Ok(()),
+            _ => Err(KernelError::NotPermitted),
+        }
+    }
+
+    async fn getattr(&self) -> libkernel::error::Result<FileAttr> {
+        let mut attr = self.attr.clone();
+        if let Some(task) = find_task_by_tid(self.tid) {
+            let creds = task.creds.lock_save_irq();
+            attr.uid = creds.uid();
+            attr.gid = creds.gid();
+        }
+        Ok(attr)
+    }
+
+    async fn lookup(&self, _name: &str) -> libkernel::error::Result<Arc<dyn Inode>> {
+        Err(FsError::NotADirectory.into())
+    }
+
+    async fn readdir(&self, _start_offset: u64) -> libkernel::error::Result<Box<dyn DirStream>> {
+        Err(FsError::NotADirectory.into())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 
     async fn readlink(&self) -> libkernel::error::Result<PathBuf> {

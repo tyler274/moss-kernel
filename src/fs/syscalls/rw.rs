@@ -1,6 +1,6 @@
 use crate::{
-    fs::syscalls::chmod::clear_suid_sgid_if_needed, process::fd_table::Fd,
-    sched::syscall_ctx::ProcessCtx,
+    fs::syscalls::chmod::clear_suid_sgid_if_needed, memory::uaccess::validate_user_buf,
+    process::fd_table::Fd, sched::syscall_ctx::ProcessCtx,
 };
 use libkernel::{
     error::{KernelError, Result},
@@ -14,11 +14,18 @@ pub async fn sys_write(ctx: &ProcessCtx, fd: Fd, user_buf: UA, count: usize) -> 
         .lock_save_irq()
         .get(fd)
         .ok_or(KernelError::BadFd)?;
+    validate_user_buf(user_buf, count)?;
 
+    let t0 = crate::drivers::timer::uptime();
     let written = {
         let (ops, fctx) = &mut *file.lock().await;
         ops.write(fctx, user_buf, count).await?
     };
+    crate::kernel::perf::record_vfs_latency_ns(
+        crate::drivers::timer::uptime()
+            .saturating_sub(t0)
+            .as_nanos() as u64,
+    );
     if written > 0
         && let Some(inode) = file.inode()
     {
@@ -34,10 +41,18 @@ pub async fn sys_read(ctx: &ProcessCtx, fd: Fd, user_buf: UA, count: usize) -> R
         .lock_save_irq()
         .get(fd)
         .ok_or(KernelError::BadFd)?;
+    validate_user_buf(user_buf, count)?;
 
+    let t0 = crate::drivers::timer::uptime();
     let (ops, ctx) = &mut *file.lock().await;
 
-    ops.read(ctx, user_buf, count).await
+    let res = ops.read(ctx, user_buf, count).await;
+    crate::kernel::perf::record_vfs_latency_ns(
+        crate::drivers::timer::uptime()
+            .saturating_sub(t0)
+            .as_nanos() as u64,
+    );
+    res
 }
 
 pub async fn sys_pwrite64(
@@ -53,6 +68,7 @@ pub async fn sys_pwrite64(
         .lock_save_irq()
         .get(fd)
         .ok_or(KernelError::BadFd)?;
+    validate_user_buf(user_buf, count)?;
 
     let written = {
         let (ops, _fctx) = &mut *file.lock().await;
@@ -79,6 +95,7 @@ pub async fn sys_pread64(
         .lock_save_irq()
         .get(fd)
         .ok_or(KernelError::BadFd)?;
+    validate_user_buf(user_buf, count)?;
 
     let (ops, _ctx) = &mut *file.lock().await;
 
