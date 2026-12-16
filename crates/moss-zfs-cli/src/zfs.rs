@@ -858,10 +858,29 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     ))
 }
 
+/// Map a POSIX `st_mode` to OpenZFS `zfs diff -F` file-type character.
+#[must_use]
+pub fn diff_file_type_char(mode: u32) -> char {
+    match mode & 0o170_000 {
+        0o040_000 => '/',
+        0o100_000 => 'F',
+        0o120_000 => '@',
+        0o010_000 => '|',
+        0o140_000 => '=',
+        0o060_000 => 'B',
+        0o020_000 => 'C',
+        _ => '?',
+    }
+}
+
 fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
 
     type DiffMeta = (u64, u32, u64, [u64; 2], u64);
+
+    fn file_type_char(mode: u32) -> char {
+        diff_file_type_char(mode)
+    }
 
     fn walk_dir(
         zpl: &ZplFilesystem<'_, FileDevice>,
@@ -899,10 +918,19 @@ fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         Ok(())
     }
 
-    let (key_mat, pos) = parse_key_and_positionals(args)?;
+    let mut classify = false;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "-F" {
+            classify = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let (key_mat, pos) = parse_key_and_positionals(&filtered)?;
     if pos.len() < 2 {
         return Err(String::from(
-            "usage: zfs diff [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap1> [dataset@snap2|dataset]",
+            "usage: zfs diff [-F] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap1> [dataset@snap2|dataset]",
         ));
     }
     let img = &pos[0];
@@ -930,18 +958,30 @@ fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let base = collect_entries(spec1)?;
     let target = collect_entries(spec2)?;
 
-    for path in base.keys() {
+    for (path, meta1) in &base {
         if !target.contains_key(path) {
-            let _ = writeln!(out, "-\t{path}");
+            if classify {
+                let _ = writeln!(out, "-\t{}\t{path}", file_type_char(meta1.1));
+            } else {
+                let _ = writeln!(out, "-\t{path}");
+            }
         }
     }
     for (path, meta2) in &target {
         match base.get(path) {
             None => {
-                let _ = writeln!(out, "+\t{path}");
+                if classify {
+                    let _ = writeln!(out, "+\t{}\t{path}", file_type_char(meta2.1));
+                } else {
+                    let _ = writeln!(out, "+\t{path}");
+                }
             }
             Some(meta1) if meta1 != meta2 => {
-                let _ = writeln!(out, "M\t{path}");
+                if classify {
+                    let _ = writeln!(out, "M\t{}\t{path}", file_type_char(meta2.1));
+                } else {
+                    let _ = writeln!(out, "M\t{path}");
+                }
             }
             Some(_) => {}
         }

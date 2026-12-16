@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use moss_zfs::{
     BlockDevice, BlockDeviceMut, DatasetKey, FileDevice, FileDeviceMut, RaidzVdev,
-    ZfsDatasetWriter, ZfsPool, ZplFilesystem, scrub_pool, scrub_raidz_pool, vdev_label_offset,
+    ZfsDatasetWriter, ZfsPool, ZplFilesystem, scrub_pool, scrub_pool_with_keys, scrub_raidz_pool,
+    vdev_label_offset,
 };
 use moss_zfs_ioctl::drr::{DrrError, DrrStreamEncoder, validate_drr_stream};
 
@@ -66,10 +67,18 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     } else {
         Ok(())
     };
+    let res_encrypted = if res_single.is_ok() && res_raidz.is_ok() {
+        run_encrypted_lifecycle(&work_dir, &mut stages)
+    } else {
+        Ok(())
+    };
 
     let passed_count = stages.iter().filter(|s| s.passed).count();
     let total_count = stages.len();
-    let all_passed = res_single.is_ok() && res_raidz.is_ok() && passed_count == total_count;
+    let all_passed = res_single.is_ok()
+        && res_raidz.is_ok()
+        && res_encrypted.is_ok()
+        && passed_count == total_count;
 
     if json {
         let status = if all_passed { "PASS" } else { "FAIL" };
@@ -108,6 +117,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     res_single?;
     res_raidz?;
+    res_encrypted?;
     if !all_passed {
         return Err(format!(
             "zts-suite failed ({passed_count}/{total_count} passed)"
@@ -478,6 +488,249 @@ fn run_raidz1_lifecycle(work_dir: &Path, stages: &mut Vec<StageResult>) -> Resul
             report.blocks_examined
         ))
     })?;
+
+    Ok(())
+}
+
+fn run_encrypted_lifecycle(work_dir: &Path, stages: &mut Vec<StageResult>) -> Result<(), String> {
+    let raw_key_bytes = [0x33u8; 32];
+    let wrong_raw_bytes = [0x99u8; 32];
+    let raw_key = DatasetKey::Raw(&raw_key_bytes);
+    let wrong_raw = DatasetKey::Raw(&wrong_raw_bytes);
+    let pass_key = DatasetKey::Passphrase(b"moss-zts-pass-1");
+    let wrong_pass = DatasetKey::Passphrase(b"wrong-pass");
+    let rotated_pass = DatasetKey::Passphrase(b"moss-zts-pass-rotated");
+
+    let enc_raw_img = create_sparse_image(&work_dir.join("zts_enc_raw.img"), 128 * 1024 * 1024)?;
+    let enc_pass_img = create_sparse_image(&work_dir.join("zts_enc_pass.img"), 128 * 1024 * 1024)?;
+
+    let secret_a = b"moss-zfs encrypted raw secret payload\n".repeat(4);
+    let secret_b: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    let pass_a = b"moss-zfs encrypted passphrase payload\n".repeat(4);
+
+    record_stage(
+        stages,
+        "encrypted_write_snapshot_clone",
+        "encrypted",
+        || {
+            crate::format::format_encrypted_pool(
+                "zts_enc",
+                12,
+                0,
+                std::slice::from_ref(&enc_raw_img),
+                true,
+                &raw_key,
+            )?;
+            let root_ino = {
+                let dev = FileDevice::open(&enc_raw_img)
+                    .map_err(|e| format!("open `{enc_raw_img}`: {e}"))?;
+                let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool: {e}"))?;
+                let ds = pool
+                    .open_dataset("zts_enc", raw_key)
+                    .map_err(|e| format!("open encrypted dataset: {e}"))?;
+                let zpl = ZplFilesystem::open(&dev, &ds).map_err(|e| format!("open ZPL: {e}"))?;
+                zpl.root_ino()
+            };
+            let rw = FileDeviceMut::open(&enc_raw_img)
+                .map_err(|e| format!("open_rw `{enc_raw_img}`: {e}"))?;
+            let mut writer = ZfsDatasetWriter::open_with_key(rw, "zts_enc", raw_key)
+                .map_err(|e| format!("open_with_key raw: {e}"))?;
+            writer
+                .create_file(root_ino, "secret_a.txt", 0o600, 0, 0, &secret_a)
+                .map_err(|e| format!("write secret_a.txt: {e}"))?;
+            writer
+                .create_file(root_ino, "secret_b.bin", 0o600, 0, 0, &secret_b)
+                .map_err(|e| format!("write secret_b.bin: {e}"))?;
+            writer
+                .create_snapshot("s1")
+                .map_err(|e| format!("snapshot s1: {e}"))?;
+            writer
+                .create_clone("s1", "clone1")
+                .map_err(|e| format!("clone s1->clone1: {e}"))?;
+
+            crate::format::format_encrypted_pool(
+                "zts_enc_pass",
+                12,
+                0,
+                std::slice::from_ref(&enc_pass_img),
+                true,
+                &pass_key,
+            )?;
+            let pass_root = {
+                let dev = FileDevice::open(&enc_pass_img)
+                    .map_err(|e| format!("open `{enc_pass_img}`: {e}"))?;
+                let pool = ZfsPool::open(&dev).map_err(|e| format!("open pass pool: {e}"))?;
+                let ds = pool
+                    .open_dataset("zts_enc_pass", pass_key)
+                    .map_err(|e| format!("open pass dataset: {e}"))?;
+                let zpl = ZplFilesystem::open(&dev, &ds).map_err(|e| format!("open ZPL: {e}"))?;
+                zpl.root_ino()
+            };
+            let pass_rw = FileDeviceMut::open(&enc_pass_img)
+                .map_err(|e| format!("open_rw `{enc_pass_img}`: {e}"))?;
+            let mut pass_writer =
+                ZfsDatasetWriter::open_with_key(pass_rw, "zts_enc_pass", pass_key)
+                    .map_err(|e| format!("open_with_key pass: {e}"))?;
+            pass_writer
+                .create_file(pass_root, "pass_a.txt", 0o600, 0, 0, &pass_a)
+                .map_err(|e| format!("write pass_a.txt: {e}"))?;
+            pass_writer
+                .create_snapshot("s1")
+                .map_err(|e| format!("pass snapshot s1: {e}"))?;
+
+            Ok(String::from("raw+passphrase encrypted writes, @s1, clone1"))
+        },
+    )?;
+
+    record_stage(
+        stages,
+        "encrypted_change_key_and_reject_old_key",
+        "encrypted",
+        || {
+            let raw_dev =
+                FileDevice::open(&enc_raw_img).map_err(|e| format!("open `{enc_raw_img}`: {e}"))?;
+            let raw_pool = ZfsPool::open(&raw_dev).map_err(|e| format!("open pool: {e}"))?;
+            if raw_pool.open_dataset("zts_enc", DatasetKey::None).is_ok() {
+                return Err(String::from(
+                    "encrypted dataset opened with DatasetKey::None",
+                ));
+            }
+            if raw_pool.open_dataset("zts_enc", wrong_raw).is_ok() {
+                return Err(String::from("encrypted dataset opened with wrong raw key"));
+            }
+
+            let pass_dev = FileDevice::open(&enc_pass_img)
+                .map_err(|e| format!("open `{enc_pass_img}`: {e}"))?;
+            let pass_pool = ZfsPool::open(&pass_dev).map_err(|e| format!("open pool: {e}"))?;
+            if pass_pool.open_dataset("zts_enc_pass", wrong_pass).is_ok() {
+                return Err(String::from(
+                    "encrypted dataset opened with wrong passphrase",
+                ));
+            }
+            if pass_pool.open_dataset("zts_enc_pass", raw_key).is_ok() {
+                return Err(String::from("passphrase dataset opened with raw key"));
+            }
+
+            // Rotate zts_enc in place from Raw -> Passphrase using real ZfsDatasetWriter::change_key.
+            let rot_rw = FileDeviceMut::open(&enc_raw_img)
+                .map_err(|e| format!("open_rw `{enc_raw_img}`: {e}"))?;
+            let mut writer = ZfsDatasetWriter::open_with_key(rot_rw, "zts_enc", raw_key)
+                .map_err(|e| format!("open_with_key for change_key: {e}"))?;
+            let kc_summary = writer
+                .change_key(rotated_pass)
+                .map_err(|e| format!("change_key: {e}"))?;
+            if writer.key_epoch() == 0 {
+                return Err(String::from("change_key did not advance key_epoch"));
+            }
+
+            let rot_dev = FileDevice::open(&enc_raw_img)
+                .map_err(|e| format!("reopen `{enc_raw_img}`: {e}"))?;
+            let rot_pool = ZfsPool::open(&rot_dev).map_err(|e| format!("open rot pool: {e}"))?;
+            if rot_pool.open_dataset("zts_enc", raw_key).is_ok() {
+                return Err(String::from(
+                    "zts_enc accepted old raw key after change_key",
+                ));
+            }
+            if rot_pool.open_dataset("zts_enc", wrong_pass).is_ok() {
+                return Err(String::from(
+                    "zts_enc accepted wrong passphrase after change_key",
+                ));
+            }
+            let _ = rot_pool
+                .open_dataset("zts_enc", rotated_pass)
+                .map_err(|e| format!("rotated key failed: {e}"))?;
+            Ok(format!(
+                "wrong/missing/old keys rejected; change_key epoch={} txg={}",
+                kc_summary.key_epoch, kc_summary.txg_summary.committed_txg
+            ))
+        },
+    )?;
+
+    record_stage(
+        stages,
+        "encrypted_decrypt_and_zdb_clean",
+        "encrypted",
+        || {
+            let raw_dev =
+                FileDevice::open(&enc_raw_img).map_err(|e| format!("open `{enc_raw_img}`: {e}"))?;
+            let raw_pool = ZfsPool::open(&raw_dev).map_err(|e| format!("open pool: {e}"))?;
+            let head = raw_pool
+                .open_dataset("zts_enc", rotated_pass)
+                .map_err(|e| format!("decrypt head with rotated_pass: {e}"))?;
+            let zpl = ZplFilesystem::open(&raw_dev, &head).map_err(|e| format!("open ZPL: {e}"))?;
+            if read_file_by_name(&zpl, zpl.root_ino(), "secret_a.txt", secret_a.len())? != secret_a
+                || read_file_by_name(&zpl, zpl.root_ino(), "secret_b.bin", secret_b.len())?
+                    != secret_b
+            {
+                return Err(String::from(
+                    "encrypted head readback mismatch after change_key",
+                ));
+            }
+            let snap = raw_pool
+                .open_dataset("zts_enc@s1", rotated_pass)
+                .map_err(|e| format!("decrypt @s1 with rotated_pass: {e}"))?;
+            let snap_zpl =
+                ZplFilesystem::open(&raw_dev, &snap).map_err(|e| format!("snap ZPL: {e}"))?;
+            if read_file_by_name(
+                &snap_zpl,
+                snap_zpl.root_ino(),
+                "secret_a.txt",
+                secret_a.len(),
+            )? != secret_a
+            {
+                return Err(String::from(
+                    "encrypted @s1 readback mismatch after change_key",
+                ));
+            }
+            let clone = raw_pool
+                .open_dataset("zts_enc/clone1", raw_key)
+                .map_err(|e| format!("decrypt clone1: {e}"))?;
+            let clone_zpl =
+                ZplFilesystem::open(&raw_dev, &clone).map_err(|e| format!("clone ZPL: {e}"))?;
+            if read_file_by_name(
+                &clone_zpl,
+                clone_zpl.root_ino(),
+                "secret_a.txt",
+                secret_a.len(),
+            )? != secret_a
+            {
+                return Err(String::from("encrypted clone1 readback mismatch"));
+            }
+
+            let pass_dev = FileDevice::open(&enc_pass_img)
+                .map_err(|e| format!("open `{enc_pass_img}`: {e}"))?;
+            let pass_pool = ZfsPool::open(&pass_dev).map_err(|e| format!("open pass pool: {e}"))?;
+            let pass_ds = pass_pool
+                .open_dataset("zts_enc_pass", pass_key)
+                .map_err(|e| format!("decrypt pass head: {e}"))?;
+            let pass_zpl =
+                ZplFilesystem::open(&pass_dev, &pass_ds).map_err(|e| format!("pass ZPL: {e}"))?;
+            if read_file_by_name(&pass_zpl, pass_zpl.root_ino(), "pass_a.txt", pass_a.len())?
+                != pass_a
+            {
+                return Err(String::from("encrypted passphrase readback mismatch"));
+            }
+
+            let mut ro_dev = ReadOnlyScrubDevice(raw_dev);
+            let key_refs = [("zts_enc", rotated_pass), ("zts_enc/clone1", raw_key)];
+            let report = scrub_pool_with_keys(&mut ro_dev, false, &key_refs)
+                .map_err(|e| format!("scrub_pool_with_keys: {e}"))?;
+            let total_errors = report
+                .checksum_errors
+                .saturating_add(report.io_errors)
+                .saturating_add(report.unrecoverable_errors);
+            if report.blocks_examined == 0 || total_errors != 0 || report.valid_labels != 4 {
+                return Err(format!(
+                    "encrypted zdb mismatch: blocks={} total_errors={total_errors} valid_labels={}/4",
+                    report.blocks_examined, report.valid_labels
+                ));
+            }
+            Ok(format!(
+                "decrypted raw+pass+clone1; zdb blocks={} checksum_errors=0",
+                report.blocks_examined
+            ))
+        },
+    )?;
 
     Ok(())
 }

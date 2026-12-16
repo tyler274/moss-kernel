@@ -780,13 +780,13 @@ fn zts_suite_and_bench_simd_and_openzfs_zdb_oracle() {
     let zts_json = run_cli(&["zts-suite", "--keep-dir", zts_dir_str, "--json"]).unwrap();
     assert!(
         zts_json.contains("\"status\":\"PASS\"")
-            && zts_json.contains("\"stages_passed\":10,\"stages_total\":10")
+            && zts_json.contains("\"stages_passed\":13,\"stages_total\":13")
             && !zts_json.contains("\"passed\":false"),
         "zts-suite unexpected output: {zts_json}"
     );
 
-    // Live OpenZFS 2.4.5 differential verification on the surviving zts-suite pools.
-    for pool_name in ["zts_single", "zts_raidz1"] {
+    // Live OpenZFS 2.4.5 differential verification on all 4 surviving zts-suite pools.
+    for pool_name in ["zts_single", "zts_raidz1", "zts_enc", "zts_enc_pass"] {
         if let Ok(zdb_bbcc) = std::process::Command::new("zdb")
             .args(["-e", "-p", zts_dir_str, "-bbcc", pool_name])
             .output()
@@ -829,4 +829,71 @@ fn zts_suite_and_bench_simd_and_openzfs_zdb_oracle() {
             && !bench_json.contains("\"match\":false"),
         "bench-simd unexpected output: {bench_json}"
     );
+}
+
+#[test]
+fn dev_zfs_frame_and_zfs_diff_f_coverage() {
+    for cmd in ["pool_import", "pool_stats", "pool_scrub", "objset_stats"] {
+        let enc_json =
+            run_cli(&["dev-zfs-frame", "--encode", cmd, "--pool", "tank", "--json"]).unwrap();
+        assert!(enc_json.contains("\"roundtrip_ok\":true"), "{enc_json}");
+        let hex_start = enc_json.find("\"hex\":\"").unwrap() + 7;
+        let hex_end = hex_start + enc_json[hex_start..].find('"').unwrap();
+        let hex = &enc_json[hex_start..hex_end];
+        let rt_json = run_cli(&["dev-zfs-frame", "--roundtrip", hex, "--json"]).unwrap();
+        assert!(rt_json.contains("\"roundtrip_ok\":true"), "{rt_json}");
+    }
+    assert!(run_cli(&["dev-zfs-frame", "--roundtrip", "deadbeef"]).is_err());
+
+    let diff_img =
+        std::env::temp_dir().join(format!("moss-zfs-m6k-diff-{}.img", std::process::id()));
+    let diff_img_str = diff_img.to_str().unwrap();
+    {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&diff_img)
+            .unwrap();
+        f.set_len(128 * 1024 * 1024).unwrap();
+    }
+    run_cli(&["zpool", "create", "-f", "m6kdiff", diff_img_str]).unwrap();
+    let root_ino = {
+        let dev = moss_zfs::FileDevice::open(&diff_img).unwrap();
+        let pool = moss_zfs::ZfsPool::open(&dev).unwrap();
+        let ds = pool
+            .open_dataset("m6kdiff", moss_zfs::DatasetKey::None)
+            .unwrap();
+        let zpl = moss_zfs::ZplFilesystem::open(&dev, &ds).unwrap();
+        zpl.root_ino()
+    };
+    {
+        let rw = moss_zfs::FileDeviceMut::open(&diff_img).unwrap();
+        let mut writer = moss_zfs::ZfsDatasetWriter::open(rw, "m6kdiff").unwrap();
+        writer
+            .create_file(root_ino, "base.txt", 0o644, 0, 0, b"v1")
+            .unwrap();
+        writer.create_snapshot("s1").unwrap();
+        let dir_ino = writer.create_dir(root_ino, "sub", 0o755, 0, 0).unwrap();
+        writer
+            .create_file(dir_ino, "added.txt", 0o644, 0, 0, b"new")
+            .unwrap();
+        writer.commit_txg().unwrap();
+    }
+    let diff_out = run_cli(&["zfs", "diff", "-F", diff_img_str, "m6kdiff@s1", "m6kdiff"]).unwrap();
+    assert!(
+        diff_out.contains("+\t/\t/sub\n"),
+        "missing dir type in diff -F: {diff_out}"
+    );
+    assert!(
+        diff_out.contains("+\tF\t/sub/added.txt\n"),
+        "missing file type in diff -F: {diff_out}"
+    );
+    assert_eq!(moss_zfs_cli::zfs::diff_file_type_char(0o100_644), 'F');
+    assert_eq!(moss_zfs_cli::zfs::diff_file_type_char(0o040_755), '/');
+    assert_eq!(moss_zfs_cli::zfs::diff_file_type_char(0o120_777), '@');
+    assert_eq!(moss_zfs_cli::zfs::diff_file_type_char(0o010_644), '|');
+
+    let _ = std::fs::remove_file(&diff_img);
 }

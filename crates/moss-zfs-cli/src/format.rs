@@ -5,11 +5,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use moss_zfs::{
-    Blkptr, ChecksumAlgorithm, CompressionAlgo, DnodePhys, Dva, Endianness, FatZapValue, NvList,
-    NvValue, RaidzParity, S_IFDIR, SA_MAGIC, SPA_VERSION_FEATURES, SpaceMapOp, UBERBLOCK_MAGIC,
-    Uberblock, VDEV_LABEL_START_SIZE, VDEV_LABELS, ZEC_MAGIC, compute_block_checksum,
-    encode_fat_zap, encode_sm_debug, encode_sm1, encode_xdr_nvlist, raidz_generate_parity,
-    uberblock_size_for_ashift, vdev_label_offset, vdev_raidz_map_alloc,
+    Blkptr, ChecksumAlgorithm, CompressionAlgo, DatasetKey, DnodePhys, Dva, Endianness,
+    FatZapValue, NvList, NvValue, RaidzParity, S_IFDIR, SA_MAGIC, SPA_VERSION_FEATURES, SpaceMapOp,
+    UBERBLOCK_MAGIC, Uberblock, VDEV_LABEL_START_SIZE, VDEV_LABELS, WrappingKey, ZEC_MAGIC,
+    ZioCryptKey, ZioCryptSuite, compute_block_checksum, encode_fat_zap, encode_sm_debug,
+    encode_sm1, encode_xdr_nvlist, raidz_generate_parity, uberblock_size_for_ashift,
+    vdev_label_offset, vdev_raidz_map_alloc,
 };
 use moss_zfs_ioctl::{DevZfsTransportCodec, PoolCreateReq, ZfsIoctlRequest};
 
@@ -324,6 +325,36 @@ pub fn format_pool(
     disk_paths: &[String],
     force: bool,
 ) -> Result<(u64, usize), String> {
+    format_pool_inner(pool_name, ashift, nparity, disk_paths, force, None)
+}
+
+/// Format a new encrypted single-disk or RAIDZ1/2 ZFS pool (`Aes256Gcm`) across `disk_paths`.
+pub fn format_encrypted_pool(
+    pool_name: &str,
+    ashift: u8,
+    nparity: u8,
+    disk_paths: &[String],
+    force: bool,
+    crypto_key: &DatasetKey<'_>,
+) -> Result<(u64, usize), String> {
+    format_pool_inner(
+        pool_name,
+        ashift,
+        nparity,
+        disk_paths,
+        force,
+        Some(crypto_key),
+    )
+}
+
+fn format_pool_inner(
+    pool_name: &str,
+    ashift: u8,
+    nparity: u8,
+    disk_paths: &[String],
+    force: bool,
+    crypto_key: Option<&DatasetKey<'_>>,
+) -> Result<(u64, usize), String> {
     if disk_paths.is_empty() {
         return Err(String::from("at least one disk image path is required"));
     }
@@ -636,8 +667,80 @@ pub fn format_pool(
     let origin_snaps_bp =
         b.alloc_and_write(&origin_snaps_blk, DMU_OT_DSL_DATASET_SNAP_MAP, 0, 1)?;
 
-    let props_blk = encode_micro_zap(&[], 0x5a46_5313, 512, e)?;
+    let props_entries: Vec<(&str, u64)> = match crypto_key {
+        Some(DatasetKey::Raw(_)) => vec![("encryption", 8), ("keyformat", 1)],
+        Some(DatasetKey::Passphrase(_)) => vec![
+            ("encryption", 8),
+            ("keyformat", 3), // ZFS_KEYFORMAT_PASSPHRASE = 3
+            ("pbkdf2salt", 0x1122_3344_5566_7788),
+            ("pbkdf2iters", 1000),
+        ],
+        _ => Vec::new(),
+    };
+    let props_blk = encode_micro_zap(&props_entries, 0x5a46_5313, 512, e)?;
     let props_bp = b.alloc_and_write(&props_blk, DMU_OT_DSL_PROPS, 0, 1)?;
+
+    let (ddir_bp, dck_bp) = if let Some(ck) = crypto_key {
+        let (wkey, kf, salt_val, iters_val) = match ck {
+            DatasetKey::Raw(raw) => (
+                WrappingKey::from_raw_slice(raw).map_err(|err| format!("raw key: {err}"))?,
+                1u64,
+                0u64,
+                0u64,
+            ),
+            DatasetKey::Passphrase(pw) => (
+                WrappingKey::from_passphrase(pw, 0x1122_3344_5566_7788, 1000)
+                    .map_err(|err| format!("passphrase key: {err}"))?,
+                3u64,
+                0x1122_3344_5566_7788,
+                1000,
+            ),
+            _ => {
+                return Err(String::from(
+                    "unsupported DatasetKey for format_encrypted_pool",
+                ));
+            }
+        };
+        let crypt_key = ZioCryptKey::from_unwrapped(
+            ZioCryptSuite::Aes256Gcm,
+            1,
+            0xCAFE_BABE_0000_0001,
+            [0x11u8; 32],
+            [0x22u8; 64],
+        );
+        let wrapped = crypt_key
+            .wrap(&wkey, [0x44u8; 12])
+            .map_err(|err| format!("wrap key: {err}"))?;
+        let dck_entries = vec![
+            ("DSL_CRYPTO_SUITE", FatZapValue::U64(wrapped.suite as u64)),
+            ("DSL_CRYPTO_GUID", FatZapValue::U64(wrapped.guid)),
+            ("DSL_CRYPTO_VERSION", FatZapValue::U64(wrapped.version)),
+            ("DSL_CRYPTO_ROOT_DDOBJ", FatZapValue::U64(2)),
+            ("DSL_CRYPTO_REFCOUNT", FatZapValue::U64(1)),
+            (
+                "DSL_CRYPTO_MASTER_KEY_1",
+                FatZapValue::Bytes(&wrapped.master_key_enc),
+            ),
+            (
+                "DSL_CRYPTO_HMAC_KEY_1",
+                FatZapValue::Bytes(&wrapped.hmac_key_enc),
+            ),
+            ("DSL_CRYPTO_IV", FatZapValue::Bytes(&wrapped.iv)),
+            ("DSL_CRYPTO_MAC", FatZapValue::Bytes(&wrapped.mac)),
+            ("keyformat", FatZapValue::U64(kf)),
+            ("pbkdf2salt", FatZapValue::U64(salt_val)),
+            ("pbkdf2iters", FatZapValue::U64(iters_val)),
+        ];
+        let (dck_hdr, dck_leaf) = encode_fat_zap(&dck_entries, 0x5a46_5336, 16384, e)
+            .map_err(|err| format!("dck fat_zap: {err}"))?;
+        let dck_hdr_bp = b.alloc_and_write(&dck_hdr, 196, 0, 1)?;
+        let dck_leaf_bp = b.alloc_and_write(&dck_leaf, 196, 0, 1)?;
+        let ddir_zap = encode_micro_zap(&[("com.datto:crypto_key_obj", 36)], 0x5a46_5302, 512, e)?;
+        let ddir_bp = b.alloc_and_write(&ddir_zap, 196, 0, 1)?;
+        (Some(ddir_bp), Some((dck_hdr_bp, dck_leaf_bp)))
+    } else {
+        (None, None)
+    };
 
     let snap_blk = encode_micro_zap(&[], 0x5a46_5314, 512, e)?;
     let snap_bp = b.alloc_and_write(&snap_blk, DMU_OT_DSL_DATASET_SNAP_MAP, 0, 1)?;
@@ -710,8 +813,15 @@ pub fn format_pool(
     ddir_bonus[8..16].copy_from_slice(&e.write_u64(3));
     ddir_bonus[32..40].copy_from_slice(&e.write_u64(4));
     ddir_bonus[80..88].copy_from_slice(&e.write_u64(7));
+    if crypto_key.is_some() {
+        ddir_bonus[104..112].copy_from_slice(&e.write_u64(1)); // DD_FLAG_USED_BREAKDOWN
+    }
     let ddir_dn = DnodePhys {
-        dn_type: DMU_OT_DSL_DIR,
+        dn_type: if crypto_key.is_some() {
+            196 // DMU_OTN_ZAP_METADATA so OpenZFS treats root DSL_DIR as ZAP
+        } else {
+            DMU_OT_DSL_DIR
+        },
         dn_indblkshift: 14,
         dn_nlevels: 1,
         dn_nblkptr: 1,
@@ -723,8 +833,8 @@ pub fn format_pool(
         dn_bonuslen: 256,
         dn_extra_slots: 0,
         dn_maxblkid: 0,
-        dn_used: 0,
-        blkptrs: vec![Blkptr::zero()],
+        dn_used: ddir_bp.map_or(0, |bp| bp.dva[0].asize()),
+        blkptrs: vec![ddir_bp.unwrap_or_else(Blkptr::zero)],
         bonus: ddir_bonus,
         spill_bp: None,
         endian: e,
@@ -967,6 +1077,30 @@ pub fn format_pool(
     }
     write_dn(&mut mos_dnodes1, 2, &empty_bpobj_dn)?;
     write_dn(&mut mos_dnodes1, 3, &empty_bpobj_dn)?;
+    let mut mos_dnodes1_fill = 4u64;
+    if let Some((dck_hdr_bp, dck_leaf_bp)) = dck_bp {
+        let dck_dn = DnodePhys {
+            dn_type: 196,
+            dn_indblkshift: 17,
+            dn_nlevels: 1,
+            dn_nblkptr: 3,
+            dn_bonustype: 0,
+            dn_checksum: 0,
+            dn_compress: 0,
+            dn_flags: DNODE_FLAG_USED_BYTES,
+            dn_datablkszsec: 32,
+            dn_bonuslen: 0,
+            dn_extra_slots: 0,
+            dn_maxblkid: 1,
+            dn_used: dck_hdr_bp.dva[0].asize() + dck_leaf_bp.dva[0].asize(),
+            blkptrs: vec![dck_hdr_bp, dck_leaf_bp, Blkptr::zero()],
+            bonus: Vec::new(),
+            spill_bp: None,
+            endian: e,
+        };
+        write_dn(&mut mos_dnodes1, 4, &dck_dn)?;
+        mos_dnodes1_fill = 5;
+    }
 
     for (obj, bp) in [
         (23usize, ffr_bp),
@@ -978,7 +1112,13 @@ pub fn format_pool(
     }
 
     let mos_dnodes0_bp = b.write_block_at(mos_dnodes0_rel, &mos_dnodes, DMU_OT_DNODE, 0, 31)?;
-    let mos_dnodes1_bp = b.write_block_at(mos_dnodes1_rel, &mos_dnodes1, DMU_OT_DNODE, 0, 4)?;
+    let mos_dnodes1_bp = b.write_block_at(
+        mos_dnodes1_rel,
+        &mos_dnodes1,
+        DMU_OT_DNODE,
+        0,
+        mos_dnodes1_fill,
+    )?;
     let mos_dnodes2_bp =
         b.write_block_at(mos_dnodes2_rel, &vec![0u8; 16384], DMU_OT_DNODE, 0, 0)?;
     let mos_meta_dn = DnodePhys {
