@@ -78,7 +78,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     for img in &images {
         if show_labels {
-            dump_labels(img, out)?;
+            dump_labels(img, json, out)?;
         }
         if show_uberblocks {
             dump_uberblocks(img, out)?;
@@ -94,9 +94,45 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn dump_labels(path: &str, out: &mut dyn Write) -> Result<(), String> {
+fn dump_labels(path: &str, json: bool, out: &mut dyn Write) -> Result<(), String> {
     let dev = FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
     let probe: VdevProbe = probe_vdev(&dev).map_err(|e| format!("probe `{path}`: {e}"))?;
+
+    if json {
+        let valid_labels = probe.label_results.iter().filter(|r| r.is_ok()).count();
+        let path_esc = path.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = write!(
+            out,
+            "{{\"path\":\"{path_esc}\",\"valid_labels\":{valid_labels},\"labels\":["
+        );
+        for (idx, res) in probe.label_results.iter().enumerate() {
+            if idx > 0 {
+                let _ = write!(out, ",");
+            }
+            match res {
+                Ok(lbl) => {
+                    let c = &lbl.config;
+                    let vt = &c.vdev_tree;
+                    let name_esc = c.name.replace('\\', "\\\\").replace('"', "\\\"");
+                    let vtype_esc = vt.vdev_type.replace('\\', "\\\\").replace('"', "\\\"");
+                    let _ = write!(
+                        out,
+                        "{{\"index\":{idx},\"valid\":true,\"cksum_valid\":true,\"version\":{},\"name\":\"{name_esc}\",\"state\":{},\"txg\":{},\"pool_guid\":{},\"top_guid\":{},\"guid\":{},\"vdev_type\":\"{vtype_esc}\"}}",
+                        c.version, c.state, c.txg, c.pool_guid, c.top_guid, c.guid
+                    );
+                }
+                Err(e) => {
+                    let err_esc = e.to_string().replace('\\', "\\\\").replace('"', "\\\"");
+                    let _ = write!(
+                        out,
+                        "{{\"index\":{idx},\"valid\":false,\"error\":\"{err_esc}\"}}"
+                    );
+                }
+            }
+        }
+        let _ = writeln!(out, "]}}");
+        return Ok(());
+    }
 
     for (idx, res) in probe.label_results.iter().enumerate() {
         let _ = writeln!(out, "------------------------------------");
@@ -105,6 +141,7 @@ fn dump_labels(path: &str, out: &mut dyn Write) -> Result<(), String> {
                 let _ = writeln!(out, "LABEL {idx}");
                 let _ = writeln!(out, "------------------------------------");
                 let c = &lbl.config;
+                let _ = writeln!(out, "    cksum_valid: true");
                 let _ = writeln!(out, "    version: {}", c.version);
                 let _ = writeln!(out, "    name: '{}'", c.name);
                 let _ = writeln!(out, "    state: {}", c.state);

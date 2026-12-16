@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
-use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream};
+use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream, validate_recursive_drr_stream};
 use moss_zfs_ioctl::{DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, ZfsIoctlRequest};
 
 use crate::format_bytes;
@@ -522,6 +522,7 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut dry_run = false;
     let mut verbose = false;
     let mut parseable = false;
+    let mut replicate = false;
     let mut from_snap_arg: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut raw_key_path: Option<String> = None;
@@ -534,6 +535,7 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "-n" | "--dry-run" => dry_run = true,
             "-v" | "--verbose" => verbose = true,
             "-p" | "--parsable" => parseable = true,
+            "-R" | "--replicate" => replicate = true,
             "-i" => {
                 i += 1;
                 from_snap_arg = Some(
@@ -705,7 +707,59 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             }
         }
     }
-    let stream = enc.finish();
+    let mut stream = enc.finish();
+    if replicate {
+        let prefix = format!("{ds_name}/");
+        let datasets = pool
+            .list_datasets()
+            .map_err(|e| format!("list datasets for -R: {e}"))?;
+        for child in datasets {
+            if !child.name.starts_with(&prefix) {
+                continue;
+            }
+            let child_snaps = pool
+                .list_snapshots(&child.name)
+                .map_err(|e| format!("list snapshots `{}`: {e}", child.name))?;
+            for csnap in child_snaps {
+                let cspec = format!("{}@{}", child.name, csnap.name);
+                let c_opened = pool
+                    .open_dataset(&cspec, key_mat.as_dataset_key())
+                    .map_err(|e| format!("open child snapshot `{cspec}`: {e}"))?;
+                let c_zpl = ZplFilesystem::open(&dev, &c_opened)
+                    .map_err(|e| format!("open child ZPL `{cspec}`: {e}"))?;
+                let c_entries = c_zpl
+                    .readdir(c_zpl.root_ino())
+                    .map_err(|e| format!("readdir `{cspec}`: {e}"))?;
+                let mut c_enc = DrrStreamEncoder::begin(&cspec, csnap.guid, 0, csnap.creation_time)
+                    .map_err(|e| format!("encode child DRR_BEGIN: {e:?}"))?;
+                for ce in c_entries {
+                    if ce.name == "." || ce.name == ".." {
+                        continue;
+                    }
+                    if ce.d_type == 8 {
+                        let cdata = c_zpl
+                            .read_file_all(ce.ino)
+                            .map_err(|e| format!("read `{}` in `{cspec}`: {e}", ce.name))?;
+                        c_enc
+                            .push_object(ce.ino, 19, 131_072, &[])
+                            .map_err(|e| format!("encode child DRR_OBJECT: {e:?}"))?;
+                        if !cdata.is_empty() {
+                            c_enc
+                                .push_write(ce.ino, 0, &cdata)
+                                .map_err(|e| format!("encode child DRR_WRITE: {e:?}"))?;
+                        }
+                    } else {
+                        c_enc
+                            .push_object(ce.ino, 20, 131_072, &[])
+                            .map_err(|e| format!("encode child DRR_OBJECT: {e:?}"))?;
+                    }
+                }
+                stream.extend_from_slice(&c_enc.finish());
+            }
+        }
+        validate_recursive_drr_stream(&stream)
+            .map_err(|e| format!("validate recursive DRR stream: {e:?}"))?;
+    }
     let est_size = if from_label.is_some() {
         stream.len() as u64
     } else {

@@ -897,3 +897,145 @@ fn dev_zfs_frame_and_zfs_diff_f_coverage() {
 
     let _ = std::fs::remove_file(&diff_img);
 }
+
+#[test]
+fn send_r_zdb_l_and_scrub_pause_stop_oracle() {
+    let dir = std::env::temp_dir().join(format!("moss-zfs-m6l-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let img = dir.join("m6l.img");
+    let img_str = img.to_str().unwrap();
+    {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        f.set_len(128 * 1024 * 1024).unwrap();
+    }
+    run_cli(&["zpool", "create", "-f", "m6lsend", img_str]).unwrap();
+
+    let root_ino = {
+        let dev = moss_zfs::FileDevice::open(&img).unwrap();
+        let pool = moss_zfs::ZfsPool::open(&dev).unwrap();
+        let ds = pool
+            .open_dataset("m6lsend", moss_zfs::DatasetKey::None)
+            .unwrap();
+        let zpl = moss_zfs::ZplFilesystem::open(&dev, &ds).unwrap();
+        zpl.root_ino()
+    };
+    {
+        let rw = moss_zfs::FileDeviceMut::open(&img).unwrap();
+        let mut writer = moss_zfs::ZfsDatasetWriter::open(rw, "m6lsend").unwrap();
+        writer
+            .create_file(root_ino, "parent.txt", 0o644, 0, 0, b"parent-payload")
+            .unwrap();
+        writer.create_snapshot("s1").unwrap();
+        writer.create_clone("s1", "clone1").unwrap();
+    }
+    {
+        let c_root = {
+            let dev = moss_zfs::FileDevice::open(&img).unwrap();
+            let pool = moss_zfs::ZfsPool::open(&dev).unwrap();
+            let ds = pool
+                .open_dataset("m6lsend/clone1", moss_zfs::DatasetKey::None)
+                .unwrap();
+            let zpl = moss_zfs::ZplFilesystem::open(&dev, &ds).unwrap();
+            zpl.root_ino()
+        };
+        let rw = moss_zfs::FileDeviceMut::open(&img).unwrap();
+        let mut c_writer = moss_zfs::ZfsDatasetWriter::open(rw, "m6lsend/clone1").unwrap();
+        c_writer
+            .create_file(c_root, "child.txt", 0o644, 0, 0, b"child-payload")
+            .unwrap();
+        c_writer.create_snapshot("c1").unwrap();
+    }
+
+    // 1. zfs send -R recursive replication stream + validate_recursive_drr_stream + OpenZFS zstream dump
+    let rec_path = dir.join("rec.zfs");
+    let rec_str = rec_path.to_str().unwrap();
+    run_cli(&["zfs", "send", "-R", "-o", rec_str, img_str, "m6lsend@s1"]).unwrap();
+    let rec_bytes = std::fs::read(&rec_path).unwrap();
+    let summaries = moss_zfs_ioctl::drr::validate_recursive_drr_stream(&rec_bytes).unwrap();
+    assert_eq!(summaries.len(), 2, "expected parent + clone1 sub-streams");
+    assert_eq!(summaries[0].toname, "m6lsend@s1");
+    assert_eq!(summaries[1].toname, "m6lsend/clone1@c1");
+    if let Ok(zs) = std::process::Command::new("zstream")
+        .args(["dump", rec_str])
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&zs.stdout);
+        let stderr = String::from_utf8_lossy(&zs.stderr);
+        assert!(
+            zs.status.success(),
+            "zstream dump failed ({}): stdout={stdout} stderr={stderr}",
+            zs.status
+        );
+        assert!(stdout.contains("DRR_BEGIN") && stdout.contains("DRR_END"));
+    }
+
+    // 2. zpool scrub -p / -s
+    let pause_json = run_cli(&["zpool", "scrub", "-p", img_str, "--json"]).unwrap();
+    assert!(
+        pause_json.contains("\"action\":\"pause\"")
+            && pause_json.contains("\"scan_mode\":3")
+            && pause_json.contains("\"status\":\"paused\""),
+        "{pause_json}"
+    );
+    let stop_json = run_cli(&["zpool", "scrub", "-s", img_str, "--json"]).unwrap();
+    assert!(
+        stop_json.contains("\"action\":\"stop\"")
+            && stop_json.contains("\"scan_mode\":0")
+            && stop_json.contains("\"status\":\"stopped\""),
+        "{stop_json}"
+    );
+    assert!(run_cli(&["zpool", "scrub", "-p", "-s", img_str]).is_err());
+
+    // 3. zdb -l on single-disk (all 4 valid, then corrupt L1 -> 3 valid) + RAIDZ1 leaf disk
+    let lbl_json = run_cli(&["zdb", "-l", img_str, "--json"]).unwrap();
+    assert!(lbl_json.contains("\"valid_labels\":4"), "{lbl_json}");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
+        f.seek(SeekFrom::Start(256 * 1024 + 16 * 1024)).unwrap();
+        f.write_all(&[0u8; 4096]).unwrap();
+    }
+    let lbl_deg = run_cli(&["zdb", "-l", img_str, "--json"]).unwrap();
+    assert!(
+        lbl_deg.contains("\"valid_labels\":3") && lbl_deg.contains("\"index\":1,\"valid\":false"),
+        "{lbl_deg}"
+    );
+
+    let rz_disks: Vec<String> = (0..3)
+        .map(|i| {
+            let p = dir.join(format!("rz{i}.img"));
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap();
+            f.set_len(128 * 1024 * 1024).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    run_cli(&[
+        "zpool",
+        "create",
+        "-f",
+        "m6lrz",
+        "raidz1",
+        &rz_disks[0],
+        &rz_disks[1],
+        &rz_disks[2],
+    ])
+    .unwrap();
+    let rz_lbl = run_cli(&["zdb", "-l", &rz_disks[0], "--json"]).unwrap();
+    assert!(rz_lbl.contains("\"valid_labels\":4"), "{rz_lbl}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

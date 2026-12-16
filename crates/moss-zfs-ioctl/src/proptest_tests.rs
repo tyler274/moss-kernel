@@ -138,6 +138,14 @@ fn key_load_and_snapshot_validation_rules() {
             pool_name: "tank".into(),
             mode: ScanMode::ScrubRepair,
         }),
+        ZfsIoctlRequest::PoolScan(PoolScanReq {
+            pool_name: "tank".into(),
+            mode: crate::PoolScanFunc::ScrubPause,
+        }),
+        ZfsIoctlRequest::PoolScan(PoolScanReq {
+            pool_name: "tank".into(),
+            mode: crate::PoolScanFunc::None,
+        }),
         ZfsIoctlRequest::PoolScrub(PoolScanReq {
             pool_name: "tank".into(),
             mode: ScanMode::ScrubVerify,
@@ -237,4 +245,16 @@ fn key_load_and_snapshot_validation_rules() {
     assert_eq!(inc_summary.freeobjects_records, 1);
     assert_eq!(inc_summary.free_records, 1);
     assert_eq!(inc_summary.write_records, 1);
+
+    // Recursive DRR stream framing: parent + child sub-streams.
+    let mut parent = DrrStreamEncoder::begin("tank@s1", 0x3333, 0, 1_700_000_200).unwrap();
+    parent.push_object(2, 19, 131_072, &[]).unwrap();
+    parent.push_write(2, 0, b"parent-data").unwrap();
+    let mut rec_stream = parent.finish();
+    rec_stream.extend_from_slice(&inc_bytes);
+    let rec_summaries = crate::drr::validate_recursive_drr_stream(&rec_stream).unwrap();
+    assert_eq!(rec_summaries.len(), 2);
+    assert_eq!(rec_summaries[0].toname, "tank@s1");
+    assert_eq!(rec_summaries[1].toname, "tank/fs@s2");
+    assert_eq!(rec_summaries[1].fromguid, 0x1111);
 }

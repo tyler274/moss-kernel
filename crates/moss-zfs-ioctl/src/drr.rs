@@ -165,13 +165,38 @@ pub fn fletcher4_incremental(cksum: &mut [u64; 4], data: &[u8]) {
 
 /// Validates a complete OpenZFS send stream (`DRR_BEGIN` .. `DRR_END`).
 pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> {
+    let (summary, _) = validate_drr_stream_at(stream, 0, false)?;
+    Ok(summary)
+}
+
+/// Validates a recursive (`zfs send -R`) stream consisting of one or more concatenated
+/// `DRR_BEGIN..DRR_END` sub-streams, verifying each sub-stream's Fletcher-4 checksums.
+pub fn validate_recursive_drr_stream(stream: &[u8]) -> Result<Vec<DrrStreamSummary>, DrrError> {
     if stream.is_empty() {
         return Err(DrrError::MissingBegin);
     }
-    if stream.len() < DRR_RECORD_SIZE {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < stream.len() {
+        let (summary, next_off) = validate_drr_stream_at(stream, off, true)?;
+        out.push(summary);
+        off = next_off;
+    }
+    Ok(out)
+}
+
+fn validate_drr_stream_at(
+    stream: &[u8],
+    start: usize,
+    allow_trailing: bool,
+) -> Result<(DrrStreamSummary, usize), DrrError> {
+    if start >= stream.len() {
+        return Err(DrrError::MissingBegin);
+    }
+    if stream.len() - start < DRR_RECORD_SIZE {
         return Err(DrrError::Truncated);
     }
-    let mut off = 0usize;
+    let mut off = start;
     let mut seen_begin = false;
     let mut seen_end = false;
     let mut cksum = [0u64; 4];
@@ -337,6 +362,9 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
             fletcher4_incremental(&mut cksum, &stream[off..next_off]);
         }
         off = next_off;
+        if seen_end && allow_trailing {
+            break;
+        }
     }
 
     if !seen_begin {
@@ -345,8 +373,8 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
     if !seen_end {
         return Err(DrrError::MissingEnd);
     }
-    summary.total_stream_bytes = off;
-    Ok(summary)
+    summary.total_stream_bytes = off - start;
+    Ok((summary, off))
 }
 
 /// Deterministic `DRR_*` stream encoder for `zfs send` dry-run / stream synthesis.

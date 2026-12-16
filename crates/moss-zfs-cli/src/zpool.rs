@@ -7,7 +7,10 @@ use moss_zfs::{
     ScrubReport, ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys,
     vdev_label_offset,
 };
-use moss_zfs_ioctl::{DevZfsTransportCodec, PoolImportReq, PoolTrimReq, TrimCmd, ZfsIoctlRequest};
+use moss_zfs_ioctl::{
+    DevZfsTransportCodec, PoolImportReq, PoolScanFunc, PoolScanReq, PoolTrimReq, TrimCmd,
+    ZfsIoctlRequest,
+};
 
 use crate::key::SecretKeyMaterial;
 use crate::{ReadOnlyScrubDevice, format_bytes};
@@ -530,6 +533,8 @@ fn cmd_import_dir(
 
 fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut repair = false;
+    let mut pause = false;
+    let mut stop = false;
     let mut json = false;
     let mut raw_key_path: Option<String> = None;
     let mut passphrase: Option<String> = None;
@@ -539,6 +544,8 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--repair" => repair = true,
+            "-p" => pause = true,
+            "-s" => stop = true,
             "--json" => json = true,
             "--key" | "--raw-key-file" => {
                 i += 1;
@@ -562,6 +569,9 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         i += 1;
     }
 
+    if pause && stop {
+        return Err(String::from("cannot specify both -p (pause) and -s (stop)"));
+    }
     if images.is_empty() {
         return Err(String::from("missing pool image path"));
     }
@@ -578,6 +588,41 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 .map_err(|e| format!("list datasets `{img}`: {e}"))?;
             (pool_name, datasets)
         };
+
+        if pause || stop {
+            let mode = if pause {
+                PoolScanFunc::ScrubPause
+            } else {
+                PoolScanFunc::None
+            };
+            let req = ZfsIoctlRequest::PoolScan(PoolScanReq {
+                pool_name: pool_name.clone(),
+                mode,
+            });
+            let wire = DevZfsTransportCodec::encode_request(&req, 1, 0)
+                .map_err(|e| format!("encode PoolScanReq: {e:?}"))?;
+            let (_, decoded) = DevZfsTransportCodec::decode_request(&wire)
+                .map_err(|e| format!("decode PoolScanReq: {e:?}"))?;
+            if decoded != req {
+                return Err(String::from("PoolScanReq roundtrip mismatch"));
+            }
+            let (action, status) = if pause {
+                ("pause", "paused")
+            } else {
+                ("stop", "stopped")
+            };
+            if json {
+                let _ = writeln!(
+                    out,
+                    "{{\"pool\":\"{}\",\"action\":\"{action}\",\"scan_mode\":{},\"status\":\"{status}\"}}",
+                    json_escape(&pool_name),
+                    mode as u32,
+                );
+            } else {
+                let _ = writeln!(out, "scrub {status} on `{pool_name}`");
+            }
+            continue;
+        }
 
         let report = if repair {
             let mut dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;

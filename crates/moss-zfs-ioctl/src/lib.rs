@@ -316,15 +316,24 @@ pub enum ScanMode {
     ScrubVerify = 1,
     /// Scrub with label/mirror/RAIDZ repair.
     ScrubRepair = 2,
+    /// Pause an active scrub (`zpool scrub -p`).
+    ScrubPause = 3,
 }
 
+/// Alias matching OpenZFS `pool_scan_func_t` (`Scrub`, `ScrubPause`, `None`).
+pub type PoolScanFunc = ScanMode;
+
 impl ScanMode {
+    /// OpenZFS `POOL_SCAN_SCRUB` alias for [`ScanMode::ScrubVerify`].
+    pub const SCRUB: Self = Self::ScrubVerify;
+
     /// Parses a raw `u32` scan mode, failing closed on unknown values.
     pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
         match raw {
             0 => Ok(Self::None),
             1 => Ok(Self::ScrubVerify),
             2 => Ok(Self::ScrubRepair),
+            3 => Ok(Self::ScrubPause),
             _ => Err(IoctlError::InvalidScanMode),
         }
     }
