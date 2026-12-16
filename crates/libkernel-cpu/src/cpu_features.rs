@@ -76,8 +76,16 @@ impl CpuFeatureFlags {
     pub const SMAP: Self = Self(1 << 32);
     pub const UMIP: Self = Self(1 << 33);
     pub const PDPE1GB: Self = Self(1 << 34);
+    /// Platform Quality of Service Monitoring (`CPUID.07H.0:EBX[12]`).
+    pub const PQM: Self = Self(1 << 35);
+    /// Platform Quality of Service Enforcement (`CPUID.07H.0:EBX[15]`, `IA32_PQR_ASSOC`).
+    pub const PQE: Self = Self(1 << 36);
+    /// L3 Cache Allocation Technology (`PQE` + `CPUID.10H.0:EBX[1]`).
+    pub const CAT_L3: Self = Self(1 << 37);
+    /// Memory Bandwidth Allocation (`PQE` + `CPUID.10H.0:EBX[3]`).
+    pub const MBA: Self = Self(1 << 38);
 
-    const ALL_BITS: u64 = (1u64 << 35) - 1;
+    const ALL_BITS: u64 = (1u64 << 39) - 1;
 
     /// Returns the raw bitmask.
     #[inline]
@@ -140,6 +148,11 @@ pub struct CpuidRaw {
     pub leaf0d_0_edx: u32,
     pub leaf0d_1_eax: u32,
     pub leaf0d_1_ebx: u32,
+    pub leaf10_0_ebx: u32,
+    pub leaf10_1_eax: u32,
+    pub leaf10_1_edx: u32,
+    pub leaf10_3_eax: u32,
+    pub leaf10_3_edx: u32,
     pub ext8000_0001_edx: u32,
     pub ext8000_0007_edx: u32,
     pub ext8000_0008_ebx: u32,
@@ -205,6 +218,10 @@ pub struct CpuFeatures {
     pub hw_xcr0_mask: u64,
     pub xsave_max_size: usize,
     pub xsaves_compacted_size: usize,
+    pub cat_l3_cbm_bits: u8,
+    pub cat_l3_cos_max: u16,
+    pub mba_max_delay_pct: u16,
+    pub mba_cos_max: u16,
 }
 
 impl CpuFeatures {
@@ -262,6 +279,12 @@ impl CpuFeatures {
             }
             if (ebx & (1 << 10)) != 0 {
                 bits |= CpuFeatureFlags::INVPCID.bits();
+            }
+            if (ebx & (1 << 12)) != 0 {
+                bits |= CpuFeatureFlags::PQM.bits();
+            }
+            if (ebx & (1 << 15)) != 0 {
+                bits |= CpuFeatureFlags::PQE.bits();
             }
             if (ebx & (1 << 16)) != 0 {
                 bits |= CpuFeatureFlags::AVX512F.bits();
@@ -357,12 +380,36 @@ impl CpuFeatures {
             bits |= CpuFeatureFlags::CLZERO.bits();
         }
 
+        // M6.5d: AMD/Intel Platform QoS Enforcement (`IA32_PQR_ASSOC`, `CAT_L3`, `MBA`)
+        // gated strictly on CPUID.07H.0:EBX[15] (PQE) and CPUID.10H geometry.
+        let mut cat_l3_cbm_bits: u8 = 0;
+        let mut cat_l3_cos_max: u16 = 0;
+        let mut mba_max_delay_pct: u16 = 0;
+        let mut mba_cos_max: u16 = 0;
+        if (bits & CpuFeatureFlags::PQE.bits()) != 0 && raw.max_leaf >= 0x10 {
+            if (raw.leaf10_0_ebx & (1 << 1)) != 0 {
+                bits |= CpuFeatureFlags::CAT_L3.bits();
+                let cbm_len = ((raw.leaf10_1_eax & 0x1F) + 1) as u8;
+                cat_l3_cbm_bits = if cbm_len > 32 { 32 } else { cbm_len };
+                cat_l3_cos_max = (raw.leaf10_1_edx & 0xFFFF) as u16;
+            }
+            if (raw.leaf10_0_ebx & (1 << 3)) != 0 {
+                bits |= CpuFeatureFlags::MBA.bits();
+                mba_max_delay_pct = ((raw.leaf10_3_eax & 0xFFF) + 1) as u16;
+                mba_cos_max = (raw.leaf10_3_edx & 0xFFFF) as u16;
+            }
+        }
+
         Self {
             flags: CpuFeatureFlags::from_bits_truncate(bits),
             clflush_size,
             hw_xcr0_mask,
             xsave_max_size,
             xsaves_compacted_size,
+            cat_l3_cbm_bits,
+            cat_l3_cos_max,
+            mba_max_delay_pct,
+            mba_cos_max,
         }
     }
 
@@ -483,6 +530,77 @@ impl CpuFeatures {
             OneShotTimerMode::LegacyApicOneShot
         }
     }
+
+    /// Returns `true` when `IA32_PQR_ASSOC` (`0x0C8F`) enforcement (`PQE`) is
+    /// backed by hardware `CAT_L3` or `MBA`.
+    #[inline]
+    pub const fn supports_pqr_assoc(&self) -> bool {
+        self.flags.contains(CpuFeatureFlags::PQE)
+            && (self.flags.contains(CpuFeatureFlags::CAT_L3)
+                || self.flags.contains(CpuFeatureFlags::MBA))
+    }
+
+    /// Clamps a requested QoS Class of Service (`CLOSID`) to the hardware-supported
+    /// range, returning `None` if `PQR_ASSOC` QoS enforcement is unsupported.
+    #[inline]
+    pub const fn effective_clos_id(&self, requested_clos: u16) -> Option<u16> {
+        if !self.supports_pqr_assoc() {
+            return None;
+        }
+        let max_cos = match (
+            self.flags.contains(CpuFeatureFlags::CAT_L3),
+            self.flags.contains(CpuFeatureFlags::MBA),
+        ) {
+            (true, true) => {
+                if self.cat_l3_cos_max < self.mba_cos_max {
+                    self.cat_l3_cos_max
+                } else {
+                    self.mba_cos_max
+                }
+            }
+            (true, false) => self.cat_l3_cos_max,
+            (false, true) => self.mba_cos_max,
+            (false, false) => return None,
+        };
+        Some(if requested_clos > max_cos {
+            max_cos
+        } else {
+            requested_clos
+        })
+    }
+
+    /// Computes the hardware `IA32_PQR_ASSOC` (`MSR 0x0C8F`) value for `(clos_id, rmid)`.
+    ///
+    /// Both AMD PQoS and Intel RDT place `CLOSID` in `bits [63:32]` and
+    /// `RMID` in `bits [9:0]` (if `PQM` is absent, `rmid` is masked to `0`).
+    #[inline]
+    pub const fn encode_pqr_assoc(&self, requested_clos: u16, rmid: u16) -> Option<u64> {
+        let Some(clos) = self.effective_clos_id(requested_clos) else {
+            return None;
+        };
+        let eff_rmid = if self.flags.contains(CpuFeatureFlags::PQM) {
+            (rmid as u64) & 0x3FF
+        } else {
+            0
+        };
+        Some(((clos as u64) << 32) | eff_rmid)
+    }
+
+    /// Validates and masks an L3 Cache Bitmask (`CAT_L3`) against `cat_l3_cbm_bits`.
+    /// Returns `None` when `CAT_L3` is unsupported or the resulting mask is zero.
+    #[inline]
+    pub const fn sanitize_cat_l3_mask(&self, raw_mask: u32) -> Option<u32> {
+        if !self.flags.contains(CpuFeatureFlags::CAT_L3) || self.cat_l3_cbm_bits == 0 {
+            return None;
+        }
+        let valid_bits = if self.cat_l3_cbm_bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << self.cat_l3_cbm_bits) - 1
+        };
+        let masked = raw_mask & valid_bits;
+        if masked == 0 { None } else { Some(masked) }
+    }
 }
 
 #[cfg(test)]
@@ -502,6 +620,8 @@ mod tests {
                 | (1 << 7)
                 | (1 << 9)
                 | (1 << 10)
+                | (1 << 12)
+                | (1 << 15)
                 | (1 << 16)
                 | (1 << 17)
                 | (1 << 18)
@@ -517,6 +637,11 @@ mod tests {
             leaf0d_0_edx: 0,
             leaf0d_1_eax: (1 << 0) | (1 << 1) | (1 << 3), // XSAVEOPT|XSAVEC|XSAVES
             leaf0d_1_ebx: 2440,
+            leaf10_0_ebx: (1 << 1) | (1 << 3),       // CAT_L3 | MBA
+            leaf10_1_eax: 15,                        // 16 L3 cache ways (16 - 1)
+            leaf10_1_edx: 15,                        // 16 CLOS IDs (0..=15)
+            leaf10_3_eax: 89,                        // 90% max MBA delay
+            leaf10_3_edx: 7,                         // 8 MBA CLOS IDs (0..=7)
             ext8000_0001_edx: (1 << 26) | (1 << 27), // PDPE1GB|RDTSCP
             ext8000_0007_edx: 1 << 8,                // Invariant TSC
             ext8000_0008_ebx: 1 << 0,                // CLZERO
@@ -559,6 +684,24 @@ mod tests {
         let f = CpuFeatures::from_cpuid_raw(raw);
         assert!(!f.flags.contains(CpuFeatureFlags::CLZERO));
     }
+
+    #[test]
+    fn amd_pqos_pqr_assoc_clamping_and_gating() {
+        let f = CpuFeatures::from_cpuid_raw(zen5_raw());
+        assert!(f.supports_pqr_assoc());
+        assert_eq!(f.cat_l3_cbm_bits, 16);
+        assert_eq!(f.effective_clos_id(99), Some(7)); // min(cat=15, mba=7)
+        assert_eq!(f.encode_pqr_assoc(5, 0x123), Some((5u64 << 32) | 0x123));
+        assert_eq!(f.sanitize_cat_l3_mask(0x000F_FFFF), Some(0xFFFF));
+        assert_eq!(f.sanitize_cat_l3_mask(0), None);
+
+        let mut no_pqe = zen5_raw();
+        no_pqe.leaf7_0_ebx &= !(1 << 15);
+        let f_no_pqe = CpuFeatures::from_cpuid_raw(no_pqe);
+        assert!(!f_no_pqe.supports_pqr_assoc());
+        assert_eq!(f_no_pqe.encode_pqr_assoc(1, 1), None);
+        assert_eq!(f_no_pqe.sanitize_cat_l3_mask(0xF), None);
+    }
 }
 
 #[cfg(kani)]
@@ -582,6 +725,11 @@ mod kani_proofs {
             leaf0d_0_edx: kani::any(),
             leaf0d_1_eax: kani::any(),
             leaf0d_1_ebx: kani::any(),
+            leaf10_0_ebx: kani::any(),
+            leaf10_1_eax: kani::any(),
+            leaf10_1_edx: kani::any(),
+            leaf10_3_eax: kani::any(),
+            leaf10_3_edx: kani::any(),
             ext8000_0001_edx: kani::any(),
             ext8000_0007_edx: kani::any(),
             ext8000_0008_ebx: kani::any(),
@@ -650,6 +798,31 @@ mod kani_proofs {
                 assert!(!f.flags.contains(CpuFeatureFlags::TSC_DEADLINE));
                 assert!(!f.flags.contains(CpuFeatureFlags::ARAT));
             }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_cpu_features_pqr_assoc_strictly_gated_on_cpuid() {
+        let raw = any_cpuid_raw();
+        let req_clos: u16 = kani::any();
+        let rmid: u16 = kani::any();
+        let mask: u32 = kani::any();
+        let f = CpuFeatures::from_cpuid_raw(raw);
+
+        if let Some(pqr) = f.encode_pqr_assoc(req_clos, rmid) {
+            assert!(f.flags.contains(CpuFeatureFlags::PQE));
+            assert!(
+                f.flags.contains(CpuFeatureFlags::CAT_L3) || f.flags.contains(CpuFeatureFlags::MBA)
+            );
+            let clos = (pqr >> 32) as u16;
+            assert!(clos <= req_clos);
+            if !f.flags.contains(CpuFeatureFlags::PQM) {
+                assert_eq!(pqr & 0xFFFF_FFFF, 0);
+            }
+        }
+        if let Some(cbm) = f.sanitize_cat_l3_mask(mask) {
+            assert!(f.flags.contains(CpuFeatureFlags::CAT_L3));
+            assert_ne!(cbm, 0);
         }
     }
 }

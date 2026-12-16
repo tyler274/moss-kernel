@@ -6,6 +6,7 @@ use std::{
 };
 
 mod epoll;
+mod fault_policy;
 #[cfg(target_arch = "aarch64")]
 mod fpsimd;
 mod fs;

@@ -450,15 +450,27 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
         ctx.task_mut().ctx.save_user_ctx(&raw const user_state);
         {
             let task = ctx.shared();
-            let sig_set: crate::process::thread_group::signal::SigSet = sig.into();
-            let blocked = task.sig_mask.load().contains(sig_set);
-            let ignored = task.process.signals.lock_save_irq().is_ignored(sig);
-            if (blocked || ignored) && !task.process.tgid.is_init() {
-                crate::process::exit::kernel_exit_with_signal(task.clone(), sig, true);
-            } else {
-                const SI_KERNEL: i32 = 0x80;
-                *task.last_fault_info.lock_save_irq() = Some((sig, SI_KERNEL, frame.rip));
-                task.raise_task_signal(sig);
+            match crate::process::partition::try_recover_sync_fault(
+                task,
+                frame.vector as u32,
+                frame.rip,
+            ) {
+                crate::process::partition::FaultRecoveryOutcome::HandledAndResume => {}
+                crate::process::partition::FaultRecoveryOutcome::EscalateFailClosed => {
+                    crate::process::exit::kernel_exit_with_signal(task.clone(), sig, true);
+                }
+                crate::process::partition::FaultRecoveryOutcome::DefaultPosixSignal => {
+                    let sig_set: crate::process::thread_group::signal::SigSet = sig.into();
+                    let blocked = task.sig_mask.load().contains(sig_set);
+                    let ignored = task.process.signals.lock_save_irq().is_ignored(sig);
+                    if (blocked || ignored) && !task.process.tgid.is_init() {
+                        crate::process::exit::kernel_exit_with_signal(task.clone(), sig, true);
+                    } else {
+                        const SI_KERNEL: i32 = 0x80;
+                        *task.last_fault_info.lock_save_irq() = Some((sig, SI_KERNEL, frame.rip));
+                        task.raise_task_signal(sig);
+                    }
+                }
             }
         }
 

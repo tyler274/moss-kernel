@@ -247,6 +247,8 @@ async fn exec_elf(
         current_task.vm.replace(vm);
         current_task.vm.activate();
         *current_task.process.signals.lock_save_irq() = SignalActionState::new_default();
+        *ctx.shared().fault_recovery.lock_save_irq() =
+            crate::process::partition::TaskFaultRecovery::default();
     }
 
     // `CLONE_VFORK` parents must resume as soon as the child has stopped using

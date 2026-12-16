@@ -191,6 +191,16 @@ pub fn dispatch_userspace_task(frame: *mut UserCtx) {
                     continue;
                 }
 
+                let recovered = ctx
+                    .shared()
+                    .fault_recovery
+                    .lock_save_irq()
+                    .pending_recovered_ctx
+                    .take();
+                if let Some(recovered) = recovered {
+                    *ctx.task_mut().ctx.user_mut() = recovered;
+                }
+
                 while let Some(signal) = ctx.task().take_signal() {
                     let mut ptrace = ctx.task().ptrace.lock_save_irq();
                     if ptrace.trace_signal(signal, ctx.task().ctx.user()) {

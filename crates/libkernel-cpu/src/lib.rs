@@ -8,3 +8,4 @@
 pub mod cpu_features;
 pub mod fault_recovery;
 pub mod fpu_state;
+pub mod partition;

@@ -298,6 +298,15 @@ pub const BUS_ADRERR: i32 = 2;
 /// and `si_addr`. Forces immediate termination if blocked or ignored on a
 /// non-init process so user threads cannot spin indefinitely on the fault.
 pub fn deliver_sync_fault_signal(task: &Arc<Task>, sig: SigId, si_code: i32, fault_addr: VA) {
+    match crate::process::partition::try_recover_sync_fault(task, 14, fault_addr.value() as u64) {
+        crate::process::partition::FaultRecoveryOutcome::HandledAndResume => return,
+        crate::process::partition::FaultRecoveryOutcome::EscalateFailClosed => {
+            crate::process::exit::kernel_exit_with_signal(task.clone(), sig, true);
+            return;
+        }
+        crate::process::partition::FaultRecoveryOutcome::DefaultPosixSignal => {}
+    }
+
     let sig_bit: SigSet = sig.into();
     let blocked = task.sig_mask.load().contains(sig_bit);
     let ignored = task.process.signals.lock_save_irq().is_ignored(sig);

@@ -767,7 +767,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         145 => sys_sched_getscheduler(arg1 as _),
         146 => sys_sched_get_priority_max(arg1 as _),
         147 => sys_sched_get_priority_min(arg1 as _),
-        157 => sys_prctl(&ctx, arg1 as _, arg2, arg3).await,
+        157 => sys_prctl(&ctx, arg1 as _, arg2, arg3, arg4, arg5).await,
         158 => sys_arch_prctl(&mut ctx, arg1, arg2).await,
         161 => sys_chroot(&ctx, TUA::from_value(arg1 as _)).await,
         162 => sys_sync(&ctx).await,

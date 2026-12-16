@@ -40,6 +40,12 @@ pub const IA32_GS_BASE: u32 = 0xC000_0101;
 pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 /// IA32_TSC_AUX MSR (logical CPU ID returned by `RDTSCP` and `RDPID`).
 pub const IA32_TSC_AUX: u32 = 0xC000_0103;
+/// IA32_PQR_ASSOC MSR (AMD PQoS / Intel RDT active `CLOSID` + `RMID`).
+pub const IA32_PQR_ASSOC: u32 = 0x0000_0C8F;
+/// IA32_L3_MASK_0 MSR base (L3 Cache Allocation Technology CBM per CLOS).
+pub const IA32_L3_MASK_0: u32 = 0x0000_0C90;
+/// IA32_MBA_THRTL_0 MSR base (Memory Bandwidth Allocation delay per CLOS).
+pub const IA32_MBA_THRTL_0: u32 = 0x0000_0D50;
 
 /// IA32_EFER bit 0: System Call Extensions (SCE).
 pub const EFER_SCE: u64 = 1 << 0;
@@ -345,6 +351,8 @@ const XSAVE_MODE_XSAVES: u8 = 3;
 static CPU_FEATURES: OnceLock<CpuFeatures> = OnceLock::new();
 static ACTIVE_XCR0: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_XSAVE_MODE: AtomicU8 = AtomicU8::new(XSAVE_MODE_FXSAVE);
+static LAST_PQR_ASSOC: [AtomicU64; crate::arch::x86_64::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(u64::MAX) }; crate::arch::x86_64::percpu::MAX_CPUS];
 
 /// Probes x86_64 `CPUID` leaves and decodes them through `libkernel::cpu_features`.
 pub fn probe_cpu_features() -> CpuFeatures {
@@ -371,6 +379,27 @@ pub fn probe_cpu_features() -> CpuFeatures {
         (cpuid(0x0D, 0), cpuid(0x0D, 1))
     } else {
         (CpuidResult::default(), CpuidResult::default())
+    };
+    let has_pqe = (leaf7.ebx & (1 << 15)) != 0;
+    let (leaf10_0, leaf10_1, leaf10_3) = if max_leaf >= 0x10 && has_pqe {
+        let l0 = cpuid(0x10, 0);
+        let l1 = if (l0.ebx & (1 << 1)) != 0 {
+            cpuid(0x10, 1)
+        } else {
+            CpuidResult::default()
+        };
+        let l3 = if (l0.ebx & (1 << 3)) != 0 {
+            cpuid(0x10, 3)
+        } else {
+            CpuidResult::default()
+        };
+        (l0, l1, l3)
+    } else {
+        (
+            CpuidResult::default(),
+            CpuidResult::default(),
+            CpuidResult::default(),
+        )
     };
     let ext1 = if max_ext_leaf >= 0x8000_0001 {
         cpuid(0x8000_0001, 0)
@@ -404,6 +433,11 @@ pub fn probe_cpu_features() -> CpuFeatures {
         leaf0d_0_edx: leaf0d_0.edx,
         leaf0d_1_eax: leaf0d_1.eax,
         leaf0d_1_ebx: leaf0d_1.ebx,
+        leaf10_0_ebx: leaf10_0.ebx,
+        leaf10_1_eax: leaf10_1.eax,
+        leaf10_1_edx: leaf10_1.edx,
+        leaf10_3_eax: leaf10_3.eax,
+        leaf10_3_edx: leaf10_3.edx,
         ext8000_0001_edx: ext1.edx,
         ext8000_0007_edx: ext7.edx,
         ext8000_0008_ebx: ext8.ebx,
@@ -519,6 +553,52 @@ pub fn enable_cpu_features(cpu_id: usize) {
         };
         ACTIVE_XSAVE_MODE.store(mode_code, Ordering::Release);
     }
+}
+
+/// Applies `M6.5d` `IA32_PQR_ASSOC` (`CLOSID`/`RMID`) on context switch when
+/// hardware `PQE` + (`CAT_L3` or `MBA`) is advertised by `CPUID`.
+#[inline]
+pub fn apply_task_qos(clos_id: u16, rmid: u16) {
+    let features = cpu_features();
+    let Some(msr_val) = features.encode_pqr_assoc(clos_id, rmid) else {
+        return;
+    };
+    let cpu_id = crate::arch::x86_64::percpu::current_cpu_id();
+    if cpu_id >= LAST_PQR_ASSOC.len() {
+        return;
+    }
+    let prev = LAST_PQR_ASSOC[cpu_id].load(Ordering::Relaxed);
+    if prev != msr_val {
+        LAST_PQR_ASSOC[cpu_id].store(msr_val, Ordering::Relaxed);
+        // SAFETY: `encode_pqr_assoc` returned `Some` only when `PQE` + (`CAT_L3`|`MBA`)
+        // are set in `CPUID` and `clos_id` is clamped to `[0, cos_max]`.
+        unsafe { wrmsr(IA32_PQR_ASSOC, msr_val) };
+    }
+}
+
+/// Programs per-CLOS `CAT_L3` CBM / `MBA` throttling MSRs and activates
+/// `IA32_PQR_ASSOC` on the current CPU, gated strictly on `CpuFeatures`.
+pub fn program_qos_policy(
+    clos_id: u16,
+    rmid: u16,
+    cat_l3_cbm: Option<u32>,
+    mba_delay_pct: Option<u16>,
+) {
+    let features = cpu_features();
+    if let Some(cbm) = cat_l3_cbm
+        && features.flags.contains(CpuFeatureFlags::CAT_L3)
+        && clos_id <= features.cat_l3_cos_max
+    {
+        unsafe { wrmsr(IA32_L3_MASK_0 + (clos_id as u32), cbm as u64) };
+    }
+    if let Some(delay) = mba_delay_pct
+        && features.flags.contains(CpuFeatureFlags::MBA)
+        && clos_id <= features.mba_cos_max
+    {
+        let clamped = delay.min(features.mba_max_delay_pct);
+        unsafe { wrmsr(IA32_MBA_THRTL_0 + (clos_id as u32), clamped as u64) };
+    }
+    apply_task_qos(clos_id, rmid);
 }
 
 /// Initializes the 64-byte XSAVE header (`bytes[512..576]`) for an imminent

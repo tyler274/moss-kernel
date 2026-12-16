@@ -45,7 +45,9 @@ pub fn clone_sigtramp_page() -> Option<PageFrame> {
     Some(pfn)
 }
 
-/// Switches the active user address space (`CR3`) to `new`.
+/// Switches the active user address space (`CR3`) and `M6.5d` `PQR_ASSOC` QoS to `new`.
 pub fn context_switch(new: Arc<Task>) {
     new.vm.activate();
+    let (clos_id, rmid) = crate::process::partition::task_qos_ids(&new);
+    crate::arch::x86_64::cpu_ops::apply_task_qos(clos_id, rmid);
 }

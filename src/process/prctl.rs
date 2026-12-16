@@ -22,6 +22,10 @@ const PR_SET_SECCOMP: i32 = 22;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
 const PR_CAP_AMBIENT: i32 = 47;
+const PR_MOSS_SET_FAULT_POLICY: i32 = 0x4d4f_5353;
+const PR_MOSS_GET_FAULT_POLICY: i32 = 0x4d4f_5354;
+const PR_MOSS_SET_CHECKPOINT: i32 = 0x4d4f_5355;
+const PR_MOSS_SET_PARTITION_QOS: i32 = 0x4d4f_5356;
 
 #[derive(Debug)]
 enum AmbientCapOp {
@@ -114,7 +118,14 @@ async fn pr_cap_ambient(ctx: &ProcessCtx, op: u64, arg1: u64) -> Result<usize> {
     }
 }
 
-pub async fn sys_prctl(ctx: &ProcessCtx, op: i32, arg1: u64, arg2: u64) -> Result<usize> {
+pub async fn sys_prctl(
+    ctx: &ProcessCtx,
+    op: i32,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+) -> Result<usize> {
     match op {
         PR_SET_PDEATHSIG => {
             if arg1 > 64 {
@@ -169,6 +180,32 @@ pub async fn sys_prctl(ctx: &ProcessCtx, op: i32, arg1: u64, arg2: u64) -> Resul
             .load(core::sync::atomic::Ordering::Acquire)
             as usize),
         PR_CAP_AMBIENT => pr_cap_ambient(ctx, arg1, arg2).await,
+        PR_MOSS_SET_FAULT_POLICY => {
+            let policy = u32::try_from(arg1).map_err(|_| KernelError::InvalidValue)?;
+            #[allow(clippy::clone_on_copy)]
+            let snapshot = ctx.task().ctx.user().clone();
+            crate::process::partition::configure_fault_policy(
+                ctx.task(),
+                snapshot,
+                policy,
+                arg2,
+                arg3,
+                arg4,
+            )
+        }
+        PR_MOSS_GET_FAULT_POLICY => Ok(ctx.task().fault_recovery.lock_save_irq().policy as usize),
+        PR_MOSS_SET_CHECKPOINT => {
+            #[allow(clippy::clone_on_copy)]
+            let snapshot = ctx.task().ctx.user().clone();
+            crate::process::partition::arm_checkpoint(ctx.task(), snapshot, arg1, arg2)
+        }
+        PR_MOSS_SET_PARTITION_QOS => {
+            let clos = u16::try_from(arg1).map_err(|_| KernelError::InvalidValue)?;
+            let rmid = u16::try_from(arg2).map_err(|_| KernelError::InvalidValue)?;
+            let cbm = u32::try_from(arg3).map_err(|_| KernelError::InvalidValue)?;
+            let mba = u16::try_from(arg4).map_err(|_| KernelError::InvalidValue)?;
+            crate::process::partition::configure_partition_qos(ctx.task(), clos, rmid, cbm, mba)
+        }
         _ => {
             log::debug!("Unsupported prctl op: {op}");
             Err(KernelError::InvalidValue)
