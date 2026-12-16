@@ -433,13 +433,17 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
 
             // A new VMRUN must discard the old executable shadow and reflect
             // the now-absent L1 leaf, not install an identity mapping.
+            // Restart at the page boundary: EXITINFO2 reports the faulting
+            // physical address, not the saved RIP of the earlier CPUID.
+            guest(0x1578).cast::<u64>().write_volatile(0xa000);
             guest(0x5050).cast::<u64>().write_volatile(0);
             regs[16] = 0x6000;
             assert_eq!(libc::ioctl(vcpu, KVM_SET_REGS, &raw const regs), 0);
             run_once(5);
             assert_eq!(guest(0x1070).cast::<u64>().read_volatile(), 0x400);
             assert_eq!(guest(0x1078).cast::<u64>().read_volatile() & 1, 0);
-            assert_eq!(guest(0x1080).cast::<u64>().read_volatile(), 0xa00a);
+            assert_eq!(guest(0x1578).cast::<u64>().read_volatile(), 0xa000);
+            assert_eq!(guest(0x1080).cast::<u64>().read_volatile(), 0xa000);
             libc::munmap(run.cast(), 4096);
             libc::close(vcpu);
             libc::munmap(mem, RAM_SIZE);
