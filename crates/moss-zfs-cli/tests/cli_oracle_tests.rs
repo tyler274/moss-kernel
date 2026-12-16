@@ -943,37 +943,35 @@ fn scrub_wait_and_recursive_descending_sort() {
     {
         let rw = moss_zfs::FileDeviceMut::open(&img).unwrap();
         let mut writer = moss_zfs::ZfsDatasetWriter::open(rw, "m6m").unwrap();
-        writer.create_snapshot("s1").unwrap();
-        writer.create_clone("s1", "child").unwrap();
+        writer.create_snapshot("z").unwrap();
+        writer.create_snapshot("a").unwrap();
+        writer.create_clone("a", "child").unwrap();
     }
     let scrub = run_cli(&["zpool", "scrub", "-w", "--json", path]).unwrap();
     assert!(scrub.contains("\"status\":\"clean\""), "{scrub}");
     assert!(!scrub.contains("\"blocks_examined\":0,"));
     assert_eq!(scrub, run_cli(&["zpool", "scrub", "--json", path]).unwrap());
-    let names = run_cli(&[
-        "zfs", "list", "-r", "-S", "name", "-t", "all", "-H", "-o", "name", path,
-    ])
-    .unwrap();
-    assert_eq!(names, "m6m@s1\nm6m/child\nm6m\n");
+    let names = |key: &str| {
+        run_cli(&[
+            "zfs", "list", "-r", "-S", key, "-t", "all", "-H", "-o", "name", path,
+        ])
+        .unwrap()
+    };
+    assert_eq!(names("name"), "m6m@z\nm6m@a\nm6m/child\nm6m\n");
     let by_avail = run_cli(&[
         "zfs", "list", "-r", "-S", "avail", "-S", "name", "-t", "all", "-H", "-o", "name", path,
     ])
     .unwrap();
-    assert_eq!(by_avail, "m6m/child\nm6m\nm6m@s1\n");
-    let tied = run_cli(&[
-        "zfs",
-        "list",
-        "-r",
-        "-S",
-        "available",
-        "-H",
-        "-o",
-        "name",
-        path,
-    ])
-    .unwrap();
-    assert_eq!(tied, "m6m\nm6m/child\n");
+    assert_eq!(by_avail, "m6m/child\nm6m\nm6m@z\nm6m@a\n");
+    let tied = [names("encryption"), names("available")];
     std::fs::remove_file(img).unwrap();
+    assert_eq!(
+        tied,
+        [
+            "m6m\nm6m@z\nm6m@a\nm6m/child\n",
+            "m6m\nm6m/child\nm6m@z\nm6m@a\n"
+        ]
+    );
 }
 
 #[test]

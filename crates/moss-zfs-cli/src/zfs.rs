@@ -53,6 +53,7 @@ struct ListRow {
     available: Option<u64>, // Not applicable to snapshots.
     referenced: u64,
     creation: u64,
+    snapshot_txg: Option<u64>,
     encrypted: bool,
 }
 
@@ -65,6 +66,15 @@ enum ListValue<'a> {
 }
 
 impl ListRow {
+    // Within a dataset, the filesystem precedes its snapshots in creation order.
+    fn tie_breaker(&self) -> (&str, Option<u64>) {
+        let dataset = self
+            .name
+            .split_once('@')
+            .map_or(self.name.as_str(), |(ds, _)| ds);
+        (dataset, self.snapshot_txg)
+    }
+
     // Sort on raw properties, independent of display columns and byte rounding.
     fn value(&self, property: &str) -> ListValue<'_> {
         use ListValue::*;
@@ -197,6 +207,7 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                     available: Some(avail),
                     referenced: ds.referenced_bytes,
                     creation: ds.creation_time,
+                    snapshot_txg: None,
                     encrypted: ds.is_encrypted,
                 });
             }
@@ -208,6 +219,7 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                         available: None,
                         referenced: snap.referenced_bytes,
                         creation: snap.creation_time,
+                        snapshot_txg: Some(snap.creation_txg),
                         encrypted: ds.is_encrypted,
                     });
                 }
@@ -221,7 +233,7 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 .iter()
                 .map(|key| b.value(key))
                 .cmp(sort_keys.iter().map(|key| a.value(key)))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.tie_breaker().cmp(&b.tie_breaker()))
         });
     }
     for row in rows {
