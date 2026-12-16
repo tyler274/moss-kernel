@@ -122,6 +122,11 @@ impl ZilHeader {
     pub const fn has_active_log(&self) -> bool {
         !self.zh_log.is_hole()
     }
+
+    /// The replay checkpoint includes the record at the checkpoint itself.
+    pub(crate) const fn needs_replay(&self, seq: u64) -> bool {
+        seq > self.zh_replay_seq
+    }
 }
 
 /// Common 32-byte OpenZFS `lr_t` ZIL log record header.
@@ -577,7 +582,7 @@ pub fn scan_zil_chain<D: BlockDevice>(
             break;
         };
         for r in recs {
-            if r.seq > header.zh_replay_seq {
+            if header.needs_replay(r.seq) {
                 all_records.push(r);
             }
         }

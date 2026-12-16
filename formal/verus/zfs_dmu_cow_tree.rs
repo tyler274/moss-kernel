@@ -90,4 +90,48 @@ pub proof fn lemma_cow_step_allocates_fresh_node(
 {
 }
 
+// A CoW parent is published no earlier than either child. Unlike a bound on
+// the whole store, this permits new writes alongside an older snapshot tree.
+pub open spec fn birth_ordered(store: Map<nat, DmuNode>) -> bool {
+    forall|id: nat| #[trigger] store.dom().contains(id) && store[id].level > 0 ==> {
+        let n = store[id];
+        store[n.child0].birth_txg <= n.birth_txg && store[n.child1].birth_txg <= n.birth_txg
+    }
+}
+
+// Model should_free_replaced_bp, not append-only storage: physically remove
+// a replaced block newer than the latest snapshot. Every older snapshot root
+// retains its entire path and payload, even when roots share subtrees.
+pub proof fn lemma_reclaim_preserves_snapshot(
+    store: Map<nat, DmuNode>, root: nat, target: nat, fuel: nat,
+    latest_snap: nat, replaced: nat,
+)
+    requires
+        birth_ordered(store),
+        store[root].birth_txg <= latest_snap,
+        store.dom().contains(replaced),
+        store[replaced].birth_txg > latest_snap,
+        reachable_from(store, root, target, fuel),
+    ensures
+        target != replaced,
+        store.dom().contains(target),
+        store[target].birth_txg <= latest_snap,
+        store.remove(replaced)[target] == store[target],
+        reachable_from(store.remove(replaced), root, target, fuel),
+    decreases fuel
+{
+    assert(store.dom().contains(root));
+    assert(root != replaced);
+    let n = store[root];
+    assert(store.remove(replaced)[root] == n);
+    if root != target {
+        let rest = (fuel - 1) as nat;
+        if reachable_from(store, n.child0, target, rest) {
+            lemma_reclaim_preserves_snapshot(store, n.child0, target, rest, latest_snap, replaced);
+        } else {
+            lemma_reclaim_preserves_snapshot(store, n.child1, target, rest, latest_snap, replaced);
+        }
+    }
+}
+
 } // verus!

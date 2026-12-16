@@ -4,6 +4,9 @@
 //! explicit unwind bounds) and mirrored by an executable `#[cfg(test)]` twin so
 //! `cargo test` validates the exact same properties on every host run.
 
+#[cfg(any(kani, test))]
+mod roundtrip;
+
 #[cfg(kani)]
 mod kani_proofs {
     use core::cmp::Ordering;
@@ -350,7 +353,7 @@ mod kani_proofs {
         // into this harness (LZ4 is verified independently in `kani_lz4_bounds_panic_free`).
         let (raw_buf, got_psize) = bp.embedded_payload().unwrap();
         assert_eq!(got_psize, psize as usize);
-        let mut out = [0u8; 4];
+        let mut out = [0xa5u8; 4];
         let res = match comp {
             CompressionAlgo::Off => {
                 if lsize == psize {
@@ -365,8 +368,23 @@ mod kani_proofs {
             }
             _ => unreachable!(),
         };
-        if res.is_ok() {
-            assert!(lsize <= 4);
+        let bytes = bp.dva[0].words[0].to_le_bytes();
+        for i in 0..4 {
+            assert_eq!(raw_buf[i], bytes[i]);
+            if i >= lsize as usize {
+                assert_eq!(out[i], 0xa5);
+            } else if comp == CompressionAlgo::Off && res.is_ok() {
+                assert_eq!(out[i], bytes[i]);
+            }
+        }
+        if comp == CompressionAlgo::Off {
+            assert_eq!(res.is_ok(), lsize == psize);
+        } else if psize == 1 {
+            // A single ZLE byte can only encode one complete zero run.
+            assert_eq!(res.is_ok(), u64::from(bytes[0]) == 63 + lsize);
+            if res.is_ok() {
+                assert_eq!(out[lsize as usize - 1], 0);
+            }
         }
     }
 
@@ -1672,6 +1690,19 @@ mod host_twins {
         assert_eq!(probe.active_uberblock.slot_index, 19);
         assert_eq!(probe.scan_stats.valid_uberblocks, 8);
         assert_eq!(probe.scan_stats.corrupted_slots, 0);
+
+        // Any one complete label suffices, including either trailing label.
+        for (index, &base) in bases.iter().enumerate() {
+            let mut single = vec![0u8; dev_size];
+            let start = base as usize;
+            let end = start + crate::VDEV_LABEL_SIZE;
+            single[start..end].copy_from_slice(&img[start..end]);
+            let recovered = probe_vdev(&SliceDevice::new(&single)).unwrap();
+            assert_eq!(recovered.valid_label_count(), 1);
+            assert_eq!(recovered.best_label().label_index, index);
+            assert_eq!(recovered.best_label().config, probe.best_label().config);
+            assert_eq!(recovered.active_uberblock.uberblock, ub_best);
+        }
 
         // Capped election selects TXG 12
         let capped = probe_vdev_with_max_txg(&dev, Some(15)).unwrap();

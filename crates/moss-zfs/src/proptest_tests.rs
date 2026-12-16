@@ -29,7 +29,7 @@ use crate::{
 
 fn base_synthetic_pool() -> &'static [u8] {
     static BASE: OnceLock<Vec<u8>> = OnceLock::new();
-    BASE.get_or_init(common::build_minimal_synthetic_pool)
+    BASE.get_or_init(common::build_snapshot_stress_pool)
         .as_slice()
 }
 

@@ -319,6 +319,7 @@ fn build_sa_attr_zap_blocks(endian: Endianness) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 fn build_pool_disks(
     raidz: Option<(RaidzParity, usize)>,
     crypto: Option<DatasetKey<'_>>,
+    mos_block_size: usize,
 ) -> Vec<Vec<u8>> {
     let mut b = PoolBuilder::new(raidz);
     let e = b.endian;
@@ -529,7 +530,7 @@ fn build_pool_disks(
 
     let sm0_asize = b.asize_for(BLK_SZ);
     let sm0_rel = b.alloc_span(sm0_asize);
-    let mos_dn_asize = b.asize_for(16384);
+    let mos_dn_asize = b.asize_for(mos_block_size);
     let mos_dnodes0_rel = b.alloc_span(mos_dn_asize);
     let mos_dnodes1_rel = b.alloc_span(mos_dn_asize);
     let mos_dnodes2_rel = b.alloc_span(mos_dn_asize);
@@ -545,7 +546,7 @@ fn build_pool_disks(
     sm0_blk[8..16].copy_from_slice(&e.write_u64(alloc_w));
     let sm0_bp = b.write_block_at(sm0_rel, sm0_asize, &sm0_blk, DMU_OT_SPACE_MAP, 0, 1);
 
-    let mut mos_dnodes = vec![0u8; 16384];
+    let mut mos_dnodes = vec![0u8; mos_block_size];
     write_dn(
         &mut mos_dnodes,
         1,
@@ -767,7 +768,7 @@ fn build_pool_disks(
     let mos_dnodes1_bp = b.write_block_at(
         mos_dnodes1_rel,
         mos_dn_asize,
-        &vec![0u8; 16384],
+        &vec![0u8; mos_block_size],
         DMU_OT_DNODE,
         0,
         0,
@@ -775,7 +776,7 @@ fn build_pool_disks(
     let mos_dnodes2_bp = b.write_block_at(
         mos_dnodes2_rel,
         mos_dn_asize,
-        &vec![0u8; 16384],
+        &vec![0u8; mos_block_size],
         DMU_OT_DNODE,
         0,
         0,
@@ -789,7 +790,7 @@ fn build_pool_disks(
         dn_checksum: 0,
         dn_compress: 0,
         dn_flags: DNODE_FLAG_USED_BYTES,
-        dn_datablkszsec: (16384 / 512) as u16,
+        dn_datablkszsec: (mos_block_size / 512) as u16,
         dn_bonuslen: 0,
         dn_extra_slots: 0,
         dn_maxblkid: 2,
@@ -913,13 +914,20 @@ fn build_pool_disks(
 
 /// Build a self-contained 8 MiB single-vdev OpenZFS pool containing dataset `"testpool"`.
 pub fn build_minimal_synthetic_pool() -> Vec<u8> {
-    build_pool_disks(None, None).into_iter().next().unwrap()
+    build_pool_disks(None, None, 16384).pop().unwrap()
+}
+
+/// The writer reserves objects 0..64. Three 16 KiB MOS blocks leave only
+/// 32 slots, too few for four clones and three snapshots. Double the block
+/// size for the stateful oracle without changing the minimal fixtures.
+pub fn build_snapshot_stress_pool() -> Vec<u8> {
+    build_pool_disks(None, None, 32768).pop().unwrap()
 }
 
 /// Build a self-contained multi-disk RAIDZ1/RAIDZ2 OpenZFS pool (`8 MiB` per disk)
 /// containing dataset `"testpool"`.
 pub fn build_minimal_synthetic_raidz_pool(parity: RaidzParity, dcols: usize) -> Vec<Vec<u8>> {
-    build_pool_disks(Some((parity, dcols)), None)
+    build_pool_disks(Some((parity, dcols)), None, 16384)
 }
 
 /// Build a self-contained multi-disk encrypted (`AES-256-GCM`) RAIDZ1/RAIDZ2 OpenZFS pool
@@ -929,5 +937,5 @@ pub fn build_minimal_synthetic_encrypted_raidz_pool(
     dcols: usize,
     key: DatasetKey<'_>,
 ) -> Vec<Vec<u8>> {
-    build_pool_disks(Some((parity, dcols)), Some(key))
+    build_pool_disks(Some((parity, dcols)), Some(key), 16384)
 }

@@ -1880,7 +1880,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             let (next_bp, blk_recs) = decoded.ok_or(last_err)?;
             zil_bps.push(cur_bp);
             for rec in blk_recs {
-                if rec.seq > hdr.zh_replay_seq {
+                if hdr.needs_replay(rec.seq) {
                     records.push(rec);
                 }
             }

@@ -27,7 +27,10 @@ tokenized_state_machine! {
             #[sharding(variable)]
             pub dirty_syncing: Set<nat>,
             #[sharding(variable)]
-            pub committed: Set<nat>,
+            pub committed: Set<(nat, nat)>,
+            // Count a re-dirtied buffer as a distinct obligation in each TXG.
+            #[sharding(variable)]
+            pub submitted: Set<(nat, nat)>,
         }
 
         init! {
@@ -41,6 +44,7 @@ tokenized_state_machine! {
                 init dirty_quiescing = Set::empty();
                 init dirty_syncing = Set::empty();
                 init committed = Set::empty();
+                init submitted = Set::empty();
             }
         }
 
@@ -50,6 +54,7 @@ tokenized_state_machine! {
                 require(!pre.dirty_quiescing.contains(buf_id));
                 require(!pre.dirty_syncing.contains(buf_id));
                 update dirty_open = pre.dirty_open.insert(buf_id);
+                update submitted = pre.submitted.insert((pre.open_txg, buf_id));
             }
         }
 
@@ -82,7 +87,7 @@ tokenized_state_machine! {
                 update ub_txg = new_ub;
                 update ub_rings = pre.ub_rings.update(ring_idx, new_ub);
                 update syncing_txg = None;
-                update committed = pre.committed.union(pre.dirty_syncing);
+                update committed = pre.committed.union(pre.dirty_syncing.map(|id: nat| (new_ub, id)));
                 update dirty_syncing = Set::empty();
             }
         }
@@ -108,6 +113,19 @@ tokenized_state_machine! {
             self.dirty_open.disjoint(self.dirty_quiescing)
             && self.dirty_open.disjoint(self.dirty_syncing)
             && self.dirty_quiescing.disjoint(self.dirty_syncing)
+        }
+
+        #[invariant]
+        pub fn inv_dirty_accounting(&self) -> bool {
+            &&& (self.quiescing_txg.is_none() ==> self.dirty_quiescing.is_empty())
+            &&& (self.syncing_txg.is_none() ==> self.dirty_syncing.is_empty())
+            &&& (forall|e: (nat, nat)| #[trigger] self.committed.contains(e) ==> e.0 <= self.ub_txg)
+            &&& (forall|e: (nat, nat)| #[trigger] self.submitted.contains(e) <==> (
+                self.committed.contains(e)
+                || (e.0 == self.open_txg && self.dirty_open.contains(e.1))
+                || (Some(e.0) == self.quiescing_txg && self.dirty_quiescing.contains(e.1))
+                || (Some(e.0) == self.syncing_txg && self.dirty_syncing.contains(e.1))
+            ))
         }
 
         #[invariant]
@@ -144,7 +162,58 @@ pub proof fn theorem_zfs_txg_crash_prefix_and_no_loss(s: ZfsTxgProtocol::State)
         s.ub_rings.len() == 4,
         forall|i: int| 0 <= i < 4 ==> s.ub_rings[i] <= s.ub_txg,
         s.dirty_open.disjoint(s.dirty_quiescing) && s.dirty_open.disjoint(s.dirty_syncing),
+        forall|e: (nat, nat)| #[trigger] s.committed.contains(e) <==>
+            s.submitted.contains(e) && e.0 <= s.ub_txg,
 {
+}
+
+// A logical block write publishes one fresh physical address. `payloads`
+// may also contain unrelated writes in the same TXG. Before flush any subset
+// can be durable, in any order; after flush any subset of labels can advance.
+pub open spec fn read_view(disk: Map<nat, nat>, root: Map<nat, nat>) -> Map<nat, nat> {
+    Map::new(root.dom(), |logical: nat| disk[root[logical]])
+}
+
+pub open spec fn view_backed(disk: Map<nat, nat>, root: Map<nat, nat>) -> bool {
+    forall|i: nat| #[trigger] root.dom().contains(i) ==> disk.dom().contains(root[i])
+}
+
+pub proof fn lemma_cow_write_crash_refinement(
+    old: Map<nat, nat>, root: Map<nat, nat>, payloads: Map<nat, nat>,
+    durable: Set<nat>, flushed: bool, labels: Seq<bool>,
+    logical: nat, fresh: nat, value: nat,
+)
+    requires
+        view_backed(old, root),
+        old.dom().disjoint(payloads.dom()),
+        payloads.dom().contains(fresh), payloads[fresh] == value,
+        flushed ==> payloads.dom().subset_of(durable),
+        labels.len() == 4,
+        forall|i: int| 0 <= i < 4 && labels[i] ==> flushed,
+    ensures ({
+        let disk = old.union_prefer_right(payloads.restrict(durable));
+        let published = exists|i: int| 0 <= i < 4 && labels[i];
+        let recovered = if published { root.insert(logical, fresh) } else { root };
+        &&& read_view(disk, root) == read_view(old, root)
+        &&& view_backed(disk, recovered)
+        &&& read_view(disk, recovered) == if published {
+            read_view(old, root).insert(logical, value)
+        } else { read_view(old, root) }
+    }),
+{
+    let disk = old.union_prefer_right(payloads.restrict(durable));
+    assert forall|i: nat| #[trigger] root.dom().contains(i) implies
+        disk.dom().contains(root[i]) && disk[root[i]] == old[root[i]] by {
+        assert(old.dom().contains(root[i]));
+        assert(!payloads.dom().contains(root[i]));
+    }
+    assert(read_view(disk, root) =~= read_view(old, root));
+    if exists|i: int| 0 <= i < 4 && labels[i] {
+        assert(flushed);
+        assert(durable.contains(fresh));
+        assert(disk[fresh] == value);
+        assert(read_view(disk, root.insert(logical, fresh)) =~= read_view(old, root).insert(logical, value));
+    }
 }
 
 } // verus!
