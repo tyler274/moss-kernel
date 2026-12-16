@@ -16,14 +16,17 @@ mod kani_proofs {
     use crate::compress::{lz4_decompress_block, zfs_zle_decompress};
     use crate::crypto::aes_gcm::verify_tag_or_zero;
     use crate::crypto::ct_eq_16;
+    use crate::crypto::{IvNonceGenerator, MAX_GCM_IV_96};
     use crate::error::ZfsError;
     use crate::nvlist::{parse_nvlist_stream_header, parse_nvpair_header};
     use crate::sa::{SA_HDR_MIN_SIZE, SA_MAGIC, parse_sa_header, step_sa_attr};
+    use crate::scrub::{ScrubReport, evaluate_bp_scrub_outcome};
     use crate::spacemap::{
-        BoundedExtentSet, SM1_MAX_OFFSET_UNITS, SM1_MAX_RUN_UNITS, SM2_MAX_OFFSET_UNITS,
-        SM2_MAX_RUN_UNITS, SpaceMapEntry, SpaceMapOp, decode_spacemap_word_pair, encode_sm_debug,
-        encode_sm1, encode_sm2,
+        BoundedCowAllocator, BoundedExtentSet, SM1_MAX_OFFSET_UNITS, SM1_MAX_RUN_UNITS,
+        SM2_MAX_OFFSET_UNITS, SM2_MAX_RUN_UNITS, SpaceMapEntry, SpaceMapOp,
+        decode_spacemap_word_pair, encode_sm_debug, encode_sm1, encode_sm2,
     };
+    use crate::txg::{AtomicTxgCrashModel, should_free_replaced_bp};
     use crate::uberblock::{
         MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock, compare_uberblocks,
         elect_best_uberblock,
@@ -606,6 +609,237 @@ mod kani_proofs {
         assert_eq!(parsed.zh_pad[0], 0);
         assert_eq!(parsed.zh_pad[1], 0);
         assert_eq!(parsed.zh_pad[2], 0);
+    }
+
+    // ---- ZFS-FV Specification-First Proofs ----
+
+    #[kani::proof]
+    fn kani_fv_snapshot_immutability_never_frees_pinned_blocks() {
+        let birth: u64 = kani::any();
+        let prev_snap_txg: u64 = kani::any();
+        let is_hole: bool = kani::any();
+        let is_embedded: bool = kani::any();
+
+        let mut bp = Blkptr::zero();
+        if !is_hole {
+            if is_embedded {
+                bp.prop = Blkptr::pack_embedded_prop(
+                    64,
+                    32,
+                    CompressionAlgo::Off,
+                    crate::blkptr::EmbeddedType::Data,
+                    19,
+                    0,
+                    Endianness::Little,
+                );
+            } else {
+                bp.dva[0] = Dva::from_fields(0, 0x10_0000, 4096, false);
+                bp.prop = Blkptr::pack_prop(
+                    4096,
+                    4096,
+                    CompressionAlgo::Off,
+                    ChecksumAlgorithm::Fletcher4,
+                    19,
+                    0,
+                    false,
+                    false,
+                    Endianness::Little,
+                );
+            }
+            bp.birth_word = [0, birth];
+        }
+
+        let can_free = !bp.is_hole()
+            && !bp.is_embedded()
+            && should_free_replaced_bp(bp.logical_birth(), prev_snap_txg);
+
+        if birth <= prev_snap_txg || bp.is_hole() || bp.is_embedded() {
+            assert!(!can_free);
+        } else {
+            assert!(can_free);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_fv_deferred_free_cow_non_reuse_in_txg() {
+        // Free pool covers [0, 64 KiB); committed-in-old-TXG block lives at [64 KiB, 72 KiB).
+        let old_start = 16 * 4096u64;
+        let old_len = 2 * 4096u64;
+        let old_end = old_start + old_len;
+        let mut alloc = BoundedCowAllocator::<4>::new_single(0, old_start);
+
+        // Quarantining the replaced block MUST NOT return it to free space in the open TXG.
+        alloc.defer_free_in_txg(old_start, old_len).unwrap();
+        assert_eq!(alloc.deferred_count, 1);
+        assert_eq!(alloc.deferred_bytes, old_len);
+        assert_eq!(alloc.free.total_bytes, old_start);
+
+        // Reject duplicate deferred free or deferred free overlapping currently free space.
+        assert!(alloc.defer_free_in_txg(old_start, 4096).is_err());
+        assert!(alloc.defer_free_in_txg(0, 4096).is_err());
+
+        let s1_pages: u64 = kani::any();
+        kani::assume((1..=8).contains(&s1_pages));
+        let s2_pages: u64 = kani::any();
+        kani::assume((1..=8).contains(&s2_pages));
+
+        let a1 = alloc.alloc_in_txg(s1_pages * 4096, 4096).unwrap();
+        let a2 = alloc.alloc_in_txg(s2_pages * 4096, 4096).unwrap();
+
+        // New CoW allocations inside this TXG are strictly disjoint from quarantined old_block
+        // and from each other.
+        assert!(a1 + s1_pages * 4096 <= old_start || a1 >= old_end);
+        assert!(a2 + s2_pages * 4096 <= old_start || a2 >= old_end);
+        assert!(a1 + s1_pages * 4096 <= a2 || a2 + s2_pages * 4096 <= a1);
+
+        // Post-uberblock TXG finalization safely releases old_block into free space for TXG N+1.
+        alloc.finalize_txg().unwrap();
+        assert_eq!(alloc.deferred_count, 0);
+        assert_eq!(alloc.deferred_bytes, 0);
+        assert_eq!(
+            alloc.free.total_bytes,
+            old_start - (s1_pages + s2_pages) * 4096 + old_len
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_fv_atomic_txg_crash_prefix_safety() {
+        let old_txg: u64 = kani::any();
+        kani::assume(old_txg >= 1 && old_txg < u64::MAX);
+
+        let mut model = AtomicTxgCrashModel::new(old_txg);
+        assert!(model.crash_recovery_is_consistent());
+        assert_eq!(model.elected_txg(), old_txg);
+
+        // Barrier checks: cannot stamp uberblock before CoW payloads or before flush().
+        assert!(model.stamp_uberblock_label().is_err());
+        assert!(model.write_cow_payloads(false).is_err());
+
+        model.write_cow_payloads(true).unwrap();
+        assert!(model.crash_recovery_is_consistent());
+        assert_eq!(model.elected_txg(), old_txg);
+        assert!(model.stamp_uberblock_label().is_err());
+
+        model.flush_payloads().unwrap();
+        assert!(model.crash_recovery_is_consistent());
+        assert_eq!(model.elected_txg(), old_txg);
+
+        let labels_written: u8 = kani::any();
+        kani::assume(labels_written <= 4);
+        let mut i = 0u8;
+        while i < labels_written {
+            model.stamp_uberblock_label().unwrap();
+            assert!(model.crash_recovery_is_consistent());
+            assert_eq!(model.elected_txg(), old_txg + 1);
+            i += 1;
+        }
+        if labels_written == 0 {
+            assert_eq!(model.elected_txg(), old_txg);
+        } else {
+            assert_eq!(model.elected_txg(), old_txg + 1);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn kani_fv_encrypted_iv_non_reuse_strictly_monotonic() {
+        let bad_iv: u128 = kani::any();
+        kani::assume(bad_iv > MAX_GCM_IV_96);
+        assert!(IvNonceGenerator::new(1, bad_iv).is_err());
+
+        let salt: u64 = kani::any();
+        let iv0: u128 = kani::any();
+        kani::assume(iv0 < MAX_GCM_IV_96);
+        let mut g = IvNonceGenerator::new(salt, iv0).unwrap();
+
+        let a = g.next_iv_strict().unwrap();
+        let b = g.next_iv_strict().unwrap();
+        let mut same = true;
+        let mut i = 0usize;
+        while i < 12 {
+            if a[i] != b[i] {
+                same = false;
+            }
+            i += 1;
+        }
+        assert!(!same);
+        assert_eq!(g.next_iv_counter(), iv0 + 2);
+
+        // Exhaustion of 96-bit IV counter MUST fail closed (never wrap to 0).
+        let mut sat = IvNonceGenerator::new(salt, MAX_GCM_IV_96).unwrap();
+        let _last = sat.next_iv_strict().unwrap();
+        assert!(sat.next_iv_strict().is_err());
+
+        // Salt rotation must yield strictly different salt or fail closed at u64::MAX.
+        if salt < u64::MAX {
+            let (new_salt, first_iv) = sat.next_salt_and_iv().unwrap();
+            assert_eq!(u64::from_le_bytes(new_salt), salt + 1);
+            let mut j = 0usize;
+            while j < 12 {
+                assert_eq!(first_iv[j], 0);
+                j += 1;
+            }
+        } else {
+            assert!(sat.next_salt_and_iv().is_err());
+        }
+    }
+
+    #[kani::proof]
+    fn kani_fv_scrub_progress_monotonic_and_sound() {
+        let v1: u8 = kani::any();
+        let g1: u8 = kani::any();
+        let v2: u8 = kani::any();
+        let g2: u8 = kani::any();
+        let lsize1: u64 = kani::any();
+        let psize1: u64 = kani::any();
+        let lsize2: u64 = kani::any();
+        let psize2: u64 = kani::any();
+        kani::assume(lsize1 <= 16 * 1024 * 1024 && psize1 <= 16 * 1024 * 1024);
+        kani::assume(lsize2 <= 16 * 1024 * 1024 && psize2 <= 16 * 1024 * 1024);
+        let repair: bool = kani::any();
+
+        let (c1, b1, r1, u1) = evaluate_bp_scrub_outcome(v1, g1, repair);
+        assert!(r1 <= b1 && b1 <= c1 && u1 <= 1);
+        if repair && (g1 & v1 & 0x07) != 0 {
+            assert_eq!(r1, b1);
+            assert_eq!(u1, 0);
+        }
+
+        let mut report = ScrubReport {
+            valid_labels: 4,
+            ..ScrubReport::default()
+        };
+        report.apply_bp_outcome(v1, g1, lsize1, psize1, repair);
+        assert!(report.invariants_hold());
+
+        let prev_blocks = report.blocks_examined;
+        let prev_bytes = report.bytes_examined;
+        let prev_dvas = report.dvas_checked;
+        let prev_cksum = report.checksum_errors;
+        let prev_rep = report.repaired_dvas;
+        let prev_rep_bytes = report.repaired_bytes;
+        let prev_unrec = report.unrecoverable_errors;
+
+        report.apply_bp_outcome(v2, g2, lsize2, psize2, repair);
+        assert!(report.invariants_hold());
+        assert!(report.blocks_examined >= prev_blocks);
+        assert!(report.bytes_examined >= prev_bytes);
+        assert!(report.dvas_checked >= prev_dvas);
+        assert!(report.checksum_errors >= prev_cksum);
+        assert!(report.repaired_dvas >= prev_rep);
+        assert!(report.repaired_bytes >= prev_rep_bytes);
+        assert!(report.unrecoverable_errors >= prev_unrec);
+
+        if repair
+            && (v1 & 0x07) != 0
+            && (g1 & v1 & 0x07) != 0
+            && (v2 & 0x07) != 0
+            && (g2 & v2 & 0x07) != 0
+        {
+            assert!(report.is_clean());
+        }
     }
 }
 
@@ -1646,5 +1880,70 @@ mod host_twins {
         // Flip 1 bit -> ZIO_CHECKSUM_ZILOG2 zio_eck_t rejects it!
         zblk[200] ^= 0x01;
         assert!(parse_and_verify_zil_block(&zblk, verifier, Endianness::Little).is_err());
+    }
+
+    #[test]
+    fn twin_zfs_fv_five_invariants() {
+        use crate::crypto::{IvNonceGenerator, MAX_GCM_IV_96};
+        use crate::scrub::{ScrubReport, evaluate_bp_scrub_outcome};
+        use crate::spacemap::BoundedCowAllocator;
+        use crate::txg::{AtomicTxgCrashModel, should_free_replaced_bp};
+
+        // 1. Snapshot Immutability
+        assert!(!should_free_replaced_bp(41, 41));
+        assert!(!should_free_replaced_bp(10, 41));
+        assert!(should_free_replaced_bp(42, 41));
+
+        // 2. Deferred-Free CoW Non-Reuse
+        let old_start = 16 * 4096;
+        let old_len = 2 * 4096;
+        let mut cow = BoundedCowAllocator::<4>::new_single(0, old_start);
+        cow.defer_free_in_txg(old_start, old_len).unwrap();
+        let a1 = cow.alloc_in_txg(4 * 4096, 4096).unwrap();
+        let a2 = cow.alloc_in_txg(8 * 4096, 4096).unwrap();
+        assert!(a1 + 4 * 4096 <= old_start);
+        assert!(a2 + 8 * 4096 <= old_start);
+        cow.finalize_txg().unwrap();
+        assert_eq!(cow.free.total_bytes, 6 * 4096);
+
+        // 3. Atomic TXG Crash-Prefix Safety
+        let mut crash = AtomicTxgCrashModel::new(41);
+        assert!(crash.stamp_uberblock_label().is_err());
+        crash.write_cow_payloads(true).unwrap();
+        assert_eq!(crash.elected_txg(), 41);
+        assert!(crash.stamp_uberblock_label().is_err());
+        crash.flush_payloads().unwrap();
+        assert_eq!(crash.elected_txg(), 41);
+        crash.stamp_uberblock_label().unwrap();
+        assert_eq!(crash.elected_txg(), 42);
+        assert!(crash.crash_recovery_is_consistent());
+
+        // 4. Encrypted IV Non-Reuse
+        let mut nonce = IvNonceGenerator::new(7, MAX_GCM_IV_96 - 1).unwrap();
+        let n0 = nonce.next_iv_strict().unwrap();
+        let n1 = nonce.next_iv_strict().unwrap();
+        assert_ne!(n0, n1);
+        assert!(nonce.next_iv_strict().is_err());
+        let (s_rot, iv_rot) = nonce.next_salt_and_iv().unwrap();
+        assert_eq!(u64::from_le_bytes(s_rot), 8);
+        assert_eq!(iv_rot, [0u8; 12]);
+        let mut max_nonce = IvNonceGenerator::new(u64::MAX, MAX_GCM_IV_96).unwrap();
+        assert!(max_nonce.next_salt_and_iv().is_ok());
+        assert!(max_nonce.next_salt_and_iv().is_err());
+
+        // 5. Scrub Monotonicity & Self-Healing Soundness
+        assert_eq!(evaluate_bp_scrub_outcome(0b011, 0b010, true), (2, 1, 1, 0));
+        assert_eq!(evaluate_bp_scrub_outcome(0b011, 0b000, true), (2, 2, 0, 1));
+        let mut report = ScrubReport {
+            valid_labels: 4,
+            ..ScrubReport::default()
+        };
+        report.apply_bp_outcome(0b111, 0b101, 4096, 4096, true);
+        assert!(report.invariants_hold());
+        assert!(report.is_clean());
+        report.apply_bp_outcome(0b011, 0b000, 8192, 8192, true);
+        assert!(report.invariants_hold());
+        assert!(!report.is_clean());
+        assert_eq!(report.unrecoverable_errors, 1);
     }
 }

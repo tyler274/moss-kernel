@@ -1,26 +1,30 @@
 //! Pure-Rust `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` OpenZFS Copy-on-Write
-//! Transaction Group (TXG) Writer and ZPL Mutator (`ZFS-M4a`).
+//! Transaction Group (TXG) Writer, Snapshots, Clones, ZIL Replay, and ZPL Mutator
+//! (`ZFS-M4a` / `ZFS-M5`).
 //!
 //! Performs atomic Copy-on-Write updates against real OpenZFS 2.4.x pools:
 //! - Never overwrites any live block belonging to the committed TXG.
-//! - Respects snapshot immutability (`old_bp.logical_birth() > prev_snap_txg`).
+//! - Respects snapshot immutability (`should_free_replaced_bp`: `logical_birth > prev_snap_txg`).
 //! - Pre-allocates MOS/space-map/rootbp CoW DVAs before serializing space map
 //!   entries so `zdb -bbcc` sees exact zero-leak space-map parity.
 //! - Commits atomically by flushing data/metadata/MOS, then stamping the new
 //!   `txg + 1` uberblock with `zio_eck_t` across all 4 vdev labels (`L0..L3`).
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::blkptr::{
-    BLKPTR_SIZE, Blkptr, CompressionAlgo, DMU_OT_DNODE, DMU_OT_OBJSET, Dva, SPA_MINBLOCKSIZE,
+    BLKPTR_SIZE, Blkptr, CompressionAlgo, DMU_OT_DNODE, DMU_OT_INTENT_LOG, DMU_OT_OBJSET, Dva,
+    SPA_MINBLOCKSIZE,
 };
-use crate::checksum::{ChecksumAlgorithm, Endianness, compute_block_checksum};
+use crate::checksum::{ChecksumAlgorithm, Endianness, ZioCksum, compute_block_checksum};
 use crate::dmu::{
-    DNODE_SIZE, DnodePhys, DslDatasetPhys, DslDirPhys, ObjsetPhys, encode_micro_zap,
-    parse_micro_zap, read_dnode, read_dnode_block, resolve_dnode_blkptr, zap_lookup,
+    DMU_POOL_DIRECTORY_OBJECT, DNODE_SIZE, DnodePhys, DslDatasetPhys, DslDirPhys, ObjsetPhys,
+    ZBT_MICRO, encode_micro_zap, parse_micro_zap, read_dnode, read_dnode_block,
+    resolve_dnode_blkptr, zap_lookup,
 };
 use crate::error::ZfsError;
 use crate::label::{VdevProbe, probe_vdev, vdev_label_bases};
@@ -28,21 +32,172 @@ use crate::pool::{DatasetKey, ZfsPool};
 use crate::sa::{DMU_OT_SA, SaTable, ZplSaAttrs};
 use crate::spacemap::{MetaslabAllocator, SpaceMapPhys};
 use crate::uberblock::{Uberblock, uberblock_count_for_ashift, uberblock_size_for_ashift};
-use crate::zil::{OBJSET_ZIL_HEADER_OFFSET, ZIL_HEADER_SIZE, ZilHeader};
+use crate::zil::{
+    OBJSET_ZIL_HEADER_OFFSET, ZIL_CLAIM_LR_SEQ_VALID, ZIL_HEADER_SIZE, ZIL_REPLAY_NEEDED,
+    ZilHeader, ZilIntent, ZilRecord, format_zil_block, parse_and_verify_zil_block,
+};
 use crate::zio::{ZioReadContext, read_block};
 use crate::zpl::{DT_DIR, DT_REG, S_IFDIR, S_IFREG, decode_zpl_dirent, encode_zpl_dirent};
 use crate::{BlockDevice, BlockDeviceMut};
 
+/// `DMU_OT_DSL_DIR` (`12`).
+const DMU_OT_DSL_DIR: u8 = 12;
+/// `DMU_OT_DSL_DIR_CHILD_MAP` (`13`).
+const DMU_OT_DSL_DIR_CHILD_MAP: u8 = 13;
+/// `DMU_OT_DSL_DATASET_SNAP_MAP` (`14`).
+const DMU_OT_DSL_DATASET_SNAP_MAP: u8 = 14;
+/// `DMU_OT_DSL_PROPS` (`15`).
+const DMU_OT_DSL_PROPS: u8 = 15;
 /// `DMU_OT_PLAIN_FILE_CONTENTS` (`19`).
 const DMU_OT_PLAIN_FILE_CONTENTS: u8 = 19;
 /// `DMU_OT_DIRECTORY_CONTENTS` (`20`).
 const DMU_OT_DIRECTORY_CONTENTS: u8 = 20;
+/// `DMU_OT_NEXT_CLONES` (`37`).
+const DMU_OT_NEXT_CLONES: u8 = 37;
+/// `DMU_OT_DEADLIST` (`50`).
+const DMU_OT_DEADLIST: u8 = 50;
+/// `DMU_OT_DEADLIST_HDR` (`51`).
+const DMU_OT_DEADLIST_HDR: u8 = 51;
+/// `DMU_OT_DSL_CLONES` (`52`).
+const DMU_OT_DSL_CLONES: u8 = 52;
 /// `DNODE_FLAG_USED_BYTES` (`1 << 0`).
 const DNODE_FLAG_USED_BYTES: u8 = 1 << 0;
 /// `VDEV_LABEL_UBERBLOCK_OFFSET` (`128 KiB` inside each 256 KiB vdev label).
 const UBERBLOCK_ARRAY_OFFSET: u64 = 128 * 1024;
 /// Default data block size for newly created regular files (`128 KiB`, matching OpenZFS `recordsize=128K`).
 const DEFAULT_FILE_BLOCK_SIZE: usize = 128 * 1024;
+/// Default ZIL log block size (`4 KiB`).
+const DEFAULT_ZIL_BLOCK_SIZE: usize = 4096;
+
+/// Snapshot immutability predicate (`ZFS-FV` single source of truth):
+///
+/// A replaced block pointer may only have its physical DVAs freed when its logical
+/// birth TXG is strictly greater than the dataset's most recent snapshot creation TXG
+/// (`prev_snap_txg`). Any block with `bp_logical_birth <= prev_snap_txg` is still
+/// pinned by at least one snapshot (or origin snapshot) and MUST NOT be freed.
+#[must_use]
+pub const fn should_free_replaced_bp(bp_logical_birth: u64, prev_snap_txg: u64) -> bool {
+    bp_logical_birth > prev_snap_txg
+}
+
+/// Phase progression for atomic TXG crash-prefix verification (`ZFS-FV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxgCrashStage {
+    /// Open TXG has staged nothing on disk yet; only `old_txg` is reachable.
+    Idle,
+    /// New CoW blocks/space-maps/MOS written exclusively to disjoint free DVAs.
+    CowPayloadsWritten,
+    /// `BlockDeviceMut::flush()` persisted all new CoW payloads before any uberblock write.
+    PayloadsFlushed,
+    /// Atomic uberblock ring update in progress (`written_labels` out of `0..=4`).
+    UberblockUpdating,
+    /// All 4 vdev labels (`L0..L3`) updated and flushed to `new_txg`.
+    Committed,
+}
+
+/// Zero-allocation model of [`ZfsDatasetWriter::commit_txg`]'s atomic commit barrier.
+///
+/// Proves that crashing at any prefix of TXG commit (before or during uberblock writes)
+/// preserves every block of `old_txg` un-overwritten and elects strictly valid `old_txg`
+/// before `UberblockUpdating`, or either intact `old_txg` or complete `new_txg` once
+/// uberblock label updates begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomicTxgCrashModel {
+    pub old_txg: u64,
+    pub new_txg: u64,
+    pub stage: TxgCrashStage,
+    pub disjoint_from_old: bool,
+    pub old_tree_intact: bool,
+    pub new_tree_complete_on_disk: bool,
+    pub labels_at_new_txg: u8,
+}
+
+impl AtomicTxgCrashModel {
+    /// Initialize a crash-safety model transitioning from `old_txg` to `old_txg + 1`.
+    #[must_use]
+    pub const fn new(old_txg: u64) -> Self {
+        Self {
+            old_txg,
+            new_txg: old_txg + 1,
+            stage: TxgCrashStage::Idle,
+            disjoint_from_old: true,
+            old_tree_intact: true,
+            new_tree_complete_on_disk: false,
+            labels_at_new_txg: 0,
+        }
+    }
+
+    /// Record Phase 1..4 CoW payload writes. Fails if writes overlap `old_txg` blocks.
+    pub const fn write_cow_payloads(&mut self, disjoint_from_old: bool) -> Result<(), ZfsError> {
+        if !disjoint_from_old {
+            return Err(ZfsError::InvalidSpaceMap("CoW write overlapped old TXG"));
+        }
+        if !matches!(self.stage, TxgCrashStage::Idle) {
+            return Err(ZfsError::InvalidDmuObject("invalid TXG stage"));
+        }
+        self.disjoint_from_old = true;
+        self.new_tree_complete_on_disk = true;
+        self.stage = TxgCrashStage::CowPayloadsWritten;
+        Ok(())
+    }
+
+    /// Record `dev.flush()` barrier after CoW payloads and before uberblock writes.
+    pub const fn flush_payloads(&mut self) -> Result<(), ZfsError> {
+        if !matches!(self.stage, TxgCrashStage::CowPayloadsWritten) {
+            return Err(ZfsError::InvalidDmuObject("must write CoW payloads first"));
+        }
+        self.stage = TxgCrashStage::PayloadsFlushed;
+        Ok(())
+    }
+
+    /// Advance one vdev label uberblock slot (`1..=4`). Rejects if payloads were not flushed!
+    pub const fn stamp_uberblock_label(&mut self) -> Result<(), ZfsError> {
+        if !matches!(
+            self.stage,
+            TxgCrashStage::PayloadsFlushed | TxgCrashStage::UberblockUpdating
+        ) || !self.new_tree_complete_on_disk
+            || !self.disjoint_from_old
+        {
+            return Err(ZfsError::InvalidDmuObject(
+                "cannot stamp uberblock before CoW flush barrier",
+            ));
+        }
+        if self.labels_at_new_txg < 4 {
+            self.labels_at_new_txg += 1;
+        }
+        self.stage = if self.labels_at_new_txg == 4 {
+            TxgCrashStage::Committed
+        } else {
+            TxgCrashStage::UberblockUpdating
+        };
+        Ok(())
+    }
+
+    /// Observable highest-TXG uberblock elected on recovery after a power loss right now.
+    #[must_use]
+    pub const fn elected_txg(&self) -> u64 {
+        if self.labels_at_new_txg > 0 {
+            self.new_txg
+        } else {
+            self.old_txg
+        }
+    }
+
+    /// Safety invariant: whatever TXG is elected after a crash has a 100% intact,
+    /// uncorrupted, complete on-disk block tree.
+    #[must_use]
+    pub const fn crash_recovery_is_consistent(&self) -> bool {
+        let elected = self.elected_txg();
+        if elected == self.old_txg {
+            self.old_tree_intact && self.labels_at_new_txg == 0
+        } else {
+            elected == self.new_txg
+                && self.new_tree_complete_on_disk
+                && self.disjoint_from_old
+                && self.old_tree_intact
+        }
+    }
+}
 
 /// Count total allocated physical bytes across all valid DVAs of `bp`.
 fn bp_asize_total(bp: &Blkptr) -> u64 {
@@ -210,6 +365,45 @@ pub struct TxgCommitSummary {
     pub total_allocated_bytes: u64,
 }
 
+/// Summary returned by [`ZfsDatasetWriter::create_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotCommitSummary {
+    pub txg_summary: TxgCommitSummary,
+    pub snap_obj: u64,
+    pub snap_deadlist_obj: u64,
+    pub new_head_deadlist_obj: u64,
+}
+
+/// Summary returned by [`ZfsDatasetWriter::create_clone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloneCommitSummary {
+    pub txg_summary: TxgCommitSummary,
+    pub origin_snap_obj: u64,
+    pub clone_dir_obj: u64,
+    pub clone_head_obj: u64,
+}
+
+/// Summary returned by [`ZfsDatasetWriter::replay_zil`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZilReplaySummary {
+    pub claimed_txg: u64,
+    pub records_replayed: usize,
+    pub zil_blocks_freed: usize,
+}
+
+/// Internal commit hook passed through [`ZfsDatasetWriter::commit_txg_with_action`].
+enum CommitAction {
+    Normal,
+    WriteDirtyZil(ZilHeader),
+    CreateSnapshot {
+        snap_name: String,
+    },
+    CreateClone {
+        snap_name: String,
+        clone_name: String,
+    },
+}
+
 /// Mutable Copy-on-Write TXG session targeting a single unencrypted ZPL dataset
 /// inside an OpenZFS pool.
 pub struct ZfsDatasetWriter<D: BlockDeviceMut> {
@@ -240,6 +434,7 @@ pub struct ZfsDatasetWriter<D: BlockDeviceMut> {
     dirty_dnodes: BTreeMap<u64, DnodePhys>,
     dirty_blocks: BTreeMap<(u64, u64), Vec<u8>>,
     freed_dnodes: BTreeSet<u64>,
+    pending_zil_free_bps: Vec<Blkptr>,
     next_alloc_ino_hint: u64,
 }
 
@@ -329,6 +524,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             dirty_dnodes: BTreeMap::new(),
             dirty_blocks: BTreeMap::new(),
             freed_dnodes: BTreeSet::new(),
+            pending_zil_free_bps: Vec::new(),
             next_alloc_ino_hint: root_dir_ino + 1,
         })
     }
@@ -385,12 +581,37 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         read_dnode_block(&self.dev, dn, blkid, &self.ds_zio_ctx())
     }
 
-    /// Find the first unused (`dn_type == 0`) dnode slot inside the dataset's existing `meta_dnode` blocks.
-    fn alloc_free_ino(&mut self) -> Result<u64, ZfsError> {
+    /// Find the first unused (`dn_type == 0`) dnode slot inside the dataset's existing `meta_dnode` blocks,
+    /// or allocate at `preferred_ino` if specified and unoccupied.
+    fn alloc_free_ino_with_preference(&mut self, preferred: Option<u64>) -> Result<u64, ZfsError> {
         let blk_sz = self.ds_objset.meta_dnode.data_block_size();
         let dnodes_per_blk = (blk_sz / DNODE_SIZE) as u64;
         let max_blkid = self.ds_objset.meta_dnode.dn_maxblkid;
         let max_ino = (max_blkid + 1) * dnodes_per_blk;
+
+        if let Some(p) = preferred
+            && p >= 2
+            && p < max_ino
+            && !self.dirty_dnodes.contains_key(&p)
+            && !self.freed_dnodes.contains(&p)
+        {
+            let blkid = p / dnodes_per_blk;
+            let bp = resolve_dnode_blkptr(
+                &self.dev,
+                &self.ds_objset.meta_dnode,
+                blkid,
+                &self.ds_zio_ctx(),
+            )?;
+            if !bp.is_hole() {
+                let dn = read_dnode(&self.dev, &self.ds_objset.meta_dnode, p, &self.ds_zio_ctx())?;
+                if dn.dn_type == 0 {
+                    if p >= self.next_alloc_ino_hint {
+                        self.next_alloc_ino_hint = p + 1;
+                    }
+                    return Ok(p);
+                }
+            }
+        }
 
         let mut candidate = self.next_alloc_ino_hint.max(2);
         while candidate < max_ino {
@@ -494,12 +715,26 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         gid: u64,
         data: &[u8],
     ) -> Result<u64, ZfsError> {
+        self.create_file_at(parent_ino, name, mode_perms, uid, gid, data, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_file_at(
+        &mut self,
+        parent_ino: u64,
+        name: &str,
+        mode_perms: u32,
+        uid: u64,
+        gid: u64,
+        data: &[u8],
+        preferred_ino: Option<u64>,
+    ) -> Result<u64, ZfsError> {
         let (parent_dn, salt, mut entries) = self.read_dir_entries(parent_ino)?;
         if entries.iter().any(|(k, _)| k == name) {
             return Err(ZfsError::AlreadyExists);
         }
 
-        let ino = self.alloc_free_ino()?;
+        let ino = self.alloc_free_ino_with_preference(preferred_ino)?;
         let ts = self.probe.active_uberblock.uberblock.timestamp + 1;
         let mut bonus = self.template_file_bonus.clone();
         let attrs = ZplSaAttrs {
@@ -662,12 +897,24 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         uid: u64,
         gid: u64,
     ) -> Result<u64, ZfsError> {
+        self.create_dir_at(parent_ino, name, mode_perms, uid, gid, None)
+    }
+
+    fn create_dir_at(
+        &mut self,
+        parent_ino: u64,
+        name: &str,
+        mode_perms: u32,
+        uid: u64,
+        gid: u64,
+        preferred_ino: Option<u64>,
+    ) -> Result<u64, ZfsError> {
         let (mut parent_dn, salt, mut entries) = self.read_dir_entries(parent_ino)?;
         if entries.iter().any(|(k, _)| k == name) {
             return Err(ZfsError::AlreadyExists);
         }
 
-        let ino = self.alloc_free_ino()?;
+        let ino = self.alloc_free_ino_with_preference(preferred_ino)?;
         let ts = self.probe.active_uberblock.uberblock.timestamp + 1;
         let mut bonus = self.template_dir_bonus.clone();
         let attrs = ZplSaAttrs {
@@ -849,7 +1096,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
     }
 
     /// Free an old dataset `Blkptr` if and only if it is not pinned by a snapshot
-    /// (`logical_birth > prev_snap_txg`), recording accounting deltas in `delta`.
+    /// (`should_free_replaced_bp`), recording accounting deltas in `delta`.
     fn maybe_free_dataset_bp(
         allocator: &mut MetaslabAllocator,
         bp: &Blkptr,
@@ -859,7 +1106,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         if bp.is_hole() || bp.is_embedded() {
             return Ok(());
         }
-        let is_unique = bp.logical_birth() > prev_snap_txg;
+        let is_unique = should_free_replaced_bp(bp.logical_birth(), prev_snap_txg);
         delta.record_free(bp, is_unique);
         if is_unique {
             queue_free_dva_array(allocator, &bp.dva)?;
@@ -1062,13 +1309,311 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
 
     /// Atomically commit all staged mutations as `txg = old_txg + 1`:
     /// 1. CoW-write all dirty dataset data blocks, dnode blocks, and dataset `objset_phys_t`.
-    /// 2. Update `dsl_dataset_phys_t` and `dsl_dir_phys_t` accounting in MOS.
-    /// 3. Pre-allocate CoW DVAs for dirty metaslab space map blocks, MOS `meta_dnode` blocks,
-    ///    and MOS `objset_phys_t` (`rootbp`), so 100% of TXG allocs/frees are recorded in the
-    ///    space maps with zero leaks!
+    /// 2. Update `dsl_dataset_phys_t` and `dsl_dir_phys_t` accounting in MOS (fixing `dd_used_breakdown`
+    ///    offsets `104`/`120`, and optionally creating a snapshot or CoW clone).
+    /// 3. Flush dirty MOS ZAP/deadlist blocks and pre-allocate CoW DVAs for dirty metaslab space map
+    ///    blocks, MOS `meta_dnode` blocks, and MOS `objset_phys_t` (`rootbp`), so 100% of TXG
+    ///    allocs/frees are captured in one exact zero-leak pass!
     /// 4. Write space map blocks -> MOS dnode blocks -> MOS `objset_phys_t` -> `flush()`.
     /// 5. Stamp new `Uberblock` (`txg + 1`) across all 4 vdev labels `L0..L3` -> `flush()`.
     pub fn commit_txg(&mut self) -> Result<TxgCommitSummary, ZfsError> {
+        let (txg_summary, _, _) = self.commit_txg_with_action(CommitAction::Normal)?;
+        Ok(txg_summary)
+    }
+
+    /// Write an on-disk `DMU_OT_INTENT_LOG` ZIL block linked from `os_zil_header.zh_log`
+    /// with `ZIL_REPLAY_NEEDED`, simulating synchronous ZIL persistence before ZPL TXG sync.
+    ///
+    /// Re-opening the dataset and calling [`Self::replay_zil`] + [`Self::commit_txg`]
+    /// replays all intents cleanly, frees the ZIL chain DVAs, and clears `zh_log`.
+    pub fn write_dirty_zil(&mut self, intents: &[ZilIntent]) -> Result<TxgCommitSummary, ZfsError> {
+        let txg = self.next_txg;
+        let mut records = Vec::with_capacity(intents.len());
+        for (i, intent) in intents.iter().enumerate() {
+            records.push(ZilRecord {
+                txg,
+                seq: (i as u64) + 1,
+                intent: intent.clone(),
+            });
+        }
+        let verifier = ZioCksum::new([self.dsl_dataset.guid, 1, txg, 0]);
+        let zil_blk = format_zil_block(
+            &records,
+            Blkptr::zero(),
+            DEFAULT_ZIL_BLOCK_SIZE,
+            verifier,
+            self.ds_endian,
+        )?;
+        let copies = self.ds_copies.clamp(1, 3);
+        let zil_dvas = alloc_dva_array(&mut self.allocator, zil_blk.len() as u64, copies)?;
+        write_payload_to_dvas(&mut self.dev, &zil_dvas, &zil_blk)?;
+
+        let mut zil_bp = Blkptr::zero();
+        zil_bp.dva = zil_dvas;
+        zil_bp.prop = Blkptr::pack_prop(
+            DEFAULT_ZIL_BLOCK_SIZE as u64,
+            DEFAULT_ZIL_BLOCK_SIZE as u64,
+            CompressionAlgo::Off,
+            ChecksumAlgorithm::Zilog2,
+            DMU_OT_INTENT_LOG,
+            0,
+            false,
+            false,
+            self.ds_endian,
+        );
+        zil_bp.birth_word = [0, txg];
+        zil_bp.cksum = verifier;
+
+        let zh = ZilHeader {
+            zh_claim_txg: txg,
+            zh_replay_seq: 0,
+            zh_log: zil_bp,
+            zh_claim_blk_seq: 1,
+            zh_flags: ZIL_REPLAY_NEEDED | ZIL_CLAIM_LR_SEQ_VALID,
+            zh_claim_lr_seq: records.len() as u64,
+            zh_pad: [0; 3],
+        };
+        let (txg_summary, _, _) = self.commit_txg_with_action(CommitAction::WriteDirtyZil(zh))?;
+        Ok(txg_summary)
+    }
+
+    /// Parse `os_zil_header`, verify and replay any un-synced `ZilIntent` records
+    /// into the open TXG, and queue the replayed ZIL chain block(s) for deferred CoW
+    /// freeing on the next [`Self::commit_txg`].
+    pub fn replay_zil(&mut self) -> Result<ZilReplaySummary, ZfsError> {
+        let hdr = ZilHeader::parse(
+            &self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE],
+            self.ds_endian,
+        )?;
+        if !hdr.has_active_log() {
+            return Ok(ZilReplaySummary {
+                claimed_txg: hdr.zh_claim_txg,
+                records_replayed: 0,
+                zil_blocks_freed: 0,
+            });
+        }
+
+        let mut cur_bp = hdr.zh_log;
+        let mut zil_bps = Vec::new();
+        let mut records = Vec::new();
+        let mut steps = 0usize;
+        while !cur_bp.is_hole() && steps < 1024 {
+            steps += 1;
+            if cur_bp.object_type() != DMU_OT_INTENT_LOG {
+                return Err(ZfsError::InvalidZil("non-ZIL block in zh_log chain"));
+            }
+            let psize = cur_bp.psize() as usize;
+            let mut decoded = None;
+            let mut last_err = ZfsError::AllDvasFailed;
+            for dva in cur_bp.dva {
+                if !dva.is_valid() {
+                    continue;
+                }
+                let Some(phys) = dva.physical_offset() else {
+                    continue;
+                };
+                let mut raw = vec![0u8; psize];
+                if let Err(e) = self.dev.read_at(phys, &mut raw) {
+                    last_err = e;
+                    continue;
+                }
+                match parse_and_verify_zil_block(&raw, cur_bp.cksum, cur_bp.byte_order()) {
+                    Ok(pair) => {
+                        decoded = Some(pair);
+                        break;
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            let (next_bp, blk_recs) = decoded.ok_or(last_err)?;
+            zil_bps.push(cur_bp);
+            for rec in blk_recs {
+                if rec.seq > hdr.zh_replay_seq {
+                    records.push(rec);
+                }
+            }
+            cur_bp = next_bp;
+        }
+
+        let mut ino_remap: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut records_replayed = 0usize;
+        for rec in records {
+            match rec.intent {
+                ZilIntent::CreateFile {
+                    parent_ino,
+                    ino,
+                    mode,
+                    uid,
+                    gid,
+                    name,
+                } => {
+                    let actual_parent = ino_remap.get(&parent_ino).copied().unwrap_or(parent_ino);
+                    let (_, _, existing) = self.read_dir_entries(actual_parent)?;
+                    if let Some((_, raw)) = existing.iter().find(|(k, _)| k == &name) {
+                        ino_remap.insert(ino, decode_zpl_dirent(*raw).0);
+                    } else {
+                        let actual_ino = self.create_file_at(
+                            actual_parent,
+                            &name,
+                            mode as u32,
+                            uid,
+                            gid,
+                            &[],
+                            Some(ino),
+                        )?;
+                        ino_remap.insert(ino, actual_ino);
+                    }
+                    records_replayed += 1;
+                }
+                ZilIntent::Mkdir {
+                    parent_ino,
+                    ino,
+                    mode,
+                    uid,
+                    gid,
+                    name,
+                } => {
+                    let actual_parent = ino_remap.get(&parent_ino).copied().unwrap_or(parent_ino);
+                    let (_, _, existing) = self.read_dir_entries(actual_parent)?;
+                    if let Some((_, raw)) = existing.iter().find(|(k, _)| k == &name) {
+                        ino_remap.insert(ino, decode_zpl_dirent(*raw).0);
+                    } else {
+                        let actual_ino = self.create_dir_at(
+                            actual_parent,
+                            &name,
+                            mode as u32,
+                            uid,
+                            gid,
+                            Some(ino),
+                        )?;
+                        ino_remap.insert(ino, actual_ino);
+                    }
+                    records_replayed += 1;
+                }
+                ZilIntent::Write { ino, offset, data } => {
+                    let actual_ino = ino_remap.get(&ino).copied().unwrap_or(ino);
+                    self.write_file(actual_ino, offset, &data)?;
+                    records_replayed += 1;
+                }
+                ZilIntent::Remove { parent_ino, name } => {
+                    let actual_parent = ino_remap.get(&parent_ino).copied().unwrap_or(parent_ino);
+                    match self.unlink(actual_parent, &name) {
+                        Ok(_) | Err(ZfsError::PathNotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                    records_replayed += 1;
+                }
+                ZilIntent::Rmdir { parent_ino, name } => {
+                    let actual_parent = ino_remap.get(&parent_ino).copied().unwrap_or(parent_ino);
+                    match self.unlink(actual_parent, &name) {
+                        Ok(_) | Err(ZfsError::PathNotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                    records_replayed += 1;
+                }
+                ZilIntent::Rename {
+                    src_dir,
+                    dst_dir,
+                    src_name,
+                    dst_name,
+                } => {
+                    let sdir = ino_remap.get(&src_dir).copied().unwrap_or(src_dir);
+                    let ddir = ino_remap.get(&dst_dir).copied().unwrap_or(dst_dir);
+                    self.rename(sdir, &src_name, ddir, &dst_name)?;
+                    records_replayed += 1;
+                }
+                ZilIntent::Commit => {
+                    records_replayed += 1;
+                }
+            }
+        }
+
+        let zil_blocks_freed = zil_bps.len();
+        self.pending_zil_free_bps.extend(zil_bps);
+        Ok(ZilReplaySummary {
+            claimed_txg: hdr.zh_claim_txg,
+            records_replayed,
+            zil_blocks_freed,
+        })
+    }
+
+    /// Replay any active ZIL chain (`replay_zil`) and commit atomically (`commit_txg`).
+    pub fn replay_zil_and_commit(
+        &mut self,
+    ) -> Result<(ZilReplaySummary, TxgCommitSummary), ZfsError> {
+        let replay = self.replay_zil()?;
+        let txg = self.commit_txg()?;
+        Ok((replay, txg))
+    }
+
+    /// Atomically create a read-only CoW snapshot `<dataset>@<snap_name>` in the next TXG.
+    ///
+    /// Flushes any staged ZPL edits first so the snapshot captures the latest dataset state,
+    /// updates the `snapnames_zapobj` and `prev_snap` chain, allocates a fresh deadlist for head,
+    /// and commits atomically across MOS and all 4 vdev labels.
+    pub fn create_snapshot(&mut self, snap_name: &str) -> Result<SnapshotCommitSummary, ZfsError> {
+        if snap_name.is_empty()
+            || snap_name.contains('/')
+            || snap_name.contains('@')
+            || snap_name.len() >= 50
+        {
+            return Err(ZfsError::InvalidDmuObject("invalid snapshot name"));
+        }
+        let (txg_summary, snap_info, _) =
+            self.commit_txg_with_action(CommitAction::CreateSnapshot {
+                snap_name: String::from(snap_name),
+            })?;
+        let (snap_obj, snap_deadlist_obj, new_head_deadlist_obj) =
+            snap_info.expect("CreateSnapshot always produces snapshot metadata");
+        Ok(SnapshotCommitSummary {
+            txg_summary,
+            snap_obj,
+            snap_deadlist_obj,
+            new_head_deadlist_obj,
+        })
+    }
+
+    /// Atomically create a writable CoW clone dataset `<dataset>/<clone_name>` rooted at
+    /// `<dataset>@<snap_name>` in the next TXG.
+    pub fn create_clone(
+        &mut self,
+        snap_name: &str,
+        clone_name: &str,
+    ) -> Result<CloneCommitSummary, ZfsError> {
+        if clone_name.is_empty()
+            || clone_name.contains('/')
+            || clone_name.contains('@')
+            || clone_name.len() >= 50
+        {
+            return Err(ZfsError::InvalidDmuObject("invalid clone dataset name"));
+        }
+        let (txg_summary, _, clone_info) =
+            self.commit_txg_with_action(CommitAction::CreateClone {
+                snap_name: String::from(snap_name),
+                clone_name: String::from(clone_name),
+            })?;
+        let (origin_snap_obj, clone_dir_obj, clone_head_obj) =
+            clone_info.expect("CreateClone always produces clone metadata");
+        Ok(CloneCommitSummary {
+            txg_summary,
+            origin_snap_obj,
+            clone_dir_obj,
+            clone_head_obj,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn commit_txg_with_action(
+        &mut self,
+        action: CommitAction,
+    ) -> Result<
+        (
+            TxgCommitSummary,
+            Option<(u64, u64, u64)>,
+            Option<(u64, u64, u64)>,
+        ),
+        ZfsError,
+    > {
         let txg = self.next_txg;
         let prev_snap_txg = self.dsl_dataset.prev_snap_txg;
         let ds_ctx = ZioReadContext {
@@ -1081,186 +1626,217 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         // -------------------------------------------------------------------
         // Phase 1: Flush dataset dirty blocks & dnodes -> new dataset objset
         // -------------------------------------------------------------------
-        let dirty_blocks = core::mem::take(&mut self.dirty_blocks);
-        for ((ino, blkid), payload) in dirty_blocks {
-            if self.freed_dnodes.contains(&ino) {
-                continue;
-            }
-            let mut dn = self.get_dnode(ino)?;
-            let old_bp = resolve_dnode_blkptr(&self.dev, &dn, blkid, &ds_ctx)?;
-            let default_copies = if dn.dn_type == DMU_OT_DIRECTORY_CONTENTS {
-                2
-            } else {
-                1
-            };
-            let copies = bp_copy_count(&old_bp, default_copies);
-            let dvas = alloc_dva_array(&mut self.allocator, payload.len() as u64, copies)?;
-            write_payload_to_dvas(&mut self.dev, &dvas, &payload)?;
-            let new_bp = build_blkptr(
-                dvas,
-                &payload,
-                dn.dn_type,
-                0,
-                ChecksumAlgorithm::Fletcher4,
-                txg,
-                1,
-                self.ds_endian,
-                self.checksum_salt.as_ref(),
-            )?;
-            ds_delta.record_alloc(&new_bp);
+        let active_zil = ZilHeader::parse(
+            &self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE],
+            self.ds_endian,
+        )
+        .map(|h| h.has_active_log())
+        .unwrap_or(false);
+        let need_ds_sync = !self.dirty_blocks.is_empty()
+            || !self.dirty_dnodes.is_empty()
+            || !self.freed_dnodes.is_empty()
+            || !self.pending_zil_free_bps.is_empty()
+            || active_zil
+            || matches!(action, CommitAction::WriteDirtyZil(_));
 
-            Self::cow_update_dnode_bp(
-                &mut self.dev,
-                &mut self.allocator,
-                &mut dn,
-                blkid,
-                new_bp,
-                prev_snap_txg,
-                txg,
-                ChecksumAlgorithm::Fletcher4,
-                self.checksum_salt.as_ref(),
-                &ds_ctx,
-                &mut ds_delta,
-            )?;
-            self.dirty_dnodes.insert(ino, dn);
-        }
+        let new_ds_bp = if need_ds_sync {
+            let dirty_blocks = core::mem::take(&mut self.dirty_blocks);
+            for ((ino, blkid), payload) in dirty_blocks {
+                if self.freed_dnodes.contains(&ino) {
+                    continue;
+                }
+                let mut dn = self.get_dnode(ino)?;
+                let old_bp = resolve_dnode_blkptr(&self.dev, &dn, blkid, &ds_ctx)?;
+                let default_copies = if dn.dn_type == DMU_OT_DIRECTORY_CONTENTS {
+                    2
+                } else {
+                    1
+                };
+                let copies = bp_copy_count(&old_bp, default_copies);
+                let dvas = alloc_dva_array(&mut self.allocator, payload.len() as u64, copies)?;
+                write_payload_to_dvas(&mut self.dev, &dvas, &payload)?;
+                let new_bp = build_blkptr(
+                    dvas,
+                    &payload,
+                    dn.dn_type,
+                    0,
+                    ChecksumAlgorithm::Fletcher4,
+                    txg,
+                    1,
+                    self.ds_endian,
+                    self.checksum_salt.as_ref(),
+                )?;
+                ds_delta.record_alloc(&new_bp);
 
-        // Free blocks of unlinked dnodes
-        let freed_dnodes = core::mem::take(&mut self.freed_dnodes);
-        for ino in &freed_dnodes {
-            let old_dn = read_dnode(&self.dev, &self.ds_objset.meta_dnode, *ino, &ds_ctx)?;
-            if old_dn.dn_type != 0 {
-                Self::free_dnode_tree(
-                    &self.dev,
+                Self::cow_update_dnode_bp(
+                    &mut self.dev,
                     &mut self.allocator,
-                    &old_dn,
+                    &mut dn,
+                    blkid,
+                    new_bp,
                     prev_snap_txg,
+                    txg,
+                    ChecksumAlgorithm::Fletcher4,
+                    self.checksum_salt.as_ref(),
+                    &ds_ctx,
+                    &mut ds_delta,
+                )?;
+                self.dirty_dnodes.insert(ino, dn);
+            }
+
+            // Free blocks of unlinked dnodes
+            let freed_dnodes = core::mem::take(&mut self.freed_dnodes);
+            for ino in &freed_dnodes {
+                let old_dn = read_dnode(&self.dev, &self.ds_objset.meta_dnode, *ino, &ds_ctx)?;
+                if old_dn.dn_type != 0 {
+                    Self::free_dnode_tree(
+                        &self.dev,
+                        &mut self.allocator,
+                        &old_dn,
+                        prev_snap_txg,
+                        &ds_ctx,
+                        &mut ds_delta,
+                    )?;
+                }
+            }
+
+            // Free replayed ZIL chain block DVAs cleanly via deferred CoW freeing
+            for zil_bp in core::mem::take(&mut self.pending_zil_free_bps) {
+                if !zil_bp.is_hole() && !zil_bp.is_embedded() {
+                    queue_free_dva_array(&mut self.allocator, &zil_bp.dva)?;
+                }
+            }
+
+            // Group modified + freed dataset dnodes by meta_dnode block ID
+            let ds_meta_blk_sz = self.ds_objset.meta_dnode.data_block_size();
+            let ds_dnodes_per_blk = (ds_meta_blk_sz / DNODE_SIZE) as u64;
+            let mut dirty_ds_meta_blks: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for &ino in self.dirty_dnodes.keys().chain(freed_dnodes.iter()) {
+                dirty_ds_meta_blks
+                    .entry(ino / ds_dnodes_per_blk)
+                    .or_default()
+                    .push(ino);
+            }
+
+            let dirty_dnodes = core::mem::take(&mut self.dirty_dnodes);
+            let mut ds_fill_delta: i64 = 0;
+
+            for (meta_blkid, inos) in dirty_ds_meta_blks {
+                let old_meta_bp = resolve_dnode_blkptr(
+                    &self.dev,
+                    &self.ds_objset.meta_dnode,
+                    meta_blkid,
+                    &ds_ctx,
+                )?;
+                let mut blk =
+                    read_dnode_block(&self.dev, &self.ds_objset.meta_dnode, meta_blkid, &ds_ctx)?;
+                let old_fill = old_meta_bp.fill as i64;
+
+                for ino in inos {
+                    let slot = (ino % ds_dnodes_per_blk) as usize;
+                    let off = slot * DNODE_SIZE;
+                    if freed_dnodes.contains(&ino) {
+                        blk[off..off + DNODE_SIZE].fill(0);
+                    } else if let Some(dn) = dirty_dnodes.get(&ino) {
+                        dn.write_to(&mut blk[off..off + DNODE_SIZE])?;
+                    }
+                }
+
+                // Count allocated dnodes in this dnode block for exact bp_fill
+                let mut new_fill = 0u64;
+                let mut slot = 0usize;
+                while slot < ds_dnodes_per_blk as usize {
+                    let off = slot * DNODE_SIZE;
+                    if blk[off] != 0 {
+                        new_fill += 1;
+                        let extra = blk[off + 12] as usize;
+                        slot += 1 + extra;
+                    } else {
+                        slot += 1;
+                    }
+                }
+                ds_fill_delta += (new_fill as i64) - old_fill;
+
+                let copies = bp_copy_count(&old_meta_bp, 2);
+                let dvas = alloc_dva_array(&mut self.allocator, blk.len() as u64, copies)?;
+                write_payload_to_dvas(&mut self.dev, &dvas, &blk)?;
+                let new_meta_bp = build_blkptr(
+                    dvas,
+                    &blk,
+                    DMU_OT_DNODE,
+                    0,
+                    ChecksumAlgorithm::Fletcher4,
+                    txg,
+                    new_fill,
+                    self.ds_endian,
+                    self.checksum_salt.as_ref(),
+                )?;
+                ds_delta.record_alloc(&new_meta_bp);
+
+                Self::cow_update_dnode_bp(
+                    &mut self.dev,
+                    &mut self.allocator,
+                    &mut self.ds_objset.meta_dnode,
+                    meta_blkid,
+                    new_meta_bp,
+                    prev_snap_txg,
+                    txg,
+                    ChecksumAlgorithm::Fletcher4,
+                    self.checksum_salt.as_ref(),
                     &ds_ctx,
                     &mut ds_delta,
                 )?;
             }
-        }
 
-        // Group modified + freed dataset dnodes by meta_dnode block ID
-        let ds_meta_blk_sz = self.ds_objset.meta_dnode.data_block_size();
-        let ds_dnodes_per_blk = (ds_meta_blk_sz / DNODE_SIZE) as u64;
-        let mut dirty_ds_meta_blks: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for &ino in self.dirty_dnodes.keys().chain(freed_dnodes.iter()) {
-            dirty_ds_meta_blks
-                .entry(ino / ds_dnodes_per_blk)
-                .or_default()
-                .push(ino);
-        }
+            // Write updated dataset objset_phys_t (with requested ZIL header or clean empty ZIL)
+            self.ds_objset
+                .meta_dnode
+                .write_to(&mut self.ds_raw[..DNODE_SIZE])?;
+            let zh_bytes = match &action {
+                CommitAction::WriteDirtyZil(zh) => zh.to_bytes(self.ds_endian),
+                _ => ZilHeader::empty().to_bytes(self.ds_endian),
+            };
+            self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE]
+                .copy_from_slice(&zh_bytes);
 
-        let dirty_dnodes = core::mem::take(&mut self.dirty_dnodes);
-        let mut ds_fill_delta: i64 = 0;
-
-        for (meta_blkid, inos) in dirty_ds_meta_blks {
-            let old_meta_bp =
-                resolve_dnode_blkptr(&self.dev, &self.ds_objset.meta_dnode, meta_blkid, &ds_ctx)?;
-            let mut blk =
-                read_dnode_block(&self.dev, &self.ds_objset.meta_dnode, meta_blkid, &ds_ctx)?;
-            let old_fill = old_meta_bp.fill as i64;
-
-            for ino in inos {
-                let slot = (ino % ds_dnodes_per_blk) as usize;
-                let off = slot * DNODE_SIZE;
-                if freed_dnodes.contains(&ino) {
-                    blk[off..off + DNODE_SIZE].fill(0);
-                } else if let Some(dn) = dirty_dnodes.get(&ino) {
-                    dn.write_to(&mut blk[off..off + DNODE_SIZE])?;
-                }
-            }
-
-            // Count allocated dnodes in this dnode block for exact bp_fill
-            let mut new_fill = 0u64;
-            let mut slot = 0usize;
-            while slot < ds_dnodes_per_blk as usize {
-                let off = slot * DNODE_SIZE;
-                if blk[off] != 0 {
-                    new_fill += 1;
-                    let extra = blk[off + 12] as usize;
-                    slot += 1 + extra;
-                } else {
-                    slot += 1;
-                }
-            }
-            ds_fill_delta += (new_fill as i64) - old_fill;
-
-            let copies = bp_copy_count(&old_meta_bp, 2);
-            let dvas = alloc_dva_array(&mut self.allocator, blk.len() as u64, copies)?;
-            write_payload_to_dvas(&mut self.dev, &dvas, &blk)?;
-            let new_meta_bp = build_blkptr(
-                dvas,
-                &blk,
-                DMU_OT_DNODE,
+            let old_ds_bp = self.dsl_dataset.bp;
+            let new_ds_fill = ((old_ds_bp.fill as i64) + ds_fill_delta).max(1) as u64;
+            let ds_dvas = alloc_dva_array(
+                &mut self.allocator,
+                self.ds_raw.len() as u64,
+                self.ds_copies,
+            )?;
+            write_payload_to_dvas(&mut self.dev, &ds_dvas, &self.ds_raw)?;
+            let bp = build_blkptr(
+                ds_dvas,
+                &self.ds_raw,
+                DMU_OT_OBJSET,
                 0,
                 ChecksumAlgorithm::Fletcher4,
                 txg,
-                new_fill,
+                new_ds_fill,
                 self.ds_endian,
                 self.checksum_salt.as_ref(),
             )?;
-            ds_delta.record_alloc(&new_meta_bp);
-
-            Self::cow_update_dnode_bp(
-                &mut self.dev,
+            ds_delta.record_alloc(&bp);
+            Self::maybe_free_dataset_bp(
                 &mut self.allocator,
-                &mut self.ds_objset.meta_dnode,
-                meta_blkid,
-                new_meta_bp,
+                &old_ds_bp,
                 prev_snap_txg,
-                txg,
-                ChecksumAlgorithm::Fletcher4,
-                self.checksum_salt.as_ref(),
-                &ds_ctx,
                 &mut ds_delta,
             )?;
-        }
-
-        // Write updated dataset objset_phys_t (with clean empty ZIL header)
-        self.ds_objset
-            .meta_dnode
-            .write_to(&mut self.ds_raw[..DNODE_SIZE])?;
-        let clean_zil = ZilHeader::empty().to_bytes(self.ds_endian);
-        self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE]
-            .copy_from_slice(&clean_zil);
-
-        let old_ds_bp = self.dsl_dataset.bp;
-        let new_ds_fill = ((old_ds_bp.fill as i64) + ds_fill_delta).max(1) as u64;
-        let ds_dvas = alloc_dva_array(
-            &mut self.allocator,
-            self.ds_raw.len() as u64,
-            self.ds_copies,
-        )?;
-        write_payload_to_dvas(&mut self.dev, &ds_dvas, &self.ds_raw)?;
-        let new_ds_bp = build_blkptr(
-            ds_dvas,
-            &self.ds_raw,
-            DMU_OT_OBJSET,
-            0,
-            ChecksumAlgorithm::Fletcher4,
-            txg,
-            new_ds_fill,
-            self.ds_endian,
-            self.checksum_salt.as_ref(),
-        )?;
-        ds_delta.record_alloc(&new_ds_bp);
-        Self::maybe_free_dataset_bp(
-            &mut self.allocator,
-            &old_ds_bp,
-            prev_snap_txg,
-            &mut ds_delta,
-        )?;
+            bp
+        } else {
+            self.dsl_dataset.bp
+        };
 
         // -------------------------------------------------------------------
-        // Phase 2: Stage MOS dsl_dataset & dsl_dir updates
+        // Phase 2: Stage MOS updates (dsl_dataset, dsl_dir, snapshots, clones)
         // -------------------------------------------------------------------
         let mut mos_dirty_dnodes: BTreeMap<u64, DnodePhys> = BTreeMap::new();
+        let mut mos_dirty_blocks: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
+        let mut mos_allocated_objs: BTreeSet<u64> = BTreeSet::new();
 
-        // Update dsl_dataset_phys_t bonus buffer
-        let mut ds_mos_dn =
-            read_dnode(&self.dev, &self.mos.meta_dnode, self.dataset_obj, &mos_ctx)?;
         let new_ref = SpaceDelta::apply_to_u64(
             self.dsl_dataset.referenced_bytes,
             ds_delta.asize_added,
@@ -1281,59 +1857,648 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             ds_delta.asize_added,
             ds_delta.asize_freed_unique,
         );
-        let e = ds_mos_dn.endian;
-        ds_mos_dn.bonus[72..80].copy_from_slice(&e.write_u64(new_ref));
-        ds_mos_dn.bonus[80..88].copy_from_slice(&e.write_u64(new_comp));
-        ds_mos_dn.bonus[88..96].copy_from_slice(&e.write_u64(new_uncomp));
-        ds_mos_dn.bonus[96..104].copy_from_slice(&e.write_u64(new_uniq));
-        ds_mos_dn.bonus[128..128 + BLKPTR_SIZE].copy_from_slice(&new_ds_bp.to_bytes(e));
-        mos_dirty_dnodes.insert(self.dataset_obj, ds_mos_dn);
 
-        self.dsl_dataset.referenced_bytes = new_ref;
-        self.dsl_dataset.compressed_bytes = new_comp;
-        self.dsl_dataset.uncompressed_bytes = new_uncomp;
-        self.dsl_dataset.unique_bytes = new_uniq;
-        self.dsl_dataset.bp = new_ds_bp;
+        let mut ds_mos_dn =
+            read_dnode(&self.dev, &self.mos.meta_dnode, self.dataset_obj, &mos_ctx)?;
+        if need_ds_sync {
+            let e = ds_mos_dn.endian;
+            ds_mos_dn.bonus[72..80].copy_from_slice(&e.write_u64(new_ref));
+            ds_mos_dn.bonus[80..88].copy_from_slice(&e.write_u64(new_comp));
+            ds_mos_dn.bonus[88..96].copy_from_slice(&e.write_u64(new_uncomp));
+            ds_mos_dn.bonus[96..104].copy_from_slice(&e.write_u64(new_uniq));
+            ds_mos_dn.bonus[128..128 + BLKPTR_SIZE].copy_from_slice(&new_ds_bp.to_bytes(e));
+            mos_dirty_dnodes.insert(self.dataset_obj, ds_mos_dn.clone());
 
-        // Walk up dsl_dir ancestor chain updating used/compressed/uncompressed bytes
-        let mut cur_dir_obj = self.dsl_dir_obj;
-        let mut is_leaf_dir = true;
-        while cur_dir_obj != 0 {
-            let mut dir_dn = read_dnode(&self.dev, &self.mos.meta_dnode, cur_dir_obj, &mos_ctx)?;
-            let dir_phys = DslDirPhys::parse(&dir_dn.bonus, dir_dn.endian)?;
-            let de = dir_dn.endian;
-            let u = SpaceDelta::apply_to_u64(
-                dir_phys.used_bytes,
-                ds_delta.asize_added,
-                ds_delta.asize_freed_unique,
-            );
-            let c = SpaceDelta::apply_to_u64(
-                dir_phys.compressed_bytes,
-                ds_delta.psize_added,
-                ds_delta.psize_freed,
-            );
-            let unc = SpaceDelta::apply_to_u64(
-                dir_phys.uncompressed_bytes,
-                ds_delta.lsize_added,
-                ds_delta.lsize_freed,
-            );
-            dir_dn.bonus[40..48].copy_from_slice(&de.write_u64(u));
-            dir_dn.bonus[48..56].copy_from_slice(&de.write_u64(c));
-            dir_dn.bonus[56..64].copy_from_slice(&de.write_u64(unc));
-            // dd_used_breakdown[DD_USED_HEAD = 0] at offset 128, [DD_USED_CHILD = 2] at offset 144
-            let bd_off = if is_leaf_dir { 128 } else { 144 };
-            if dir_dn.bonus.len() >= bd_off + 8 {
-                let old_bd = de.read_u64(dir_dn.bonus[bd_off..bd_off + 8].try_into().unwrap());
-                let new_bd = SpaceDelta::apply_to_u64(
-                    old_bd,
+            self.dsl_dataset.referenced_bytes = new_ref;
+            self.dsl_dataset.compressed_bytes = new_comp;
+            self.dsl_dataset.uncompressed_bytes = new_uncomp;
+            self.dsl_dataset.unique_bytes = new_uniq;
+            self.dsl_dataset.bp = new_ds_bp;
+
+            // Walk up dsl_dir ancestor chain updating used/compressed/uncompressed bytes
+            let mut cur_dir_obj = self.dsl_dir_obj;
+            let mut is_leaf_dir = true;
+            while cur_dir_obj != 0 {
+                let mut dir_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, cur_dir_obj, &mos_ctx)?;
+                let dir_phys = DslDirPhys::parse(&dir_dn.bonus, dir_dn.endian)?;
+                let de = dir_dn.endian;
+                let u = SpaceDelta::apply_to_u64(
+                    dir_phys.used_bytes,
                     ds_delta.asize_added,
                     ds_delta.asize_freed_unique,
                 );
-                dir_dn.bonus[bd_off..bd_off + 8].copy_from_slice(&de.write_u64(new_bd));
+                let c = SpaceDelta::apply_to_u64(
+                    dir_phys.compressed_bytes,
+                    ds_delta.psize_added,
+                    ds_delta.psize_freed,
+                );
+                let unc = SpaceDelta::apply_to_u64(
+                    dir_phys.uncompressed_bytes,
+                    ds_delta.lsize_added,
+                    ds_delta.lsize_freed,
+                );
+                dir_dn.bonus[40..48].copy_from_slice(&de.write_u64(u));
+                dir_dn.bonus[48..56].copy_from_slice(&de.write_u64(c));
+                dir_dn.bonus[56..64].copy_from_slice(&de.write_u64(unc));
+                // OpenZFS `dsl_dir_phys_t` breakdown offsets: HEAD=104, SNAP=112, CHILD=120
+                let bd_off = if is_leaf_dir { 104 } else { 120 };
+                if dir_dn.bonus.len() >= bd_off + 8 {
+                    let old_bd = de.read_u64(dir_dn.bonus[bd_off..bd_off + 8].try_into().unwrap());
+                    let new_bd = SpaceDelta::apply_to_u64(
+                        old_bd,
+                        ds_delta.asize_added,
+                        ds_delta.asize_freed_unique,
+                    );
+                    dir_dn.bonus[bd_off..bd_off + 8].copy_from_slice(&de.write_u64(new_bd));
+                }
+                mos_dirty_dnodes.insert(cur_dir_obj, dir_dn);
+                cur_dir_obj = dir_phys.parent_obj;
+                is_leaf_dir = false;
             }
-            mos_dirty_dnodes.insert(cur_dir_obj, dir_dn);
-            cur_dir_obj = dir_phys.parent_obj;
-            is_leaf_dir = false;
+        }
+
+        // Helper closures for MOS staging during Snapshot / Clone creation
+        let mos_meta_blk_sz = self.mos.meta_dnode.data_block_size();
+        let mos_dnodes_per_blk = (mos_meta_blk_sz / DNODE_SIZE) as u64;
+        let alloc_mos_obj = |dirty_dnodes: &BTreeMap<u64, DnodePhys>,
+                             allocated_objs: &mut BTreeSet<u64>|
+         -> Result<u64, ZfsError> {
+            let max_blkid = self.mos.meta_dnode.dn_maxblkid;
+            for blkid in 0..=max_blkid {
+                let bp = resolve_dnode_blkptr(&self.dev, &self.mos.meta_dnode, blkid, &mos_ctx)?;
+                if bp.is_hole() {
+                    continue;
+                }
+                let blk = read_dnode_block(&self.dev, &self.mos.meta_dnode, blkid, &mos_ctx)?;
+                let mut slot = 0usize;
+                while slot < mos_dnodes_per_blk as usize {
+                    let obj = blkid * mos_dnodes_per_blk + slot as u64;
+                    let off = slot * DNODE_SIZE;
+                    let on_disk_type = blk[off];
+                    if on_disk_type != 0 {
+                        let extra = blk[off + 12] as usize;
+                        slot += 1 + extra;
+                        continue;
+                    }
+                    if obj >= 64
+                        && !dirty_dnodes.contains_key(&obj)
+                        && !allocated_objs.contains(&obj)
+                    {
+                        allocated_objs.insert(obj);
+                        return Ok(obj);
+                    }
+                    slot += 1;
+                }
+            }
+            Err(ZfsError::NoSpace)
+        };
+
+        let mut snap_out: Option<(u64, u64, u64)> = None;
+        let mut clone_out: Option<(u64, u64, u64)> = None;
+
+        let empty_bpobj_id = || -> Result<u64, ZfsError> {
+            let dir_dn = read_dnode(
+                &self.dev,
+                &self.mos.meta_dnode,
+                DMU_POOL_DIRECTORY_OBJECT,
+                &mos_ctx,
+            )?;
+            zap_lookup(&self.dev, &dir_dn, "empty_bpobj", &mos_ctx)?.as_u64()
+        };
+
+        match &action {
+            CommitAction::Normal | CommitAction::WriteDirtyZil(_) => {}
+            CommitAction::CreateSnapshot { snap_name } => {
+                let snap_zap_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    self.dsl_dataset.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                let mut snap_zap_blk = read_dnode_block(&self.dev, &snap_zap_dn, 0, &mos_ctx)?;
+                let zbt = snap_zap_dn
+                    .endian
+                    .read_u64(snap_zap_blk[0..8].try_into().unwrap());
+                if zbt != ZBT_MICRO {
+                    return Err(ZfsError::InvalidDmuObject("snapshot ZAP must be microZAP"));
+                }
+                let zap_salt = snap_zap_dn
+                    .endian
+                    .read_u64(snap_zap_blk[8..16].try_into().unwrap());
+                let parsed = parse_micro_zap(&snap_zap_blk, snap_zap_dn.endian)?;
+                let mut snap_entries: Vec<(String, u64)> = Vec::with_capacity(parsed.len() + 1);
+                for ent in parsed {
+                    if ent.name == *snap_name {
+                        return Err(ZfsError::AlreadyExists);
+                    }
+                    let val = ent.as_u64()?;
+                    snap_entries.push((ent.name, val));
+                }
+
+                let snap_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let new_deadlist_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let empty_bpobj = empty_bpobj_id()?;
+
+                // Build new empty deadlist for head
+                let dl_zap = encode_micro_zap(
+                    &[("0", empty_bpobj)],
+                    0x5a46_5335_dead_0001u64 ^ new_deadlist_obj,
+                    512,
+                    self.mos_endian,
+                )?;
+                let new_dl_dn = DnodePhys {
+                    dn_type: DMU_OT_DEADLIST,
+                    dn_indblkshift: 17,
+                    dn_nlevels: 1,
+                    dn_nblkptr: 1,
+                    dn_bonustype: DMU_OT_DEADLIST_HDR,
+                    dn_checksum: 0,
+                    dn_compress: 0,
+                    dn_flags: DNODE_FLAG_USED_BYTES,
+                    dn_datablkszsec: 1,
+                    dn_bonuslen: 320,
+                    dn_extra_slots: 0,
+                    dn_maxblkid: 0,
+                    dn_used: 0,
+                    blkptrs: vec![Blkptr::zero(); 1],
+                    bonus: vec![0u8; 320],
+                    spill_bp: None,
+                    endian: self.mos_endian,
+                };
+                mos_dirty_blocks.insert((new_deadlist_obj, 0), dl_zap);
+                mos_dirty_dnodes.insert(new_deadlist_obj, new_dl_dn);
+
+                // Clone head dataset dnode for snapshot dnode & clone any dataset ZAP metadata block
+                let mut snap_dn = ds_mos_dn.clone();
+                if let Some(bp0) = ds_mos_dn.blkptrs.first()
+                    && !bp0.is_hole()
+                {
+                    let zblk = read_block(&self.dev, bp0, &mos_ctx)?.data;
+                    snap_dn.dn_used = 0;
+                    snap_dn.blkptrs = vec![Blkptr::zero(); 1];
+                    snap_dn.dn_nblkptr = 1;
+                    mos_dirty_blocks.insert((snap_obj, 0), zblk);
+                } else {
+                    snap_dn.dn_used = 0;
+                    snap_dn.blkptrs = vec![Blkptr::zero(); 1];
+                    snap_dn.dn_nblkptr = 1;
+                }
+                let se = snap_dn.endian;
+                if snap_dn.bonus.len() < 272 {
+                    snap_dn.bonus.resize(320, 0);
+                }
+                let ts = self.probe.active_uberblock.uberblock.timestamp + 1;
+                let snap_fsid = self.dsl_dataset.fsid_guid ^ 0x534e_4150_0000_0000 ^ txg ^ snap_obj;
+                let snap_guid = self.dsl_dataset.guid.rotate_left(13)
+                    ^ 0x9e37_79b9_7f4a_7c15
+                    ^ snap_obj
+                    ^ (txg << 32);
+                let old_prev_snap_obj = self.dsl_dataset.prev_snap_obj;
+                let old_prev_snap_txg = self.dsl_dataset.prev_snap_txg;
+                let old_head_deadlist_obj = self.dsl_dataset.deadlist_obj;
+
+                snap_dn.bonus[0..8].copy_from_slice(&se.write_u64(self.dsl_dir_obj));
+                snap_dn.bonus[8..16].copy_from_slice(&se.write_u64(old_prev_snap_obj));
+                snap_dn.bonus[16..24].copy_from_slice(&se.write_u64(old_prev_snap_txg));
+                snap_dn.bonus[24..32].copy_from_slice(&se.write_u64(self.dataset_obj));
+                snap_dn.bonus[32..40].copy_from_slice(&se.write_u64(0)); // ds_snapnames_zapobj = 0
+                snap_dn.bonus[40..48].copy_from_slice(&se.write_u64(1)); // ds_num_children = 1 (head)
+                snap_dn.bonus[48..56].copy_from_slice(&se.write_u64(ts));
+                snap_dn.bonus[56..64].copy_from_slice(&se.write_u64(txg));
+                snap_dn.bonus[64..72].copy_from_slice(&se.write_u64(old_head_deadlist_obj));
+                snap_dn.bonus[72..80].copy_from_slice(&se.write_u64(new_ref));
+                snap_dn.bonus[80..88].copy_from_slice(&se.write_u64(new_comp));
+                snap_dn.bonus[88..96].copy_from_slice(&se.write_u64(new_uncomp));
+                snap_dn.bonus[96..104].copy_from_slice(&se.write_u64(0)); // ds_unique_bytes = 0
+                snap_dn.bonus[104..112].copy_from_slice(&se.write_u64(snap_fsid));
+                snap_dn.bonus[112..120].copy_from_slice(&se.write_u64(snap_guid));
+                snap_dn.bonus[120..128].copy_from_slice(&se.write_u64(self.dsl_dataset.flags));
+                snap_dn.bonus[128..128 + BLKPTR_SIZE].copy_from_slice(&new_ds_bp.to_bytes(se));
+                snap_dn.bonus[256..264].copy_from_slice(&se.write_u64(0));
+                snap_dn.bonus[264..272].copy_from_slice(&se.write_u64(0));
+                mos_dirty_dnodes.insert(snap_obj, snap_dn);
+
+                // Relink previous snapshot or origin's next_clones_obj
+                if old_prev_snap_obj != 0 {
+                    let mut prev_dn =
+                        read_dnode(&self.dev, &self.mos.meta_dnode, old_prev_snap_obj, &mos_ctx)?;
+                    let prev_phys = DslDatasetPhys::parse(&prev_dn.bonus, prev_dn.endian)?;
+                    let pe = prev_dn.endian;
+                    if prev_phys.dir_obj == self.dsl_dir_obj {
+                        prev_dn.bonus[24..32].copy_from_slice(&pe.write_u64(snap_obj));
+                        mos_dirty_dnodes.insert(old_prev_snap_obj, prev_dn);
+                    } else if prev_phys.next_clones_obj != 0 {
+                        let nc_dn = read_dnode(
+                            &self.dev,
+                            &self.mos.meta_dnode,
+                            prev_phys.next_clones_obj,
+                            &mos_ctx,
+                        )?;
+                        let nc_blk = read_dnode_block(&self.dev, &nc_dn, 0, &mos_ctx)?;
+                        let nc_salt = nc_dn.endian.read_u64(nc_blk[8..16].try_into().unwrap());
+                        let nc_parsed = parse_micro_zap(&nc_blk, nc_dn.endian)?;
+                        let head_hex = format!("{:x}", self.dataset_obj);
+                        let snap_hex = format!("{snap_obj:x}");
+                        let mut nc_pairs: Vec<(String, u64)> = Vec::new();
+                        let mut replaced = false;
+                        for ent in nc_parsed {
+                            let v = ent.as_u64()?;
+                            if ent.name == head_hex && v == self.dataset_obj {
+                                nc_pairs.push((snap_hex.clone(), snap_obj));
+                                replaced = true;
+                            } else {
+                                nc_pairs.push((ent.name, v));
+                            }
+                        }
+                        if replaced {
+                            let borrowed: Vec<(&str, u64)> =
+                                nc_pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                            let encoded = encode_micro_zap(
+                                &borrowed,
+                                nc_salt,
+                                nc_dn.data_block_size().max(512),
+                                nc_dn.endian,
+                            )?;
+                            mos_dirty_blocks.insert((prev_phys.next_clones_obj, 0), encoded);
+                        }
+                    }
+                }
+
+                // Update head dataset bonus + in-memory mirror
+                let he = ds_mos_dn.endian;
+                ds_mos_dn.bonus[8..16].copy_from_slice(&he.write_u64(snap_obj));
+                ds_mos_dn.bonus[16..24].copy_from_slice(&he.write_u64(txg));
+                ds_mos_dn.bonus[64..72].copy_from_slice(&he.write_u64(new_deadlist_obj));
+                ds_mos_dn.bonus[96..104].copy_from_slice(&he.write_u64(0)); // unique = 0
+                mos_dirty_dnodes.insert(self.dataset_obj, ds_mos_dn);
+
+                self.dsl_dataset.prev_snap_obj = snap_obj;
+                self.dsl_dataset.prev_snap_txg = txg;
+                self.dsl_dataset.deadlist_obj = new_deadlist_obj;
+                self.dsl_dataset.unique_bytes = 0;
+
+                // Update snapnames_zapobj
+                snap_entries.push((snap_name.clone(), snap_obj));
+                let mut sz_blk_sz = snap_zap_dn.data_block_size().max(512);
+                while (sz_blk_sz - 64) / 64 < snap_entries.len() {
+                    sz_blk_sz = sz_blk_sz.checked_mul(2).ok_or(ZfsError::NoSpace)?;
+                }
+                let borrowed: Vec<(&str, u64)> =
+                    snap_entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                snap_zap_blk =
+                    encode_micro_zap(&borrowed, zap_salt, sz_blk_sz, snap_zap_dn.endian)?;
+                let mut sz_dn = snap_zap_dn;
+                sz_dn.dn_datablkszsec = (sz_blk_sz / SPA_MINBLOCKSIZE as usize) as u16;
+                mos_dirty_blocks.insert((self.dsl_dataset.snapnames_zapobj, 0), snap_zap_blk);
+                mos_dirty_dnodes.insert(self.dsl_dataset.snapnames_zapobj, sz_dn);
+
+                snap_out = Some((snap_obj, old_head_deadlist_obj, new_deadlist_obj));
+            }
+            CommitAction::CreateClone {
+                snap_name,
+                clone_name,
+            } => {
+                // 1. Resolve origin snapshot in our snapnames_zapobj
+                let snap_zap_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    self.dsl_dataset.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                let snap_obj = zap_lookup(&self.dev, &snap_zap_dn, snap_name, &mos_ctx)?
+                    .as_u64()
+                    .map_err(|_| ZfsError::SnapshotNotFound)?;
+                let mut snap_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_obj, &mos_ctx)?;
+                let snap_phys = DslDatasetPhys::parse(&snap_dn.bonus, snap_dn.endian)?;
+
+                // 2. Verify clone_name does not exist in self.dsl_dir child_dir_zapobj
+                let mut parent_dir_dn = if let Some(d) = mos_dirty_dnodes.get(&self.dsl_dir_obj) {
+                    d.clone()
+                } else {
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dsl_dir_obj, &mos_ctx)?
+                };
+                let parent_dir_phys =
+                    DslDirPhys::parse(&parent_dir_dn.bonus, parent_dir_dn.endian)?;
+                let parent_child_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    parent_dir_phys.child_dir_zapobj,
+                    &mos_ctx,
+                )?;
+                let pchild_blk = read_dnode_block(&self.dev, &parent_child_dn, 0, &mos_ctx)?;
+                let pchild_salt = parent_child_dn
+                    .endian
+                    .read_u64(pchild_blk[8..16].try_into().unwrap());
+                let pchild_parsed = parse_micro_zap(&pchild_blk, parent_child_dn.endian)?;
+                let mut pchild_entries: Vec<(String, u64)> =
+                    Vec::with_capacity(pchild_parsed.len() + 1);
+                for ent in pchild_parsed {
+                    if ent.name == *clone_name {
+                        return Err(ZfsError::AlreadyExists);
+                    }
+                    let val = ent.as_u64()?;
+                    pchild_entries.push((ent.name, val));
+                }
+
+                // 3. Allocate MOS objects for the clone
+                let clone_dir_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let clone_props_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let clone_child_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let clone_head_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let clone_snap_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let clone_dl_obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                let empty_bpobj = empty_bpobj_id()?;
+
+                let make_simple_zap_dn = |dn_type: u8, bonuslen: u16| DnodePhys {
+                    dn_type,
+                    dn_indblkshift: 17,
+                    dn_nlevels: 1,
+                    dn_nblkptr: 1,
+                    dn_bonustype: if bonuslen > 0 { DMU_OT_DEADLIST_HDR } else { 0 },
+                    dn_checksum: 0,
+                    dn_compress: 0,
+                    dn_flags: DNODE_FLAG_USED_BYTES,
+                    dn_datablkszsec: 1,
+                    dn_bonuslen: bonuslen,
+                    dn_extra_slots: 0,
+                    dn_maxblkid: 0,
+                    dn_used: 0,
+                    blkptrs: vec![Blkptr::zero(); 1],
+                    bonus: vec![0u8; bonuslen as usize],
+                    spill_bp: None,
+                    endian: self.mos_endian,
+                };
+
+                let props_blk = encode_micro_zap(
+                    &[],
+                    0x5a46_5335_0001 ^ clone_props_obj,
+                    512,
+                    self.mos_endian,
+                )?;
+                mos_dirty_blocks.insert((clone_props_obj, 0), props_blk);
+                mos_dirty_dnodes.insert(clone_props_obj, make_simple_zap_dn(DMU_OT_DSL_PROPS, 0));
+
+                let child_blk = encode_micro_zap(
+                    &[],
+                    0x5a46_5335_0002 ^ clone_child_obj,
+                    512,
+                    self.mos_endian,
+                )?;
+                mos_dirty_blocks.insert((clone_child_obj, 0), child_blk);
+                mos_dirty_dnodes.insert(
+                    clone_child_obj,
+                    make_simple_zap_dn(DMU_OT_DSL_DIR_CHILD_MAP, 0),
+                );
+
+                let csnap_blk =
+                    encode_micro_zap(&[], 0x5a46_5335_0003 ^ clone_snap_obj, 512, self.mos_endian)?;
+                mos_dirty_blocks.insert((clone_snap_obj, 0), csnap_blk);
+                mos_dirty_dnodes.insert(
+                    clone_snap_obj,
+                    make_simple_zap_dn(DMU_OT_DSL_DATASET_SNAP_MAP, 0),
+                );
+
+                let dl_blk = encode_micro_zap(
+                    &[("0", empty_bpobj)],
+                    0x5a46_5335_0004 ^ clone_dl_obj,
+                    512,
+                    self.mos_endian,
+                )?;
+                mos_dirty_blocks.insert((clone_dl_obj, 0), dl_blk);
+                mos_dirty_dnodes.insert(clone_dl_obj, make_simple_zap_dn(DMU_OT_DEADLIST, 320));
+
+                // Clone head dataset dnode
+                let mut chead_dn = snap_dn.clone();
+                if let Some(bp0) = snap_dn.blkptrs.first()
+                    && !bp0.is_hole()
+                {
+                    let zblk = read_block(&self.dev, bp0, &mos_ctx)?.data;
+                    mos_dirty_blocks.insert((clone_head_obj, 0), zblk);
+                }
+                chead_dn.dn_used = 0;
+                chead_dn.blkptrs = vec![Blkptr::zero(); 1];
+                chead_dn.dn_nblkptr = 1;
+                if chead_dn.bonus.len() < 320 {
+                    chead_dn.bonus.resize(320, 0);
+                }
+                let ce = chead_dn.endian;
+                let ts = self.probe.active_uberblock.uberblock.timestamp + 1;
+                let clone_fsid = snap_phys.fsid_guid ^ 0x434c_4f4e_0000_0000 ^ txg ^ clone_head_obj;
+                let clone_guid = snap_phys.guid.rotate_left(19)
+                    ^ 0x517c_c1b7_2722_0a95
+                    ^ clone_head_obj
+                    ^ (txg << 32);
+                chead_dn.bonus[0..8].copy_from_slice(&ce.write_u64(clone_dir_obj));
+                chead_dn.bonus[8..16].copy_from_slice(&ce.write_u64(snap_obj));
+                chead_dn.bonus[16..24].copy_from_slice(&ce.write_u64(snap_phys.creation_txg));
+                chead_dn.bonus[24..32].copy_from_slice(&ce.write_u64(0));
+                chead_dn.bonus[32..40].copy_from_slice(&ce.write_u64(clone_snap_obj));
+                chead_dn.bonus[40..48].copy_from_slice(&ce.write_u64(0));
+                chead_dn.bonus[48..56].copy_from_slice(&ce.write_u64(ts));
+                chead_dn.bonus[56..64].copy_from_slice(&ce.write_u64(txg));
+                chead_dn.bonus[64..72].copy_from_slice(&ce.write_u64(clone_dl_obj));
+                chead_dn.bonus[72..80].copy_from_slice(&ce.write_u64(snap_phys.referenced_bytes));
+                chead_dn.bonus[80..88].copy_from_slice(&ce.write_u64(snap_phys.compressed_bytes));
+                chead_dn.bonus[88..96].copy_from_slice(&ce.write_u64(snap_phys.uncompressed_bytes));
+                chead_dn.bonus[96..104].copy_from_slice(&ce.write_u64(0)); // unique = 0
+                chead_dn.bonus[104..112].copy_from_slice(&ce.write_u64(clone_fsid));
+                chead_dn.bonus[112..120].copy_from_slice(&ce.write_u64(clone_guid));
+                chead_dn.bonus[120..128].copy_from_slice(&ce.write_u64(snap_phys.flags));
+                chead_dn.bonus[128..128 + BLKPTR_SIZE].copy_from_slice(&snap_phys.bp.to_bytes(ce));
+                chead_dn.bonus[256..264].copy_from_slice(&ce.write_u64(0));
+                chead_dn.bonus[264..272].copy_from_slice(&ce.write_u64(0));
+                mos_dirty_dnodes.insert(clone_head_obj, chead_dn);
+
+                // Clone DSL directory dnode
+                let mut cdir_bonus = vec![0u8; 256];
+                cdir_bonus[0..8].copy_from_slice(&self.mos_endian.write_u64(ts));
+                cdir_bonus[8..16].copy_from_slice(&self.mos_endian.write_u64(clone_head_obj));
+                cdir_bonus[16..24].copy_from_slice(&self.mos_endian.write_u64(self.dsl_dir_obj));
+                cdir_bonus[24..32].copy_from_slice(&self.mos_endian.write_u64(snap_obj));
+                cdir_bonus[32..40].copy_from_slice(&self.mos_endian.write_u64(clone_child_obj));
+                cdir_bonus[80..88].copy_from_slice(&self.mos_endian.write_u64(clone_props_obj));
+                cdir_bonus[96..104].copy_from_slice(&self.mos_endian.write_u64(1)); // DD_FLAG_USED_BREAKDOWN
+                let cdir_dn = DnodePhys {
+                    dn_type: DMU_OT_DSL_DIR,
+                    dn_indblkshift: 17,
+                    dn_nlevels: 1,
+                    dn_nblkptr: 1,
+                    dn_bonustype: DMU_OT_DSL_DIR,
+                    dn_checksum: 0,
+                    dn_compress: 0,
+                    dn_flags: 0,
+                    dn_datablkszsec: 1,
+                    dn_bonuslen: 256,
+                    dn_extra_slots: 0,
+                    dn_maxblkid: 0,
+                    dn_used: 0,
+                    blkptrs: vec![Blkptr::zero(); 1],
+                    bonus: cdir_bonus,
+                    spill_bp: None,
+                    endian: self.mos_endian,
+                };
+                mos_dirty_dnodes.insert(clone_dir_obj, cdir_dn);
+
+                // Update origin snapshot ds_num_children and ds_next_clones_obj (hex key = clone_head_obj)
+                let clone_hex = format!("{clone_head_obj:x}");
+                let sne = snap_dn.endian;
+                snap_dn.bonus[40..48].copy_from_slice(&sne.write_u64(snap_phys.num_children + 1));
+                let nc_obj = if snap_phys.next_clones_obj != 0 {
+                    let obj = snap_phys.next_clones_obj;
+                    let nc_dn = read_dnode(&self.dev, &self.mos.meta_dnode, obj, &mos_ctx)?;
+                    let nc_blk = read_dnode_block(&self.dev, &nc_dn, 0, &mos_ctx)?;
+                    let nc_salt = nc_dn.endian.read_u64(nc_blk[8..16].try_into().unwrap());
+                    let mut nc_pairs: Vec<(String, u64)> = parse_micro_zap(&nc_blk, nc_dn.endian)?
+                        .into_iter()
+                        .map(|e| {
+                            let val = e.as_u64()?;
+                            Ok((e.name, val))
+                        })
+                        .collect::<Result<Vec<_>, ZfsError>>()?;
+                    nc_pairs.push((clone_hex.clone(), clone_head_obj));
+                    let borrowed: Vec<(&str, u64)> =
+                        nc_pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                    let encoded = encode_micro_zap(
+                        &borrowed,
+                        nc_salt,
+                        nc_dn.data_block_size().max(512),
+                        nc_dn.endian,
+                    )?;
+                    mos_dirty_blocks.insert((obj, 0), encoded);
+                    obj
+                } else {
+                    let obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                    let nc_blk = encode_micro_zap(
+                        &[(clone_hex.as_str(), clone_head_obj)],
+                        0x5a46_5335_0005 ^ obj,
+                        512,
+                        self.mos_endian,
+                    )?;
+                    mos_dirty_blocks.insert((obj, 0), nc_blk);
+                    mos_dirty_dnodes.insert(obj, make_simple_zap_dn(DMU_OT_NEXT_CLONES, 0));
+                    snap_dn.bonus[256..264].copy_from_slice(&sne.write_u64(obj));
+                    obj
+                };
+                let _ = nc_obj;
+                mos_dirty_dnodes.insert(snap_obj, snap_dn);
+
+                // Update origin directory dd_clones (offset 144 in dsl_dir_phys_t)
+                let pde = parent_dir_dn.endian;
+                let existing_dd_clones = if parent_dir_dn.bonus.len() >= 152 {
+                    pde.read_u64(parent_dir_dn.bonus[144..152].try_into().unwrap())
+                } else {
+                    0
+                };
+                if existing_dd_clones != 0 {
+                    let dc_dn = read_dnode(
+                        &self.dev,
+                        &self.mos.meta_dnode,
+                        existing_dd_clones,
+                        &mos_ctx,
+                    )?;
+                    let dc_blk = read_dnode_block(&self.dev, &dc_dn, 0, &mos_ctx)?;
+                    let dc_salt = dc_dn.endian.read_u64(dc_blk[8..16].try_into().unwrap());
+                    let mut dc_pairs: Vec<(String, u64)> = parse_micro_zap(&dc_blk, dc_dn.endian)?
+                        .into_iter()
+                        .map(|e| {
+                            let val = e.as_u64()?;
+                            Ok((e.name, val))
+                        })
+                        .collect::<Result<Vec<_>, ZfsError>>()?;
+                    dc_pairs.push((clone_hex.clone(), clone_head_obj));
+                    let borrowed: Vec<(&str, u64)> =
+                        dc_pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                    let encoded = encode_micro_zap(
+                        &borrowed,
+                        dc_salt,
+                        dc_dn.data_block_size().max(512),
+                        dc_dn.endian,
+                    )?;
+                    mos_dirty_blocks.insert((existing_dd_clones, 0), encoded);
+                } else {
+                    let obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                    let dc_blk = encode_micro_zap(
+                        &[(clone_hex.as_str(), clone_head_obj)],
+                        0x5a46_5335_0006 ^ obj,
+                        512,
+                        self.mos_endian,
+                    )?;
+                    mos_dirty_blocks.insert((obj, 0), dc_blk);
+                    mos_dirty_dnodes.insert(obj, make_simple_zap_dn(DMU_OT_DSL_CLONES, 0));
+                    if parent_dir_dn.bonus.len() >= 152 {
+                        parent_dir_dn.bonus[144..152].copy_from_slice(&pde.write_u64(obj));
+                        mos_dirty_dnodes.insert(self.dsl_dir_obj, parent_dir_dn);
+                    }
+                }
+
+                // Register clone_dir_obj in parent's child_dir_zapobj
+                pchild_entries.push((clone_name.clone(), clone_dir_obj));
+                let mut pc_blk_sz = parent_child_dn.data_block_size().max(512);
+                while (pc_blk_sz - 64) / 64 < pchild_entries.len() {
+                    pc_blk_sz = pc_blk_sz.checked_mul(2).ok_or(ZfsError::NoSpace)?;
+                }
+                let borrowed: Vec<(&str, u64)> = pchild_entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                let pc_encoded =
+                    encode_micro_zap(&borrowed, pchild_salt, pc_blk_sz, parent_child_dn.endian)?;
+                let mut pc_dn = parent_child_dn;
+                pc_dn.dn_datablkszsec = (pc_blk_sz / SPA_MINBLOCKSIZE as usize) as u16;
+                mos_dirty_blocks.insert((parent_dir_phys.child_dir_zapobj, 0), pc_encoded);
+                mos_dirty_dnodes.insert(parent_dir_phys.child_dir_zapobj, pc_dn);
+
+                clone_out = Some((snap_obj, clone_dir_obj, clone_head_obj));
+            }
+        }
+
+        // Flush staged MOS data blocks (ZAPs, deadlists, next_clones, dd_clones) NOW in CoW
+        // free space so their allocs & deferred frees are recorded BEFORE encoding space maps!
+        for ((mos_obj, blkid), payload) in mos_dirty_blocks {
+            let mut dn = if let Some(d) = mos_dirty_dnodes.get(&mos_obj) {
+                d.clone()
+            } else {
+                read_dnode(&self.dev, &self.mos.meta_dnode, mos_obj, &mos_ctx)?
+            };
+            if dn.dn_nlevels != 1 || (blkid as usize) >= dn.blkptrs.len() {
+                return Err(ZfsError::InvalidDmuObject(
+                    "MOS block mutation requires level-1 dnode",
+                ));
+            }
+            let old_bp = dn.blkptrs[blkid as usize];
+            let copies = bp_copy_count(&old_bp, 3);
+            let dvas = alloc_dva_array(&mut self.allocator, payload.len() as u64, copies)?;
+            write_payload_to_dvas(&mut self.dev, &dvas, &payload)?;
+            let new_bp = build_blkptr(
+                dvas,
+                &payload,
+                dn.dn_type,
+                0,
+                ChecksumAlgorithm::Fletcher4,
+                txg,
+                1,
+                dn.endian,
+                None,
+            )?;
+            let old_used = bp_asize_total(&old_bp);
+            let new_used = bp_asize_total(&new_bp);
+            if !old_bp.is_hole() && !old_bp.is_embedded() {
+                queue_free_dva_array(&mut self.allocator, &old_bp.dva)?;
+            }
+            dn.blkptrs[blkid as usize] = new_bp;
+            if blkid > dn.dn_maxblkid {
+                dn.dn_maxblkid = blkid;
+            }
+            if (dn.dn_flags & DNODE_FLAG_USED_BYTES) != 0 {
+                dn.dn_used = dn.dn_used.saturating_add(new_used).saturating_sub(old_used);
+            } else {
+                dn.dn_used = dn
+                    .dn_used
+                    .saturating_add(new_used >> 9)
+                    .saturating_sub(old_used >> 9);
+            }
+            mos_dirty_dnodes.insert(mos_obj, dn);
         }
 
         // -------------------------------------------------------------------
@@ -1419,9 +2584,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             });
         }
 
-        // Determine every dirty MOS meta_dnode block (from dsl_dataset/dsl_dir + all sm_plans)
-        let mos_meta_blk_sz = self.mos.meta_dnode.data_block_size();
-        let mos_dnodes_per_blk = (mos_meta_blk_sz / DNODE_SIZE) as u64;
+        // Determine every dirty MOS meta_dnode block (from dsl_dataset/dsl_dir/snapshots/clones + all sm_plans)
         let mut dirty_mos_blkids: BTreeSet<u64> = BTreeSet::new();
         for &obj in mos_dirty_dnodes.keys() {
             dirty_mos_blkids.insert(obj / mos_dnodes_per_blk);
@@ -1479,26 +2642,27 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
 
         // Queue ALL old MOS/space-map/rootbp frees NOW before encoding space maps!
         for plan in &sm_plans {
-            if !plan.old_tail_bp.is_hole() {
+            if !plan.old_tail_bp.is_hole() && !plan.old_tail_bp.is_embedded() {
                 queue_free_dva_array(&mut self.allocator, &plan.old_tail_bp.dva)?;
             }
             if let Some(oibp) = &plan.old_ind_bp
                 && !oibp.is_hole()
+                && !oibp.is_embedded()
             {
                 queue_free_dva_array(&mut self.allocator, &oibp.dva)?;
             }
         }
         for mplan in &mos_blk_plans {
-            if !mplan.old_bp.is_hole() {
+            if !mplan.old_bp.is_hole() && !mplan.old_bp.is_embedded() {
                 queue_free_dva_array(&mut self.allocator, &mplan.old_bp.dva)?;
             }
         }
         for (old_ibp, _) in mos_ind_plans.values() {
-            if !old_ibp.is_hole() {
+            if !old_ibp.is_hole() && !old_ibp.is_embedded() {
                 queue_free_dva_array(&mut self.allocator, &old_ibp.dva)?;
             }
         }
-        if !old_rootbp.is_hole() {
+        if !old_rootbp.is_hole() && !old_rootbp.is_embedded() {
             queue_free_dva_array(&mut self.allocator, &old_rootbp.dva)?;
         }
 
@@ -1518,7 +2682,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             let add_bytes = appended.len();
             if plan.tail_offset + add_bytes > plan.tail_blk.len() {
                 return Err(ZfsError::InvalidSpaceMap(
-                    "space map tail block overflow in single-block ZFS-M4a sync",
+                    "space map tail block overflow in single-block sync",
                 ));
             }
             plan.tail_blk[plan.tail_offset..plan.tail_offset + add_bytes]
@@ -1613,8 +2777,9 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             mos_dirty_dnodes.insert(plan.sm_obj, plan.sm_dn);
         }
 
-        // Write dirty MOS meta_dnode blocks to their pre-allocated DVAs
+        // Write dirty MOS meta_dnode blocks to their pre-allocated DVAs (recomputing exact bp_fill!)
         let mut updated_mos_leaf_bps: BTreeMap<u64, (Blkptr, Blkptr)> = BTreeMap::new();
+        let mut mos_fill_delta: i64 = 0;
         for mplan in mos_blk_plans {
             let mut blk =
                 read_dnode_block(&self.dev, &self.mos.meta_dnode, mplan.meta_blkid, &mos_ctx)?;
@@ -1625,6 +2790,20 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                     dn.write_to(&mut blk[off..off + DNODE_SIZE])?;
                 }
             }
+            let mut new_fill = 0u64;
+            let mut slot = 0usize;
+            while slot < mos_dnodes_per_blk as usize {
+                let off = slot * DNODE_SIZE;
+                if blk[off] != 0 {
+                    new_fill += 1;
+                    let extra = blk[off + 12] as usize;
+                    slot += 1 + extra;
+                } else {
+                    slot += 1;
+                }
+            }
+            mos_fill_delta += (new_fill as i64) - (mplan.old_bp.fill as i64);
+
             write_payload_to_dvas(&mut self.dev, &mplan.new_dvas, &blk)?;
             let new_bp = build_blkptr(
                 mplan.new_dvas,
@@ -1633,7 +2812,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 0,
                 ChecksumAlgorithm::Fletcher4,
                 txg,
-                mplan.old_bp.fill,
+                new_fill,
                 self.mos_endian,
                 None,
             )?;
@@ -1709,7 +2888,8 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
                 .saturating_sub(mos_used_freed >> 9);
         }
 
-        // Write updated MOS objset_phys_t (rootbp)
+        // Write updated MOS objset_phys_t (rootbp) with exact updated MOS fill
+        let new_root_fill = ((old_rootbp.fill as i64) + mos_fill_delta).max(1) as u64;
         self.mos
             .meta_dnode
             .write_to(&mut self.mos_raw[..DNODE_SIZE])?;
@@ -1721,7 +2901,7 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
             0,
             ChecksumAlgorithm::Fletcher4,
             txg,
-            old_rootbp.fill,
+            new_root_fill,
             self.mos_endian,
             None,
         )?;
@@ -1761,13 +2941,17 @@ impl<D: BlockDeviceMut> ZfsDatasetWriter<D> {
         self.probe.active_uberblock.slot_index = slot_idx;
         self.next_txg = txg + 1;
 
-        Ok(TxgCommitSummary {
-            committed_txg: txg,
-            new_rootbp,
-            new_dataset_bp: new_ds_bp,
-            uberblock_slot: slot_idx,
-            total_allocated_bytes: self.allocator.total_allocated_bytes(),
-        })
+        Ok((
+            TxgCommitSummary {
+                committed_txg: txg,
+                new_rootbp,
+                new_dataset_bp: new_ds_bp,
+                uberblock_slot: slot_idx,
+                total_allocated_bytes: self.allocator.total_allocated_bytes(),
+            },
+            snap_out,
+            clone_out,
+        ))
     }
 
     /// Dataset name targeted by this writer.

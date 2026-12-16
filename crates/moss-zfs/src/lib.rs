@@ -9,6 +9,10 @@
 //! - **ZFS-M3a**: Full MOS/DSL dataset & snapshot/clone traversal, System Attributes (`SA`)
 //!   bonus/spill & `xattr=sa` decoding, and read-only POSIX ZPL filesystem (`readdir`, `lookup`,
 //!   `resolve_path`, `stat`, sparse/multi-block `read_file`, `readlink`, `xattrs`).
+//! - **ZFS-M4a**: CoW TXG writer, metaslab/log-spacemap extent allocator, ZPL mutator
+//!   (`create_file`, `write_file`, `create_dir`, `unlink`, `rename`), and ZIL block framing.
+//! - **ZFS-M5 & ZFS-FV**: Snapshot & CoW clone creation, dirty-pool ZIL replay, online
+//!   self-healing scrub across vdev labels `L0..L3` & multi-DVA mirrors, and 22 bounded Kani proofs.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -28,6 +32,7 @@ pub mod label;
 pub mod nvlist;
 pub mod pool;
 pub mod sa;
+pub mod scrub;
 pub mod spacemap;
 pub mod txg;
 pub mod uberblock;
@@ -48,8 +53,9 @@ pub use compress::{
     zfs_zle_decompress, zfs_zstd_decompress, zfs_zstd_parse_header, zstd_decompress_frame,
 };
 pub use crypto::{
-    WrappedKeyParams, WrappingKey, ZioCryptKey, ZioCryptSuite, aes_gcm_decrypt, aes_gcm_encrypt,
-    hkdf_sha256, hkdf_sha512, hmac_sha1, hmac_sha256, hmac_sha512, pbkdf2_hmac_sha1,
+    IvNonceGenerator, WrappedKeyParams, WrappingKey, ZioCryptKey, ZioCryptSuite, aes_gcm_decrypt,
+    aes_gcm_encrypt, decode_bp_crypt_params, encode_bp_crypt_params, hkdf_sha256, hkdf_sha512,
+    hmac_sha1, hmac_sha256, hmac_sha512, pbkdf2_hmac_sha1,
 };
 pub use dmu::{
     DnodePhys, DslDatasetPhys, DslDirPhys, ObjsetPhys, OnDiskCryptoKey, ZapEntry,
@@ -72,12 +78,16 @@ pub use sa::{
     DMU_OT_SA, DMU_OT_ZNODE, SA_HDR_MIN_SIZE, SA_MAGIC, SaAttrDef, SaDecoded, SaTable, ZplSaAttrs,
     decode_sa_dxattrs,
 };
+pub use scrub::{ScrubReport, evaluate_bp_scrub_outcome, scrub_pool, scrub_pool_with_keys};
 pub use spacemap::{
-    Extent, ExtentTree, MetaslabAllocator, MetaslabState, PendingSpaceOp, SPACE_MAP_HISTOGRAM_SIZE,
-    SpaceMapEntry, SpaceMapOp, SpaceMapPhys, decode_spacemap_stream, decode_spacemap_word_pair,
-    encode_sm_debug, encode_sm1, encode_sm2,
+    BoundedCowAllocator, BoundedExtentSet, Extent, ExtentTree, MetaslabAllocator, MetaslabState,
+    PendingSpaceOp, SPACE_MAP_HISTOGRAM_SIZE, SpaceMapEntry, SpaceMapOp, SpaceMapPhys,
+    decode_spacemap_stream, decode_spacemap_word_pair, encode_sm_debug, encode_sm1, encode_sm2,
 };
-pub use txg::{TxgCommitSummary, ZfsDatasetWriter};
+pub use txg::{
+    AtomicTxgCrashModel, CloneCommitSummary, SnapshotCommitSummary, TxgCommitSummary,
+    TxgCrashStage, ZfsDatasetWriter, ZilReplaySummary, should_free_replaced_bp,
+};
 pub use uberblock::{
     ElectedUberblock, MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock,
     compare_uberblocks, elect_best_uberblock, uberblock_count_for_ashift,

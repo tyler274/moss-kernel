@@ -1152,3 +1152,216 @@ fn oracle_m4a_cow_txg_writer_and_zil_roundtrip() {
         std::fs::write(&out_path, &modified_bytes).expect("write MOSS_ZFS_M4A_OUT");
     }
 }
+
+#[test]
+fn oracle_m5_snapshots_clones_zil_replay_and_self_healing_scrub() {
+    use moss_zfs::{
+        BlockDeviceMut, DatasetKey, MetaslabAllocator, SliceDevice, VecDevice, ZfsDatasetWriter,
+        ZfsPool, ZilIntent, ZplFilesystem, scrub_pool,
+    };
+
+    let Some(dir) = oracle_dir() else {
+        return;
+    };
+    let raw = std::fs::read(dir.join("plain.img")).expect("read plain.img");
+    let mut writer = ZfsDatasetWriter::open(VecDevice::new(raw), "plain").unwrap();
+    let root = writer.root_ino();
+
+    // 1. TXG N+1: create base file before taking snapshot.
+    let base_ino = writer
+        .create_file(root, "snap_base.txt", 0o644, 0, 0, b"v1-immutable")
+        .unwrap();
+    writer.commit_txg().unwrap();
+
+    // 2. TXG N+2: atomically create CoW snapshot `plain@snap_m5`.
+    let snap_sum = writer.create_snapshot("snap_m5").unwrap();
+    assert_ne!(snap_sum.snap_obj, 0);
+
+    // 3. TXG N+3: CoW-overwrite `snap_base.txt` and add `head_only.txt` on `plain`.
+    writer
+        .write_file(base_ino, 0, b"v2-diverged-live-dataset")
+        .unwrap();
+    writer
+        .create_file(root, "head_only.txt", 0o644, 0, 0, b"only-in-head")
+        .unwrap();
+    writer.commit_txg().unwrap();
+
+    // 4. TXG N+4: atomically create CoW clone `plain/clone_m5` from `plain@snap_m5`.
+    let clone_sum = writer.create_clone("snap_m5", "clone_m5").unwrap();
+    assert_eq!(clone_sum.origin_snap_obj, snap_sum.snap_obj);
+
+    // 5. TXG N+5: write an independent file inside `plain/clone_m5`.
+    let mut dev = writer.into_device();
+    {
+        let mut clone_writer = ZfsDatasetWriter::open(dev, "plain/clone_m5").unwrap();
+        let croot = clone_writer.root_ino();
+        clone_writer
+            .create_file(croot, "clone_extra.txt", 0o644, 0, 0, b"from-cow-clone")
+            .unwrap();
+        clone_writer.commit_txg().unwrap();
+        dev = clone_writer.into_device();
+    }
+
+    // Verify independent divergence across live `plain`, read-only `plain@snap_m5`, and `plain/clone_m5`!
+    {
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        let snaps = pool.list_snapshots("plain").unwrap();
+        let snap_info = snaps
+            .iter()
+            .find(|s| s.name == "snap_m5")
+            .expect("plain@snap_m5 present");
+        assert_eq!(snap_info.dataset_obj, snap_sum.snap_obj);
+
+        let dsets = pool.list_datasets().unwrap();
+        let clone_ds = dsets
+            .iter()
+            .find(|d| d.name == "plain/clone_m5")
+            .expect("plain/clone_m5 present");
+        assert_eq!(clone_ds.origin_snap_obj, snap_sum.snap_obj);
+
+        let ds_head = pool.open_dataset("plain", DatasetKey::None).unwrap();
+        let ds_snap = pool
+            .open_dataset("plain@snap_m5", DatasetKey::None)
+            .unwrap();
+        let ds_clone = pool
+            .open_dataset("plain/clone_m5", DatasetKey::None)
+            .unwrap();
+        let fs_head = ZplFilesystem::open(pool.device(), &ds_head).unwrap();
+        let fs_snap = ZplFilesystem::open(pool.device(), &ds_snap).unwrap();
+        let fs_clone = ZplFilesystem::open(pool.device(), &ds_clone).unwrap();
+
+        let head_base = fs_head.resolve_path("/snap_base.txt", true).unwrap();
+        assert_eq!(
+            fs_head.read_file_all(head_base).unwrap(),
+            b"v2-diverged-live-dataset"
+        );
+        let snap_base = fs_snap.resolve_path("/snap_base.txt", true).unwrap();
+        assert_eq!(fs_snap.read_file_all(snap_base).unwrap(), b"v1-immutable");
+        assert_eq!(
+            fs_snap.resolve_path("/head_only.txt", true).err(),
+            Some(ZfsError::PathNotFound)
+        );
+        let clone_base = fs_clone.resolve_path("/snap_base.txt", true).unwrap();
+        assert_eq!(fs_clone.read_file_all(clone_base).unwrap(), b"v1-immutable");
+        let clone_extra = fs_clone.resolve_path("/clone_extra.txt", true).unwrap();
+        assert_eq!(
+            fs_clone.read_file_all(clone_extra).unwrap(),
+            b"from-cow-clone"
+        );
+    }
+
+    // 6. Write dirty ZIL chain (simulating crash after fsync before ZPL TXG sync),
+    //    then re-open and replay_zil_and_commit()!
+    {
+        let mut zil_writer = ZfsDatasetWriter::open(dev, "plain").unwrap();
+        let zroot = zil_writer.root_ino();
+        let sym_file_ino = 0x1_0000_0001u64;
+        let sym_dir_ino = 0x1_0000_0002u64;
+        zil_writer
+            .write_dirty_zil(&[
+                ZilIntent::CreateFile {
+                    parent_ino: zroot,
+                    ino: sym_file_ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    name: String::from("zil_recovered.txt"),
+                },
+                ZilIntent::Write {
+                    ino: sym_file_ino,
+                    offset: 0,
+                    data: b"Crash-safe ZIL replay payload!".to_vec(),
+                },
+                ZilIntent::Mkdir {
+                    parent_ino: zroot,
+                    ino: sym_dir_ino,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    name: String::from("zil_dir"),
+                },
+                ZilIntent::Commit,
+            ])
+            .unwrap();
+        dev = zil_writer.into_device();
+    }
+
+    // Confirm dirty ZIL is visible on-disk & scrubs cleanly BEFORE replay, then replay + commit.
+    let pre_replay_scrub = scrub_pool(&mut dev, false).unwrap();
+    assert!(pre_replay_scrub.is_clean());
+
+    let (replay_sum, _txg_after_zil) = {
+        let mut replay_writer = ZfsDatasetWriter::open(dev, "plain").unwrap();
+        let out = replay_writer.replay_zil_and_commit().unwrap();
+        dev = replay_writer.into_device();
+        out
+    };
+    assert_eq!(replay_sum.records_replayed, 4);
+    assert_eq!(replay_sum.zil_blocks_freed, 1);
+
+    {
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        let ds = pool.open_dataset("plain", DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        let rino = fs.resolve_path("/zil_recovered.txt", true).unwrap();
+        assert_eq!(
+            fs.read_file_all(rino).unwrap(),
+            b"Crash-safe ZIL replay payload!"
+        );
+        fs.resolve_path("/zil_dir", true).unwrap();
+        // Verify zero-leak space map parity after ZIL block freeing
+        MetaslabAllocator::load(pool.device(), pool.probe(), pool.mos()).unwrap();
+    }
+
+    // 7. Online Pool Scrub + Self-Healing Repair of both corrupted vdev label L0 AND
+    //    corrupted MOS rootbp DVA[0]!
+    let clean_report = scrub_pool(&mut dev, false).unwrap();
+    assert!(clean_report.is_clean());
+    assert_eq!(clean_report.valid_labels, 4);
+    assert!(clean_report.blocks_examined >= 10);
+
+    let mut damaged = VecDevice::new(dev.as_slice().to_vec());
+    // Corrupt L0 vl_vdev_phys checksum & payload
+    let l0_phys_off = moss_zfs::label::VDEV_PHYS_OFFSET;
+    damaged
+        .write_at(l0_phys_off as u64, &[0xde, 0xad, 0xbe, 0xef])
+        .unwrap();
+    // Corrupt rootbp DVA[0] (MOS objset_phys_t has 3 DVA copies)
+    let root_dva0_phys = {
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        pool.probe().active_uberblock.uberblock.rootbp.dva[0]
+            .physical_offset()
+            .unwrap()
+    };
+    damaged
+        .write_at(root_dva0_phys, &[0xba, 0xad, 0xf0, 0x0d])
+        .unwrap();
+
+    // Read-only scrub detects both corruptions
+    let ro_damaged = scrub_pool(&mut damaged, false).unwrap();
+    assert_eq!(ro_damaged.valid_labels, 3);
+    assert!(ro_damaged.checksum_errors >= 1);
+    assert_eq!(ro_damaged.repaired_dvas, 0);
+    assert!(!ro_damaged.is_clean());
+
+    // Self-healing scrub repairs both L0 and DVA[0] from healthy siblings!
+    let healed = scrub_pool(&mut damaged, true).unwrap();
+    assert_eq!(healed.valid_labels, 4);
+    assert_eq!(healed.repaired_labels, 1);
+    assert!(healed.repaired_dvas >= 1);
+    assert!(healed.is_clean());
+
+    // Post-heal read-only scrub must report 100% clean!
+    let post_heal = scrub_pool(&mut damaged, false).unwrap();
+    assert!(post_heal.is_clean());
+    assert_eq!(post_heal.checksum_errors, 0);
+    assert_eq!(post_heal.valid_labels, 4);
+
+    // Optional live exports for external `curie-zfs-oracle verify` when env vars are set.
+    if let Ok(out_path) = std::env::var("MOSS_ZFS_M5_OUT") {
+        std::fs::write(&out_path, dev.as_slice()).expect("write MOSS_ZFS_M5_OUT");
+    }
+    if let Ok(out_path) = std::env::var("MOSS_ZFS_M5_HEALED_OUT") {
+        std::fs::write(&out_path, damaged.as_slice()).expect("write MOSS_ZFS_M5_HEALED_OUT");
+    }
+}

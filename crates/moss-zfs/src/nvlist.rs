@@ -708,6 +708,48 @@ fn encode_xdr_string(s: &str, out: &mut Vec<u8>) {
     }
 }
 
+fn nv_align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// Compute OpenZFS `nvpair_t` decoded in-memory size (`NVP_SIZE_CALC`, always 8-byte aligned).
+///
+/// OpenZFS `libnvpair` (`nvs_xdr_nvpair`) validates that `decode_size` is 8-byte aligned and
+/// large enough for `sizeof(nvpair_t) (16) + NV_ALIGN(name_len + 1) + NV_ALIGN(value_size)`.
+fn nvpair_decoded_size(name: &str, value: &NvValue) -> i32 {
+    const NVPAIR_HDR_SIZE: usize = 16;
+    const NVLIST_STRUCT_SIZE: usize = 24;
+    let name_sz = nv_align8(name.len() + 1);
+    let val_sz = match value {
+        NvValue::Boolean => 0,
+        NvValue::Byte(_) | NvValue::Int8(_) | NvValue::Uint8(_) => 8,
+        NvValue::Int16(_) | NvValue::Uint16(_) => 8,
+        NvValue::BooleanValue(_) | NvValue::Int32(_) | NvValue::Uint32(_) => 8,
+        NvValue::Int64(_) | NvValue::Uint64(_) | NvValue::HrTime(_) | NvValue::Double(_) => 8,
+        NvValue::String(s) => nv_align8(s.len() + 1),
+        NvValue::ByteArray(b) => nv_align8(b.len()),
+        NvValue::BooleanArray(a) => nv_align8(a.len() * 4),
+        NvValue::Int8Array(a) => nv_align8(a.len()),
+        NvValue::Uint8Array(a) => nv_align8(a.len()),
+        NvValue::Int16Array(a) => nv_align8(a.len() * 2),
+        NvValue::Uint16Array(a) => nv_align8(a.len() * 2),
+        NvValue::Int32Array(a) => nv_align8(a.len() * 4),
+        NvValue::Uint32Array(a) => nv_align8(a.len() * 4),
+        NvValue::Int64Array(a) => nv_align8(a.len() * 8),
+        NvValue::Uint64Array(a) => nv_align8(a.len() * 8),
+        NvValue::StringArray(a) => {
+            let mut sum = a.len() * 8;
+            for s in a {
+                sum += s.len() + 1;
+            }
+            nv_align8(sum)
+        }
+        NvValue::NvList(_) => NVLIST_STRUCT_SIZE,
+        NvValue::NvListArray(a) => nv_align8(a.len() * 8),
+    };
+    (NVPAIR_HDR_SIZE + name_sz + val_sz) as i32
+}
+
 fn encode_nvlist_body(nvl: &NvList, out: &mut Vec<u8>) {
     out.extend_from_slice(&nvl.version.to_be_bytes());
     out.extend_from_slice(&nvl.flags.to_be_bytes());
@@ -719,8 +761,7 @@ fn encode_nvlist_body(nvl: &NvList, out: &mut Vec<u8>) {
         let (dtype, nelem) = encode_nvvalue(&pair.value, &mut body);
         // encoded_size = encode_size(4) + decode_size(4) + name + type(4) + nelem(4) + value
         let encoded_size = (16 + body.len()) as i32;
-        // decoded_size is only used by OpenZFS as a positive sanity hint; set to encoded_size.
-        let decoded_size = encoded_size;
+        let decoded_size = nvpair_decoded_size(&pair.name, &pair.value);
         out.extend_from_slice(&encoded_size.to_be_bytes());
         out.extend_from_slice(&decoded_size.to_be_bytes());
         out.extend_from_slice(&body[..name_end]);

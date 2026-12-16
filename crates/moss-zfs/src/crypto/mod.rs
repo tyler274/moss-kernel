@@ -36,6 +36,81 @@ pub const SHA512_HMAC_KEYLEN: usize = 64;
 pub const ZIO_OBJSET_MAC_LEN: usize = 32;
 /// Current OpenZFS `DSL_CRYPTO_VERSION` (`ZIO_CRYPT_KEY_CURRENT_VERSION = 1`).
 pub const ZIO_CRYPT_KEY_CURRENT_VERSION: u64 = 1;
+/// Maximum 96-bit AES-GCM IV counter value (`(1 << 96) - 1`).
+pub const MAX_GCM_IV_96: u128 = (1u128 << 96) - 1;
+
+/// Strictly monotonic `(salt[8], iv[12])` nonce generator preventing AES-256-GCM
+/// `(salt, IV)` reuse across encrypted TXG writes (`ZFS-FV` Encrypted IV Non-Reuse).
+///
+/// Within a salt epoch, the 96-bit IV increments by 1 per generated block and fails
+/// closed with [`ZfsError::MacVerificationFailed`] on overflow unless rotated to a
+/// fresh 64-bit HKDF `salt` (re-deriving an independent data key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IvNonceGenerator {
+    salt: u64,
+    next_iv: u128,
+}
+
+impl IvNonceGenerator {
+    /// Construct a generator starting at `(initial_salt, initial_iv)`.
+    pub const fn new(initial_salt: u64, initial_iv: u128) -> Result<Self, ZfsError> {
+        if initial_iv > MAX_GCM_IV_96 {
+            return Err(ZfsError::InvalidDmuObject("GCM IV exceeds 96 bits"));
+        }
+        Ok(Self {
+            salt: initial_salt,
+            next_iv: initial_iv,
+        })
+    }
+
+    /// Current 64-bit HKDF salt.
+    #[must_use]
+    pub const fn salt(&self) -> u64 {
+        self.salt
+    }
+
+    /// Next 96-bit IV scalar (`<= MAX_GCM_IV_96`, or `MAX_GCM_IV_96 + 1` when exhausted).
+    #[must_use]
+    pub const fn next_iv_counter(&self) -> u128 {
+        self.next_iv
+    }
+
+    /// Emit the next monotonic 96-bit IV under the current salt, failing closed if the
+    /// 96-bit space is exhausted (never wrapping to 0).
+    pub const fn next_iv_strict(&mut self) -> Result<[u8; ZIO_DATA_IV_LEN], ZfsError> {
+        if self.next_iv > MAX_GCM_IV_96 {
+            return Err(ZfsError::InvalidDmuObject("96-bit GCM IV space exhausted"));
+        }
+        let val = self.next_iv;
+        self.next_iv += 1;
+        let le = val.to_le_bytes();
+        Ok([
+            le[0], le[1], le[2], le[3], le[4], le[5], le[6], le[7], le[8], le[9], le[10], le[11],
+        ])
+    }
+
+    /// Emit `(salt[8], iv[12])`, rotating `salt` when the 96-bit IV reaches saturation
+    /// and failing closed if both `salt` and `iv` are exhausted.
+    pub const fn next_salt_and_iv(
+        &mut self,
+    ) -> Result<([u8; ZIO_DATA_SALT_LEN], [u8; ZIO_DATA_IV_LEN]), ZfsError> {
+        if self.next_iv > MAX_GCM_IV_96 {
+            if self.salt == u64::MAX {
+                return Err(ZfsError::InvalidDmuObject(
+                    "encrypted (salt, IV) nonce space exhausted",
+                ));
+            }
+            self.salt += 1;
+            self.next_iv = 0;
+        }
+        let salt_bytes = self.salt.to_le_bytes();
+        let iv_bytes = match self.next_iv_strict() {
+            Ok(iv) => iv,
+            Err(e) => return Err(e),
+        };
+        Ok((salt_bytes, iv_bytes))
+    }
+}
 
 const DNODE_SIZE: usize = 512;
 const DNODE_CORE_SIZE: usize = 64;
@@ -560,6 +635,34 @@ pub fn decode_bp_crypt_params(
 
     let mac = decode_bp_mac(bp);
     (salt, iv, mac)
+}
+
+/// Encode `(salt[8], iv[12], mac[16])` into an encrypted `Blkptr` matching
+/// OpenZFS `zio_crypt_encode_params_bp` and `zio_crypt_encode_mac_bp`.
+pub fn encode_bp_crypt_params(
+    bp: &mut Blkptr,
+    salt: &[u8; ZIO_DATA_SALT_LEN],
+    iv: &[u8; ZIO_DATA_IV_LEN],
+    mac: &[u8; ZIO_DATA_MAC_LEN],
+) {
+    let bp_endian = bp.byte_order();
+    bp.dva[2].words[0] = bp_endian.read_u64(*salt);
+    let iv1: [u8; 8] = [iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7]];
+    let iv2: [u8; 4] = [iv[8], iv[9], iv[10], iv[11]];
+    bp.dva[2].words[1] = bp_endian.read_u64(iv1);
+    let iv2_u32 = match bp_endian {
+        Endianness::Little => u32::from_le_bytes(iv2),
+        Endianness::Big => u32::from_be_bytes(iv2),
+    };
+    bp.fill = (bp.fill & 0xffff_ffff) | (u64::from(iv2_u32) << 32);
+    let m0: [u8; 8] = [
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7],
+    ];
+    let m1: [u8; 8] = [
+        mac[8], mac[9], mac[10], mac[11], mac[12], mac[13], mac[14], mac[15],
+    ];
+    bp.cksum.words[2] = bp_endian.read_u64(m0);
+    bp.cksum.words[3] = bp_endian.read_u64(m1);
 }
 
 /// Extract the 16-byte MAC from `bp.cksum.words[2..4]` (`zio_crypt_decode_mac_bp`).

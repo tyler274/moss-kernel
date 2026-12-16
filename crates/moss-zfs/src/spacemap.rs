@@ -495,14 +495,12 @@ impl ExtentTree {
 /// Zero-allocation fixed-capacity extent set used by bounded Kani proofs to verify
 /// disjointness, alignment, coalescing, and byte conservation without `BTreeMap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(test, kani))]
-pub(crate) struct BoundedExtentSet<const N: usize> {
+pub struct BoundedExtentSet<const N: usize> {
     pub slots: [Extent; N],
     pub count: usize,
     pub total_bytes: u64,
 }
 
-#[cfg(any(test, kani))]
 impl<const N: usize> BoundedExtentSet<N> {
     pub const fn new_single(start: u64, len: u64) -> Self {
         let mut slots = [Extent { start: 0, len: 0 }; N];
@@ -649,6 +647,90 @@ impl<const N: usize> BoundedExtentSet<N> {
             }
         }
         self.total_bytes += len;
+        Ok(())
+    }
+}
+
+/// Zero-allocation Copy-on-Write deferred-free allocator model (`ZFS-FV`).
+///
+/// Mirrors [`MetaslabAllocator`]'s three-phase CoW lifecycle (`alloc_dvas` ->
+/// `defer_free_dva` -> `finalize_committed_txg`): any extent deferred-freed during
+/// an open TXG is quarantined in `deferred_frees` and CANNOT be re-allocated until
+/// [`Self::finalize_txg`] runs strictly after the atomic uberblock commit.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundedCowAllocator<const N: usize> {
+    pub free: BoundedExtentSet<N>,
+    pub deferred_frees: [Extent; N],
+    pub deferred_count: usize,
+    pub deferred_bytes: u64,
+}
+
+impl<const N: usize> BoundedCowAllocator<N> {
+    /// Construct a new allocator with a single free extent `[start, start + len)`.
+    #[must_use]
+    pub const fn new_single(start: u64, len: u64) -> Self {
+        Self {
+            free: BoundedExtentSet::new_single(start, len),
+            deferred_frees: [Extent { start: 0, len: 0 }; N],
+            deferred_count: 0,
+            deferred_bytes: 0,
+        }
+    }
+
+    /// Allocate an aligned extent from currently free (non-quarantined) space.
+    pub fn alloc_in_txg(&mut self, size: u64, align: u64) -> Option<u64> {
+        self.free.alloc_aligned(size, align)
+    }
+
+    /// Quarantine a replaced extent for deferred release after uberblock commit.
+    ///
+    /// Does NOT return `[start, start + len)` to `self.free`, guaranteeing no
+    /// subsequent [`Self::alloc_in_txg`] within the same TXG can ever overwrite it.
+    pub fn defer_free_in_txg(&mut self, start: u64, len: u64) -> Result<(), ZfsError> {
+        if len == 0 {
+            return Ok(());
+        }
+        if self.deferred_count >= N {
+            return Err(ZfsError::InvalidSpaceMap("deferred free queue full"));
+        }
+        let end = start
+            .checked_add(len)
+            .ok_or(ZfsError::InvalidSpaceMap("deferred free overflow"))?;
+        // Reject overlap with already-free space or already-deferred frees.
+        let mut i = 0usize;
+        while i < self.free.count {
+            let seg = self.free.slots[i];
+            if start < seg.start + seg.len && end > seg.start {
+                return Err(ZfsError::InvalidSpaceMap(
+                    "deferred free overlaps free space",
+                ));
+            }
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < self.deferred_count {
+            let seg = self.deferred_frees[j];
+            if start < seg.start + seg.len && end > seg.start {
+                return Err(ZfsError::InvalidSpaceMap("duplicate deferred free"));
+            }
+            j += 1;
+        }
+        self.deferred_frees[self.deferred_count] = Extent { start, len };
+        self.deferred_count += 1;
+        self.deferred_bytes += len;
+        Ok(())
+    }
+
+    /// Release all quarantined deferred frees back into `self.free` after TXG commit.
+    pub fn finalize_txg(&mut self) -> Result<(), ZfsError> {
+        let mut i = 0usize;
+        while i < self.deferred_count {
+            let seg = self.deferred_frees[i];
+            self.free.free_and_coalesce(seg.start, seg.len)?;
+            i += 1;
+        }
+        self.deferred_count = 0;
+        self.deferred_bytes = 0;
         Ok(())
     }
 }
