@@ -1265,6 +1265,9 @@ pub struct ZfsIoctlReply {
 }
 
 impl ZfsIoctlReply {
+    /// Fixed frame size for reading one reply from the character device.
+    pub const WIRE_SIZE: usize = ZFS_IOCTL_HEADER_SIZE + 28;
+
     /// Serializes the reply envelope (`24`-byte header + `28`-byte fixed payload = `52` bytes).
     pub fn encode(&self) -> Vec<u8> {
         let hdr = ZfsIoctlHeader {
@@ -1275,7 +1278,7 @@ impl ZfsIoctlReply {
             payload_len: 28,
             seq: self.seq,
         };
-        let mut out = Vec::with_capacity(ZFS_IOCTL_HEADER_SIZE + 28);
+        let mut out = Vec::with_capacity(Self::WIRE_SIZE);
         hdr.encode_into(&mut out);
         out.extend_from_slice(&(self.status as u32).to_le_bytes());
         out.extend_from_slice(&self.txg.to_le_bytes());
@@ -1290,7 +1293,7 @@ impl ZfsIoctlReply {
         if hdr.payload_len != 28 {
             return Err(IoctlError::PayloadLengthMismatch);
         }
-        let expected_len = ZFS_IOCTL_HEADER_SIZE + 28;
+        let expected_len = Self::WIRE_SIZE;
         if buf.len() < expected_len {
             return Err(IoctlError::Truncated);
         }

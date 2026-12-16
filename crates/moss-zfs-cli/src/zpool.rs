@@ -535,6 +535,7 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut repair = false;
     let mut pause = false;
     let mut stop = false;
+    let mut wait = false;
     let mut json = false;
     let mut raw_key_path: Option<String> = None;
     let mut passphrase: Option<String> = None;
@@ -546,6 +547,7 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "--repair" => repair = true,
             "-p" => pause = true,
             "-s" => stop = true,
+            "-w" => wait = true,
             "--json" => json = true,
             "--key" | "--raw-key-file" => {
                 i += 1;
@@ -571,6 +573,10 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     if pause && stop {
         return Err(String::from("cannot specify both -p (pause) and -s (stop)"));
+    }
+    // Image scrubs already run to completion; only control requests cannot wait.
+    if wait && (pause || stop) {
+        return Err(String::from("cannot combine -w (wait) with -p or -s"));
     }
     if images.is_empty() {
         return Err(String::from("missing pool image path"));

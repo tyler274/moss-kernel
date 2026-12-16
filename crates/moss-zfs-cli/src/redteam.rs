@@ -16,9 +16,9 @@ use moss_zfs_ioctl::drr::{
     DRR_RECORD_SIZE, DrrError, DrrStreamEncoder, DrrType, MAX_DRR_PAYLOAD_LEN, validate_drr_stream,
 };
 use moss_zfs_ioctl::{
-    DevZfsTransportCodec, KeyFormat, LoadKeyReq, PoolCreateReq, PoolTrimReq, TrimCmd,
-    ZFS_IOCTL_ABI_VERSION, ZFS_IOCTL_HEADER_SIZE, ZFS_IOCTL_MAGIC, ZFS_IOCTL_MAX_PAYLOAD,
-    ZfsIoctlRequest,
+    DevZfsTransportCodec, IoctlError, KeyFormat, LoadKeyReq, PoolCreateReq, PoolScanReq,
+    PoolTrimReq, ReplyStatus, ScanMode, TrimCmd, ZFS_IOCTL_ABI_VERSION, ZFS_IOCTL_HEADER_SIZE,
+    ZFS_IOCTL_MAGIC, ZFS_IOCTL_MAX_PAYLOAD, ZfsIoctlCmd, ZfsIoctlReply, ZfsIoctlRequest,
 };
 
 struct MemBuf(Vec<u8>);
@@ -64,7 +64,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
     }
 
-    let checks: [(&str, Result<(), String>); 10] = [
+    let checks = [
         ("nvlist_depth_and_count_bomb", check_nvlist_bomb()),
         ("truncated_zap_dnode_blkptr", check_truncated_dnode_blkptr()),
         ("malicious_lz4_zstd_overflow", check_lz4_zstd_overflow()),
@@ -90,6 +90,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "malformed_load_key_ioctl_bomb_rejected",
             check_malformed_load_key(),
         ),
+        ("invalid_scan_mode_rejected", check_scan_mode()),
+        ("invalid_dev_zfs_reply_rejected", check_reply()),
     ];
 
     let mut passed = 0usize;
@@ -469,6 +471,60 @@ fn check_truncated_oversized_drr_frames() -> Result<(), String> {
     // Equal non-zero fromguid/toguid rejected.
     if DrrStreamEncoder::begin("tank/ds@s2", 0x9999, 0x9999, 1_700_000_000).is_ok() {
         return Err(String::from("equal non-zero fromguid/toguid accepted"));
+    }
+    Ok(())
+}
+
+fn check_scan_mode() -> Result<(), String> {
+    let scan = PoolScanReq {
+        pool_name: "fixture".into(),
+        mode: ScanMode::ScrubVerify,
+    };
+    for req in [
+        ZfsIoctlRequest::PoolScan(scan.clone()),
+        ZfsIoctlRequest::PoolScrub(scan),
+    ] {
+        let mut frame = DevZfsTransportCodec::encode_request(&req, 1, 0)
+            .map_err(|e| format!("encode scan: {e:?}"))?;
+        if !matches!(DevZfsTransportCodec::decode_request(&frame), Ok((_, decoded)) if decoded == req)
+        {
+            return Err(String::from("scan request roundtrip failed"));
+        }
+        // The final u32 is the mode, immediately after the length-prefixed pool name.
+        frame
+            .last_chunk_mut::<4>()
+            .unwrap()
+            .copy_from_slice(&4u32.to_le_bytes());
+        if DevZfsTransportCodec::decode_request(&frame) != Err(IoctlError::InvalidScanMode) {
+            return Err(String::from("expected InvalidScanMode"));
+        }
+    }
+    Ok(())
+}
+
+fn check_reply() -> Result<(), String> {
+    let reply = ZfsIoctlReply {
+        cmd: ZfsIoctlCmd::PoolStats,
+        seq: 42,
+        status: ReplyStatus::NotFound,
+        txg: 0,
+        checksum_errors: 0,
+        bytes: 0,
+    };
+    let mut wire = DevZfsTransportCodec::encode_response(&reply);
+    if DevZfsTransportCodec::decode_response(&wire) != Ok(reply) {
+        return Err(String::from("PoolStats reply roundtrip failed"));
+    }
+    wire.push(0);
+    if DevZfsTransportCodec::decode_response(&wire) != Err(IoctlError::TrailingBytes) {
+        return Err(String::from("expected TrailingBytes on extended reply"));
+    }
+    wire.pop();
+    wire[ZFS_IOCTL_HEADER_SIZE..ZFS_IOCTL_HEADER_SIZE + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    if DevZfsTransportCodec::decode_response(&wire) != Err(IoctlError::InvalidStatus) {
+        return Err(String::from(
+            "expected InvalidStatus on unknown reply status",
+        ));
     }
     Ok(())
 }

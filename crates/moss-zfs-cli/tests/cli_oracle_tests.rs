@@ -75,8 +75,18 @@ fn readonly_pool_inspection_works_on_0444_image() {
     let ro_str = ro_path.to_str().unwrap();
     let zdb_out = run_cli(&["zdb", "-bbcc", ro_str]).unwrap();
     assert!(zdb_out.contains("checksum_errors=0 valid_labels=4/4"));
-    let scrub_out = run_cli(&["zpool", "scrub", ro_str]).unwrap();
+    let scrub_out = run_cli(&["zpool", "scrub", "-w", ro_str]).unwrap();
     assert!(scrub_out.contains("checksum_errors=0"));
+    let used = run_cli(&[
+        "zfs", "list", "-r", "-S", "used", "-t", "all", "-H", "-p", "-o", "used", ro_str,
+    ])
+    .unwrap();
+    let bytes: Vec<u64> = used.lines().map(|n| n.parse().unwrap()).collect();
+    assert!(
+        bytes.len() >= 3 && bytes.first() > bytes.last(),
+        "{bytes:?}"
+    );
+    assert!(bytes.windows(2).all(|p| p[0] >= p[1]), "{bytes:?}");
 
     let mut perms_w = std::fs::metadata(&ro_path).unwrap().permissions();
     perms_w.set_mode(0o644);
@@ -386,7 +396,7 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
 
     let rt_json = run_cli(&["redteam-audit", "--json"]).unwrap();
     assert!(rt_json.contains("\"status\":\"PASS\""));
-    assert!(rt_json.contains("\"checks_passed\":10"));
+    assert!(rt_json.contains("\"checks_passed\":12"));
 
     // 13. ZFS-M6g: zpool iostat, zpool trim, zfs send -i + live OpenZFS zstream dump -v validation
     let iostat_hp = run_cli(&["zpool", "iostat", "-H", "-p", plain_str]).unwrap();
@@ -896,6 +906,74 @@ fn dev_zfs_frame_and_zfs_diff_f_coverage() {
     assert_eq!(moss_zfs_cli::zfs::diff_file_type_char(0o010_644), '|');
 
     let _ = std::fs::remove_file(&diff_img);
+}
+
+#[test]
+fn defensive_checks_and_invalid_flags() {
+    let json = run_cli(&["redteam-audit", "--json"]).unwrap();
+    assert!(json.contains("\"checks_passed\":12,\"checks_total\":12,"));
+    assert_eq!(json.matches("\"passed\":true").count(), 12);
+    assert!(json.contains("invalid_scan_mode_rejected"));
+    assert!(json.contains("invalid_dev_zfs_reply_rejected"));
+    for control in ["-p", "-s"] {
+        let err = run_cli(&["zpool", "scrub", "-w", control, "unused.img"]).unwrap_err();
+        assert!(err.contains("cannot combine -w"));
+    }
+    assert!(
+        run_cli(&["zfs", "list", "-r", "-S"])
+            .unwrap_err()
+            .contains("requires")
+    );
+    assert!(
+        run_cli(&["zfs", "list", "-S", "bogus", "unused.img"])
+            .unwrap_err()
+            .contains("unsupported zfs property")
+    );
+}
+
+#[test]
+fn scrub_wait_and_recursive_descending_sort() {
+    let img = std::env::temp_dir().join(format!("moss-zfs-m6m-{}.img", std::process::id()));
+    std::fs::File::create_new(&img)
+        .unwrap()
+        .set_len(128 * 1024 * 1024)
+        .unwrap();
+    let path = img.to_str().unwrap();
+    run_cli(&["zpool", "create", "-f", "m6m", path]).unwrap();
+    {
+        let rw = moss_zfs::FileDeviceMut::open(&img).unwrap();
+        let mut writer = moss_zfs::ZfsDatasetWriter::open(rw, "m6m").unwrap();
+        writer.create_snapshot("s1").unwrap();
+        writer.create_clone("s1", "child").unwrap();
+    }
+    let scrub = run_cli(&["zpool", "scrub", "-w", "--json", path]).unwrap();
+    assert!(scrub.contains("\"status\":\"clean\""), "{scrub}");
+    assert!(!scrub.contains("\"blocks_examined\":0,"));
+    assert_eq!(scrub, run_cli(&["zpool", "scrub", "--json", path]).unwrap());
+    let names = run_cli(&[
+        "zfs", "list", "-r", "-S", "name", "-t", "all", "-H", "-o", "name", path,
+    ])
+    .unwrap();
+    assert_eq!(names, "m6m@s1\nm6m/child\nm6m\n");
+    let by_avail = run_cli(&[
+        "zfs", "list", "-r", "-S", "avail", "-S", "name", "-t", "all", "-H", "-o", "name", path,
+    ])
+    .unwrap();
+    assert_eq!(by_avail, "m6m/child\nm6m\nm6m@s1\n");
+    let tied = run_cli(&[
+        "zfs",
+        "list",
+        "-r",
+        "-S",
+        "available",
+        "-H",
+        "-o",
+        "name",
+        path,
+    ])
+    .unwrap();
+    assert_eq!(tied, "m6m\nm6m/child\n");
+    std::fs::remove_file(img).unwrap();
 }
 
 #[test]

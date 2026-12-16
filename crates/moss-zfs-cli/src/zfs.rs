@@ -47,7 +47,53 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     }
 }
 
+struct ListRow {
+    name: String,
+    used: u64,
+    available: Option<u64>, // Not applicable to snapshots.
+    referenced: u64,
+    creation: u64,
+    encrypted: bool,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ListValue<'a> {
+    Missing,
+    Text(&'a str),
+    Bytes(u64),
+    Timestamp(u64),
+}
+
+impl ListRow {
+    // Sort on raw properties, independent of display columns and byte rounding.
+    fn value(&self, property: &str) -> ListValue<'_> {
+        use ListValue::*;
+        match property {
+            "name" => Text(&self.name),
+            "used" => Bytes(self.used),
+            "avail" | "available" => self.available.map_or(Missing, Bytes),
+            "refer" | "referenced" => Bytes(self.referenced),
+            "creation" => Timestamp(self.creation),
+            // The common leading slash is added only for display.
+            "mountpoint" => self.available.map_or(Missing, |_| Text(&self.name)),
+            "encryption" => Text(if self.encrypted { "aes-256-gcm" } else { "off" }),
+            _ => unreachable!("validated list property"),
+        }
+    }
+}
+
+fn list_property(property: &str) -> Result<String, String> {
+    let key = property.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "name" | "used" | "avail" | "available" | "refer" | "referenced" | "creation"
+        | "mountpoint" | "encryption" => Ok(key),
+        _ => Err(format!("unsupported zfs property `{property}`")),
+    }
+}
+
 fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut sort_keys = Vec::new();
+    let mut rows = Vec::new();
     let mut scripted = false;
     let mut parseable = false;
     let mut recursive = false;
@@ -91,7 +137,15 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 let spec = args
                     .get(i)
                     .ok_or_else(|| String::from("-o requires column list"))?;
-                cols = spec.split(',').map(|s| s.trim().to_lowercase()).collect();
+                cols = spec
+                    .split(',')
+                    .map(list_property)
+                    .collect::<Result<_, _>>()?;
+            }
+            "-S" => {
+                i += 1;
+                let key = args.get(i).ok_or("-S requires a sort property")?;
+                sort_keys.push(list_property(key)?);
             }
             s if s.starts_with('-') => return Err(format!("unknown zfs list flag `{s}`")),
             img => images.push(img.to_string()),
@@ -137,56 +191,52 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 continue;
             }
             if show_fs {
-                let mut fields = Vec::with_capacity(cols.len());
-                for col in &cols {
-                    let val = match col.as_str() {
-                        "name" => ds.name.clone(),
-                        "used" => format_bytes(ds.used_bytes, parseable),
-                        "avail" => format_bytes(avail, parseable),
-                        "refer" => format_bytes(ds.referenced_bytes, parseable),
-                        "mountpoint" => format!("/{}", ds.name),
-                        "encryption" => {
-                            if ds.is_encrypted {
-                                String::from("aes-256-gcm")
-                            } else {
-                                String::from("off")
-                            }
-                        }
-                        other => return Err(format!("unsupported zfs property `{other}`")),
-                    };
-                    fields.push(val);
-                }
-                let _ = writeln!(out, "{}", fields.join("\t"));
+                rows.push(ListRow {
+                    name: ds.name.clone(),
+                    used: ds.used_bytes,
+                    available: Some(avail),
+                    referenced: ds.referenced_bytes,
+                    creation: ds.creation_time,
+                    encrypted: ds.is_encrypted,
+                });
             }
-
             if show_snap && let Ok(snaps) = pool.list_snapshots(&ds.name) {
-                for snap in &snaps {
-                    let full_name = format!("{}@{}", ds.name, snap.name);
-                    let mut fields = Vec::with_capacity(cols.len());
-                    for col in &cols {
-                        let val = match col.as_str() {
-                            "name" => full_name.clone(),
-                            "used" => format_bytes(snap.unique_bytes, parseable),
-                            "avail" => String::from("-"),
-                            "refer" => format_bytes(snap.referenced_bytes, parseable),
-                            "mountpoint" => String::from("-"),
-                            "encryption" => {
-                                if ds.is_encrypted {
-                                    String::from("aes-256-gcm")
-                                } else {
-                                    String::from("off")
-                                }
-                            }
-                            other => return Err(format!("unsupported zfs property `{other}`")),
-                        };
-                        fields.push(val);
-                    }
-                    let _ = writeln!(out, "{}", fields.join("\t"));
+                for snap in snaps {
+                    rows.push(ListRow {
+                        name: format!("{}@{}", ds.name, snap.name),
+                        used: snap.unique_bytes,
+                        available: None,
+                        referenced: snap.referenced_bytes,
+                        creation: snap.creation_time,
+                        encrypted: ds.is_encrypted,
+                    });
                 }
             }
         }
     }
 
+    if !sort_keys.is_empty() {
+        rows.sort_by(|a, b| {
+            sort_keys
+                .iter()
+                .map(|key| b.value(key))
+                .cmp(sort_keys.iter().map(|key| a.value(key)))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+    for row in rows {
+        let fields: Vec<_> = cols
+            .iter()
+            .map(|col| match row.value(col) {
+                ListValue::Missing => String::from("-"),
+                ListValue::Text(name) if col == "mountpoint" => format!("/{name}"),
+                ListValue::Text(text) => text.to_owned(),
+                ListValue::Bytes(n) => format_bytes(n, parseable),
+                ListValue::Timestamp(n) => n.to_string(),
+            })
+            .collect();
+        writeln!(out, "{}", fields.join("\t")).map_err(|e| format!("write: {e}"))?;
+    }
     Ok(())
 }
 
