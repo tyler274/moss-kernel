@@ -89,6 +89,8 @@ pub const ZFS_IOC_CLONE: u32 = ZFS_IOC_BASE + 0x42;
 pub const ZFS_IOC_LOAD_KEY: u32 = ZFS_IOC_BASE + 0x49;
 /// OpenZFS `ZFS_IOC_UNLOAD_KEY`.
 pub const ZFS_IOC_UNLOAD_KEY: u32 = ZFS_IOC_BASE + 0x4A;
+/// OpenZFS `ZFS_IOC_POOL_TRIM`.
+pub const ZFS_IOC_POOL_TRIM: u32 = ZFS_IOC_BASE + 0x50;
 /// Moss `/dev/zfs` offline vdev labelclear command (`ZFS_IOC_BASE + 0xFF`).
 pub const ZFS_IOC_POOL_LABELCLEAR: u32 = ZFS_IOC_BASE + 0xFF;
 
@@ -142,6 +144,8 @@ pub enum ZfsIoctlCmd {
     PoolLabelClear = ZFS_IOC_POOL_LABELCLEAR,
     /// `ZFS_IOC_PROMOTE`
     Promote = ZFS_IOC_PROMOTE,
+    /// `ZFS_IOC_POOL_TRIM`
+    PoolTrim = ZFS_IOC_POOL_TRIM,
 }
 
 impl ZfsIoctlCmd {
@@ -171,6 +175,7 @@ impl ZfsIoctlCmd {
             ZFS_IOC_GET_HOLDS => Ok(Self::GetHolds),
             ZFS_IOC_POOL_LABELCLEAR => Ok(Self::PoolLabelClear),
             ZFS_IOC_PROMOTE => Ok(Self::Promote),
+            ZFS_IOC_POOL_TRIM => Ok(Self::PoolTrim),
             _ => Err(IoctlError::UnknownCommand(raw)),
         }
     }
@@ -502,6 +507,45 @@ impl Drop for KeyLoadReq {
     }
 }
 
+/// Trim action for `ZFS_IOC_POOL_TRIM`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrimCmd {
+    /// Start manual trim (`POOL_TRIM_START`).
+    Start = 0,
+    /// Cancel/stop trim (`POOL_TRIM_CANCEL`).
+    Cancel = 1,
+    /// Suspend trim (`POOL_TRIM_SUSPEND`).
+    Suspend = 2,
+}
+
+impl TrimCmd {
+    /// Decodes a raw `u32` into [`TrimCmd`], failing closed on unknown values.
+    pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
+        match raw {
+            0 => Ok(Self::Start),
+            1 => Ok(Self::Cancel),
+            2 => Ok(Self::Suspend),
+            _ => Err(IoctlError::InvalidStatus),
+        }
+    }
+}
+
+/// Request payload for `ZFS_IOC_POOL_TRIM`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolTrimReq {
+    /// Pool name.
+    pub pool_name: String,
+    /// Optional vdev path/name (empty means all leaf vdevs).
+    pub vdev_name: String,
+    /// Trim command (start, cancel, suspend).
+    pub cmd: TrimCmd,
+    /// Target trim rate in bytes/sec (`0` = unlimited).
+    pub rate: u64,
+    /// Secure trim flag.
+    pub secure: bool,
+}
+
 /// Typed `/dev/zfs` ioctl request envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZfsIoctlRequest {
@@ -551,6 +595,8 @@ pub enum ZfsIoctlRequest {
     PoolExport(PoolExportReq),
     /// `ZFS_IOC_PROMOTE`
     Promote(PromoteReq),
+    /// `ZFS_IOC_POOL_TRIM`
+    PoolTrim(PoolTrimReq),
 }
 
 impl ZfsIoctlRequest {
@@ -580,6 +626,7 @@ impl ZfsIoctlRequest {
             Self::PoolLabelClear(_) => ZfsIoctlCmd::PoolLabelClear,
             Self::PoolExport(_) => ZfsIoctlCmd::PoolExport,
             Self::Promote(_) => ZfsIoctlCmd::Promote,
+            Self::PoolTrim(_) => ZfsIoctlCmd::PoolTrim,
         }
     }
 
@@ -711,6 +758,20 @@ impl ZfsIoctlRequest {
                 validate_zfs_name(&r.clone_name)?;
                 push_str(&mut payload, &r.clone_name)?;
             }
+            Self::PoolTrim(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                if !r.vdev_name.is_empty()
+                    && (r.vdev_name.len() >= ZFS_MAX_NAME_LEN
+                        || r.vdev_name.bytes().any(|b| b == 0 || b.is_ascii_control()))
+                {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &r.pool_name)?;
+                push_str(&mut payload, &r.vdev_name)?;
+                payload.extend_from_slice(&(r.cmd as u32).to_le_bytes());
+                payload.extend_from_slice(&r.rate.to_le_bytes());
+                payload.push(u8::from(r.secure));
+            }
         }
         if payload.len() > ZFS_IOCTL_MAX_PAYLOAD {
             return Err(IoctlError::PayloadLengthMismatch);
@@ -734,6 +795,9 @@ impl ZfsIoctlRequest {
 
     /// Decodes a wire envelope into `(ZfsIoctlHeader, ZfsIoctlRequest)`, failing closed on any mismatch.
     pub fn decode(buf: &[u8]) -> Result<(ZfsIoctlHeader, Self), IoctlError> {
+        if buf.len() > ZFS_IOCTL_HEADER_SIZE + ZFS_IOCTL_MAX_PAYLOAD {
+            return Err(IoctlError::PayloadLengthMismatch);
+        }
         let hdr = ZfsIoctlHeader::decode(buf)?;
         let expected_len = ZFS_IOCTL_HEADER_SIZE
             .checked_add(hdr.payload_len as usize)
@@ -946,6 +1010,27 @@ impl ZfsIoctlRequest {
                 let clone_name = take_str(&mut cursor)?;
                 validate_zfs_name(&clone_name)?;
                 Self::Promote(PromoteReq { clone_name })
+            }
+            ZfsIoctlCmd::PoolTrim => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                let vdev_name = take_str(&mut cursor)?;
+                if !vdev_name.is_empty()
+                    && (vdev_name.len() >= ZFS_MAX_NAME_LEN
+                        || vdev_name.bytes().any(|b| b == 0 || b.is_ascii_control()))
+                {
+                    return Err(IoctlError::InvalidName);
+                }
+                let cmd = TrimCmd::from_raw(take_u32(&mut cursor)?)?;
+                let rate = take_u64(&mut cursor)?;
+                let secure = take_bool(&mut cursor)?;
+                Self::PoolTrim(PoolTrimReq {
+                    pool_name,
+                    vdev_name,
+                    cmd,
+                    rate,
+                    secure,
+                })
             }
         };
         if !cursor.is_empty() {

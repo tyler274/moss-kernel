@@ -191,6 +191,13 @@ fn key_load_and_snapshot_validation_rules() {
         ZfsIoctlRequest::Promote(crate::PromoteReq {
             clone_name: "tank/cl".into(),
         }),
+        ZfsIoctlRequest::PoolTrim(crate::PoolTrimReq {
+            pool_name: "tank".into(),
+            vdev_name: "/dev/nvme0n1".into(),
+            cmd: crate::TrimCmd::Start,
+            rate: 1024 * 1024,
+            secure: false,
+        }),
     ];
     for (idx, req) in all_reqs.iter().enumerate() {
         let wire =
@@ -199,4 +206,19 @@ fn key_load_and_snapshot_validation_rules() {
         assert_eq!(hdr.cmd, req.cmd());
         assert_eq!(&dec, req);
     }
+
+    // Incremental DRR stream with fromguid != 0, DRR_OBJECT, DRR_WRITE, DRR_FREE, DRR_FREEOBJECTS.
+    let mut inc = DrrStreamEncoder::begin("tank/fs@s2", 0x2222, 0x1111, 1_700_000_100).unwrap();
+    assert_eq!(inc.fromguid(), 0x1111);
+    inc.push_object(10, 19, 131_072, &[]).unwrap();
+    inc.push_write(10, 0, b"delta-data").unwrap();
+    inc.push_free(10, 4096, 4096);
+    inc.push_freeobjects(11, 1);
+    let inc_bytes = inc.finish();
+    let inc_summary = validate_drr_stream(&inc_bytes).unwrap();
+    assert_eq!(inc_summary.fromguid, 0x1111);
+    assert_eq!(inc_summary.toguid, 0x2222);
+    assert_eq!(inc_summary.freeobjects_records, 1);
+    assert_eq!(inc_summary.free_records, 1);
+    assert_eq!(inc_summary.write_records, 1);
 }

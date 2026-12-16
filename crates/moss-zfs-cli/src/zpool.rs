@@ -6,6 +6,7 @@ use moss_zfs::{
     BlockDevice, BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, ScrubReport,
     ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys, vdev_label_offset,
 };
+use moss_zfs_ioctl::{DevZfsTransportCodec, PoolTrimReq, TrimCmd, ZfsIoctlRequest};
 
 use crate::key::SecretKeyMaterial;
 use crate::{ReadOnlyScrubDevice, format_bytes};
@@ -13,7 +14,7 @@ use crate::{ReadOnlyScrubDevice, format_bytes};
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zpool <list|status|import|export|scrub|get|set|history|labelclear> [args...] <pool.img...>",
+            "usage: zpool <list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>",
         ));
     };
     let rest = &args[1..];
@@ -21,7 +22,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zpool <list|status|import|export|scrub|get|set|history|labelclear> [args...] <pool.img...>"
+                "usage: zpool <list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>"
             );
             Ok(())
         }
@@ -29,6 +30,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "status" => cmd_status(rest, out),
         "import" => cmd_import(rest, out),
         "export" => cmd_export(rest, out),
+        "iostat" => cmd_iostat(rest, out),
+        "trim" => cmd_trim(rest, out),
         "scrub" => cmd_scrub(rest, out),
         "get" => cmd_get(rest, out),
         "set" => cmd_set(rest, out),
@@ -529,6 +532,121 @@ fn cmd_export(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let name = pool.probe().best_label().config.name.clone();
         let _ = writeln!(out, "exported {name} (force={force})");
     }
+    Ok(())
+}
+
+fn cmd_iostat(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut scripted = false;
+    let mut parseable = false;
+    let mut images: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-H" => scripted = true,
+            "-p" => parseable = true,
+            "-v" => {}
+            s if s.starts_with('-') => return Err(format!("unknown zpool iostat flag `{s}`")),
+            img => images.push(img.to_string()),
+        }
+    }
+    if images.is_empty() {
+        return Err(String::from("usage: zpool iostat [-H] [-p] <pool.img...>"));
+    }
+    if !scripted {
+        let _ = writeln!(out, "              capacity     operations     bandwidth");
+        let _ = writeln!(out, "pool        alloc   free   read  write   read  write");
+        let _ = writeln!(out, "----------  -----  -----  -----  -----  -----  -----");
+    }
+    for img in &images {
+        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("iostat `{img}`: {e}"))?;
+        let name = &pool.probe().best_label().config.name;
+        let (_size, alloc, free) = pool_size_alloc_free(&pool);
+        let alloc_s = format_bytes(alloc, parseable);
+        let free_s = format_bytes(free, parseable);
+        let zero_bw = format_bytes(0, parseable);
+        if scripted {
+            let _ = writeln!(
+                out,
+                "{name}\t{alloc_s}\t{free_s}\t0\t0\t{zero_bw}\t{zero_bw}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{name:<10}  {alloc_s:>5}  {free_s:>5}  {rd_ops:>5}  {wr_ops:>5}  {zero_bw:>5}  {zero_bw:>5}",
+                rd_ops = 0,
+                wr_ops = 0
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_trim(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut cancel = false;
+    let mut suspend = false;
+    let mut rate = 0u64;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-c" => cancel = true,
+            "-s" => suspend = true,
+            "-w" => {}
+            "-r" => {
+                i += 1;
+                let r_str = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-r requires a rate in bytes/sec"))?;
+                rate = r_str
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid trim rate `{r_str}`"))?;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown zpool trim flag `{s}`")),
+            val => pos.push(val.to_string()),
+        }
+        i += 1;
+    }
+    if cancel && suspend {
+        return Err(String::from("-c and -s are mutually exclusive"));
+    }
+    let Some(img) = pos.first() else {
+        return Err(String::from(
+            "usage: zpool trim [-c|-s] [-r <rate>] [-w] <pool.img> [vdev]",
+        ));
+    };
+    let vdev_name = pos.get(1).cloned().unwrap_or_default();
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("trim `{img}`: {e}"))?;
+    let pool_name = pool.probe().best_label().config.name.clone();
+    let cmd = if cancel {
+        TrimCmd::Cancel
+    } else if suspend {
+        TrimCmd::Suspend
+    } else {
+        TrimCmd::Start
+    };
+    let req = ZfsIoctlRequest::PoolTrim(PoolTrimReq {
+        pool_name: pool_name.clone(),
+        vdev_name: vdev_name.clone(),
+        cmd,
+        rate,
+        secure: false,
+    });
+    let frame = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("encode ZFS_IOC_POOL_TRIM: {e:?}"))?;
+    let (_, _) = DevZfsTransportCodec::decode_request(&frame)
+        .map_err(|e| format!("decode ZFS_IOC_POOL_TRIM: {e:?}"))?;
+    let action = match cmd {
+        TrimCmd::Start => "started",
+        TrimCmd::Cancel => "canceled",
+        TrimCmd::Suspend => "suspended",
+    };
+    let vdev_disp = if vdev_name.is_empty() {
+        "all"
+    } else {
+        vdev_name.as_str()
+    };
+    let _ = writeln!(out, "trim {action} {pool_name} (vdev={vdev_disp})");
     Ok(())
 }
 

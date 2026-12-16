@@ -12,7 +12,13 @@ use moss_zfs::{
     ZfsPool, aes_gcm_decrypt, aes_gcm_encrypt, decode_xdr_nvlist, decompress, parse_fat_zap_leaf,
     parse_micro_zap, raidz_reconstruct_slices,
 };
-use moss_zfs_ioctl::drr::{DrrError, DrrStreamEncoder, validate_drr_stream};
+use moss_zfs_ioctl::drr::{
+    DRR_RECORD_SIZE, DrrError, DrrStreamEncoder, DrrType, MAX_DRR_PAYLOAD_LEN, validate_drr_stream,
+};
+use moss_zfs_ioctl::{
+    DevZfsTransportCodec, PoolTrimReq, TrimCmd, ZFS_IOCTL_ABI_VERSION, ZFS_IOCTL_HEADER_SIZE,
+    ZFS_IOCTL_MAGIC, ZFS_IOCTL_MAX_PAYLOAD, ZfsIoctlRequest,
+};
 
 struct MemBuf(Vec<u8>);
 
@@ -57,7 +63,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
     }
 
-    let checks: [(&str, Result<(), String>); 6] = [
+    let checks: [(&str, Result<(), String>); 8] = [
         ("nvlist_depth_and_count_bomb", check_nvlist_bomb()),
         ("truncated_zap_dnode_blkptr", check_truncated_dnode_blkptr()),
         ("malicious_lz4_zstd_overflow", check_lz4_zstd_overflow()),
@@ -66,6 +72,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         (
             "beyond_parity_raidz_corruption",
             check_beyond_parity_raidz(),
+        ),
+        (
+            "malformed_dev_zfs_ioctl_frames",
+            check_malformed_ioctl_frames(),
+        ),
+        (
+            "truncated_and_oversized_drr_frames",
+            check_truncated_oversized_drr_frames(),
         ),
     ];
 
@@ -326,6 +340,126 @@ fn check_beyond_parity_raidz() -> Result<(), String> {
         return Err(String::from(
             "RaidzVdev::open with 2 missing disks succeeded",
         ));
+    }
+    Ok(())
+}
+
+fn check_malformed_ioctl_frames() -> Result<(), String> {
+    // 1. Truncated header.
+    if DevZfsTransportCodec::decode_request(&[0u8; 8]).is_ok() {
+        return Err(String::from("truncated 8B ioctl header decoded"));
+    }
+    // 2. Bad magic & unsupported version.
+    let valid = DevZfsTransportCodec::encode_request(
+        &ZfsIoctlRequest::PoolTrim(PoolTrimReq {
+            pool_name: String::from("tank"),
+            vdev_name: String::new(),
+            cmd: TrimCmd::Start,
+            rate: 0,
+            secure: false,
+        }),
+        1,
+        0,
+    )
+    .map_err(|e| format!("encode valid PoolTrim: {e:?}"))?;
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    if DevZfsTransportCodec::decode_request(&bad_magic).is_ok() {
+        return Err(String::from("bad magic ioctl frame decoded"));
+    }
+
+    let mut bad_ver = valid.clone();
+    bad_ver[4..8].copy_from_slice(&(ZFS_IOCTL_ABI_VERSION + 1).to_le_bytes());
+    if DevZfsTransportCodec::decode_request(&bad_ver).is_ok() {
+        return Err(String::from("unsupported ABI version ioctl frame decoded"));
+    }
+
+    // 3. Unknown command & oversized payload_len.
+    let mut bad_cmd = valid.clone();
+    bad_cmd[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    if DevZfsTransportCodec::decode_request(&bad_cmd).is_ok() {
+        return Err(String::from("unknown ZFS_IOC command decoded"));
+    }
+
+    let mut huge_len = valid.clone();
+    huge_len[16..20].copy_from_slice(&((ZFS_IOCTL_MAX_PAYLOAD + 1) as u32).to_le_bytes());
+    if DevZfsTransportCodec::decode_request(&huge_len).is_ok() {
+        return Err(String::from("oversized payload_len ioctl frame decoded"));
+    }
+
+    // 4. Oversized outer buffer > ZFS_IOCTL_HEADER_SIZE + ZFS_IOCTL_MAX_PAYLOAD.
+    let mut huge_buf = vec![0u8; ZFS_IOCTL_HEADER_SIZE + ZFS_IOCTL_MAX_PAYLOAD + 1];
+    huge_buf[0..4].copy_from_slice(&ZFS_IOCTL_MAGIC.to_le_bytes());
+    if DevZfsTransportCodec::decode_request(&huge_buf).is_ok() {
+        return Err(String::from("oversized ioctl buffer decoded"));
+    }
+
+    // 5. Trailing bytes & truncated response.
+    let mut trailing = valid;
+    trailing.push(0xAA);
+    if DevZfsTransportCodec::decode_request(&trailing).is_ok() {
+        return Err(String::from("ioctl frame with trailing bytes decoded"));
+    }
+    if DevZfsTransportCodec::decode_response(&[0u8; 16]).is_ok() {
+        return Err(String::from("truncated ioctl response decoded"));
+    }
+    Ok(())
+}
+
+fn check_truncated_oversized_drr_frames() -> Result<(), String> {
+    // 1. Empty & mid-header truncated DRR streams.
+    if validate_drr_stream(&[]) != Err(DrrError::MissingBegin) {
+        return Err(String::from("empty DRR stream did not return MissingBegin"));
+    }
+    if validate_drr_stream(&[0u8; 16]) != Err(DrrError::Truncated) {
+        return Err(String::from("16B DRR stream did not return Truncated"));
+    }
+
+    // 2. Bad DRR_BEGIN magic.
+    let mut bad_magic = [0u8; DRR_RECORD_SIZE];
+    bad_magic[0..4].copy_from_slice(&(DrrType::Begin as u32).to_le_bytes());
+    bad_magic[8..16].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+    if validate_drr_stream(&bad_magic).is_ok() {
+        return Err(String::from("DRR_BEGIN with bad magic accepted"));
+    }
+
+    // 3. Oversized DRR_OBJECT bonus_len (> MAX_DRR_PAYLOAD_LEN).
+    let mut enc = DrrStreamEncoder::begin("tank/ds@s1", 0x1111, 0, 1_700_000_000)
+        .map_err(|e| format!("drr begin: {e:?}"))?;
+    enc.push_object(1, 19, 131_072, b"ok")
+        .map_err(|e| format!("drr obj: {e:?}"))?;
+    let mut stream = enc.finish();
+
+    // Missing DRR_END (truncated before trailer).
+    let no_end = &stream[..stream.len() - DRR_RECORD_SIZE];
+    if validate_drr_stream(no_end) != Err(DrrError::MissingEnd) {
+        return Err(String::from("DRR stream without DRR_END accepted"));
+    }
+
+    // Trailing garbage after DRR_END.
+    stream.extend_from_slice(&[0u8; 32]);
+    if validate_drr_stream(&stream) != Err(DrrError::TrailingAfterEnd) {
+        return Err(String::from("DRR stream with trailing bytes accepted"));
+    }
+
+    // Oversized DRR_WRITE payloadlen in header.
+    let mut oversized = [0u8; DRR_RECORD_SIZE * 2];
+    oversized[0..4].copy_from_slice(&(DrrType::Begin as u32).to_le_bytes());
+    oversized[8..16].copy_from_slice(&moss_zfs_ioctl::drr::DMU_BACKUP_MAGIC.to_le_bytes());
+    oversized[40..48].copy_from_slice(&0x1111u64.to_le_bytes());
+    oversized[56..60].copy_from_slice(b"t@s\0");
+    let rec2 = DRR_RECORD_SIZE;
+    oversized[rec2..rec2 + 4].copy_from_slice(&(DrrType::Write as u32).to_le_bytes());
+    oversized[rec2 + 4..rec2 + 8]
+        .copy_from_slice(&((MAX_DRR_PAYLOAD_LEN as u32) + 1).to_le_bytes());
+    if validate_drr_stream(&oversized).is_ok() {
+        return Err(String::from("oversized DRR_WRITE payloadlen accepted"));
+    }
+
+    // Equal non-zero fromguid/toguid rejected.
+    if DrrStreamEncoder::begin("tank/ds@s2", 0x9999, 0x9999, 1_700_000_000).is_ok() {
+        return Err(String::from("equal non-zero fromguid/toguid accepted"));
     }
     Ok(())
 }

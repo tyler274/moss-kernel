@@ -165,6 +165,12 @@ pub fn fletcher4_incremental(cksum: &mut [u64; 4], data: &[u8]) {
 
 /// Validates a complete OpenZFS send stream (`DRR_BEGIN` .. `DRR_END`).
 pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> {
+    if stream.is_empty() {
+        return Err(DrrError::MissingBegin);
+    }
+    if stream.len() < DRR_RECORD_SIZE {
+        return Err(DrrError::Truncated);
+    }
     let mut off = 0usize;
     let mut seen_begin = false;
     let mut seen_end = false;
@@ -211,6 +217,9 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
                 }
                 let toguid = read_u64_le(body, 32).ok_or(DrrError::Truncated)?;
                 let fromguid = read_u64_le(body, 40).ok_or(DrrError::Truncated)?;
+                if fromguid != 0 && fromguid == toguid {
+                    return Err(DrrError::GuidMismatch);
+                }
                 let toname_raw = body
                     .get(48..48 + DRR_TONAME_LEN)
                     .ok_or(DrrError::Truncated)?;
@@ -344,6 +353,7 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
 #[derive(Clone, Debug)]
 pub struct DrrStreamEncoder {
     toguid: u64,
+    fromguid: u64,
     cksum: [u64; 4],
     buf: Vec<u8>,
 }
@@ -356,6 +366,9 @@ impl DrrStreamEncoder {
         fromguid: u64,
         creation_time: u64,
     ) -> Result<Self, DrrError> {
+        if fromguid != 0 && fromguid == toguid {
+            return Err(DrrError::GuidMismatch);
+        }
         let name_bytes = toname.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() >= DRR_TONAME_LEN || name_bytes.contains(&0) {
             return Err(DrrError::InvalidDatasetName);
@@ -376,7 +389,29 @@ impl DrrStreamEncoder {
         buf.extend_from_slice(&rec);
         let mut cksum = [0u64; 4];
         fletcher4_incremental(&mut cksum, &rec);
-        Ok(Self { toguid, cksum, buf })
+        Ok(Self {
+            toguid,
+            fromguid,
+            cksum,
+            buf,
+        })
+    }
+
+    /// Returns the incremental source snapshot GUID (`0` for a full send).
+    #[must_use]
+    pub const fn fromguid(&self) -> u64 {
+        self.fromguid
+    }
+
+    /// Appends a `DRR_FREEOBJECTS` record for objects freed since `fromguid`.
+    pub fn push_freeobjects(&mut self, firstobj: u64, numobjs: u64) {
+        let mut rec = [0u8; DRR_RECORD_SIZE];
+        rec[0..4].copy_from_slice(&(DrrType::FreeObjects as u32).to_le_bytes());
+        rec[8..16].copy_from_slice(&firstobj.to_le_bytes());
+        rec[16..24].copy_from_slice(&numobjs.to_le_bytes());
+        rec[24..32].copy_from_slice(&self.toguid.to_le_bytes());
+        self.buf.extend_from_slice(&rec);
+        fletcher4_incremental(&mut self.cksum, &rec);
     }
 
     /// Appends a `DRR_OBJECT` record (bonus payload is 8-byte padded, `drr_payloadlen == 0`).

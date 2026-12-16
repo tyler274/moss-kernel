@@ -518,6 +518,7 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut dry_run = false;
     let mut verbose = false;
     let mut parseable = false;
+    let mut from_snap_arg: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut raw_key_path: Option<String> = None;
     let mut passphrase: Option<String> = None;
@@ -529,6 +530,14 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "-n" | "--dry-run" => dry_run = true,
             "-v" | "--verbose" => verbose = true,
             "-p" | "--parsable" => parseable = true,
+            "-i" => {
+                i += 1;
+                from_snap_arg = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("-i requires a source snapshot"))?
+                        .clone(),
+                );
+            }
             "-o" => {
                 i += 1;
                 out_path = Some(
@@ -562,7 +571,7 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
     if pos.len() < 2 {
         return Err(String::from(
-            "usage: zfs send [-n|--dry-run] [-v] [-p] [-o <stream.zfs>] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
+            "usage: zfs send [-n|--dry-run] [-v] [-p] [-i <snap1>] [-o <stream.zfs>] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
         ));
     }
     let img = &pos[0];
@@ -596,32 +605,118 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         .readdir(zpl.root_ino())
         .map_err(|e| format!("readdir `{spec}`: {e}"))?;
 
-    let mut enc = DrrStreamEncoder::begin(spec, snap.guid, 0, snap.creation_time)
+    let mut from_guid = 0u64;
+    let mut from_files: std::collections::BTreeMap<u64, (u8, Vec<u8>)> =
+        std::collections::BTreeMap::new();
+    let mut from_label: Option<String> = None;
+
+    if let Some(ref from_raw) = from_snap_arg {
+        let from_snap_name = if let Some(rest) = from_raw.strip_prefix('@') {
+            rest
+        } else if let Some((fds, fsnap)) = from_raw.split_once('@') {
+            if fds != ds_name {
+                return Err(format!(
+                    "incremental source `{from_raw}` must belong to dataset `{ds_name}`"
+                ));
+            }
+            fsnap
+        } else {
+            from_raw.as_str()
+        };
+        if from_snap_name.is_empty() || from_snap_name.contains('@') || from_snap_name.contains('/')
+        {
+            return Err(format!("invalid incremental snapshot `{from_raw}`"));
+        }
+        let from_snap = snaps
+            .iter()
+            .find(|s| s.name == from_snap_name)
+            .ok_or_else(|| format!("incremental source `{ds_name}@{from_snap_name}` not found"))?;
+        from_guid = from_snap.guid;
+        let from_full = format!("{ds_name}@{from_snap_name}");
+        let from_opened = pool
+            .open_dataset(&from_full, key_mat.as_dataset_key())
+            .map_err(|e| format!("open snapshot `{from_full}`: {e}"))?;
+        let from_zpl = ZplFilesystem::open(&dev, &from_opened)
+            .map_err(|e| format!("open ZPL `{from_full}`: {e}"))?;
+        let f_entries = from_zpl
+            .readdir(from_zpl.root_ino())
+            .map_err(|e| format!("readdir `{from_full}`: {e}"))?;
+        for fe in f_entries {
+            if fe.name == "." || fe.name == ".." {
+                continue;
+            }
+            let fdata = if fe.d_type == 8 {
+                from_zpl
+                    .read_file_all(fe.ino)
+                    .map_err(|e| format!("read `{}` in `{from_full}`: {e}", fe.name))?
+            } else {
+                Vec::new()
+            };
+            from_files.insert(fe.ino, (fe.d_type, fdata));
+        }
+        from_label = Some(from_full);
+    }
+
+    let mut enc = DrrStreamEncoder::begin(spec, snap.guid, from_guid, snap.creation_time)
         .map_err(|e| format!("encode DRR_BEGIN: {e:?}"))?;
+    let mut to_inos: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     for entry in entries {
         if entry.name == "." || entry.name == ".." {
             continue;
         }
+        to_inos.insert(entry.ino);
         if entry.d_type == 8 {
-            enc.push_object(entry.ino, 19, 131_072, &[])
-                .map_err(|e| format!("encode DRR_OBJECT: {e:?}"))?;
             let data = zpl
                 .read_file_all(entry.ino)
                 .map_err(|e| format!("read `{}` in `{spec}`: {e}", entry.name))?;
+            let prev = from_files.get(&entry.ino);
+            let unchanged = prev.is_some_and(|(dt, old)| *dt == 8 && *old == data);
+            if unchanged {
+                continue;
+            }
+            enc.push_object(entry.ino, 19, 131_072, &[])
+                .map_err(|e| format!("encode DRR_OBJECT: {e:?}"))?;
             if !data.is_empty() {
                 enc.push_write(entry.ino, 0, &data)
                     .map_err(|e| format!("encode DRR_WRITE: {e:?}"))?;
             }
-        } else {
+            if let Some((_, old)) = prev
+                && old.len() > data.len()
+            {
+                enc.push_free(
+                    entry.ino,
+                    data.len() as u64,
+                    (old.len() - data.len()) as u64,
+                );
+            }
+        } else if !from_files.contains_key(&entry.ino) {
             enc.push_object(entry.ino, 20, 131_072, &[])
                 .map_err(|e| format!("encode DRR_OBJECT: {e:?}"))?;
         }
     }
+    if from_label.is_some() {
+        for &from_ino in from_files.keys() {
+            if !to_inos.contains(&from_ino) {
+                enc.push_freeobjects(from_ino, 1);
+            }
+        }
+    }
     let stream = enc.finish();
-    let est_size = (stream.len() as u64).max(snap.referenced_bytes);
+    let est_size = if from_label.is_some() {
+        stream.len() as u64
+    } else {
+        (stream.len() as u64).max(snap.referenced_bytes)
+    };
+    let summary_line = match &from_label {
+        Some(from_full) => format!(
+            "incremental\t{from_full}\t{spec}\t{}",
+            format_bytes(est_size, parseable)
+        ),
+        None => format!("full\t{spec}\t{}", format_bytes(est_size, parseable)),
+    };
 
     if dry_run {
-        let _ = writeln!(out, "full\t{spec}\t{}", format_bytes(est_size, parseable));
+        let _ = writeln!(out, "{summary_line}");
         let _ = writeln!(
             out,
             "total estimated size is {}",
@@ -629,7 +724,7 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         );
     } else if let Some(path) = out_path {
         if verbose {
-            let _ = writeln!(out, "full\t{spec}\t{}", format_bytes(est_size, parseable));
+            let _ = writeln!(out, "{summary_line}");
             let _ = writeln!(
                 out,
                 "total estimated size is {}",
@@ -639,11 +734,7 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         std::fs::write(&path, &stream).map_err(|e| format!("write `{path}`: {e}"))?;
     } else {
         if verbose {
-            let _ = writeln!(
-                std::io::stderr(),
-                "full\t{spec}\t{}",
-                format_bytes(est_size, parseable)
-            );
+            let _ = writeln!(std::io::stderr(), "{summary_line}");
             let _ = writeln!(
                 std::io::stderr(),
                 "total estimated size is {}",

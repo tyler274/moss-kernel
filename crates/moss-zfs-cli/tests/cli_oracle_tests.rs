@@ -386,7 +386,81 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
 
     let rt_json = run_cli(&["redteam-audit", "--json"]).unwrap();
     assert!(rt_json.contains("\"status\":\"PASS\""));
-    assert!(rt_json.contains("\"checks_passed\":6"));
+    assert!(rt_json.contains("\"checks_passed\":8"));
+
+    // 13. ZFS-M6g: zpool iostat, zpool trim, zfs send -i + live OpenZFS zstream dump -v validation
+    let iostat_hp = run_cli(&["zpool", "iostat", "-H", "-p", plain_str]).unwrap();
+    assert!(iostat_hp.starts_with("plain\t"));
+    assert!(!iostat_hp.contains("capacity"));
+    let iostat_hdr = run_cli(&["zpool", "iostat", plain_str]).unwrap();
+    assert!(iostat_hdr.contains("capacity"));
+    assert!(iostat_hdr.contains("plain"));
+
+    let trim_start = run_cli(&["zpool", "trim", plain_str]).unwrap();
+    assert!(trim_start.contains("trim started plain"));
+    let trim_cancel = run_cli(&["zpool", "trim", "-c", plain_str]).unwrap();
+    assert!(trim_cancel.contains("trim canceled plain"));
+    let trim_suspend = run_cli(&["zpool", "trim", "-s", plain_str]).unwrap();
+    assert!(trim_suspend.contains("trim suspended plain"));
+    assert!(run_cli(&["zpool", "trim", "-c", "-s", plain_str]).is_err());
+
+    run_cli(&["zfs", "snapshot", tmp_img_str, "plain@m6g"]).unwrap();
+    let inc_dry = run_cli(&[
+        "zfs",
+        "send",
+        "-n",
+        "-v",
+        "-i",
+        "@m6b",
+        tmp_img_str,
+        "plain@m6g",
+    ])
+    .unwrap();
+    assert!(inc_dry.contains("incremental\tplain@m6b\tplain@m6g\t"));
+
+    let tmp_inc = std::env::temp_dir().join(format!(
+        "moss-zfs-m6g-inc-{}-{:?}.zfs",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let tmp_inc_str = tmp_inc.to_str().unwrap();
+    run_cli(&[
+        "zfs",
+        "send",
+        "-i",
+        "@m6b",
+        "-o",
+        tmp_inc_str,
+        tmp_img_str,
+        "plain@m6g",
+    ])
+    .unwrap();
+    let inc_bytes = std::fs::read(&tmp_inc).unwrap();
+    let inc_sum = moss_zfs_ioctl::drr::validate_drr_stream(&inc_bytes).unwrap();
+    assert_eq!(inc_sum.toname, "plain@m6g");
+    assert_ne!(inc_sum.fromguid, 0);
+    assert_ne!(inc_sum.fromguid, inc_sum.toguid);
+
+    if let Ok(mut child) = std::process::Command::new("zstream")
+        .args(["dump", "-v"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write as _;
+        child.stdin.take().unwrap().write_all(&inc_bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "zstream dump -v failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let zout = String::from_utf8_lossy(&output.stdout);
+        assert!(zout.contains("DRR_BEGIN"), "zstream output: {zout}");
+        assert!(zout.contains("DRR_END"), "zstream output: {zout}");
+    }
+    let _ = std::fs::remove_file(&tmp_inc);
 
     let lc_ok = run_cli(&["zpool", "labelclear", "-f", tmp_img_str]).unwrap();
     assert!(lc_ok.contains("cleared 4 vdev label(s)"));
