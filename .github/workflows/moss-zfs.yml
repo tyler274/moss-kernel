@@ -5,11 +5,13 @@ on:
     branches: [ master ]
     paths:
       - 'crates/moss-zfs/**'
+      - 'crates/moss-zfs-cli/**'
       - '.github/workflows/moss-zfs.yml'
   pull_request:
     branches: [ master ]
     paths:
       - 'crates/moss-zfs/**'
+      - 'crates/moss-zfs-cli/**'
       - '.github/workflows/moss-zfs.yml'
   workflow_dispatch:
 
@@ -148,3 +150,30 @@ jobs:
         # Skip the 5+ MiB synthetic vdev SHA-256 sweep in debug Miri; all other 19
         # unit/twin/concurrency suites + zero-leak checks complete in ~50s.
         run: cargo +nightly miri test --target x86_64-unknown-linux-gnu --lib -- --skip twin_uberblock_election_and_synthetic_vdev_probe
+
+  moss-zfs-cli-lint-and-test:
+    name: Moss-ZFS CLI — fmt, clippy, unit & differential tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      - name: Check formatting
+        working-directory: crates/moss-zfs-cli
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (host, all targets)
+        working-directory: crates/moss-zfs-cli
+        run: cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+
+      - name: Unit, differential, and ztest stress tests
+        working-directory: crates/moss-zfs-cli
+        run: |
+          cargo test --target x86_64-unknown-linux-gnu --all-targets
+          cargo run --target x86_64-unknown-linux-gnu -- ztest --seed 0x5eed --ops 16

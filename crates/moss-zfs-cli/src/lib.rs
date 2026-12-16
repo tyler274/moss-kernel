@@ -1,0 +1,97 @@
+#![forbid(unsafe_code)]
+
+pub mod key;
+pub mod zdb;
+pub mod zfs;
+pub mod zpool;
+pub mod ztest;
+
+use std::env;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+/// Run the multi-call `moss-zfs` CLI using process arguments.
+pub fn run_from_env() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    match dispatch(&args, &mut stdout, &mut stderr) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(code) => code,
+    }
+}
+
+/// Dispatch `args` (including `argv[0]`) into `zdb`, `zpool`, `zfs`, or `ztest`.
+pub fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), ExitCode> {
+    let prog = args
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("moss-zfs");
+
+    let (applet, rest) = match prog {
+        "zdb" | "zpool" | "zfs" | "ztest" => (prog, args.get(1..).unwrap_or(&[])),
+        _ => {
+            let Some(sub) = args.get(1).map(String::as_str) else {
+                let _ = writeln!(err, "{}", usage());
+                return Err(ExitCode::from(2));
+            };
+            match sub {
+                "-h" | "--help" => {
+                    let _ = writeln!(out, "{}", usage());
+                    return Ok(());
+                }
+                "-V" | "--version" => {
+                    let _ = writeln!(out, "moss-zfs {}", env!("CARGO_PKG_VERSION"));
+                    return Ok(());
+                }
+                "zdb" | "zpool" | "zfs" | "ztest" => (sub, args.get(2..).unwrap_or(&[])),
+                other => {
+                    let _ = writeln!(err, "unknown subcommand `{other}`\n{}", usage());
+                    return Err(ExitCode::from(2));
+                }
+            }
+        }
+    };
+
+    let res = match applet {
+        "zdb" => zdb::run(rest, out),
+        "zpool" => zpool::run(rest, out),
+        "zfs" => zfs::run(rest, out),
+        "ztest" => ztest::run(rest, out),
+        _ => unreachable!(),
+    };
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(msg) => {
+            let _ = writeln!(err, "{applet}: {msg}");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Format byte counts either as exact integer (`parseable == true`) or human-readable IEC units.
+#[must_use]
+pub fn format_bytes(bytes: u64, parseable: bool) -> String {
+    if parseable {
+        return format!("{bytes}");
+    }
+    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes}B")
+    } else {
+        format!("{val:.1}{}", UNITS[idx])
+    }
+}
+
+fn usage() -> &'static str {
+    "usage: moss-zfs <zdb|zpool|zfs|ztest> [args...]"
+}

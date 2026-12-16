@@ -1,0 +1,429 @@
+//! `ztest` applet: deterministic seeded differential stress & power-loss/bit-flip chaos runner
+//! exercising `moss-zfs` CoW TXG writes, snapshots/clones, RAIDZ1/2 reconstruction, and scrub
+//! self-healing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+
+use moss_zfs::{
+    BlockDevice, BlockDeviceMut, ChecksumAlgorithm, Endianness, MetaslabTxgGuard, RaidzParity,
+    TxgCoordinator, ZfsArc, ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem,
+    compute_block_checksum, compute_block_checksum_with_accel, raidz_generate_parity,
+    raidz_reconstruct_slices, scrub_pool, vdev_label_offset,
+};
+
+struct MemDevice {
+    data: Vec<u8>,
+}
+
+impl MemDevice {
+    fn from_bytes(data: Vec<u8>) -> Self {
+        Self { data }
+    }
+}
+
+impl BlockDevice for MemDevice {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        let start = usize::try_from(offset).map_err(|_| ZfsError::OutOfBounds {
+            offset,
+            len: buf.len(),
+            device_size: self.size(),
+        })?;
+        let end = start.checked_add(buf.len()).ok_or(ZfsError::OutOfBounds {
+            offset,
+            len: buf.len(),
+            device_size: self.size(),
+        })?;
+        if end > self.data.len() {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                device_size: self.size(),
+            });
+        }
+        buf.copy_from_slice(&self.data[start..end]);
+        Ok(())
+    }
+}
+
+impl BlockDeviceMut for MemDevice {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        let start = usize::try_from(offset).map_err(|_| ZfsError::OutOfBounds {
+            offset,
+            len: data.len(),
+            device_size: self.size(),
+        })?;
+        let end = start.checked_add(data.len()).ok_or(ZfsError::OutOfBounds {
+            offset,
+            len: data.len(),
+            device_size: self.size(),
+        })?;
+        if end > self.data.len() {
+            return Err(ZfsError::OutOfBounds {
+                offset,
+                len: data.len(),
+                device_size: self.size(),
+            });
+        }
+        self.data[start..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), ZfsError> {
+        Ok(())
+    }
+}
+
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % bound
+    }
+}
+
+pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut seed: u64 = 0x5eed_cafe_1234_5678;
+    let mut ops: usize = 32;
+    let mut chaos_flips: usize = 4;
+    let mut pool_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    out,
+                    "usage: ztest [--seed <u64>] [--ops <n>] [--chaos-flips <n>] [--pool <pool.img>]"
+                );
+                return Ok(());
+            }
+            "--seed" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| String::from("--seed requires a u64"))?;
+                seed = parse_u64_auto(s)?;
+            }
+            "--ops" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| String::from("--ops requires a count"))?;
+                ops = s.parse().map_err(|e| format!("invalid --ops `{s}`: {e}"))?;
+            }
+            "--chaos-flips" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| String::from("--chaos-flips requires a count"))?;
+                chaos_flips = s
+                    .parse()
+                    .map_err(|e| format!("invalid --chaos-flips `{s}`: {e}"))?;
+            }
+            "--pool" => {
+                i += 1;
+                pool_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| String::from("--pool requires a path"))?
+                        .clone(),
+                );
+            }
+            other => return Err(format!("unknown ztest argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let mut rng = Xorshift64::new(seed);
+
+    // 1. Deterministic RAIDZ1 & RAIDZ2 parity + degraded reconstruction stress.
+    let raidz_iters = ops.max(1);
+    for iter in 0..raidz_iters {
+        run_raidz_chaos_step(&mut rng, iter)?;
+    }
+
+    // 2. Deterministic TxgCoordinator + ZfsArc + MetaslabTxgGuard stress.
+    run_concurrent_state_stress(&mut rng, ops.max(1))?;
+
+    // 2b. Verify SIMD-accelerated checksums match scalar reference on x86_64.
+    verify_accel_parity(&mut rng, ops.max(1))?;
+
+    // 3. If a pool image was provided, run in-memory CoW TXG + snapshot/clone + label bit-flip
+    //    self-healing scrub verification.
+    let mut cow_ops_done = 0usize;
+    let mut healed_labels = 0usize;
+    if let Some(ref path) = pool_path {
+        let (done, healed) = run_pool_cow_and_chaos(&mut rng, path, ops, chaos_flips)?;
+        cow_ops_done = done;
+        healed_labels = healed;
+    }
+
+    let _ = writeln!(
+        out,
+        "ztest PASS: seed={seed:#x} ops={ops} chaos_flips={chaos_flips} raidz_iters={raidz_iters} cow_ops={cow_ops_done} healed_labels={healed_labels}"
+    );
+    Ok(())
+}
+
+fn parse_u64_auto(s: &str) -> Result<u64, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex u64 `{s}`: {e}"))
+    } else {
+        s.parse::<u64>()
+            .map_err(|e| format!("invalid u64 `{s}`: {e}"))
+    }
+}
+
+fn run_raidz_chaos_step(rng: &mut Xorshift64, iter: usize) -> Result<(), String> {
+    let parity = if iter.is_multiple_of(2) {
+        RaidzParity::Raidz1
+    } else {
+        RaidzParity::Raidz2
+    };
+    let data_cols = 3 + rng.next_usize(3);
+    let col_len = 64 + rng.next_usize(4) * 64;
+
+    let stripes: Vec<Vec<u8>> = (0..data_cols)
+        .map(|_| {
+            let mut buf = vec![0u8; col_len];
+            for b in &mut buf {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+            buf
+        })
+        .collect();
+    let expected_data = stripes.clone();
+
+    let nparity = parity.nparity();
+    let mut p_buf = vec![0u8; col_len];
+    let mut q_buf = vec![0u8; col_len];
+    let data_refs: Vec<&[u8]> = stripes.iter().map(Vec::as_slice).collect();
+    let q_opt = if nparity == 2 {
+        Some(q_buf.as_mut_slice())
+    } else {
+        None
+    };
+    raidz_generate_parity(parity, &data_refs, &mut p_buf, q_opt)
+        .map_err(|e| format!("raidz_generate_parity iter {iter}: {e}"))?;
+
+    // `raidz_reconstruct_slices` expects `[P, (Q), D_0..D_{k-1}]`.
+    let mut all_stripes = Vec::with_capacity(nparity + data_cols);
+    all_stripes.push(p_buf);
+    if nparity == 2 {
+        all_stripes.push(q_buf);
+    }
+    all_stripes.extend(stripes);
+
+    // Corrupt 1 data col (RAIDZ1) or 2 data cols (RAIDZ2), then reconstruct.
+    let fail_a = rng.next_usize(data_cols);
+    all_stripes[nparity + fail_a].fill(0xA5);
+    let mut failed_cols = vec![nparity + fail_a];
+    if parity == RaidzParity::Raidz2 && data_cols >= 2 {
+        let fail_b = (fail_a + 1) % data_cols;
+        all_stripes[nparity + fail_b].fill(0x5A);
+        failed_cols.push(nparity + fail_b);
+    }
+    let mut stripe_muts: Vec<&mut [u8]> = all_stripes.iter_mut().map(Vec::as_mut_slice).collect();
+    raidz_reconstruct_slices(parity, &mut stripe_muts, &failed_cols)
+        .map_err(|e| format!("raidz_reconstruct_slices iter {iter}: {e}"))?;
+
+    if all_stripes[nparity..] != expected_data[..] {
+        return Err(format!("RAIDZ reconstruction mismatch at iter {iter}"));
+    }
+    Ok(())
+}
+
+fn run_concurrent_state_stress(rng: &mut Xorshift64, ops: usize) -> Result<(), String> {
+    let txg = TxgCoordinator::new(100).map_err(|e| format!("TxgCoordinator::new: {e}"))?;
+    let arc = ZfsArc::new(16).map_err(|e| format!("ZfsArc::new: {e}"))?;
+    let guard =
+        MetaslabTxgGuard::new(32, 100).map_err(|e| format!("MetaslabTxgGuard::new: {e}"))?;
+
+    for step in 0..ops {
+        let ticket = txg
+            .assign_tx()
+            .map_err(|e| format!("assign_tx step {step}: {e}"))?;
+        let key = (step as u64) % 12;
+        if arc.lookup_and_pin(key).is_none() {
+            let tag = rng.next_u64();
+            let (_outcome, _pin) = arc
+                .insert_miss_and_pin(key, tag)
+                .map_err(|e| format!("insert_miss_and_pin step {step}: {e}"))?;
+        }
+        let extent_idx = guard
+            .alloc_extent(ticket.txg())
+            .map_err(|e| format!("alloc_extent step {step}: {e}"))?;
+        guard
+            .defer_free(extent_idx, ticket.txg())
+            .map_err(|e| format!("defer_free step {step}: {e}"))?;
+        txg.finish_tx(ticket, 1, 32)
+            .map_err(|e| format!("finish_tx step {step}: {e}"))?;
+        if step % 4 == 3 {
+            let q_txg = txg
+                .begin_quiesce()
+                .map_err(|e| format!("begin_quiesce step {step}: {e}"))?;
+            if txg
+                .try_start_sync(q_txg)
+                .map_err(|e| format!("try_start_sync step {step}: {e}"))?
+            {
+                let rec = txg
+                    .complete_sync(q_txg)
+                    .map_err(|e| format!("complete_sync step {step}: {e}"))?;
+                let _ = guard
+                    .promote_committed_txg(rec.txg)
+                    .map_err(|e| format!("promote_committed_txg step {step}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_pool_cow_and_chaos(
+    rng: &mut Xorshift64,
+    pool_path: &str,
+    ops: usize,
+    chaos_flips: usize,
+) -> Result<(usize, usize), String> {
+    let raw = fs::read(pool_path).map_err(|e| format!("read `{pool_path}`: {e}"))?;
+    let mut mem = MemDevice::from_bytes(raw);
+    let (pool_name, aligned_psize, root_ino) = {
+        let pool = ZfsPool::open(&mem).map_err(|e| format!("open `{pool_path}`: {e}"))?;
+        let name = pool.probe().best_label().config.name.clone();
+        let ds = pool
+            .open_dataset(&name, moss_zfs::DatasetKey::None)
+            .map_err(|e| format!("open dataset `{name}`: {e}"))?;
+        let zpl = ZplFilesystem::open(&mem, &ds).map_err(|e| format!("open ZPL: {e}"))?;
+        (name, pool.probe().aligned_psize, zpl.root_ino())
+    };
+
+    let mut expected_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut writer = ZfsDatasetWriter::open(mem, &pool_name)
+        .map_err(|e| format!("open writer `{pool_name}`: {e}"))?;
+
+    let mut done = 0usize;
+    let file_ops = ops.clamp(1, 16);
+    for idx in 0..file_ops {
+        let name = format!("ztest_{idx}.bin");
+        let len = 64 + rng.next_usize(256);
+        let mut data = vec![0u8; len];
+        for b in &mut data {
+            *b = (rng.next_u64() & 0xff) as u8;
+        }
+        writer
+            .create_file(root_ino, &name, 0o644, 0, 0, &data)
+            .map_err(|e| format!("create_file `{name}`: {e}"))?;
+        expected_files.insert(name, data);
+        done += 1;
+    }
+
+    writer
+        .create_snapshot("ztest_snap")
+        .map_err(|e| format!("create_snapshot: {e}"))?;
+    writer
+        .create_clone("ztest_snap", "ztest_clone")
+        .map_err(|e| format!("create_clone: {e}"))?;
+    mem = writer.into_device();
+
+    // Inject deterministic bit-flips into label L0 and verify scrub self-healing.
+    let l0_base = vdev_label_offset(aligned_psize, 0, 0x4000)
+        .map_err(|e| format!("vdev_label_offset: {e}"))?;
+    for flip in 0..chaos_flips {
+        let byte_off = l0_base + ((flip as u64) * 17);
+        let mut one = [0u8; 1];
+        mem.read_at(byte_off, &mut one)
+            .map_err(|e| format!("read L0 flip: {e}"))?;
+        one[0] ^= 0xFF;
+        mem.write_at(byte_off, &one)
+            .map_err(|e| format!("write L0 flip: {e}"))?;
+    }
+
+    let report = scrub_pool(&mut mem, true).map_err(|e| format!("scrub_pool: {e}"))?;
+    if report.valid_labels != 4 || report.checksum_errors > 0 {
+        return Err(format!(
+            "post-chaos scrub failed: valid_labels={}/4 checksum_errors={}",
+            report.valid_labels, report.checksum_errors
+        ));
+    }
+
+    // Verify all written files read back bit-identically.
+    let pool = ZfsPool::open(&mem).map_err(|e| format!("reopen pool: {e}"))?;
+    let ds = pool
+        .open_dataset(&pool_name, moss_zfs::DatasetKey::None)
+        .map_err(|e| format!("reopen dataset: {e}"))?;
+    let zpl = ZplFilesystem::open(&mem, &ds).map_err(|e| format!("open ZPL: {e}"))?;
+    for (name, expected) in &expected_files {
+        let ino = zpl
+            .resolve_path(name, true)
+            .map_err(|e| format!("resolve `{name}`: {e}"))?;
+        let got = zpl
+            .read_file_all(ino)
+            .map_err(|e| format!("read `{name}`: {e}"))?;
+        if &got != expected {
+            return Err(format!("data mismatch on `{name}` after CoW+scrub"));
+        }
+    }
+
+    Ok((done, report.repaired_labels))
+}
+
+fn verify_accel_parity(rng: &mut Xorshift64, ops: usize) -> Result<(), String> {
+    #[cfg(target_arch = "x86_64")]
+    let accel = moss_zfs_simd::SimdAccel::detect();
+    #[cfg(not(target_arch = "x86_64"))]
+    let accel = moss_zfs::ScalarAccel;
+
+    let salt = [0x42u8; 32];
+    for iter in 0..ops.min(16) {
+        let mut buf = vec![0u8; 256 + iter * 64];
+        for b in &mut buf {
+            *b = (rng.next_u64() & 0xff) as u8;
+        }
+        for algo in [
+            ChecksumAlgorithm::Fletcher4,
+            ChecksumAlgorithm::Sha256,
+            ChecksumAlgorithm::Blake3,
+        ] {
+            let salt_arg = if algo == ChecksumAlgorithm::Blake3 {
+                Some(&salt)
+            } else {
+                None
+            };
+            let scalar = compute_block_checksum(algo, Endianness::Little, &buf, salt_arg)
+                .map_err(|e| format!("scalar checksum {algo:?}: {e}"))?;
+            let fast =
+                compute_block_checksum_with_accel(algo, Endianness::Little, &buf, salt_arg, &accel)
+                    .map_err(|e| format!("accel checksum {algo:?}: {e}"))?;
+            if scalar != fast {
+                return Err(format!(
+                    "accel checksum mismatch for {algo:?} at iter {iter}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}

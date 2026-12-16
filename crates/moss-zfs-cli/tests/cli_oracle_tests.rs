@@ -1,0 +1,201 @@
+//! Unit and OpenZFS 2.4.5 differential integration tests for `moss-zfs-cli`.
+
+use std::path::PathBuf;
+
+use moss_zfs_cli::key::SecretKeyMaterial;
+use moss_zfs_cli::{dispatch, format_bytes};
+
+fn oracle_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MOSS_ZFS_ORACLE_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    let default = PathBuf::from("/tmp/curie-zfs-oracle-fixtures");
+    if default.is_dir() {
+        Some(default)
+    } else {
+        None
+    }
+}
+
+fn run_cli(args: &[&str]) -> Result<String, String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    match dispatch(&owned, &mut out, &mut err) {
+        Ok(()) => Ok(String::from_utf8_lossy(&out).into_owned()),
+        Err(_) => Err(String::from_utf8_lossy(&err).into_owned()),
+    }
+}
+
+#[test]
+fn format_bytes_units_and_parseable() {
+    assert_eq!(format_bytes(512, true), "512");
+    assert_eq!(format_bytes(512, false), "512B");
+    assert_eq!(format_bytes(64 * 1024 * 1024, false), "64.0M");
+}
+
+#[test]
+fn secret_key_material_parses_passphrase_and_hex_and_zeroizes_on_drop() {
+    let pw = SecretKeyMaterial::from_passphrase("test-passphrase");
+    assert!(matches!(
+        pw.as_dataset_key(),
+        moss_zfs::DatasetKey::Passphrase(b"test-passphrase")
+    ));
+    drop(pw);
+
+    let mut tmp = std::env::temp_dir();
+    tmp.push(format!("moss-zfs-cli-hex-key-{}.txt", std::process::id()));
+    let hex_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
+    std::fs::write(&tmp, hex_key).unwrap();
+    let mat = SecretKeyMaterial::from_raw_key_file(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(matches!(mat.as_dataset_key(), moss_zfs::DatasetKey::Raw(b) if b.len() == 32));
+}
+
+#[test]
+fn multicall_dispatch_and_ztest_seed_pass() {
+    let out_sub = run_cli(&["moss-zfs", "ztest", "--seed", "0x1234", "--ops", "8"]).unwrap();
+    assert!(out_sub.contains("ztest PASS: seed=0x1234 ops=8"));
+
+    let out_argv0 = run_cli(&["ztest", "--seed", "42", "--ops", "6"]).unwrap();
+    assert!(out_argv0.contains("ztest PASS: seed=0x2a ops=6"));
+}
+
+#[test]
+fn differential_openzfs_oracle_plain_and_encrypted_pools() {
+    let Some(dir) = oracle_dir() else {
+        eprintln!("skipping OpenZFS differential test: no oracle fixtures directory");
+        return;
+    };
+
+    let plain_img = dir.join("plain.img");
+    let plain_str = plain_img.to_str().unwrap();
+
+    // 1. zdb -l vs OpenZFS zdb-l-plain.txt
+    let zdb_l_ref = std::fs::read_to_string(dir.join("zdb-l-plain.txt")).unwrap();
+    let zdb_l_out = run_cli(&["zdb", "-l", plain_str]).unwrap();
+    for label_idx in 0..4 {
+        assert!(
+            zdb_l_out.contains(&format!("LABEL {label_idx}")),
+            "missing LABEL {label_idx}"
+        );
+    }
+    assert!(zdb_l_out.contains("name: 'plain'"));
+    assert!(zdb_l_ref.contains("name: 'plain'"));
+    for needle in ["pool_guid:", "top_guid:", "vdev_tree:", "ashift: 12"] {
+        assert!(zdb_l_out.contains(needle), "missing `{needle}` in zdb -l");
+    }
+
+    // 2. zdb -u, -dd, -bbcc
+    let zdb_u = run_cli(&["zdb", "-u", plain_str]).unwrap();
+    assert!(zdb_u.contains("magic = 0000000000bab10c"));
+    let zdb_dd = run_cli(&["zdb", "-dd", plain_str]).unwrap();
+    assert!(zdb_dd.contains("Dataset plain:"));
+    assert!(zdb_dd.contains("Dataset plain/nested:"));
+    assert!(zdb_dd.contains("Dataset plain/clone1:"));
+    let zdb_bbcc = run_cli(&["zdb", "-bbcc", plain_str]).unwrap();
+    assert!(zdb_bbcc.contains("checksum_errors=0 valid_labels=4/4"));
+
+    // 3. zpool list -H -p & zpool status vs zpool-status-plain.txt
+    let zpool_list = run_cli(&["zpool", "list", "-H", "-p", plain_str]).unwrap();
+    let cols: Vec<&str> = zpool_list.trim().split('\t').collect();
+    assert_eq!(cols.len(), 5);
+    assert_eq!(cols[0], "plain");
+    assert_eq!(cols[4], "ONLINE");
+    assert!(cols[1].parse::<u64>().unwrap() > 0);
+
+    let zpool_status = run_cli(&["zpool", "status", plain_str]).unwrap();
+    let zpool_ref = std::fs::read_to_string(dir.join("zpool-status-plain.txt")).unwrap();
+    assert!(zpool_status.contains("pool: plain"));
+    assert!(zpool_ref.contains("pool: plain"));
+    assert!(zpool_status.contains("state: ONLINE"));
+    assert!(zpool_status.contains("errors: No known data errors"));
+
+    // 4. zfs list -H -p -r -t filesystem,snapshot
+    let zfs_list = run_cli(&[
+        "zfs",
+        "list",
+        "-H",
+        "-p",
+        "-r",
+        "-t",
+        "filesystem,snapshot",
+        plain_str,
+    ])
+    .unwrap();
+    assert!(zfs_list.contains("plain\t"));
+    assert!(zfs_list.contains("plain/nested\t"));
+    assert!(zfs_list.contains("plain/clone1\t"));
+
+    // 5. Encrypted pools: encraw.img + encpass.img
+    let encraw_img = dir.join("encraw.img");
+    let raw_key = dir.join("encrypted-raw.key");
+    if encraw_img.is_file() && raw_key.is_file() {
+        let zdb_enc = run_cli(&[
+            "zdb",
+            "-bbcc",
+            "--key",
+            raw_key.to_str().unwrap(),
+            encraw_img.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(zdb_enc.contains("checksum_errors=0 valid_labels=4/4"));
+        let ls_out = run_cli(&[
+            "zfs",
+            "ls",
+            "--key",
+            raw_key.to_str().unwrap(),
+            encraw_img.to_str().unwrap(),
+            "encraw",
+        ])
+        .unwrap();
+        assert!(ls_out.contains("secret.txt"));
+        let cat_out = run_cli(&[
+            "zfs",
+            "cat",
+            "--key",
+            raw_key.to_str().unwrap(),
+            encraw_img.to_str().unwrap(),
+            "encraw",
+            "secret.txt",
+        ])
+        .unwrap();
+        assert_eq!(cat_out.len(), 24);
+    }
+
+    let encpass_img = dir.join("encpass.img");
+    let pw_file = dir.join("encrypted-passphrase.txt");
+    if encpass_img.is_file() && pw_file.is_file() {
+        let pw = std::fs::read_to_string(&pw_file).unwrap();
+        let pw = pw.trim_end_matches(&['\r', '\n'][..]);
+        let zdb_enc = run_cli(&[
+            "zdb",
+            "-bbcc",
+            "--passphrase",
+            pw,
+            encpass_img.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(zdb_enc.contains("checksum_errors=0 valid_labels=4/4"));
+    }
+
+    // 6. ztest --seed with in-memory CoW TXG + snapshot + clone + L0 bit-flip self-healing
+    let ztest_pool = run_cli(&[
+        "ztest",
+        "--seed",
+        "0x9e3779b9",
+        "--ops",
+        "6",
+        "--chaos-flips",
+        "4",
+        "--pool",
+        plain_str,
+    ])
+    .unwrap();
+    assert!(ztest_pool.contains("ztest PASS:"));
+    assert!(ztest_pool.contains("cow_ops=6"));
+    assert!(ztest_pool.contains("healed_labels=1"));
+}

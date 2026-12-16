@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "moss-zfs-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust OpenZFS multi-call CLI (zdb, zpool, zfs, ztest) backed by moss-zfs"
+
+[dependencies]
+moss-zfs = { path = "../moss-zfs", features = ["std"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+moss-zfs-simd = { path = "../moss-zfs-simd", features = ["std"] }
+
+[[bin]]
+name = "moss-zfs"
+path = "src/main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+
+[lints.clippy]
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
