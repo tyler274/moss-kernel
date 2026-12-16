@@ -11,7 +11,7 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|diff|send|recv> [args...]",
+            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv> [args...]",
         ));
     };
     let rest = &args[1..];
@@ -19,7 +19,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|diff|send|recv> [args...]"
+                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv> [args...]"
             );
             Ok(())
         }
@@ -31,6 +31,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "clone" => cmd_clone(rest, out),
         "destroy" => cmd_destroy(rest, out),
         "set" => cmd_set(rest, out),
+        "rollback" => cmd_rollback(rest, out),
+        "rename" => cmd_rename(rest, out),
+        "hold" => cmd_hold(rest, out, true),
+        "release" => cmd_hold(rest, out, false),
+        "holds" => cmd_holds(rest, out),
         "diff" => cmd_diff(rest, out),
         "send" => cmd_send(rest, out),
         "recv" | "receive" => cmd_recv(rest, out),
@@ -844,6 +849,153 @@ fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             }
             Some(_) => {}
         }
+    }
+    Ok(())
+}
+
+fn cmd_rollback(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+    let mut recursive = false;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.as_str() {
+            "-r" | "-R" | "-f" => recursive = true,
+            _ => filtered.push(arg.clone()),
+        }
+    }
+    let (_key_mat, pos) = parse_key_and_positionals(&filtered)?;
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zfs rollback [-r] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
+        ));
+    }
+    let img = &pos[0];
+    let spec = &pos[1];
+    let (ds_name, snap_name) = spec
+        .split_once('@')
+        .ok_or_else(|| format!("rollback target `{spec}` must be `<dataset>@<snap>`"))?;
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let snaps = pool
+        .list_snapshots(ds_name)
+        .map_err(|e| format!("list snapshots `{ds_name}`: {e}"))?;
+    let target = snaps
+        .iter()
+        .find(|s| s.name == snap_name)
+        .ok_or_else(|| format!("snapshot `{spec}` not found"))?;
+    if !recursive
+        && snaps
+            .iter()
+            .any(|s| s.name != snap_name && s.creation_time > target.creation_time)
+    {
+        return Err(format!(
+            "cannot rollback `{spec}`: more recent snapshots exist; use -r"
+        ));
+    }
+    Err(format!(
+        "rollback to `{spec}` is not yet supported by moss_zfs::ZfsDatasetWriter"
+    ))
+}
+
+fn cmd_rename(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+    let mut recursive = false;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.as_str() {
+            "-r" | "-f" => recursive = true,
+            _ => filtered.push(arg.clone()),
+        }
+    }
+    let _ = recursive;
+    let (_key_mat, pos) = parse_key_and_positionals(&filtered)?;
+    if pos.len() < 3 {
+        return Err(String::from(
+            "usage: zfs rename [-r] [--key <file>|--passphrase <pw>] <pool.img> <src> <dst>",
+        ));
+    }
+    let img = &pos[0];
+    let src = &pos[1];
+    let dst = &pos[2];
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let datasets = pool
+        .list_datasets()
+        .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+    if !datasets.iter().any(|d| d.name == *src) {
+        return Err(format!("source dataset `{src}` does not exist"));
+    }
+    if datasets.iter().any(|d| d.name == *dst) {
+        return Err(format!("destination dataset `{dst}` already exists"));
+    }
+    Err(format!(
+        "rename `{src}` -> `{dst}` is not yet supported by moss_zfs::ZfsDatasetWriter"
+    ))
+}
+
+fn cmd_hold(args: &[String], _out: &mut dyn Write, is_hold: bool) -> Result<(), String> {
+    let (_key_mat, pos) = parse_key_and_positionals(args)?;
+    let verb = if is_hold { "hold" } else { "release" };
+    if pos.len() < 3 {
+        return Err(format!(
+            "usage: zfs {verb} [--key <file>|--passphrase <pw>] <tag> <pool.img> <dataset@snap>"
+        ));
+    }
+    let tag = &pos[0];
+    let img = &pos[1];
+    let spec = &pos[2];
+    if tag.is_empty() || tag.contains('@') || tag.contains('/') {
+        return Err(format!("invalid hold tag `{tag}`"));
+    }
+    let (ds_name, snap_name) = spec
+        .split_once('@')
+        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let snaps = pool
+        .list_snapshots(ds_name)
+        .map_err(|e| format!("list snapshots `{ds_name}`: {e}"))?;
+    if !snaps.iter().any(|s| s.name == snap_name) {
+        return Err(format!("snapshot `{spec}` not found"));
+    }
+    Err(format!(
+        "{verb} `{tag}` on `{spec}` is not yet supported by moss_zfs::ZfsDatasetWriter"
+    ))
+}
+
+fn cmd_holds(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut scripted = false;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "-H" {
+            scripted = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let (_key_mat, pos) = parse_key_and_positionals(&filtered)?;
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zfs holds [-H] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
+        ));
+    }
+    let img = &pos[0];
+    let spec = &pos[1];
+    let (ds_name, snap_name) = spec
+        .split_once('@')
+        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let snaps = pool
+        .list_snapshots(ds_name)
+        .map_err(|e| format!("list snapshots `{ds_name}`: {e}"))?;
+    if !snaps.iter().any(|s| s.name == snap_name) {
+        return Err(format!("snapshot `{spec}` not found"));
+    }
+    if !scripted {
+        let _ = writeln!(out, "NAME\tTAG\tTIMESTAMP");
     }
     Ok(())
 }

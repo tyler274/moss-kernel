@@ -67,16 +67,28 @@ pub const ZFS_IOC_CREATE: u32 = ZFS_IOC_BASE + 0x17;
 pub const ZFS_IOC_DESTROY: u32 = ZFS_IOC_BASE + 0x18;
 /// OpenZFS `ZFS_IOC_RECV`.
 pub const ZFS_IOC_RECV: u32 = ZFS_IOC_BASE + 0x1B;
+/// OpenZFS `ZFS_IOC_ROLLBACK`.
+pub const ZFS_IOC_ROLLBACK: u32 = ZFS_IOC_BASE + 0x19;
+/// OpenZFS `ZFS_IOC_RENAME`.
+pub const ZFS_IOC_RENAME: u32 = ZFS_IOC_BASE + 0x1A;
 /// OpenZFS `ZFS_IOC_SEND`.
 pub const ZFS_IOC_SEND: u32 = ZFS_IOC_BASE + 0x1C;
 /// OpenZFS `ZFS_IOC_SNAPSHOT`.
 pub const ZFS_IOC_SNAPSHOT: u32 = ZFS_IOC_BASE + 0x23;
+/// OpenZFS `ZFS_IOC_HOLD`.
+pub const ZFS_IOC_HOLD: u32 = ZFS_IOC_BASE + 0x30;
+/// OpenZFS `ZFS_IOC_RELEASE`.
+pub const ZFS_IOC_RELEASE: u32 = ZFS_IOC_BASE + 0x31;
+/// OpenZFS `ZFS_IOC_GET_HOLDS`.
+pub const ZFS_IOC_GET_HOLDS: u32 = ZFS_IOC_BASE + 0x32;
 /// OpenZFS `ZFS_IOC_CLONE`.
 pub const ZFS_IOC_CLONE: u32 = ZFS_IOC_BASE + 0x42;
 /// OpenZFS `ZFS_IOC_LOAD_KEY`.
 pub const ZFS_IOC_LOAD_KEY: u32 = ZFS_IOC_BASE + 0x49;
 /// OpenZFS `ZFS_IOC_UNLOAD_KEY`.
 pub const ZFS_IOC_UNLOAD_KEY: u32 = ZFS_IOC_BASE + 0x4A;
+/// Moss `/dev/zfs` offline vdev labelclear command (`ZFS_IOC_BASE + 0xFF`).
+pub const ZFS_IOC_POOL_LABELCLEAR: u32 = ZFS_IOC_BASE + 0xFF;
 
 /// Typed `/dev/zfs` ioctl command discriminant.
 #[repr(u32)]
@@ -112,6 +124,18 @@ pub enum ZfsIoctlCmd {
     UnloadKey = ZFS_IOC_UNLOAD_KEY,
     /// `ZFS_IOC_POOL_SCRUB`
     PoolScrub = ZFS_IOC_POOL_SCRUB,
+    /// `ZFS_IOC_ROLLBACK`
+    Rollback = ZFS_IOC_ROLLBACK,
+    /// `ZFS_IOC_RENAME`
+    Rename = ZFS_IOC_RENAME,
+    /// `ZFS_IOC_HOLD`
+    Hold = ZFS_IOC_HOLD,
+    /// `ZFS_IOC_RELEASE`
+    Release = ZFS_IOC_RELEASE,
+    /// `ZFS_IOC_GET_HOLDS`
+    GetHolds = ZFS_IOC_GET_HOLDS,
+    /// `ZFS_IOC_POOL_LABELCLEAR`
+    PoolLabelClear = ZFS_IOC_POOL_LABELCLEAR,
 }
 
 impl ZfsIoctlCmd {
@@ -133,6 +157,12 @@ impl ZfsIoctlCmd {
             ZFS_IOC_LOAD_KEY => Ok(Self::LoadKey),
             ZFS_IOC_UNLOAD_KEY => Ok(Self::UnloadKey),
             ZFS_IOC_POOL_SCRUB => Ok(Self::PoolScrub),
+            ZFS_IOC_ROLLBACK => Ok(Self::Rollback),
+            ZFS_IOC_RENAME => Ok(Self::Rename),
+            ZFS_IOC_HOLD => Ok(Self::Hold),
+            ZFS_IOC_RELEASE => Ok(Self::Release),
+            ZFS_IOC_GET_HOLDS => Ok(Self::GetHolds),
+            ZFS_IOC_POOL_LABELCLEAR => Ok(Self::PoolLabelClear),
             _ => Err(IoctlError::UnknownCommand(raw)),
         }
     }
@@ -348,6 +378,44 @@ pub struct RecvDryRunReq {
     pub dry_run: bool,
 }
 
+/// Request payload for `ZFS_IOC_ROLLBACK`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackReq {
+    /// Target snapshot (`pool/fs@snap`).
+    pub snap_name: String,
+    /// Destroy newer snapshots (`-r`).
+    pub recursive: bool,
+}
+
+/// Request payload for `ZFS_IOC_RENAME`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameReq {
+    /// Source dataset or snapshot.
+    pub src_name: String,
+    /// Destination dataset or snapshot.
+    pub dst_name: String,
+    /// Recursive rename (`-r`).
+    pub recursive: bool,
+}
+
+/// Request payload for `ZFS_IOC_HOLD` / `ZFS_IOC_RELEASE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoldReq {
+    /// Target snapshot (`pool/fs@snap`).
+    pub snap_name: String,
+    /// User hold tag name.
+    pub tag: String,
+}
+
+/// Request payload for `ZFS_IOC_POOL_LABELCLEAR`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolLabelClearReq {
+    /// Target vdev path.
+    pub vdev_path: String,
+    /// Force clearing active/imported labels (`-f`).
+    pub force: bool,
+}
+
 /// Key material kind for `ZFS_IOC_LOAD_KEY`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +511,18 @@ pub enum ZfsIoctlRequest {
     UnloadKey(String),
     /// `ZFS_IOC_POOL_SCRUB`
     PoolScrub(PoolScanReq),
+    /// `ZFS_IOC_ROLLBACK`
+    Rollback(RollbackReq),
+    /// `ZFS_IOC_RENAME`
+    Rename(RenameReq),
+    /// `ZFS_IOC_HOLD`
+    Hold(HoldReq),
+    /// `ZFS_IOC_RELEASE`
+    Release(HoldReq),
+    /// `ZFS_IOC_GET_HOLDS`
+    GetHolds(String),
+    /// `ZFS_IOC_POOL_LABELCLEAR`
+    PoolLabelClear(PoolLabelClearReq),
 }
 
 impl ZfsIoctlRequest {
@@ -464,6 +544,12 @@ impl ZfsIoctlRequest {
             Self::LoadKey(_) => ZfsIoctlCmd::LoadKey,
             Self::UnloadKey(_) => ZfsIoctlCmd::UnloadKey,
             Self::PoolScrub(_) => ZfsIoctlCmd::PoolScrub,
+            Self::Rollback(_) => ZfsIoctlCmd::Rollback,
+            Self::Rename(_) => ZfsIoctlCmd::Rename,
+            Self::Hold(_) => ZfsIoctlCmd::Hold,
+            Self::Release(_) => ZfsIoctlCmd::Release,
+            Self::GetHolds(_) => ZfsIoctlCmd::GetHolds,
+            Self::PoolLabelClear(_) => ZfsIoctlCmd::PoolLabelClear,
         }
     }
 
@@ -541,6 +627,50 @@ impl ZfsIoctlRequest {
             Self::UnloadKey(ds) => {
                 validate_zfs_name(ds)?;
                 push_str(&mut payload, ds)?;
+            }
+            Self::Rollback(r) => {
+                validate_zfs_name(&r.snap_name)?;
+                if !r.snap_name.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &r.snap_name)?;
+                payload.push(u8::from(r.recursive));
+            }
+            Self::Rename(r) => {
+                validate_zfs_name(&r.src_name)?;
+                validate_zfs_name(&r.dst_name)?;
+                push_str(&mut payload, &r.src_name)?;
+                push_str(&mut payload, &r.dst_name)?;
+                payload.push(u8::from(r.recursive));
+            }
+            Self::Hold(r) | Self::Release(r) => {
+                validate_zfs_name(&r.snap_name)?;
+                if !r.snap_name.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                validate_zfs_name(&r.tag)?;
+                if r.tag.contains('@') || r.tag.contains('/') {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &r.snap_name)?;
+                push_str(&mut payload, &r.tag)?;
+            }
+            Self::GetHolds(snap) => {
+                validate_zfs_name(snap)?;
+                if !snap.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, snap)?;
+            }
+            Self::PoolLabelClear(r) => {
+                if r.vdev_path.is_empty()
+                    || r.vdev_path.len() >= ZFS_MAX_NAME_LEN
+                    || r.vdev_path.bytes().any(|b| b == 0 || b.is_ascii_control())
+                {
+                    return Err(IoctlError::InvalidName);
+                }
+                push_str(&mut payload, &r.vdev_path)?;
+                payload.push(u8::from(r.force));
             }
         }
         if payload.len() > ZFS_IOCTL_MAX_PAYLOAD {
@@ -698,6 +828,75 @@ impl ZfsIoctlRequest {
                 validate_zfs_name(&ds)?;
                 Self::SnapshotListNext(ds)
             }
+            ZfsIoctlCmd::Rollback => {
+                let snap_name = take_str(&mut cursor)?;
+                validate_zfs_name(&snap_name)?;
+                if !snap_name.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                let recursive = take_bool(&mut cursor)?;
+                Self::Rollback(RollbackReq {
+                    snap_name,
+                    recursive,
+                })
+            }
+            ZfsIoctlCmd::Rename => {
+                let src_name = take_str(&mut cursor)?;
+                validate_zfs_name(&src_name)?;
+                let dst_name = take_str(&mut cursor)?;
+                validate_zfs_name(&dst_name)?;
+                let recursive = take_bool(&mut cursor)?;
+                Self::Rename(RenameReq {
+                    src_name,
+                    dst_name,
+                    recursive,
+                })
+            }
+            ZfsIoctlCmd::Hold => {
+                let snap_name = take_str(&mut cursor)?;
+                validate_zfs_name(&snap_name)?;
+                if !snap_name.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                let tag = take_str(&mut cursor)?;
+                validate_zfs_name(&tag)?;
+                if tag.contains('@') || tag.contains('/') {
+                    return Err(IoctlError::InvalidName);
+                }
+                Self::Hold(HoldReq { snap_name, tag })
+            }
+            ZfsIoctlCmd::Release => {
+                let snap_name = take_str(&mut cursor)?;
+                validate_zfs_name(&snap_name)?;
+                if !snap_name.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                let tag = take_str(&mut cursor)?;
+                validate_zfs_name(&tag)?;
+                if tag.contains('@') || tag.contains('/') {
+                    return Err(IoctlError::InvalidName);
+                }
+                Self::Release(HoldReq { snap_name, tag })
+            }
+            ZfsIoctlCmd::GetHolds => {
+                let snap = take_str(&mut cursor)?;
+                validate_zfs_name(&snap)?;
+                if !snap.contains('@') {
+                    return Err(IoctlError::InvalidName);
+                }
+                Self::GetHolds(snap)
+            }
+            ZfsIoctlCmd::PoolLabelClear => {
+                let vdev_path = take_str(&mut cursor)?;
+                if vdev_path.is_empty()
+                    || vdev_path.len() >= ZFS_MAX_NAME_LEN
+                    || vdev_path.bytes().any(|b| b == 0 || b.is_ascii_control())
+                {
+                    return Err(IoctlError::InvalidName);
+                }
+                let force = take_bool(&mut cursor)?;
+                Self::PoolLabelClear(PoolLabelClearReq { vdev_path, force })
+            }
         };
         if !cursor.is_empty() {
             return Err(IoctlError::TrailingBytes);
@@ -799,6 +998,38 @@ impl ZfsIoctlReply {
             checksum_errors,
             bytes,
         })
+    }
+}
+
+/// Alias for [`ZfsIoctlReply`] used by `/dev/zfs` transport handlers.
+pub type ZfsIoctlResponse = ZfsIoctlReply;
+
+/// Packed binary `/dev/zfs` transport frame codec (fail-closed framing).
+pub struct DevZfsTransportCodec;
+
+impl DevZfsTransportCodec {
+    /// Encodes a [`ZfsIoctlRequest`] into a framed `/dev/zfs` transport buffer.
+    pub fn encode_request(
+        req: &ZfsIoctlRequest,
+        seq: u32,
+        flags: u32,
+    ) -> Result<Vec<u8>, IoctlError> {
+        req.encode(seq, flags)
+    }
+
+    /// Decodes a framed `/dev/zfs` request buffer, failing closed on any mismatch.
+    pub fn decode_request(buf: &[u8]) -> Result<(ZfsIoctlHeader, ZfsIoctlRequest), IoctlError> {
+        ZfsIoctlRequest::decode(buf)
+    }
+
+    /// Encodes a [`ZfsIoctlResponse`] into a 52-byte `/dev/zfs` transport buffer.
+    pub fn encode_response(resp: &ZfsIoctlResponse) -> Vec<u8> {
+        resp.encode()
+    }
+
+    /// Decodes a 52-byte `/dev/zfs` response buffer, failing closed on any mismatch.
+    pub fn decode_response(buf: &[u8]) -> Result<ZfsIoctlResponse, IoctlError> {
+        ZfsIoctlResponse::decode(buf)
     }
 }
 

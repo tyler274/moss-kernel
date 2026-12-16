@@ -3,8 +3,8 @@
 use std::io::Write;
 
 use moss_zfs::{
-    BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, ScrubReport, ZfsError,
-    ZfsPool, scrub_pool, scrub_pool_with_keys,
+    BlockDevice, BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, ScrubReport,
+    ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys, vdev_label_offset,
 };
 
 use crate::key::SecretKeyMaterial;
@@ -13,7 +13,7 @@ use crate::{ReadOnlyScrubDevice, format_bytes};
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zpool <list|status|import|scrub|get|history> [args...] <pool.img...>",
+            "usage: zpool <list|status|import|scrub|get|history|labelclear> [args...] <pool.img...>",
         ));
     };
     let rest = &args[1..];
@@ -21,7 +21,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zpool <list|status|import|scrub|get|history> [args...] <pool.img...>"
+                "usage: zpool <list|status|import|scrub|get|history|labelclear> [args...] <pool.img...>"
             );
             Ok(())
         }
@@ -31,6 +31,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "scrub" => cmd_scrub(rest, out),
         "get" => cmd_get(rest, out),
         "history" => cmd_history(rest, out),
+        "labelclear" => cmd_labelclear(rest, out),
         other => Err(format!("unknown zpool subcommand `{other}`")),
     }
 }
@@ -125,11 +126,13 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
 fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut only_unhealthy = false;
+    let mut verbose = false;
     let mut images: Vec<String> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-x" => only_unhealthy = true,
-            "-v" | "-L" => {}
+            "-v" => verbose = true,
+            "-L" => {}
             s if s.starts_with('-') => return Err(format!("unknown zpool status flag `{s}`")),
             img => images.push(img.to_string()),
         }
@@ -142,7 +145,24 @@ fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
         let cfg = &pool.probe().best_label().config;
-        let healthy = pool.probe().valid_label_count() == 4;
+        let pool_name = cfg.name.clone();
+        let vdev_name = cfg.vdev_tree.path.clone().unwrap_or_else(|| img.clone());
+        let labels_ok = pool.probe().valid_label_count() == 4;
+        let datasets = pool
+            .list_datasets()
+            .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+        drop(pool);
+
+        let scrub_rep = if verbose {
+            let mut ro_dev = ReadOnlyScrubDevice(dev);
+            Some(scrub_pool(&mut ro_dev, false).map_err(|e| format!("status -v `{img}`: {e}"))?)
+        } else {
+            None
+        };
+        let err_count = scrub_rep.as_ref().map_or(0, |r| {
+            r.checksum_errors + r.io_errors + r.unrecoverable_errors
+        });
+        let healthy = labels_ok && err_count == 0;
         if only_unhealthy && healthy {
             continue;
         }
@@ -150,15 +170,40 @@ fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             any_unhealthy = true;
         }
         let state = if healthy { "ONLINE" } else { "DEGRADED" };
-        let vdev_name = cfg.vdev_tree.path.as_deref().unwrap_or(img.as_str());
 
-        let _ = writeln!(out, "  pool: {}", cfg.name);
+        let _ = writeln!(out, "  pool: {pool_name}");
         let _ = writeln!(out, " state: {state}");
         let _ = writeln!(out, "config:\n");
         let _ = writeln!(out, "\tNAME        STATE     READ WRITE CKSUM");
-        let _ = writeln!(out, "\t{:<11} {:<9}    0     0     0", cfg.name, state);
-        let _ = writeln!(out, "\t  {vdev_name:<9} {state:<9}    0     0     0\n");
-        let _ = writeln!(out, "errors: No known data errors");
+        let _ = writeln!(
+            out,
+            "\t{pool_name:<11} {state:<9}    0     0 {err_count:>5}"
+        );
+        let _ = writeln!(
+            out,
+            "\t  {vdev_name:<9} {state:<9}    0     0 {err_count:>5}\n"
+        );
+        if let Some(rep) = scrub_rep
+            && err_count > 0
+        {
+            let _ = writeln!(
+                out,
+                "errors: Permanent errors have been detected in the following files:"
+            );
+            for ds in &datasets {
+                let _ = writeln!(
+                    out,
+                    "        {}:<metadata> (blocks={} checksum_errors={} io_errors={} unrecoverable={})",
+                    ds.name,
+                    rep.blocks_examined,
+                    rep.checksum_errors,
+                    rep.io_errors,
+                    rep.unrecoverable_errors
+                );
+            }
+        } else {
+            let _ = writeln!(out, "errors: No known data errors");
+        }
     }
     if only_unhealthy && !any_unhealthy {
         let _ = writeln!(out, "all pools are healthy");
@@ -425,6 +470,50 @@ fn cmd_history(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             );
             let _ = writeln!(out, "ts={} active_txg={}", ub.timestamp, ub.txg);
         }
+    }
+    Ok(())
+}
+
+fn cmd_labelclear(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut force = false;
+    let mut vdevs: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-f" => force = true,
+            s if s.starts_with('-') => return Err(format!("unknown zpool labelclear flag `{s}`")),
+            v => vdevs.push(v.to_string()),
+        }
+    }
+    if vdevs.is_empty() {
+        return Err(String::from("usage: zpool labelclear [-f] <vdev.img...>"));
+    }
+    for vdev in &vdevs {
+        let ro = FileDevice::open(vdev).map_err(|e| format!("open `{vdev}`: {e}"))?;
+        let dev_size = ro.size();
+        if !force
+            && let Ok(probe) = probe_vdev(&ro)
+            && probe.valid_label_count() > 0
+        {
+            let cfg = &probe.best_label().config;
+            return Err(format!(
+                "labelclear: `{vdev}` has {} valid label(s) for pool `{}` (state={}); use -f to force",
+                probe.valid_label_count(),
+                cfg.name,
+                cfg.state
+            ));
+        }
+        drop(ro);
+
+        let mut rw = FileDeviceMut::open(vdev).map_err(|e| format!("open `{vdev}`: {e}"))?;
+        let zeros = vec![0u8; 256 * 1024];
+        for idx in 0..4 {
+            let off = vdev_label_offset(dev_size, idx, 0)
+                .map_err(|e| format!("label {idx} offset `{vdev}`: {e}"))?;
+            rw.write_at(off, &zeros)
+                .map_err(|e| format!("clear label {idx} `{vdev}`: {e}"))?;
+        }
+        rw.flush().map_err(|e| format!("flush `{vdev}`: {e}"))?;
+        let _ = writeln!(out, "cleared 4 vdev label(s) on {vdev}");
     }
     Ok(())
 }

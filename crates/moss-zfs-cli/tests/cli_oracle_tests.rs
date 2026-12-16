@@ -337,6 +337,31 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     assert!(ztest_json.contains("\"raidz\":true"));
     assert!(ztest_json.contains("\"drr_send_recv_ok\":true"));
 
+    // 11. ZFS-M6e: zpool status -v, zfs holds/hold/release/rollback/rename, and fail-closed zpool labelclear [-f]
+    let status_v = run_cli(&["zpool", "status", "-v", plain_str]).unwrap();
+    assert!(status_v.contains("errors: No known data errors"));
+
+    let holds_out = run_cli(&["zfs", "holds", tmp_img_str, "plain@m6b"]).unwrap();
+    assert!(holds_out.contains("NAME\tTAG\tTIMESTAMP"));
+    assert!(run_cli(&["zfs", "hold", "keep", tmp_img_str, "plain@m6b"]).is_err());
+    assert!(run_cli(&["zfs", "release", "keep", tmp_img_str, "plain@m6b"]).is_err());
+    assert!(run_cli(&["zfs", "rollback", tmp_img_str, "plain@m6b"]).is_err());
+    assert!(
+        run_cli(&[
+            "zfs",
+            "rename",
+            tmp_img_str,
+            "plain/m6c_clone",
+            "plain/m6e_renamed"
+        ])
+        .is_err()
+    );
+
+    assert!(run_cli(&["zpool", "labelclear", tmp_img_str]).is_err());
+    let lc_ok = run_cli(&["zpool", "labelclear", "-f", tmp_img_str]).unwrap();
+    assert!(lc_ok.contains("cleared 4 vdev label(s)"));
+    assert!(run_cli(&["zdb", "-l", tmp_img_str]).is_err());
+
     let _ = std::fs::remove_file(&tmp_img);
     let _ = std::fs::remove_file(&tmp_stream);
 }

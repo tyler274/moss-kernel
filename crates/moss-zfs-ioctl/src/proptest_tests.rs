@@ -162,10 +162,33 @@ fn key_load_and_snapshot_validation_rules() {
         }),
         ZfsIoctlRequest::LoadKey(ok_key),
         ZfsIoctlRequest::UnloadKey("tank".into()),
+        ZfsIoctlRequest::Rollback(crate::RollbackReq {
+            snap_name: "tank/fs@s1".into(),
+            recursive: true,
+        }),
+        ZfsIoctlRequest::Rename(crate::RenameReq {
+            src_name: "tank/fs".into(),
+            dst_name: "tank/fs2".into(),
+            recursive: false,
+        }),
+        ZfsIoctlRequest::Hold(crate::HoldReq {
+            snap_name: "tank/fs@s1".into(),
+            tag: "keep".into(),
+        }),
+        ZfsIoctlRequest::Release(crate::HoldReq {
+            snap_name: "tank/fs@s1".into(),
+            tag: "keep".into(),
+        }),
+        ZfsIoctlRequest::GetHolds("tank/fs@s1".into()),
+        ZfsIoctlRequest::PoolLabelClear(crate::PoolLabelClearReq {
+            vdev_path: "/dev/vda".into(),
+            force: false,
+        }),
     ];
     for (idx, req) in all_reqs.iter().enumerate() {
-        let wire = req.encode(idx as u32, 0).expect("encode all");
-        let (hdr, dec) = ZfsIoctlRequest::decode(&wire).expect("decode all");
+        let wire =
+            crate::DevZfsTransportCodec::encode_request(req, idx as u32, 0).expect("encode all");
+        let (hdr, dec) = crate::DevZfsTransportCodec::decode_request(&wire).expect("decode all");
         assert_eq!(hdr.cmd, req.cmd());
         assert_eq!(&dec, req);
     }
