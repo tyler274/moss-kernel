@@ -239,6 +239,7 @@ pub struct Task {
     pub i_timers: SpinLock<ITimers>,
     pub fd_table: Arc<SpinLock<FileDescriptorTable>>,
     pub ptrace: SpinLock<PTrace>,
+    pub ptrace_active: core::sync::atomic::AtomicBool,
     pub sig_mask: AtomicSigSet,
     pub pending_signals: AtomicSigSet,
     pub signal_notifier: SpinLock<WakerSet>,

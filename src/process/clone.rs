@@ -164,6 +164,7 @@ pub async fn sys_clone(
         } else {
             PTrace::new()
         };
+        let ptrace_is_active = ptrace.is_active();
 
         let creds = current_task.creds.lock_save_irq().clone();
 
@@ -198,6 +199,7 @@ pub async fn sys_clone(
                 i_timers: SpinLock::new(ITimers::default()),
                 creds: SpinLock::new(creds),
                 ptrace: SpinLock::new(ptrace),
+                ptrace_active: core::sync::atomic::AtomicBool::new(ptrace_is_active),
                 sig_mask: new_sigmask,
                 pending_signals: initial_signals,
                 signal_notifier: SpinLock::new(WakerSet::new()),

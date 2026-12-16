@@ -120,6 +120,11 @@ impl PTrace {
         should_stop
     }
 
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.state.is_some()
+    }
+
     /// Calculate what extra bits to set (mask) in the status flag of the tracer
     /// upon return of `wait()`.
     fn calc_trace_point_mask(&self) -> i32 {
@@ -285,6 +290,12 @@ pub fn check_ptrace_or_vm_access(
 
 pub async fn ptrace_stop(ctx: &ProcessCtx, point: TracePoint) -> bool {
     let task_sh = ctx.shared();
+    if !task_sh
+        .ptrace_active
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return false;
+    }
     let mut notified = false;
 
     poll_fn(|cx| {
@@ -323,6 +334,9 @@ pub async fn sys_ptrace(ctx: &ProcessCtx, op: i32, pid: PidT, addr: UA, data: UA
         let mut ptrace = current_task.ptrace.lock_save_irq();
 
         ptrace.state = Some(PTraceState::Running);
+        current_task
+            .ptrace_active
+            .store(true, core::sync::atomic::Ordering::Release);
         ptrace.tracer = current_task
             .process
             .parent
@@ -351,12 +365,18 @@ pub async fn sys_ptrace(ctx: &ProcessCtx, op: i32, pid: PidT, addr: UA, data: UA
             let mut ptrace = target_task.ptrace.lock_save_irq();
             ptrace.state = Some(PTraceState::Running);
             ptrace.tracer = Some(ctx.shared().process.clone());
+            target_task
+                .ptrace_active
+                .store(true, core::sync::atomic::Ordering::Release);
             Ok(0)
         }
         PtraceOperation::Detach => {
             let mut ptrace = target_task.ptrace.lock_save_irq();
             ptrace.state = None;
             ptrace.tracer = None;
+            target_task
+                .ptrace_active
+                .store(false, core::sync::atomic::Ordering::Release);
             if let Some(waker) = ptrace.waker.take() {
                 waker.wake();
             }
@@ -421,6 +441,9 @@ pub async fn sys_ptrace(ctx: &ProcessCtx, op: i32, pid: PidT, addr: UA, data: UA
         PtraceOperation::Cont => {
             let mut ptrace = target_task.ptrace.lock_save_irq();
             ptrace.state = Some(PTraceState::Running);
+            target_task
+                .ptrace_active
+                .store(true, core::sync::atomic::Ordering::Release);
 
             ptrace
                 .break_points
@@ -435,6 +458,9 @@ pub async fn sys_ptrace(ctx: &ProcessCtx, op: i32, pid: PidT, addr: UA, data: UA
         PtraceOperation::Syscall => {
             let mut ptrace = target_task.ptrace.lock_save_irq();
             ptrace.state = Some(PTraceState::Running);
+            target_task
+                .ptrace_active
+                .store(true, core::sync::atomic::Ordering::Release);
             ptrace
                 .break_points
                 .insert(TracePoint::SyscallEntry | TracePoint::SyscallExit);

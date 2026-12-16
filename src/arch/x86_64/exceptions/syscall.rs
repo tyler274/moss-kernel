@@ -234,7 +234,7 @@ fn sys_dup2(ctx: &ProcessCtx, oldfd: Fd, newfd: Fd) -> Result<usize> {
 
 /// Asynchronous Linux `x86_64` syscall dispatcher.
 pub async fn handle_syscall(mut ctx: ProcessCtx) {
-    let sc_start = crate::drivers::timer::uptime();
+    let sc_start_tsc = crate::arch::x86_64::cpu_ops::rdtsc();
     ctx.task_mut().update_accounting(None);
     ctx.task_mut().in_syscall = true;
     ptrace_stop(&ctx, TracePoint::SyscallEntry).await;
@@ -1377,8 +1377,11 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
     }
 
     ctx.task_mut().ctx.user_mut().rax = ret_val.cast_unsigned() as u64;
-    let sc_elapsed = crate::drivers::timer::uptime().saturating_sub(sc_start);
-    crate::kernel::perf::record_syscall_latency_ns(sc_elapsed.as_nanos() as u64);
+    let sc_elapsed_ns = libkernel::arch::x86_64::tsc::cycles_to_ns_sat(
+        crate::arch::x86_64::cpu_ops::rdtsc().saturating_sub(sc_start_tsc),
+        crate::drivers::timer::x86_64_apic::tsc_freq_hz(),
+    );
+    crate::kernel::perf::record_syscall_latency_ns(sc_elapsed_ns);
     ptrace_stop(&ctx, TracePoint::SyscallExit).await;
     ctx.task_mut().update_accounting(None);
     ctx.task_mut().in_syscall = false;
