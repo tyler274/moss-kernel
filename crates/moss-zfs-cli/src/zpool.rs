@@ -13,7 +13,7 @@ use crate::{ReadOnlyScrubDevice, format_bytes};
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zpool <list|status|import|scrub|get> [args...] <pool.img...>",
+            "usage: zpool <list|status|import|scrub|get|history> [args...] <pool.img...>",
         ));
     };
     let rest = &args[1..];
@@ -21,7 +21,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zpool <list|status|import|scrub|get> [args...] <pool.img...>"
+                "usage: zpool <list|status|import|scrub|get|history> [args...] <pool.img...>"
             );
             Ok(())
         }
@@ -30,6 +30,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "import" => cmd_import(rest, out),
         "scrub" => cmd_scrub(rest, out),
         "get" => cmd_get(rest, out),
+        "history" => cmd_history(rest, out),
         other => Err(format!("unknown zpool subcommand `{other}`")),
     }
 }
@@ -383,4 +384,47 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+fn cmd_history(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut long_fmt = false;
+    let mut images: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-l" | "-i" => long_fmt = true,
+            s if s.starts_with('-') => return Err(format!("unknown zpool history flag `{s}`")),
+            img => images.push(img.to_string()),
+        }
+    }
+    if images.is_empty() {
+        return Err(String::from("usage: zpool history [-l] <pool.img...>"));
+    }
+    for img in &images {
+        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+        let probe = pool.probe();
+        let cfg = &probe.best_label().config;
+        let ub = &probe.active_uberblock.uberblock;
+        let _ = writeln!(out, "History for '{}':", cfg.name);
+        if long_fmt {
+            let _ = writeln!(
+                out,
+                "ts={} zpool create {} guid={} ashift={} labels={}/4",
+                ub.timestamp,
+                cfg.name,
+                cfg.pool_guid,
+                probe.ashift,
+                probe.valid_label_count()
+            );
+            let _ = writeln!(out, "ts={} active_txg={}", ub.timestamp, ub.txg);
+        } else {
+            let _ = writeln!(
+                out,
+                "ts={} zpool create {} (guid={})",
+                ub.timestamp, cfg.name, cfg.pool_guid
+            );
+            let _ = writeln!(out, "ts={} active_txg={}", ub.timestamp, ub.txg);
+        }
+    }
+    Ok(())
 }

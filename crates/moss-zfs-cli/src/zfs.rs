@@ -11,7 +11,7 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|send|recv> [args...]",
+            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|diff|send|recv> [args...]",
         ));
     };
     let rest = &args[1..];
@@ -19,7 +19,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|send|recv> [args...]"
+                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|diff|send|recv> [args...]"
             );
             Ok(())
         }
@@ -31,6 +31,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "clone" => cmd_clone(rest, out),
         "destroy" => cmd_destroy(rest, out),
         "set" => cmd_set(rest, out),
+        "diff" => cmd_diff(rest, out),
         "send" => cmd_send(rest, out),
         "recv" | "receive" => cmd_recv(rest, out),
         other => Err(format!("unknown zfs subcommand `{other}`")),
@@ -754,4 +755,67 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     Err(format!(
         "setting `{prop}={val}` on `{ds_name}` is not yet supported by moss_zfs::ZfsDatasetWriter"
     ))
+}
+
+fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let (key_mat, pos) = parse_key_and_positionals(args)?;
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zfs diff [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap1> [dataset@snap2|dataset]",
+        ));
+    }
+    let img = &pos[0];
+    let spec1 = &pos[1];
+    let (ds_name, _) = spec1
+        .split_once('@')
+        .ok_or_else(|| format!("diff base `{spec1}` must be `<dataset>@<snap>`"))?;
+    let spec2 = pos.get(2).map_or(ds_name, String::as_str);
+
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+
+    let collect_entries = |spec: &str| -> Result<BTreeMap<String, (u64, [u64; 2])>, String> {
+        let opened = pool
+            .open_dataset(spec, key_mat.as_dataset_key())
+            .map_err(|e| format!("open `{spec}`: {e}"))?;
+        let zpl =
+            ZplFilesystem::open(&dev, &opened).map_err(|e| format!("open ZPL `{spec}`: {e}"))?;
+        let entries = zpl
+            .readdir(zpl.root_ino())
+            .map_err(|e| format!("readdir `{spec}`: {e}"))?;
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            let st = zpl
+                .stat(entry.ino)
+                .map_err(|e| format!("stat `{}`: {e}", entry.name))?;
+            map.insert(entry.name, (st.size, st.mtime));
+        }
+        Ok(map)
+    };
+
+    let base = collect_entries(spec1)?;
+    let target = collect_entries(spec2)?;
+
+    for name in base.keys() {
+        if !target.contains_key(name) {
+            let _ = writeln!(out, "-\t/{name}");
+        }
+    }
+    for (name, meta2) in &target {
+        match base.get(name) {
+            None => {
+                let _ = writeln!(out, "+\t/{name}");
+            }
+            Some(meta1) if meta1 != meta2 => {
+                let _ = writeln!(out, "M\t/{name}");
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }

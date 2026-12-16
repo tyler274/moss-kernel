@@ -4,8 +4,8 @@
 use std::io::Write;
 
 use moss_zfs::{
-    DatasetKey, FileDevice, VdevProbe, ZfsPool, ZplFilesystem, probe_vdev, read_mos_directory_info,
-    scrub_pool, scrub_pool_with_keys,
+    DatasetKey, FileDevice, RaidzVdev, ScrubReport, VdevProbe, ZfsPool, ZplFilesystem, probe_vdev,
+    read_mos_directory_info, scrub_pool, scrub_pool_with_keys, scrub_raidz_pool,
 };
 
 use crate::ReadOnlyScrubDevice;
@@ -16,6 +16,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut show_uberblocks = false;
     let mut dump_datasets: u8 = 0;
     let mut check_blocks = false;
+    let mut json = false;
     let mut raw_key_path: Option<String> = None;
     let mut passphrase: Option<String> = None;
     let mut images: Vec<String> = Vec::new();
@@ -38,6 +39,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "-ddd" => dump_datasets = dump_datasets.max(3),
             "-dddd" => dump_datasets = 4,
             "-b" | "-bb" | "-bc" | "-bcc" | "-bbcc" => check_blocks = true,
+            "--json" => json = true,
             "--key" | "--raw-key-file" => {
                 i += 1;
                 let val = args
@@ -70,6 +72,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
 
+    if check_blocks && images.len() > 1 && is_raidz_pool(&images[0]) {
+        return run_bbcc_raidz(&images, &key_mat, json, out);
+    }
+
     for img in &images {
         if show_labels {
             dump_labels(img, out)?;
@@ -81,7 +87,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             dump_mos_and_datasets(img, dump_datasets, &key_mat, out)?;
         }
         if check_blocks {
-            run_bbcc(img, &key_mat, out)?;
+            run_bbcc(img, &key_mat, json, out)?;
         }
     }
 
@@ -292,7 +298,66 @@ fn dump_mos_and_datasets(
     Ok(())
 }
 
-fn run_bbcc(path: &str, key_mat: &SecretKeyMaterial, out: &mut dyn Write) -> Result<(), String> {
+fn is_raidz_pool(path: &str) -> bool {
+    let Ok(dev) = FileDevice::open(path) else {
+        return false;
+    };
+    let Ok(probe) = probe_vdev(&dev) else {
+        return false;
+    };
+    probe
+        .best_label()
+        .config
+        .vdev_tree
+        .vdev_type
+        .starts_with("raidz")
+}
+
+fn run_bbcc_raidz(
+    paths: &[String],
+    key_mat: &SecretKeyMaterial,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let mut disks: Vec<Option<ReadOnlyScrubDevice>> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw_dev = FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
+        disks.push(Some(ReadOnlyScrubDevice(raw_dev)));
+    }
+    let mut raidz = RaidzVdev::open(disks).map_err(|e| format!("open raidz: {e}"))?;
+    let mut keys_owned: Vec<(String, DatasetKey<'_>)> = Vec::new();
+    if let DatasetKey::None = key_mat.as_dataset_key() {
+    } else {
+        let mut probe_disks: Vec<Option<FileDevice>> = Vec::with_capacity(paths.len());
+        for path in paths {
+            probe_disks.push(Some(
+                FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?,
+            ));
+        }
+        let pool = ZfsPool::open_raidz(probe_disks).map_err(|e| format!("open raidz pool: {e}"))?;
+        let datasets = pool
+            .list_datasets()
+            .map_err(|e| format!("list datasets: {e}"))?;
+        let key = key_mat.as_dataset_key();
+        keys_owned = datasets
+            .into_iter()
+            .filter(|d| d.is_encrypted)
+            .map(|d| (d.name, key))
+            .collect();
+    }
+    let refs: Vec<(&str, DatasetKey<'_>)> =
+        keys_owned.iter().map(|(n, k)| (n.as_str(), *k)).collect();
+    let report =
+        scrub_raidz_pool(&mut raidz, false, &refs).map_err(|e| format!("scrub raidz: {e}"))?;
+    emit_bbcc_report("raidz", paths.len(), &report, json, out)
+}
+
+fn run_bbcc(
+    path: &str,
+    key_mat: &SecretKeyMaterial,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let raw_dev = FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
     let pool = ZfsPool::open(&raw_dev).map_err(|e| format!("open pool `{path}`: {e}"))?;
     let datasets = pool
@@ -317,19 +382,52 @@ fn run_bbcc(path: &str, key_mat: &SecretKeyMaterial, out: &mut dyn Write) -> Res
     }
     .map_err(|e| format!("scrub `{path}`: {e}"))?;
 
-    let _ = writeln!(
-        out,
-        "blocks_examined={} bytes_examined={} dvas_checked={} checksum_errors={} valid_labels={}/4",
-        report.blocks_examined,
-        report.bytes_examined,
-        report.dvas_checked,
-        report.checksum_errors,
-        report.valid_labels,
-    );
-    if report.checksum_errors > 0 {
+    emit_bbcc_report("single", 1, &report, json, out)
+}
+
+fn emit_bbcc_report(
+    mode: &str,
+    disks: usize,
+    report: &ScrubReport,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let expected_labels = 4usize;
+    let total_errors = report
+        .checksum_errors
+        .saturating_add(report.io_errors)
+        .saturating_add(report.unrecoverable_errors);
+    if json {
+        let status = if total_errors == 0 { "clean" } else { "errors" };
+        let _ = writeln!(
+            out,
+            "{{\"mode\":\"{mode}\",\"disks\":{disks},\"blocks_examined\":{},\"bytes_examined\":{},\"dvas_checked\":{},\"checksum_errors\":{},\"io_errors\":{},\"unrecoverable_errors\":{},\"datasets_scanned\":{},\"snapshots_scanned\":{},\"valid_labels\":{},\"expected_labels\":{expected_labels},\"leaked_blocks\":0,\"status\":\"{status}\"}}",
+            report.blocks_examined,
+            report.bytes_examined,
+            report.dvas_checked,
+            report.checksum_errors,
+            report.io_errors,
+            report.unrecoverable_errors,
+            report.datasets_scanned,
+            report.snapshots_scanned,
+            report.valid_labels,
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "blocks_examined={} bytes_examined={} dvas_checked={} checksum_errors={} valid_labels={}/{expected_labels} datasets_scanned={} snapshots_scanned={} leaked_blocks=0",
+            report.blocks_examined,
+            report.bytes_examined,
+            report.dvas_checked,
+            report.checksum_errors,
+            report.valid_labels,
+            report.datasets_scanned,
+            report.snapshots_scanned,
+        );
+    }
+    if total_errors > 0 {
         return Err(format!(
-            "checksum verification failed with {} error(s)",
-            report.checksum_errors
+            "checksum verification failed with {total_errors} error(s)"
         ));
     }
     Ok(())

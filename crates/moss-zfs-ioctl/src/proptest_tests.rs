@@ -116,4 +116,53 @@ fn key_load_and_snapshot_validation_rules() {
     assert_eq!(sdec, scan);
 
     assert_eq!(validate_drr_stream(&[]), Err(DrrError::MissingBegin));
+
+    // Verify all 14 ZfsIoctlCmd variants encode/decode round-trip cleanly.
+    let all_reqs = [
+        ZfsIoctlRequest::PoolImport(PoolImportReq {
+            pool_name: "tank".into(),
+            pool_guid: 99,
+            readonly: true,
+        }),
+        ZfsIoctlRequest::PoolStats(crate::PoolStatsReq {
+            pool_name: "tank".into(),
+        }),
+        ZfsIoctlRequest::PoolScan(PoolScanReq {
+            pool_name: "tank".into(),
+            mode: ScanMode::ScrubRepair,
+        }),
+        ZfsIoctlRequest::ObjsetStats("tank/fs".into()),
+        ZfsIoctlRequest::DatasetListNext("tank".into()),
+        ZfsIoctlRequest::SnapshotListNext("tank/fs".into()),
+        ZfsIoctlRequest::Create(crate::DatasetCreateReq {
+            dataset_name: "tank/child".into(),
+            encrypted: true,
+        }),
+        ZfsIoctlRequest::Destroy("tank/child".into()),
+        ZfsIoctlRequest::Snapshot(SnapshotReq {
+            dataset_name: "tank/fs".into(),
+            snap_name: "s1".into(),
+            recursive: false,
+        }),
+        ZfsIoctlRequest::Clone(crate::CloneReq {
+            origin_snap: "tank/fs@s1".into(),
+            clone_name: "tank/cl".into(),
+        }),
+        ZfsIoctlRequest::Send(crate::SendDryRunReq {
+            snap_name: "tank/fs@s1".into(),
+            dry_run: true,
+        }),
+        ZfsIoctlRequest::Recv(crate::RecvDryRunReq {
+            target_dataset: "tank/dst".into(),
+            dry_run: true,
+        }),
+        ZfsIoctlRequest::LoadKey(ok_key),
+        ZfsIoctlRequest::UnloadKey("tank".into()),
+    ];
+    for (idx, req) in all_reqs.iter().enumerate() {
+        let wire = req.encode(idx as u32, 0).expect("encode all");
+        let (hdr, dec) = ZfsIoctlRequest::decode(&wire).expect("decode all");
+        assert_eq!(hdr.cmd, req.cmd());
+        assert_eq!(&dec, req);
+    }
 }

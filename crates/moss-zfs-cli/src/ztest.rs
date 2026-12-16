@@ -8,10 +8,11 @@ use std::io::Write;
 
 use moss_zfs::{
     BlockDevice, BlockDeviceMut, ChecksumAlgorithm, Endianness, MetaslabTxgGuard, RaidzParity,
-    TxgCoordinator, ZfsArc, ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem,
+    RaidzVdev, TxgCoordinator, ZfsArc, ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem,
     compute_block_checksum, compute_block_checksum_with_accel, raidz_generate_parity,
-    raidz_reconstruct_slices, scrub_pool, vdev_label_offset,
+    raidz_reconstruct_slices, scrub_pool, scrub_raidz_pool, vdev_label_offset,
 };
+use moss_zfs_ioctl::drr::{DrrError, DrrStreamEncoder, validate_drr_stream};
 
 struct MemDevice {
     data: Vec<u8>,
@@ -111,7 +112,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut seed: u64 = 0x5eed_cafe_1234_5678;
     let mut ops: usize = 32;
     let mut chaos_flips: usize = 4;
-    let mut pool_path: Option<String> = None;
+    let mut raidz = false;
+    let mut json = false;
+    let mut pool_paths: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -119,7 +122,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
-                    "usage: ztest [--seed <u64>] [--ops <n>] [--chaos-flips <n>] [--pool <pool.img>]"
+                    "usage: ztest [--seed <u64>] [--ops <n>] [--chaos-flips <n>] [--raidz] [--json] [--pool <pool.img>] [disk.img...]"
                 );
                 return Ok(());
             }
@@ -146,15 +149,18 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("invalid --chaos-flips `{s}`: {e}"))?;
             }
+            "--raidz" => raidz = true,
+            "--json" => json = true,
             "--pool" => {
                 i += 1;
-                pool_path = Some(
+                pool_paths.push(
                     args.get(i)
                         .ok_or_else(|| String::from("--pool requires a path"))?
                         .clone(),
                 );
             }
-            other => return Err(format!("unknown ztest argument `{other}`")),
+            s if s.starts_with('-') => return Err(format!("unknown ztest argument `{s}`")),
+            img => pool_paths.push(img.to_string()),
         }
         i += 1;
     }
@@ -173,20 +179,32 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     // 2b. Verify SIMD-accelerated checksums match scalar reference on x86_64.
     verify_accel_parity(&mut rng, ops.max(1))?;
 
-    // 3. If a pool image was provided, run in-memory CoW TXG + snapshot/clone + label bit-flip
-    //    self-healing scrub verification.
+    // 2c. Deterministic DRR send/recv stream roundtrip & Fletcher4 corruption rejection.
+    verify_drr_send_recv_stress(&mut rng, ops.max(1))?;
+
+    // 3. If pool image(s) were provided, run in-memory CoW TXG + snapshot/clone + label bit-flip
+    //    self-healing scrub verification (or multi-disk RAIDZ chaos scrub when --raidz is set).
     let mut cow_ops_done = 0usize;
     let mut healed_labels = 0usize;
-    if let Some(ref path) = pool_path {
+    if raidz && pool_paths.len() > 1 {
+        healed_labels = run_raidz_pool_chaos(&pool_paths, chaos_flips)?;
+    } else if let Some(path) = pool_paths.first() {
         let (done, healed) = run_pool_cow_and_chaos(&mut rng, path, ops, chaos_flips)?;
         cow_ops_done = done;
         healed_labels = healed;
     }
 
-    let _ = writeln!(
-        out,
-        "ztest PASS: seed={seed:#x} ops={ops} chaos_flips={chaos_flips} raidz_iters={raidz_iters} cow_ops={cow_ops_done} healed_labels={healed_labels}"
-    );
+    if json {
+        let _ = writeln!(
+            out,
+            "{{\"status\":\"PASS\",\"seed\":{seed},\"ops\":{ops},\"raidz\":{raidz},\"chaos_flips\":{chaos_flips},\"raidz_iters\":{raidz_iters},\"cow_ops\":{cow_ops_done},\"healed_labels\":{healed_labels},\"drr_send_recv_ok\":true}}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "ztest PASS: seed={seed:#x} ops={ops} chaos_flips={chaos_flips} raidz_iters={raidz_iters} cow_ops={cow_ops_done} healed_labels={healed_labels}"
+        );
+    }
     Ok(())
 }
 
@@ -446,4 +464,72 @@ fn verify_accel_parity(rng: &mut Xorshift64, ops: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn verify_drr_send_recv_stress(rng: &mut Xorshift64, ops: usize) -> Result<(), String> {
+    for iter in 0..ops.min(8) {
+        let toguid = rng.next_u64() | 1;
+        let len = 17 + (rng.next_usize(200));
+        let mut payload = vec![0u8; len];
+        for b in &mut payload {
+            *b = (rng.next_u64() & 0xff) as u8;
+        }
+        let mut enc = DrrStreamEncoder::begin("ztest/fs@s1", toguid, 0, 1_700_000_000)
+            .map_err(|e| format!("drr begin: {e:?}"))?;
+        enc.push_object(10 + iter as u64, 19, 131_072, &payload[..5])
+            .map_err(|e| format!("drr object: {e:?}"))?;
+        enc.push_write(10 + iter as u64, 0, &payload)
+            .map_err(|e| format!("drr write: {e:?}"))?;
+        let mut stream = enc.finish();
+        let sum = validate_drr_stream(&stream).map_err(|e| format!("drr validate: {e:?}"))?;
+        if sum.total_write_bytes != len as u64 {
+            return Err(String::from("drr summary write_bytes mismatch"));
+        }
+        stream[moss_zfs_ioctl::drr::DRR_RECORD_SIZE + 8] ^= 1;
+        if validate_drr_stream(&stream) != Err(DrrError::ChecksumMismatch) {
+            return Err(String::from("drr bit-flip did not fail checksum"));
+        }
+    }
+    Ok(())
+}
+
+fn run_raidz_pool_chaos(paths: &[String], chaos_flips: usize) -> Result<usize, String> {
+    let mut disks: Vec<Option<MemDevice>> = Vec::with_capacity(paths.len());
+    let mut disk_size = 0u64;
+    for path in paths {
+        let bytes = fs::read(path).map_err(|e| format!("read `{path}`: {e}"))?;
+        disk_size = bytes.len() as u64;
+        disks.push(Some(MemDevice::from_bytes(bytes)));
+    }
+    if chaos_flips > 0
+        && let Some(Some(d0)) = disks.first_mut()
+    {
+        let l0_base = vdev_label_offset(disk_size, 0, 0x4000)
+            .map_err(|e| format!("vdev_label_offset: {e}"))?;
+        for flip in 0..chaos_flips {
+            let off = l0_base + (flip as u64) * 17;
+            let mut one = [0u8; 1];
+            d0.read_at(off, &mut one)
+                .map_err(|e| format!("read raidz L0: {e}"))?;
+            one[0] ^= 0xFF;
+            d0.write_at(off, &one)
+                .map_err(|e| format!("write raidz L0: {e}"))?;
+        }
+    }
+    let mut raidz = RaidzVdev::open(disks).map_err(|e| format!("open raidz: {e}"))?;
+    let report =
+        scrub_raidz_pool(&mut raidz, true, &[]).map_err(|e| format!("scrub_raidz_pool: {e}"))?;
+    if report.checksum_errors > 0 || report.unrecoverable_errors > 0 {
+        return Err(format!(
+            "raidz scrub failed: checksum_errors={} unrecoverable={}",
+            report.checksum_errors, report.unrecoverable_errors
+        ));
+    }
+    if chaos_flips > 0 && report.repaired_labels < 1 {
+        return Err(format!(
+            "expected >=1 repaired label on raidz chaos, got {}",
+            report.repaired_labels
+        ));
+    }
+    Ok(report.repaired_labels)
 }
