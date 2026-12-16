@@ -2,7 +2,7 @@ use loom::sync::Arc;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::thread;
 
-use crate::vcpu_sync::{VcpuRunCoordinator, VcpuState};
+use crate::vcpu_sync::{NestedTlbCoordinator, VcpuRunCoordinator, VcpuState};
 
 #[test]
 fn loom_vcpu_concurrent_enter_exclusion() {
@@ -64,5 +64,38 @@ fn loom_vcpu_halt_vs_npt_kick_no_lost_wakeup() {
         // Atomic (state, npt_gen) CAS ensures a concurrent NPT kick NEVER leaves
         // the vCPU stranded in `Halted`.
         assert_eq!(coord.state(), VcpuState::Idle);
+    });
+}
+
+#[test]
+fn loom_nested_l0_invalidation_vs_l2_entry_never_missed() {
+    loom::model(|| {
+        let coord = Arc::new(NestedTlbCoordinator::new());
+
+        let c_vcpu = Arc::clone(&coord);
+        let t_vcpu = thread::spawn(move || {
+            let (observed_epoch, saw_flush) = c_vcpu.try_enter_l2().unwrap();
+            let stale_on_exit = c_vcpu.exit_l2(observed_epoch);
+            (observed_epoch, saw_flush, stale_on_exit)
+        });
+
+        let c_inv = Arc::clone(&coord);
+        let t_inv = thread::spawn(move || c_inv.invalidate_l0_mapping());
+
+        let (observed_epoch, saw_flush, stale_on_exit) = t_vcpu.join().unwrap();
+        let new_epoch = t_inv.join().unwrap();
+
+        assert_eq!(new_epoch, 2);
+        assert_eq!(coord.l0_epoch(), 2);
+        assert!(!coord.l2_active());
+        // Either try_enter_l2 observed the invalidation (saw_flush && observed_epoch == 2),
+        // OR invalidation happened while L2 was active/exited so exit_l2 saw stale OR
+        // pending_flush remains true for the next L2 VMRUN!
+        if observed_epoch == 2 {
+            assert!(saw_flush);
+            assert!(!stale_on_exit);
+        } else {
+            assert!(stale_on_exit || coord.pending_flush());
+        }
     });
 }

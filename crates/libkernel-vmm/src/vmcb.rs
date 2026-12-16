@@ -31,6 +31,47 @@ pub const INTERCEPT_SHUTDOWN: u32 = 1 << 31;
 pub const INTERCEPT_VMRUN: u32 = 1 << 0;
 /// `intercept_misc2` bit 1 (`VMMCALL`).
 pub const INTERCEPT_VMMCALL: u32 = 1 << 1;
+/// `intercept_misc2` bit 2 (`VMLOAD`).
+pub const INTERCEPT_VMLOAD: u32 = 1 << 2;
+/// `intercept_misc2` bit 3 (`VMSAVE`).
+pub const INTERCEPT_VMSAVE: u32 = 1 << 3;
+/// `intercept_misc2` bit 4 (`STGI`).
+pub const INTERCEPT_STGI: u32 = 1 << 4;
+/// `intercept_misc2` bit 5 (`CLGI`).
+pub const INTERCEPT_CLGI: u32 = 1 << 5;
+/// `intercept_misc2` bit 6 (`SKINIT`).
+pub const INTERCEPT_SKINIT: u32 = 1 << 6;
+
+/// `tlb_control` (`0x05C`): do not flush any TLB entries.
+pub const TLB_CONTROL_DO_NOTHING: u8 = 0x00;
+/// `tlb_control` (`0x05C`): flush entire TLB on `VMRUN` (all ASIDs).
+pub const TLB_CONTROL_FLUSH_ALL_ASID: u8 = 0x01;
+/// `tlb_control` (`0x05C`): flush TLB entries matching `guest_asid` (`FLUSH_BY_ASID`).
+pub const TLB_CONTROL_FLUSH_ASID: u8 = 0x03;
+/// `tlb_control` (`0x05C`): flush non-global TLB entries matching `guest_asid`.
+pub const TLB_CONTROL_FLUSH_ASID_LOCAL: u8 = 0x07;
+
+/// `v_tpr_int_ctl` (`0x060`) bit 8: virtual IRQ pending (`V_IRQ`).
+pub const V_IRQ_MASK: u64 = 1 << 8;
+/// `v_tpr_int_ctl` (`0x060`) bit 9: virtual Global Interrupt Flag (`V_GIF`).
+pub const V_GIF_SHIFT: u32 = 9;
+/// `v_tpr_int_ctl` (`0x060`) bit 9 mask (`V_GIF`).
+pub const V_GIF_MASK: u64 = 1 << V_GIF_SHIFT;
+/// `v_tpr_int_ctl` (`0x060`) bit 20: ignore virtual TPR (`V_IGN_TPR`).
+pub const V_IGN_TPR_MASK: u64 = 1 << 20;
+/// `v_tpr_int_ctl` (`0x060`) bit 24: virtual interrupt masking (`V_INTR_MASKING`).
+pub const V_INTR_MASKING_MASK: u64 = 1 << 24;
+/// `v_tpr_int_ctl` (`0x060`) bit 25 shift: enable virtual GIF (`V_GIF_ENABLE`).
+pub const V_GIF_ENABLE_SHIFT: u32 = 25;
+/// `v_tpr_int_ctl` (`0x060`) bit 25 mask (`V_GIF_ENABLE`).
+pub const V_GIF_ENABLE_MASK: u64 = 1 << V_GIF_ENABLE_SHIFT;
+/// `v_tpr_int_ctl` (`0x060`) bits `[39:32]`: virtual interrupt vector (`V_INTR_VECTOR`).
+pub const V_INTR_VECTOR_MASK: u64 = 0xFF << 32;
+
+/// `lbr_virt_enable` / `virt_ext` (`0x0B8`) bit 0: LBR virtualization enable.
+pub const LBR_CTL_ENABLE_MASK: u64 = 1 << 0;
+/// `lbr_virt_enable` / `virt_ext` (`0x0B8`) bit 1: Virtual `VMLOAD`/`VMSAVE` enable.
+pub const VIRTUAL_VMLOAD_VMSAVE_ENABLE_MASK: u64 = 1 << 1;
 
 /// Segment descriptor entry inside `VmcbSaveStateArea` (16 bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -326,9 +367,12 @@ const _: () = {
     assert!(align_of::<Vmcb>() == 4096);
     assert!(offset_of!(Vmcb, save) == 0x400);
     assert!(offset_of!(VmcbControlArea, guest_asid) == 0x058);
+    assert!(offset_of!(VmcbControlArea, tlb_control) == 0x05C);
+    assert!(offset_of!(VmcbControlArea, v_tpr_int_ctl) == 0x060);
     assert!(offset_of!(VmcbControlArea, exit_code) == 0x070);
     assert!(offset_of!(VmcbControlArea, np_enable) == 0x090);
     assert!(offset_of!(VmcbControlArea, ncr3) == 0x0B0);
+    assert!(offset_of!(VmcbControlArea, lbr_virt_enable) == 0x0B8);
     assert!(offset_of!(VmcbControlArea, next_rip) == 0x0C8);
     assert!(offset_of!(VmcbSaveStateArea, efer) == 0x0D0);
     assert!(offset_of!(VmcbSaveStateArea, cr0) == 0x158);
