@@ -573,12 +573,13 @@ mod kani_proofs {
             Endianness::Big
         };
         if let Ok(hdr) = ZilRecordHeader::parse_bounded(&buf[..len], endian) {
-            assert!(hdr.reclen as usize >= ZIL_LR_HEADER_SIZE);
-            assert_eq!(hdr.reclen % 8, 0);
+            assert!(hdr.lrc_reclen as usize >= ZIL_LR_HEADER_SIZE);
+            assert_eq!(hdr.lrc_reclen % 8, 0);
         }
     }
 
     #[kani::proof]
+    #[kani::unwind(18)]
     fn kani_zil_header_roundtrip() {
         let endian = if kani::any() {
             Endianness::Little
@@ -586,13 +587,13 @@ mod kani_proofs {
             Endianness::Big
         };
         let hdr = ZilHeader {
-            claim_txg: kani::any(),
-            replay_seq: kani::any(),
-            log: Blkptr::zero(),
-            claim_blk_seq: kani::any(),
-            flags: kani::any(),
-            claim_lr_seq: kani::any(),
-            pad: [0; 3],
+            zh_claim_txg: kani::any(),
+            zh_replay_seq: kani::any(),
+            zh_log: Blkptr::zero(),
+            zh_claim_blk_seq: kani::any(),
+            zh_flags: kani::any(),
+            zh_claim_lr_seq: kani::any(),
+            zh_pad: [0; 3],
         };
         let raw = hdr.to_bytes(endian);
         let parsed = ZilHeader::parse(&raw, endian).unwrap();
