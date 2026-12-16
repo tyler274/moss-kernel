@@ -96,6 +96,12 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
         const KVM_CREATE_VM: u32 = 0xAE01;
         const KVM_CHECK_EXTENSION: u32 = 0xAE03;
         const KVM_CREATE_VCPU: u32 = 0xAE41;
+        const KVM_RUN: libc::Ioctl = 0xAE80;
+        const KVM_SET_REGS: libc::Ioctl = 0x4090_AE82;
+        const KVM_GET_REGS: libc::Ioctl = 0x8090_AE81u32 as libc::Ioctl;
+        const KVM_GET_SREGS: libc::Ioctl = 0x8138_AE83u32 as libc::Ioctl;
+        const KVM_SET_SREGS: libc::Ioctl = 0x4138_AE84;
+        const RAM_SIZE: usize = 9 * 4096;
         const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_AE46;
         const KVM_GET_NESTED_STATE: usize = 0xC080_AEBE;
         const KVM_SET_NESTED_STATE: usize = 0x4080_AEBF;
@@ -149,6 +155,7 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
                 std::io::Error::last_os_error().raw_os_error(),
                 Some(libc::ENODEV)
             );
+            eprintln!("SKIP: /dev/kvm has no usable AMD SVM backend; nested guest not run");
             return;
         }
 
@@ -169,7 +176,7 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
 
             let mem = libc::mmap(
                 core::ptr::null_mut(),
-                4096,
+                RAM_SIZE,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
@@ -180,7 +187,7 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
                 slot: 0,
                 flags: 0,
                 guest_phys_addr: 0x1000,
-                memory_size: 4096,
+                memory_size: RAM_SIZE as u64,
                 userspace_addr: mem as u64,
             };
             assert_eq!(
@@ -231,8 +238,8 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
                 Some(libc::EINVAL)
             );
 
-            // Populate valid vmcb12 with untrusted non-zero HPA/AVIC/GHCB/VMSA pointers;
-            // `merge_vmcb01_to_vmcb02` + `get_nested_state` must zero them and never leak L0 PAs.
+            // L1 pointers must survive migration without ever exporting the
+            // merged L0 intercepts, host bitmap addresses or hardware root.
             let mut st = KvmNestedStateBuf::zeroed();
             st.format = KVM_STATE_NESTED_FORMAT_SVM;
             st.flags = KVM_STATE_NESTED_GUEST_MODE | KVM_STATE_NESTED_GIF_SET;
@@ -281,13 +288,19 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
             let get_u64 = |buf: &[u8; VMCB_SIZE], off: usize| -> u64 {
                 u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
             };
-            assert_eq!(get_u64(&out.vmcb12, 0x040), 0);
-            assert_eq!(get_u64(&out.vmcb12, 0x048), 0);
-            assert_eq!(get_u64(&out.vmcb12, 0x098), 0);
-            assert_eq!(get_u64(&out.vmcb12, 0x0A0), 0);
-            assert_eq!(get_u64(&out.vmcb12, 0x0B0), 0);
-            assert_eq!(get_u64(&out.vmcb12, 0x0E0), 0);
-            assert_eq!(get_u64(&out.vmcb12, 0x108), 0);
+            assert_eq!(out.flags, st.flags);
+            assert_eq!(out.vmcb12, st.vmcb12);
+            let peer = libc::ioctl(vm, KVM_CREATE_VCPU as libc::Ioctl, 1usize);
+            assert!(peer >= 0);
+            assert_eq!(
+                libc::ioctl(peer, KVM_SET_NESTED_STATE as libc::Ioctl, &raw const out),
+                0
+            );
+            assert_eq!(libc::close(peer), 0); // Close while still in L2.
+            assert_eq!(
+                libc::ioctl(vcpu, KVM_SET_NESTED_STATE as libc::Ioctl, &raw const out),
+                0
+            );
 
             // Exit nested guest mode cleanly.
             let mut clear = KvmNestedStateBuf::zeroed();
@@ -299,8 +312,125 @@ fn test_kvm_nested_svm_and_shadow_npt_contract() {
                 0
             );
 
+            // L1 executes VMRUN; HLT. L2's code at 0xa000 is deliberately
+            // outside L0's slots: only the L1 0xa000 -> 0x7000 walk can fetch it.
+            let run = libc::mmap(
+                core::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                vcpu,
+                0,
+            );
+            assert_ne!(run, libc::MAP_FAILED);
+            let run = run.cast::<u8>();
+            let guest = |gpa: usize| {
+                assert!((0x1000..0x1000 + RAM_SIZE).contains(&gpa));
+                mem.cast::<u8>().add(gpa - 0x1000)
+            };
+            let run_once = |expected| {
+                assert_eq!(libc::ioctl(vcpu, KVM_RUN, 0usize), 0);
+                assert_eq!(run.add(8).cast::<u32>().read_volatile(), expected);
+            };
+            let port_io = |direction| {
+                run_once(2); // KVM_EXIT_IO
+                assert_eq!(run.add(32).read_volatile(), direction);
+                assert_eq!(run.add(33).read_volatile(), 1);
+                assert_eq!(run.add(34).cast::<u16>().read_volatile(), 0x80);
+                let offset = run.add(40).cast::<u64>().read_volatile() as usize;
+                assert!(offset < 4096);
+                run.add(offset)
+            };
+            let mut sregs = [0u64; 39];
+            assert_eq!(libc::ioctl(vcpu, KVM_GET_SREGS, &raw mut sregs), 0);
+            sregs[0] = 0; // CS base and selector, 16-bit protected mode.
+            sregs[1] &= 0xffff_0000_ffff_ffff;
+            sregs[28] |= 1; // CR0.PE
+            sregs[33] |= 1 << 12; // EFER.SVME
+            assert_eq!(libc::ioctl(vcpu, KVM_SET_SREGS, &raw const sregs), 0);
+            let mut regs = [0u64; 18];
+            regs[0] = 0x1000;
+            regs[16] = 0x6000;
+            regs[17] = 2;
+            assert_eq!(libc::ioctl(vcpu, KVM_SET_REGS, &raw const regs), 0);
+            let l1 = [0x0f, 0x01, 0xd8, 0xf4];
+            guest(0x6000).copy_from_nonoverlapping(l1.as_ptr(), l1.len());
+            let l2 = [
+                0xb0, 0x5a, 0xe6, 0x80, 0xe4, 0x80, 0xa2, 0x00, 0xb0, 0xf4, 0x0f, 0xa2,
+            ];
+            guest(0x7000).copy_from_nonoverlapping(l2.as_ptr(), l2.len());
+            for (addr, entry) in [
+                (0x2000, 0x3007),
+                (0x3000, 0x4007),
+                (0x4000, 0x5007),
+                (0x5050, 0x7005),
+                (0x5058, 0x8007),
+            ] {
+                guest(addr).cast::<u64>().write_volatile(entry);
+            }
+            let mut v = [0u8; VMCB_SIZE];
+            put_u32(&mut v, 0x00c, 1 << 18); // Reflect CPUID only.
+            put_u32(&mut v, 0x010, 1);
+            put_u32(&mut v, 0x058, 1);
+            put_u64(&mut v, 0x090, 1);
+            put_u64(&mut v, 0x0b0, 0x2000);
+            for off in (0x400..0x460).step_by(16) {
+                put_u32(
+                    &mut v,
+                    off,
+                    if off == 0x410 { 0x009b0000 } else { 0x00930000 },
+                );
+                put_u32(&mut v, off + 4, 0xffff);
+            }
+            put_u64(&mut v, 0x4d0, 1 << 12);
+            put_u64(&mut v, 0x558, 0x10);
+            put_u64(&mut v, 0x560, 0x400);
+            put_u64(&mut v, 0x568, 0xffff0ff0);
+            put_u64(&mut v, 0x570, 2);
+            put_u64(&mut v, 0x578, 0xa000);
+            put_u64(&mut v, 0x668, 0x0007_0406_0007_0406);
+            guest(0x1000).copy_from_nonoverlapping(v.as_ptr(), VMCB_SIZE);
+            assert_eq!(port_io(1).read_volatile(), 0x5a);
+            port_io(0).write_volatile(0xa5);
+            run_once(5); // L0 handles L2 HLT without consuming L1's HLT.
+            assert_eq!(guest(0x8000).read_volatile(), 0xa5);
+            assert_eq!(
+                libc::ioctl(vcpu, KVM_GET_NESTED_STATE as libc::Ioctl, &raw mut out),
+                0
+            );
+            assert_ne!(out.flags & KVM_STATE_NESTED_GUEST_MODE, 0);
+            assert_eq!(get_u64(&out.vmcb12, 0x578), 0xa00a);
+            assert_eq!(get_u64(&out.vmcb12, 0x5f8), 0xa5);
+            assert_eq!(get_u64(&out.vmcb12, 0xb0), 0x2000);
+            assert_eq!(
+                libc::ioctl(vcpu, KVM_SET_NESTED_STATE as libc::Ioctl, &raw const out),
+                0
+            );
+            run_once(5); // CPUID reflects; L1 resumes after VMRUN and halts.
+            assert_eq!(guest(0x1070).cast::<u64>().read_volatile(), 0x72);
+            assert_eq!(guest(0x1578).cast::<u64>().read_volatile(), 0xa00a);
+            assert_eq!(guest(0x15f8).cast::<u64>().read_volatile(), 0xa5);
+            assert_eq!(libc::ioctl(vcpu, KVM_GET_REGS, &raw mut regs), 0);
+            assert_eq!((regs[0], regs[16]), (0x1000, 0x6004));
+            assert_eq!(
+                libc::ioctl(vcpu, KVM_GET_NESTED_STATE as libc::Ioctl, &raw mut out),
+                0
+            );
+            assert_eq!(out.flags & KVM_STATE_NESTED_GUEST_MODE, 0);
+            assert_eq!(out.size, HEADER_SIZE as u32);
+
+            // A new VMRUN must discard the old executable shadow and reflect
+            // the now-absent L1 leaf, not install an identity mapping.
+            guest(0x5050).cast::<u64>().write_volatile(0);
+            regs[16] = 0x6000;
+            assert_eq!(libc::ioctl(vcpu, KVM_SET_REGS, &raw const regs), 0);
+            run_once(5);
+            assert_eq!(guest(0x1070).cast::<u64>().read_volatile(), 0x400);
+            assert_eq!(guest(0x1078).cast::<u64>().read_volatile() & 1, 0);
+            assert_eq!(guest(0x1080).cast::<u64>().read_volatile(), 0xa00a);
+            libc::munmap(run.cast(), 4096);
             libc::close(vcpu);
-            libc::munmap(mem, 4096);
+            libc::munmap(mem, RAM_SIZE);
             libc::close(vm);
             libc::close(kvm);
         }

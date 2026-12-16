@@ -10,7 +10,7 @@ use alloc::{
 };
 use async_trait::async_trait;
 use core::{
-    mem::{align_of, offset_of, size_of},
+    mem::{align_of, size_of},
     pin::Pin,
 };
 
@@ -33,18 +33,13 @@ use libkernel_vmm::{
         KVM_SET_USER_MEMORY_REGION, KvmRegs, KvmRun, KvmRunIo, KvmRunMmio,
         KvmUserspaceMemoryRegion, exit_reason,
     },
-    nested::{
-        CPUID_AMD_SVM, NestedExitDecision, NestedSvmState, SvmFeatures, Vmcb12,
-        classify_nested_exit,
-    },
-    npt::NptPerm,
-    shadow_npt::ShadowNptTable,
-    vcpu_sync::{NestedTlbCoordinator, VcpuRunCoordinator},
+    nested::{CPUID_AMD_SVM, NestedSvmState, SvmFeatures, Vmcb12},
+    vcpu_sync::{VcpuRunCoordinator, VcpuState},
     vmcb::{
         EFER_SVME, INTERCEPT_CLGI, INTERCEPT_CPUID, INTERCEPT_HLT, INTERCEPT_IOIO_PROT,
         INTERCEPT_MSR_PROT, INTERCEPT_SHUTDOWN, INTERCEPT_SKINIT, INTERCEPT_STGI, INTERCEPT_VMLOAD,
         INTERCEPT_VMMCALL, INTERCEPT_VMRUN, INTERCEPT_VMSAVE, NP_ENABLE_BIT,
-        TLB_CONTROL_DO_NOTHING, TLB_CONTROL_FLUSH_ALL_ASID, Vmcb, VmcbControlArea, VmcbSeg,
+        TLB_CONTROL_FLUSH_ALL_ASID, Vmcb, VmcbSeg,
     },
     vmexit::VmExitReason,
 };
@@ -81,7 +76,10 @@ use libkernel_security::{
     uaccess::validate_user_slice,
 };
 
-use super::npt::{KvmMemorySlot, NptPageTable};
+use super::{
+    nested,
+    npt::{KvmMemorySlot, NptPageTable},
+};
 
 const KVM_MISC_MINOR: u64 = 232;
 const INTERCEPT_INTR: u32 = 1 << 0;
@@ -237,7 +235,6 @@ fn kvm_seg_to_vmcb(s: KvmSegment) -> VmcbSeg {
 /// strict-isolation `AMD-Vi` IOMMU domain.
 pub struct KvmVm {
     npt: SpinLock<NptPageTable>,
-    nested_tlb: NestedTlbCoordinator,
     next_vcpu_id: SpinLock<u32>,
     vcpus: SpinLock<Vec<Weak<KvmVcpu>>>,
 }
@@ -251,7 +248,6 @@ impl KvmVm {
         };
         Ok(Self {
             npt: SpinLock::new(NptPageTable::new(iommu_domain)?),
-            nested_tlb: NestedTlbCoordinator::new(),
             next_vcpu_id: SpinLock::new(0),
             vcpus: SpinLock::new(Vec::new()),
         })
@@ -264,7 +260,6 @@ impl KvmVm {
     }
 
     fn notify_npt_update(&self) {
-        let _ = self.nested_tlb.invalidate_l0_mapping();
         let mut vcpus = self.vcpus.lock_save_irq();
         vcpus.retain(|w| {
             if let Some(v) = w.upgrade() {
@@ -332,7 +327,21 @@ impl KvmVm {
             memory_size: reg.memory_size,
             pages,
         };
-        let res = self.npt.lock_save_irq().set_slot(slot);
+        // Every RUN publishes Running before acquiring npt. Don't release
+        // backing pages while hardware can still walk an old L0 or L2 root.
+        let res = {
+            let mut npt = self.npt.lock_save_irq();
+            if self
+                .vcpus
+                .lock_save_irq()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|v| v.coord.state() == VcpuState::Running)
+            {
+                return Err(KernelError::InUse);
+            }
+            npt.set_slot(slot)
+        };
         self.notify_npt_update();
         res
     }
@@ -351,9 +360,7 @@ struct KvmVcpuInner {
     nested_enabled: bool,
     nested_run_pending: bool,
     nested_gpat: u64,
-    nested_epoch: Option<u64>,
     nested: NestedSvmState,
-    shadow_npt: ShadowNptTable,
     shadow_npt_hw: NptPageTable,
     cached_vmcb12: Option<Vmcb>,
 }
@@ -464,9 +471,7 @@ impl KvmVcpuInner {
             nested_enabled: false,
             nested_run_pending: false,
             nested_gpat: 0,
-            nested_epoch: None,
             nested: NestedSvmState::new(svm_features),
-            shadow_npt: ShadowNptTable::new(),
             shadow_npt_hw,
             cached_vmcb12: None,
         })
@@ -523,6 +528,55 @@ impl KvmVcpuInner {
         }
     }
 
+    fn enter_nested(&mut self, vmcb12: Vmcb12, from_vmrun: bool) -> Result<()> {
+        // Build the replacement off to the side. A rejected SET must not
+        // consume a previous guest's L1 state, pending I/O, or shadow root.
+        let mut nested = NestedSvmState::new(self.nested.features);
+        let vmcb02 = nested
+            .enter_l2(
+                self.vmcb(),
+                &vmcb12,
+                self.shadow_npt_hw.root_pa(),
+                self.vmcb().control.guest_asid,
+                TLB_CONTROL_FLUSH_ALL_ASID,
+            )
+            .map_err(|_| KernelError::InvalidValue)?;
+        let saved = nested.vmcb01_saved.as_mut().ok_or(KernelError::Fault)?;
+        if from_vmrun {
+            let next = saved.control.next_rip;
+            saved.save.rip = if nested.features.nrips && next > saved.save.rip {
+                next
+            } else {
+                saved.save.rip.wrapping_add(3)
+            };
+        }
+        // The saved RIP already represents the L1 continuation, including
+        // when restoring userspace state rather than emulating a VMRUN.
+        saved.control.next_rip = 0;
+        *self.vmcb_mut() = *saved;
+        self.shadow_npt_hw.clear_shadow();
+        *self.vmcb02_mut() = vmcb02;
+        self.nested = nested;
+        self.cached_vmcb12 = Some(vmcb12.raw);
+        Ok(())
+    }
+
+    fn reflect_nested(&mut self, npt: &NptPageTable) -> Result<()> {
+        let vmcb12 = self.cached_vmcb12.as_ref().ok_or(KernelError::Fault)?;
+        let active = *self.vmcb02();
+        let l1 = nested::reflect(
+            &mut self.nested,
+            vmcb12,
+            &active,
+            KernelError::Fault,
+            |gpa, guest| npt.write_guest_page(gpa, &vmcb_to_bytes(guest)),
+        )?;
+        *self.vmcb_mut() = l1;
+        self.cached_vmcb12 = None;
+        self.nested_run_pending = false;
+        Ok(())
+    }
+
     fn keep_backing_pages_alive(&self) -> (u64, u64) {
         (self.iopm_page.phys_addr(), self.msrpm_page.phys_addr())
     }
@@ -568,7 +622,7 @@ impl KvmVcpu {
 
     fn get_regs(&self) -> KvmRegs {
         let st = self.state.lock_save_irq();
-        let s = &st.vmcb().save;
+        let s = &st.active_vmcb().save;
         KvmRegs {
             rax: s.rax,
             rbx: st.gprs.rbx,
@@ -609,7 +663,7 @@ impl KvmVcpu {
             r14: regs.r14,
             r15: regs.r15,
         };
-        let save = &mut st.vmcb_mut().save;
+        let save = &mut st.active_vmcb_mut().save;
         save.rax = regs.rax;
         save.rsp = regs.rsp;
         save.rip = regs.rip;
@@ -618,7 +672,7 @@ impl KvmVcpu {
 
     fn get_sregs(&self) -> KvmSregs {
         let st = self.state.lock_save_irq();
-        let s = &st.vmcb().save;
+        let s = &st.active_vmcb().save;
         KvmSregs {
             cs: vmcb_seg_to_kvm(s.cs),
             ds: vmcb_seg_to_kvm(s.ds),
@@ -643,7 +697,11 @@ impl KvmVcpu {
             cr3: s.cr3,
             cr4: s.cr4,
             cr8: 0,
-            efer: st.guest_efer,
+            efer: if st.nested.in_guest_mode {
+                s.efer
+            } else {
+                st.guest_efer
+            },
             apic_base: st.apic_base,
             interrupt_bitmap: [0; 4],
         }
@@ -651,9 +709,11 @@ impl KvmVcpu {
 
     fn set_sregs(&self, sr: KvmSregs) -> Result<()> {
         let mut st = self.state.lock_save_irq();
-        st.guest_efer = sr.efer;
-        st.apic_base = sr.apic_base;
-        let save = &mut st.vmcb_mut().save;
+        if !st.nested.in_guest_mode {
+            st.guest_efer = sr.efer;
+            st.apic_base = sr.apic_base;
+        }
+        let save = &mut st.active_vmcb_mut().save;
         save.cs = kvm_seg_to_vmcb(sr.cs);
         save.ds = kvm_seg_to_vmcb(sr.ds);
         save.es = kvm_seg_to_vmcb(sr.es);
@@ -706,6 +766,10 @@ impl KvmVcpu {
 
         let mut st = self.state.lock_save_irq();
         let _ = st.keep_backing_pages_alive();
+        if st.nested.in_guest_mode {
+            // Userspace may have edited L1 page tables while L2 was stopped.
+            st.shadow_npt_hw.clear_shadow();
+        }
 
         // Complete any pending userspace `IN` port read from the prior `KVM_EXIT_IO`.
         if let Some((size, data_off)) = st.pending_io_in.take() {
@@ -716,9 +780,10 @@ impl KvmVcpu {
             let mask = match sz {
                 1 => 0xFF,
                 2 => 0xFFFF,
-                _ => 0xFFFF_FFFF,
+                _ => u64::MAX, // IN EAX zero-extends into RAX.
             };
-            st.vmcb_mut().save.rax = (st.vmcb().save.rax & !mask) | (val & mask);
+            let save = &mut st.active_vmcb_mut().save;
+            save.rax = (save.rax & !mask) | (val & mask);
         }
 
         let mut out_run = KvmRun::default();
@@ -730,7 +795,7 @@ impl KvmVcpu {
                 let npt_gen = npt.generation();
                 if st.last_npt_gen != npt_gen || st.vmcb().control.ncr3 != ncr3 {
                     st.vmcb_mut().control.ncr3 = ncr3;
-                    st.vmcb_mut().control.tlb_control = 1;
+                    st.shadow_npt_hw.clear_shadow();
                     st.last_npt_gen = npt_gen;
                 }
             }
@@ -740,6 +805,9 @@ impl KvmVcpu {
                 break;
             }
 
+            // ASIDs are not allocated uniquely per physical CPU. Flush on
+            // every hardware entry, also covering migration and root changes.
+            st.active_vmcb_mut().control.tlb_control = TLB_CONTROL_FLUSH_ALL_ASID;
             let vmcb_pa = st.active_vmcb_pa();
             let gprs_ptr: *mut SvmGuestGprs = &raw mut st.gprs;
             // SAFETY: `st` holds unique access to active VMCB and `gprs` while running.
@@ -747,7 +815,7 @@ impl KvmVcpu {
                 out_run.exit_reason = exit_reason::FAIL_ENTRY;
                 break;
             }
-            st.active_vmcb_mut().control.tlb_control = TLB_CONTROL_DO_NOTHING;
+            st.nested_run_pending = false;
 
             let reason = {
                 let ctrl = &st.active_vmcb().control;
@@ -759,44 +827,48 @@ impl KvmVcpu {
                 )
             };
 
-            if st.nested.in_guest_mode
-                && let Some(vmcb01_saved) = st.nested.vmcb01_saved
-                && let Some(mut vmcb12) = st.cached_vmcb12
-            {
-                let shadow_only = match reason {
-                    VmExitReason::NestedPageFault { gpa, .. } => {
-                        self.vm.npt.lock_save_irq().translate_gpa(gpa).is_some()
-                            && st.shadow_npt.lookup(gpa & !0xFFF).is_none()
-                    }
-                    _ => false,
-                };
-                if matches!(
-                    classify_nested_exit(&vmcb01_saved, &vmcb12, reason, shadow_only),
-                    NestedExitDecision::ReflectToL1
-                ) {
-                    let mut vmcb01_mut = *st.vmcb();
-                    let vmcb02_copy = *st.vmcb02();
-                    if st
-                        .nested
-                        .reflect_vmexit_to_l1(&mut vmcb01_mut, &mut vmcb12, &vmcb02_copy)
-                        .is_ok()
-                    {
-                        *st.vmcb_mut() = vmcb01_mut;
-                        st.cached_vmcb12 = Some(vmcb12);
-                        if let Some(epoch) = st.nested_epoch.take() {
-                            let _ = self.vm.nested_tlb.exit_l2(epoch);
+            if st.nested.in_guest_mode {
+                let vmcb12 = st.cached_vmcb12.as_ref().ok_or(KernelError::Fault)?;
+                if let VmExitReason::NestedPageFault {
+                    gpa, error_code, ..
+                } = reason
+                {
+                    let npt = self.vm.npt.lock_save_irq();
+                    match nested::walk(
+                        vmcb12,
+                        gpa,
+                        error_code,
+                        |addr| npt.read_guest_entry(addr),
+                        |addr, old, new| npt.mark_guest_entry(addr, old, new),
+                    ) {
+                        Ok(l1_gpa) => {
+                            // A missing L0 slot is not an L1 permission fault.
+                            // Don't fabricate an MMIO width or completion for L2.
+                            let (hpa, readonly) =
+                                npt.translate_gpa(l1_gpa).ok_or(KernelError::Fault)?;
+                            let (page, perm) = nested::shadow_leaf(gpa, readonly, error_code)
+                                .ok_or(KernelError::NotPermitted)?;
+                            st.shadow_npt_hw.map_4k(page, hpa, perm)?;
                         }
-                        if let Some(v12_gpa) = st.nested.vmcb12_gpa {
-                            let bytes = vmcb_to_bytes(&vmcb12);
-                            let _ = self
-                                .vm
-                                .npt
-                                .lock_save_irq()
-                                .write_guest_page(v12_gpa, &bytes);
+                        Err(nested::WalkError::Reflect(code)) => {
+                            st.vmcb02_mut().control.exit_info1 = code;
+                            st.reflect_nested(&npt)?;
                         }
-                        st.vmcb_mut().control.tlb_control = TLB_CONTROL_FLUSH_ALL_ASID;
-                        continue;
+                        Err(nested::WalkError::Backing) => return Err(KernelError::Fault),
                     }
+                    continue;
+                }
+                if nested::intercepted(
+                    vmcb12,
+                    reason,
+                    st.vmcb02().control.exit_code,
+                    st.gprs.rcx as u32,
+                    |addr| self.vm.npt.lock_save_irq().read_guest_entry(addr),
+                )
+                .ok_or(KernelError::Fault)?
+                {
+                    st.reflect_nested(&self.vm.npt.lock_save_irq())?;
+                    continue;
                 }
             }
 
@@ -844,7 +916,7 @@ impl KvmVcpu {
                     let leaf = st.active_vmcb().save.rax as u32;
                     let subleaf = st.gprs.rcx as u32;
                     let mut res = cpu_ops::cpuid(leaf, subleaf);
-                    if leaf == 0x8000_0001 && !st.nested_enabled {
+                    if leaf == 0x8000_0001 && (!st.nested_enabled || st.nested.in_guest_mode) {
                         // Hide CPUID SVM capability bit (ECX[2]) unless nested SVM is enabled.
                         res.ecx &= !(1 << 2);
                     }
@@ -858,7 +930,12 @@ impl KvmVcpu {
                     continue;
                 }
                 VmExitReason::Vmrun => {
-                    if !st.nested_enabled || st.nested.in_guest_mode {
+                    if !st.nested_enabled
+                        || st.nested.in_guest_mode
+                        || st.guest_efer & EFER_SVME == 0
+                        || st.vmcb().save.cr0 & 1 == 0
+                        || st.vmcb().save.cpl != 0
+                    {
                         out_run.exit_reason = exit_reason::FAIL_ENTRY;
                         break;
                     }
@@ -879,32 +956,14 @@ impl KvmVcpu {
                         out_run.exit_reason = exit_reason::FAIL_ENTRY;
                         break;
                     };
-                    self.sync_nested_shadow_npt(&mut st);
-                    let Some((epoch, need_flush)) = self.vm.nested_tlb.try_enter_l2() else {
+                    if st.enter_nested(vmcb12, true).is_err() {
                         out_run.exit_reason = exit_reason::FAIL_ENTRY;
                         break;
-                    };
-                    let flush_by_asid = st.nested.features.flush_by_asid;
-                    let tlb_ctrl = if need_flush {
-                        TLB_CONTROL_FLUSH_ALL_ASID
-                    } else {
-                        st.shadow_npt.consume_tlb_control(flush_by_asid)
-                    };
-                    let vmcb01 = *st.vmcb();
-                    let shadow_ncr3 = st.shadow_npt_hw.root_pa();
-                    let l2_asid = vmcb12.raw.control.guest_asid.max(1);
-                    let Ok(vmcb02) =
-                        st.nested
-                            .enter_l2(&vmcb01, &vmcb12, shadow_ncr3, l2_asid, tlb_ctrl)
-                    else {
-                        let _ = self.vm.nested_tlb.exit_l2(epoch);
-                        out_run.exit_reason = exit_reason::FAIL_ENTRY;
-                        break;
-                    };
-                    *st.vmcb02_mut() = vmcb02;
-                    st.nested_epoch = Some(epoch);
-                    st.cached_vmcb12 = Some(vmcb12.raw);
+                    }
                     continue;
+                }
+                VmExitReason::Ioio { str_op: true, .. } if st.nested.in_guest_mode => {
+                    return Err(KernelError::NotSupported);
                 }
                 VmExitReason::Ioio {
                     port,
@@ -913,11 +972,19 @@ impl KvmVcpu {
                     next_rip,
                     ..
                 } => {
-                    let rip = st.vmcb().save.rip;
-                    st.vmcb_mut().save.rip = if next_rip > rip { next_rip } else { rip + 1 };
+                    let active = st.active_vmcb_mut();
+                    // IOIO also reports the following RIP in EXITINFO2 on
+                    // machines without general NextRIP support.
+                    active.save.rip = if active.control.exit_info2 != 0 {
+                        active.control.exit_info2
+                    } else if next_rip > active.save.rip {
+                        next_rip
+                    } else {
+                        active.save.rip.wrapping_add(1)
+                    };
                     let sz = (size as usize).clamp(1, 4);
                     if is_out {
-                        let bytes = (st.vmcb().save.rax as u32).to_le_bytes();
+                        let bytes = (active.save.rax as u32).to_le_bytes();
                         self.run_page.write_at(KVM_IO_DATA_OFFSET, &bytes[..sz])?;
                     } else {
                         st.pending_io_in = Some((size, KVM_IO_DATA_OFFSET));
@@ -937,9 +1004,14 @@ impl KvmVcpu {
                     break;
                 }
                 VmExitReason::Hlt => {
-                    let rip = st.vmcb().save.rip;
-                    let next = st.vmcb().control.next_rip;
-                    st.vmcb_mut().save.rip = if next > rip { next } else { rip + 1 };
+                    let active = st.active_vmcb_mut();
+                    let rip = active.save.rip;
+                    let next = active.control.next_rip;
+                    active.save.rip = if next > rip {
+                        next
+                    } else {
+                        rip.wrapping_add(1)
+                    };
                     out_run.exit_reason = exit_reason::HLT;
                     break;
                 }
@@ -959,19 +1031,6 @@ impl KvmVcpu {
         Ok(0)
     }
 
-    fn sync_nested_shadow_npt(&self, st: &mut KvmVcpuInner) {
-        let l0_space = self.vm.npt.lock_save_irq().build_npt_space();
-        if st.shadow_npt.sync_with_l0(&l0_space) > 0 {
-            for m in l0_space.mappings() {
-                if let Some(sm) = st.shadow_npt.lookup(m.gpa) {
-                    let _ = st
-                        .shadow_npt_hw
-                        .map_4k(sm.l2_gpa, sm.l0_hpa, sm.effective_perm);
-                }
-            }
-        }
-    }
-
     fn set_nested_state(
         &self,
         hdr: UserKvmNestedStateHeader,
@@ -986,6 +1045,14 @@ impl KvmVcpu {
         }
 
         let mut st = self.state.lock_save_irq();
+        if st.pending_io_in.is_some() || self.coord.state() == VcpuState::Running {
+            return Err(KernelError::InUse);
+        }
+        if hdr.flags & KVM_STATE_NESTED_RUN_PENDING != 0
+            && hdr.flags & KVM_STATE_NESTED_GUEST_MODE == 0
+        {
+            return Err(KernelError::InvalidValue);
+        }
         if (hdr.flags & KVM_STATE_NESTED_GUEST_MODE) != 0 {
             let Some(bytes) = vmcb12_bytes else {
                 return Err(KernelError::InvalidValue);
@@ -997,65 +1064,13 @@ impl KvmVcpu {
             let vmcb12 = Vmcb12::new(hdr.vmcb_pa, raw_vmcb12, st.nested.features)
                 .map_err(|_| KernelError::InvalidValue)?;
 
-            if st.nested.in_guest_mode
-                && let Some(epoch) = st.nested_epoch.take()
-            {
-                let _ = self.vm.nested_tlb.exit_l2(epoch);
-                st.nested.in_guest_mode = false;
-                if let Some(saved01) = st.nested.vmcb01_saved.take() {
-                    *st.vmcb_mut() = saved01;
-                }
-            }
-
-            let l0_space = self.vm.npt.lock_save_irq().build_npt_space();
-            let _ = st.shadow_npt.sync_with_l0(&l0_space);
-            if l0_space.lookup(hdr.vmcb_pa).is_some()
-                && let Ok(entry) =
-                    st.shadow_npt
-                        .map_l2_page(&l0_space, hdr.vmcb_pa, hdr.vmcb_pa, NptPerm::RW)
-            {
-                let _ = st
-                    .shadow_npt_hw
-                    .map_4k(entry.l2_gpa, entry.l0_hpa, entry.effective_perm);
-            }
-
-            let (epoch, need_flush) = self
-                .vm
-                .nested_tlb
-                .try_enter_l2()
-                .ok_or(KernelError::InUse)?;
-            let flush_by_asid = st.nested.features.flush_by_asid;
-            let tlb_ctrl = if need_flush {
-                TLB_CONTROL_FLUSH_ALL_ASID
-            } else {
-                st.shadow_npt.consume_tlb_control(flush_by_asid)
-            };
-            let vmcb01 = *st.vmcb();
-            let shadow_ncr3 = st.shadow_npt_hw.root_pa();
-            let l2_asid = vmcb12.raw.control.guest_asid.max(1);
-            let vmcb02 = match st
-                .nested
-                .enter_l2(&vmcb01, &vmcb12, shadow_ncr3, l2_asid, tlb_ctrl)
-            {
-                Ok(v) => v,
-                Err(_) => {
-                    let _ = self.vm.nested_tlb.exit_l2(epoch);
-                    return Err(KernelError::InvalidValue);
-                }
-            };
-            *st.vmcb02_mut() = vmcb02;
-            st.nested_epoch = Some(epoch);
-            st.cached_vmcb12 = Some(vmcb12.raw);
+            st.enter_nested(vmcb12, false)?;
         } else if st.nested.in_guest_mode {
-            if let Some(epoch) = st.nested_epoch.take() {
-                let _ = self.vm.nested_tlb.exit_l2(epoch);
-            }
-            if let Some(saved01) = st.nested.vmcb01_saved.take() {
-                *st.vmcb_mut() = saved01;
-            }
-            st.nested.in_guest_mode = false;
-            st.nested.vmcb12_gpa = None;
+            let saved = st.nested.vmcb01_saved.take().ok_or(KernelError::Fault)?;
+            *st.vmcb_mut() = saved;
+            st.nested = NestedSvmState::new(st.nested.features);
             st.cached_vmcb12 = None;
+            st.shadow_npt_hw.clear_shadow();
         }
 
         st.nested_enabled = true;
@@ -1101,23 +1116,9 @@ impl KvmVcpu {
         };
 
         let data = if need_vmcb && buf_size >= reported_size {
-            let mut bytes = vec![0u8; PAGE_SIZE];
-            bytes.copy_from_slice(&st.vmcb02_page.as_slice()[..PAGE_SIZE]);
-            // Never leak L0 host-physical table pointers to userspace.
-            for off in [
-                offset_of!(VmcbControlArea, iopm_base_pa),
-                offset_of!(VmcbControlArea, msrpm_base_pa),
-                offset_of!(VmcbControlArea, ncr3),
-                offset_of!(VmcbControlArea, avic_apic_bar),
-                offset_of!(VmcbControlArea, guest_pa_of_ghcb),
-                offset_of!(VmcbControlArea, avic_backing_page_ptr),
-                offset_of!(VmcbControlArea, avic_logical_table_ptr),
-                offset_of!(VmcbControlArea, avic_physical_table_ptr),
-                offset_of!(VmcbControlArea, vmsa_ptr),
-            ] {
-                bytes[off..off + 8].fill(0);
-            }
-            Some(bytes)
+            let vmcb12 = st.cached_vmcb12.as_ref().ok_or(KernelError::Fault)?;
+            let guest = nested::snapshot(vmcb12, st.vmcb02());
+            Some(vmcb_to_bytes(&guest).to_vec())
         } else {
             None
         };

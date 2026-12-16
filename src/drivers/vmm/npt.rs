@@ -4,7 +4,7 @@
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::{
     ptr,
-    sync::atomic::{Ordering, fence},
+    sync::atomic::{AtomicU64, Ordering, fence},
 };
 
 use libkernel::{
@@ -15,7 +15,7 @@ use libkernel_vmm::{
     VmmError,
     npt::{
         MAX_NPT_GPA_END, MAX_NPT_HPA_END, NPT_PAGE_MASK, NPT_PTE_PRESENT, NPT_PTE_USER,
-        NPT_PTE_WRITE, NptPerm, NptSlot, NptSpace, encode_npt_leaf_pte, npt_indices,
+        NPT_PTE_WRITE, NptPerm, encode_npt_leaf_pte, npt_indices,
     },
 };
 
@@ -122,31 +122,32 @@ impl NptPageTable {
             .find_map(|s| s.translate_page(page_gpa).map(|hpa| (hpa, s.readonly)))
     }
 
-    /// Builds a `libkernel_vmm::npt::NptSpace` snapshot mirroring all active L0
-    /// guest slots and current leaf permissions for two-level shadow NPT sync.
-    pub fn build_npt_space(&self) -> NptSpace {
-        let mut space = NptSpace::new();
-        let mut slot_seq = 1u32;
-        for s in &self.slots {
-            let perm = if s.readonly { NptPerm::RO } else { NptPerm::RW };
-            for (idx, pg) in s.pages.iter().enumerate() {
-                let gpa = s.guest_phys_addr + (idx as u64) * (PAGE_SIZE as u64);
-                let hpa = pg.region().start_address().value() as u64;
-                if space
-                    .add_slot(NptSlot {
-                        slot_id: slot_seq,
-                        guest_phys_addr: gpa,
-                        memory_size: PAGE_SIZE as u64,
-                        host_phys_base: hpa,
-                    })
-                    .is_ok()
-                {
-                    let _ = space.map_page(gpa, perm);
-                }
-                slot_seq = slot_seq.saturating_add(1);
-            }
+    /// An L1 NPT entry is a guest address, never a host table pointer. Keep
+    /// the slot pin alive for the entire atomic read or A/D compare-exchange.
+    fn guest_entry(&self, gpa: u64, write: bool) -> Option<&AtomicU64> {
+        let (hpa, readonly) = self.translate_gpa(gpa)?;
+        if gpa & 7 != 0 || (write && readonly) {
+            return None;
         }
-        space
+        let addr = hpa | (gpa & NPT_PAGE_MASK);
+        let ptr = PA::from_value(addr as usize)
+            .to_va::<PageOffsetTranslator>()
+            .as_ptr_mut();
+        // SAFETY: An aligned u64 fits in this pinned page. The returned borrow
+        // cannot outlive the slot lock and all entry accesses here are atomic.
+        Some(unsafe { AtomicU64::from_ptr(ptr.cast()) })
+    }
+
+    pub fn read_guest_entry(&self, gpa: u64) -> Option<u64> {
+        Some(self.guest_entry(gpa, false)?.load(Ordering::Acquire))
+    }
+
+    pub fn mark_guest_entry(&self, gpa: u64, old: u64, new: u64) -> bool {
+        self.guest_entry(gpa, true).is_some_and(|entry| {
+            entry
+                .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
     }
 
     /// Reads one 4 KiB guest page at `gpa` into `dst` via the kernel direct map.
@@ -196,6 +197,15 @@ impl NptPageTable {
         let ptr = self.tables[table_idx].as_mut_ptr() as *mut u64;
         // SAFETY: `table_idx < tables.len()` and `slot < 512` within 4 KiB page.
         unsafe { ptr::write_volatile(ptr.add(slot), val.to_le()) };
+    }
+
+    /// Discard a stopped vCPU's private shadow mappings, retaining its root PA.
+    pub fn clear_shadow(&mut self) {
+        debug_assert!(self.slots.is_empty() && self.iommu_domain.is_none());
+        self.tables[0].as_mut_slice().fill(0);
+        self.tables.truncate(1);
+        let root = self.root_pa();
+        self.pa_to_idx.retain(|pa, _| *pa == root);
     }
 
     /// Installs or updates a 4 KiB NPT leaf PTE (`W^X` enforced via `libkernel_vmm`).
