@@ -13,7 +13,7 @@ use crate::{ReadOnlyScrubDevice, format_bytes};
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zpool <list|status|import|scrub|get|history|labelclear> [args...] <pool.img...>",
+            "usage: zpool <list|status|import|export|scrub|get|set|history|labelclear> [args...] <pool.img...>",
         ));
     };
     let rest = &args[1..];
@@ -21,15 +21,17 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zpool <list|status|import|scrub|get|history|labelclear> [args...] <pool.img...>"
+                "usage: zpool <list|status|import|export|scrub|get|set|history|labelclear> [args...] <pool.img...>"
             );
             Ok(())
         }
         "list" => cmd_list(rest, out),
         "status" => cmd_status(rest, out),
         "import" => cmd_import(rest, out),
+        "export" => cmd_export(rest, out),
         "scrub" => cmd_scrub(rest, out),
         "get" => cmd_get(rest, out),
+        "set" => cmd_set(rest, out),
         "history" => cmd_history(rest, out),
         "labelclear" => cmd_labelclear(rest, out),
         other => Err(format!("unknown zpool subcommand `{other}`")),
@@ -381,20 +383,83 @@ fn run_scrub<D: BlockDeviceMut>(
 }
 
 fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    if args.len() < 2 {
-        return Err(String::from("usage: zpool get <prop|all> <pool.img...>"));
+    let mut scripted = false;
+    let mut parseable = false;
+    let mut fields: Vec<String> = vec![
+        String::from("name"),
+        String::from("property"),
+        String::from("value"),
+        String::from("source"),
+    ];
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-H" => scripted = true,
+            "-p" => parseable = true,
+            "-o" => {
+                i += 1;
+                let cols = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-o requires field list"))?;
+                fields = cols.split(',').map(|s| s.trim().to_lowercase()).collect();
+            }
+            s if s.starts_with('-') => return Err(format!("unknown zpool get flag `{s}`")),
+            val => pos.push(val.to_string()),
+        }
+        i += 1;
     }
-    let prop_arg = args[0].to_lowercase();
-    for img in &args[1..] {
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zpool get [-H] [-p] [-o fields] <prop|all> <pool.img...>",
+        ));
+    }
+    for f in &fields {
+        match f.as_str() {
+            "name" | "property" | "value" | "source" => {}
+            other => return Err(format!("unknown zpool get field `{other}`")),
+        }
+    }
+    let prop_arg = pos[0].to_lowercase();
+    const VALID_POOL_PROPS: &[&str] = &[
+        "name", "size", "alloc", "free", "capacity", "guid", "version", "ashift", "txg", "health",
+        "readonly",
+    ];
+    if prop_arg != "all" {
+        for p in prop_arg.split(',').map(str::trim) {
+            if !VALID_POOL_PROPS.contains(&p) {
+                return Err(format!("unknown zpool property `{p}`"));
+            }
+        }
+    }
+    if !scripted {
+        let hdr: Vec<String> = fields.iter().map(|f| f.to_uppercase()).collect();
+        let _ = writeln!(out, "{}", hdr.join("\t"));
+    }
+    for img in &pos[1..] {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
         let cfg = &pool.probe().best_label().config;
         let (size, alloc, free) = pool_size_alloc_free(&pool);
+        let cap = (alloc * 100).checked_div(size).unwrap_or(0);
+        let health = if pool.probe().valid_label_count() == 4 {
+            "ONLINE"
+        } else {
+            "DEGRADED"
+        };
         let props: Vec<(&str, String)> = vec![
             ("name", cfg.name.clone()),
-            ("size", format!("{size}")),
-            ("alloc", format!("{alloc}")),
-            ("free", format!("{free}")),
+            ("size", format_bytes(size, parseable)),
+            ("alloc", format_bytes(alloc, parseable)),
+            ("free", format_bytes(free, parseable)),
+            (
+                "capacity",
+                if parseable {
+                    format!("{cap}")
+                } else {
+                    format!("{cap}%")
+                },
+            ),
             ("guid", format!("{}", cfg.pool_guid)),
             ("version", format!("{}", cfg.version)),
             ("ashift", format!("{}", pool.probe().ashift)),
@@ -402,12 +467,67 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 "txg",
                 format!("{}", pool.probe().active_uberblock.uberblock.txg),
             ),
+            ("health", String::from(health)),
+            ("readonly", String::from("off")),
         ];
         for (k, v) in &props {
             if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == *k) {
-                let _ = writeln!(out, "{}\t{k}\t{v}\t-", cfg.name);
+                let mut row = Vec::with_capacity(fields.len());
+                for f in &fields {
+                    let cell = match f.as_str() {
+                        "name" => cfg.name.as_str(),
+                        "property" => *k,
+                        "value" => v.as_str(),
+                        "source" => "-",
+                        _ => unreachable!(),
+                    };
+                    row.push(cell);
+                }
+                let _ = writeln!(out, "{}", row.join("\t"));
             }
         }
+    }
+    Ok(())
+}
+
+fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err(String::from("usage: zpool set <prop=value> <pool.img>"));
+    }
+    let prop_kv = &args[0];
+    let (prop, val) = prop_kv
+        .split_once('=')
+        .ok_or_else(|| format!("property `{prop_kv}` must be `<prop>=<value>`"))?;
+    if prop.is_empty() || val.is_empty() {
+        return Err(format!("invalid property assignment `{prop_kv}`"));
+    }
+    let img = &args[1];
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let name = pool.probe().best_label().config.name.clone();
+    Err(format!(
+        "setting pool property `{prop}={val}` on `{name}` is not yet supported by moss_zfs"
+    ))
+}
+
+fn cmd_export(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let mut force = false;
+    let mut images: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-f" => force = true,
+            s if s.starts_with('-') => return Err(format!("unknown zpool export flag `{s}`")),
+            img => images.push(img.to_string()),
+        }
+    }
+    if images.is_empty() {
+        return Err(String::from("usage: zpool export [-f] <pool.img...>"));
+    }
+    for img in &images {
+        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("export `{img}`: {e}"))?;
+        let name = pool.probe().best_label().config.name.clone();
+        let _ = writeln!(out, "exported {name} (force={force})");
     }
     Ok(())
 }

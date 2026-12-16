@@ -184,6 +184,13 @@ fn key_load_and_snapshot_validation_rules() {
             vdev_path: "/dev/vda".into(),
             force: false,
         }),
+        ZfsIoctlRequest::PoolExport(crate::PoolExportReq {
+            pool_name: "tank".into(),
+            force: true,
+        }),
+        ZfsIoctlRequest::Promote(crate::PromoteReq {
+            clone_name: "tank/cl".into(),
+        }),
     ];
     for (idx, req) in all_reqs.iter().enumerate() {
         let wire =

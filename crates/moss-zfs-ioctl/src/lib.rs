@@ -73,6 +73,8 @@ pub const ZFS_IOC_ROLLBACK: u32 = ZFS_IOC_BASE + 0x19;
 pub const ZFS_IOC_RENAME: u32 = ZFS_IOC_BASE + 0x1A;
 /// OpenZFS `ZFS_IOC_SEND`.
 pub const ZFS_IOC_SEND: u32 = ZFS_IOC_BASE + 0x1C;
+/// OpenZFS `ZFS_IOC_PROMOTE`.
+pub const ZFS_IOC_PROMOTE: u32 = ZFS_IOC_BASE + 0x22;
 /// OpenZFS `ZFS_IOC_SNAPSHOT`.
 pub const ZFS_IOC_SNAPSHOT: u32 = ZFS_IOC_BASE + 0x23;
 /// OpenZFS `ZFS_IOC_HOLD`.
@@ -96,6 +98,8 @@ pub const ZFS_IOC_POOL_LABELCLEAR: u32 = ZFS_IOC_BASE + 0xFF;
 pub enum ZfsIoctlCmd {
     /// `ZFS_IOC_POOL_IMPORT`
     PoolImport = ZFS_IOC_POOL_IMPORT,
+    /// `ZFS_IOC_POOL_EXPORT`
+    PoolExport = ZFS_IOC_POOL_EXPORT,
     /// `ZFS_IOC_POOL_STATS`
     PoolStats = ZFS_IOC_POOL_STATS,
     /// `ZFS_IOC_POOL_SCAN`
@@ -136,6 +140,8 @@ pub enum ZfsIoctlCmd {
     GetHolds = ZFS_IOC_GET_HOLDS,
     /// `ZFS_IOC_POOL_LABELCLEAR`
     PoolLabelClear = ZFS_IOC_POOL_LABELCLEAR,
+    /// `ZFS_IOC_PROMOTE`
+    Promote = ZFS_IOC_PROMOTE,
 }
 
 impl ZfsIoctlCmd {
@@ -143,6 +149,7 @@ impl ZfsIoctlCmd {
     pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
         match raw {
             ZFS_IOC_POOL_IMPORT => Ok(Self::PoolImport),
+            ZFS_IOC_POOL_EXPORT => Ok(Self::PoolExport),
             ZFS_IOC_POOL_STATS => Ok(Self::PoolStats),
             ZFS_IOC_POOL_SCAN => Ok(Self::PoolScan),
             ZFS_IOC_OBJSET_STATS => Ok(Self::ObjsetStats),
@@ -163,6 +170,7 @@ impl ZfsIoctlCmd {
             ZFS_IOC_RELEASE => Ok(Self::Release),
             ZFS_IOC_GET_HOLDS => Ok(Self::GetHolds),
             ZFS_IOC_POOL_LABELCLEAR => Ok(Self::PoolLabelClear),
+            ZFS_IOC_PROMOTE => Ok(Self::Promote),
             _ => Err(IoctlError::UnknownCommand(raw)),
         }
     }
@@ -416,6 +424,22 @@ pub struct PoolLabelClearReq {
     pub force: bool,
 }
 
+/// Request payload for `ZFS_IOC_POOL_EXPORT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolExportReq {
+    /// Pool name to export.
+    pub pool_name: String,
+    /// Force export (`-f`).
+    pub force: bool,
+}
+
+/// Request payload for `ZFS_IOC_PROMOTE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromoteReq {
+    /// Clone dataset name (`pool/clone`) to promote.
+    pub clone_name: String,
+}
+
 /// Key material kind for `ZFS_IOC_LOAD_KEY`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -523,6 +547,10 @@ pub enum ZfsIoctlRequest {
     GetHolds(String),
     /// `ZFS_IOC_POOL_LABELCLEAR`
     PoolLabelClear(PoolLabelClearReq),
+    /// `ZFS_IOC_POOL_EXPORT`
+    PoolExport(PoolExportReq),
+    /// `ZFS_IOC_PROMOTE`
+    Promote(PromoteReq),
 }
 
 impl ZfsIoctlRequest {
@@ -550,6 +578,8 @@ impl ZfsIoctlRequest {
             Self::Release(_) => ZfsIoctlCmd::Release,
             Self::GetHolds(_) => ZfsIoctlCmd::GetHolds,
             Self::PoolLabelClear(_) => ZfsIoctlCmd::PoolLabelClear,
+            Self::PoolExport(_) => ZfsIoctlCmd::PoolExport,
+            Self::Promote(_) => ZfsIoctlCmd::Promote,
         }
     }
 
@@ -671,6 +701,15 @@ impl ZfsIoctlRequest {
                 }
                 push_str(&mut payload, &r.vdev_path)?;
                 payload.push(u8::from(r.force));
+            }
+            Self::PoolExport(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                push_str(&mut payload, &r.pool_name)?;
+                payload.push(u8::from(r.force));
+            }
+            Self::Promote(r) => {
+                validate_zfs_name(&r.clone_name)?;
+                push_str(&mut payload, &r.clone_name)?;
             }
         }
         if payload.len() > ZFS_IOCTL_MAX_PAYLOAD {
@@ -896,6 +935,17 @@ impl ZfsIoctlRequest {
                 }
                 let force = take_bool(&mut cursor)?;
                 Self::PoolLabelClear(PoolLabelClearReq { vdev_path, force })
+            }
+            ZfsIoctlCmd::PoolExport => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                let force = take_bool(&mut cursor)?;
+                Self::PoolExport(PoolExportReq { pool_name, force })
+            }
+            ZfsIoctlCmd::Promote => {
+                let clone_name = take_str(&mut cursor)?;
+                validate_zfs_name(&clone_name)?;
+                Self::Promote(PromoteReq { clone_name })
             }
         };
         if !cursor.is_empty() {

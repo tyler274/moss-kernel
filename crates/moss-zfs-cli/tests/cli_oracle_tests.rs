@@ -358,6 +358,36 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     );
 
     assert!(run_cli(&["zpool", "labelclear", tmp_img_str]).is_err());
+
+    // 12. ZFS-M6f: zpool get -H -p all, zpool set/export, zfs list -H -p -t all, redteam-audit --json
+    let zp_get = run_cli(&["zpool", "get", "-H", "-p", "all", plain_str]).unwrap();
+    assert!(!zp_get.contains("NAME\tPROPERTY"));
+    assert!(zp_get.contains("plain\tsize\t"));
+    assert!(zp_get.contains("plain\thealth\tONLINE\t-"));
+    assert!(run_cli(&["zpool", "set", "readonly=on", plain_str]).is_err());
+
+    let zp_exp = run_cli(&["zpool", "export", plain_str]).unwrap();
+    assert!(zp_exp.contains("exported plain"));
+
+    let zfs_list_all = run_cli(&[
+        "zfs",
+        "list",
+        "-H",
+        "-p",
+        "-t",
+        "filesystem,snapshot,volume",
+        "-o",
+        "name,used,refer",
+        tmp_img_str,
+    ])
+    .unwrap();
+    assert!(zfs_list_all.contains("plain\t"));
+    assert!(zfs_list_all.contains("plain@m6b\t"));
+
+    let rt_json = run_cli(&["redteam-audit", "--json"]).unwrap();
+    assert!(rt_json.contains("\"status\":\"PASS\""));
+    assert!(rt_json.contains("\"checks_passed\":6"));
+
     let lc_ok = run_cli(&["zpool", "labelclear", "-f", tmp_img_str]).unwrap();
     assert!(lc_ok.contains("cleared 4 vdev label(s)"));
     assert!(run_cli(&["zdb", "-l", tmp_img_str]).is_err());

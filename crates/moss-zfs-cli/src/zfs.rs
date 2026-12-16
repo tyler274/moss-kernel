@@ -73,6 +73,7 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                     match t.trim() {
                         "filesystem" => show_fs = true,
                         "snapshot" => show_snap = true,
+                        "volume" => {}
                         "all" => {
                             show_fs = true;
                             show_snap = true;
