@@ -6,7 +6,7 @@
 //! 3. `ZfsDatasetWriter` stateful POSIX + snapshot + clone CoW TXG differential oracle against an
 //!    in-memory reference filesystem tree, with bit-exact readback & zero-leak `scrub_pool`.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -326,6 +326,10 @@ enum FsOp {
         snap_idx: usize,
         clone_id: u8,
     },
+    Rollback {
+        snap_idx: usize,
+        recursive: bool,
+    },
 }
 
 fn arb_fs_ops() -> impl Strategy<Value = Vec<FsOp>> {
@@ -348,6 +352,10 @@ fn arb_fs_ops() -> impl Strategy<Value = Vec<FsOp>> {
         1 => (0usize..16, 0u8..16).prop_map(|(snap_idx, clone_id)| FsOp::CreateClone {
             snap_idx,
             clone_id,
+        }),
+        1 => (0usize..16, any::<bool>()).prop_map(|(snap_idx, recursive)| FsOp::Rollback {
+            snap_idx,
+            recursive,
         }),
     ];
     prop::collection::vec(op, 1..20)
@@ -551,6 +559,9 @@ proptest! {
         inos.insert(String::from("/"), writer.root_ino());
 
         let mut snaps: BTreeMap<String, RefNode> = BTreeMap::new();
+        let mut snap_order: Vec<String> = Vec::new();
+        let mut snap_inos: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut cloned_snaps: BTreeSet<String> = BTreeSet::new();
         let mut clones: BTreeMap<String, RefNode> = BTreeMap::new();
         let mut committed_any = false;
         let _ = zpl_resolve_dir_ino;
@@ -724,10 +735,12 @@ proptest! {
                 FsOp::CreateSnapshot { snap_id } => {
                     let sname = format!("s_{snap_id}");
                     let res = writer.create_snapshot(&sname);
-                    if let alloc::collections::btree_map::Entry::Vacant(e) = snaps.entry(sname) {
+                    if let alloc::collections::btree_map::Entry::Vacant(e) = snaps.entry(sname.clone()) {
                         res.expect("create_snapshot");
                         committed_tree = live_tree.clone();
                         e.insert(committed_tree.clone());
+                        snap_order.push(sname.clone());
+                        snap_inos.insert(sname, inos.clone());
                         committed_any = true;
                     } else {
                         prop_assert_eq!(res.err(), Some(ZfsError::AlreadyExists));
@@ -747,9 +760,34 @@ proptest! {
                         committed_tree = live_tree.clone();
                         let snap_ref = snaps[sname].clone();
                         e.insert(snap_ref);
+                        cloned_snaps.insert(sname.clone());
                         committed_any = true;
                     } else {
                         prop_assert_eq!(res.err(), Some(ZfsError::AlreadyExists));
+                    }
+                }
+                FsOp::Rollback { snap_idx, recursive } => {
+                    if snap_order.is_empty() {
+                        continue;
+                    }
+                    let target_pos = snap_idx % snap_order.len();
+                    let sname = snap_order[target_pos].clone();
+                    let newer = &snap_order[target_pos + 1..];
+                    let has_newer = !newer.is_empty();
+                    let newer_has_clones = newer.iter().any(|s| cloned_snaps.contains(s));
+                    let res = writer.rollback_to_snapshot(&sname, recursive);
+                    if has_newer && (!recursive || newer_has_clones) {
+                        prop_assert!(res.is_err(), "rollback past newer/cloned snap must fail closed");
+                    } else {
+                        res.expect("rollback_to_snapshot");
+                        live_tree = snaps[&sname].clone();
+                        committed_tree = live_tree.clone();
+                        inos = snap_inos[&sname].clone();
+                        for dead in snap_order.drain(target_pos + 1..) {
+                            snaps.remove(&dead);
+                            snap_inos.remove(&dead);
+                        }
+                        committed_any = true;
                     }
                 }
             }

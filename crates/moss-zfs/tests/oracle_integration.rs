@@ -2821,3 +2821,237 @@ fn oracle_m5h_encrypted_raidz1_and_raidz2_rw_cow_txg_clones_self_heal() {
         );
     }
 }
+
+#[test]
+fn oracle_m5i_snapshot_rollback_and_openzfs_zdb_oracle() {
+    use moss_zfs::{
+        DatasetKey, RaidzParity, RaidzVdev, SliceDevice, VecDevice, ZfsDatasetWriter, ZfsError,
+        ZfsPool, ZplFilesystem, scrub_pool, scrub_pool_with_keys, scrub_raidz_pool,
+    };
+    use std::path::PathBuf;
+    // 1. Plain dataset: non-recursive fail-closed past newer snap, recursive rollback +
+    //    intermediate snap destruction + orphan cleanup + forward TXG + snapshot immutability.
+    {
+        let init = common::build_minimal_synthetic_pool();
+        let mut w = ZfsDatasetWriter::open(VecDevice::new(init), "testpool").unwrap();
+        let root = w.root_ino();
+        let keep_ino = w
+            .create_file(root, "keep.txt", 0o644, 0, 0, b"immutable_s1_payload\n")
+            .unwrap();
+        let s1 = w.create_snapshot("s1").unwrap();
+
+        w.write_file(keep_ino, 0, b"overwritten_in_s2!!\n").unwrap();
+        let pdir = w.create_dir(root, "orphan_dir", 0o755, 0, 0).unwrap();
+        w.create_file(pdir, "orphan.bin", 0o644, 0, 0, &vec![0xc3u8; 4096])
+            .unwrap();
+        let _s2 = w.create_snapshot("s2").unwrap();
+        w.create_file(root, "post_s2.txt", 0o644, 0, 0, b"post s2 orphan")
+            .unwrap();
+        w.commit_txg().unwrap();
+
+        assert_eq!(
+            w.rollback_to_snapshot("no_such_snap", false).unwrap_err(),
+            ZfsError::SnapshotNotFound
+        );
+        assert!(w.rollback_to_snapshot("s1", false).is_err());
+
+        let rb = w.rollback_to_snapshot("s1", true).unwrap();
+        assert_eq!(rb.target_snap_obj, s1.snap_obj);
+        assert_eq!(rb.destroyed_snapshots, 1);
+        assert!(rb.freed_blocks > 0);
+
+        // Subsequent forward writes after rollback must preserve s1 immutably.
+        let r_after = w.root_ino();
+        w.create_file(
+            r_after,
+            "forward.txt",
+            0o644,
+            0,
+            0,
+            b"post rollback forward\n",
+        )
+        .unwrap();
+        w.create_snapshot("s3").unwrap();
+
+        let mut dev = w.into_device();
+        assert!(scrub_pool(&mut dev, false).unwrap().is_clean());
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        let snaps = pool.list_snapshots("testpool").unwrap();
+        let snap_names: Vec<&str> = snaps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(snap_names, vec!["s1", "s3"]);
+        assert!(pool.open_dataset("testpool@s2", DatasetKey::None).is_err());
+
+        let ds_head = pool.open_dataset("testpool", DatasetKey::None).unwrap();
+        let fs_head = ZplFilesystem::open(pool.device(), &ds_head).unwrap();
+        assert_eq!(
+            fs_head
+                .read_file_all(fs_head.resolve_path("/keep.txt", true).unwrap())
+                .unwrap(),
+            b"immutable_s1_payload\n"
+        );
+        assert_eq!(
+            fs_head
+                .read_file_all(fs_head.resolve_path("/forward.txt", true).unwrap())
+                .unwrap(),
+            b"post rollback forward\n"
+        );
+        assert!(fs_head.resolve_path("/orphan_dir", true).is_err());
+        assert!(fs_head.resolve_path("/post_s2.txt", true).is_err());
+
+        let ds_s1 = pool.open_dataset("testpool@s1", DatasetKey::None).unwrap();
+        let fs_s1 = ZplFilesystem::open(pool.device(), &ds_s1).unwrap();
+        assert_eq!(
+            fs_s1
+                .read_file_all(fs_s1.resolve_path("/keep.txt", true).unwrap())
+                .unwrap(),
+            b"immutable_s1_payload\n"
+        );
+        assert!(fs_s1.resolve_path("/forward.txt", true).is_err());
+    }
+
+    // 2. Fail-closed clone protection: rollback past a snapshot with an active clone fails,
+    //    while rollback to that cloned snapshot itself succeeds and preserves the clone.
+    {
+        let init = common::build_minimal_synthetic_pool();
+        let mut w = ZfsDatasetWriter::open(VecDevice::new(init), "testpool").unwrap();
+        let root = w.root_ino();
+        w.create_file(root, "f1.txt", 0o644, 0, 0, b"v1").unwrap();
+        w.create_snapshot("s1").unwrap();
+        w.create_file(root, "f2.txt", 0o644, 0, 0, b"v2").unwrap();
+        w.create_snapshot("s2").unwrap();
+        w.create_clone("s2", "c2").unwrap();
+        w.create_file(root, "f3.txt", 0o644, 0, 0, b"v3").unwrap();
+        w.commit_txg().unwrap();
+
+        assert!(w.rollback_to_snapshot("s1", true).is_err());
+        let rb2 = w.rollback_to_snapshot("s2", false).unwrap();
+        assert_eq!(rb2.destroyed_snapshots, 0);
+
+        let mut dev = w.into_device();
+        assert!(scrub_pool(&mut dev, false).unwrap().is_clean());
+        let pool = ZfsPool::open(SliceDevice::new(dev.as_slice())).unwrap();
+        let c2_ds = pool.open_dataset("testpool/c2", DatasetKey::None).unwrap();
+        let c2_fs = ZplFilesystem::open(pool.device(), &c2_ds).unwrap();
+        assert!(c2_fs.resolve_path("/f2.txt", true).is_ok());
+        let h_ds = pool.open_dataset("testpool", DatasetKey::None).unwrap();
+        let h_fs = ZplFilesystem::open(pool.device(), &h_ds).unwrap();
+        assert!(h_fs.resolve_path("/f3.txt", true).is_err());
+    }
+
+    // 3. Encrypted dataset: rollback across change_key preserves new wrapping key & rejects old key.
+    {
+        let key1 = [0x19u8; 32];
+        let key2 = [0x91u8; 32];
+        let disks = common::build_minimal_synthetic_encrypted_raidz_pool(
+            RaidzParity::Raidz1,
+            3,
+            DatasetKey::Raw(&key1),
+        );
+        let rz =
+            RaidzVdev::open(disks.into_iter().map(|b| Some(VecDevice::new(b))).collect()).unwrap();
+        let mut ew =
+            ZfsDatasetWriter::open_with_key(rz, "testpool", DatasetKey::Raw(&key1)).unwrap();
+        let root = ew.root_ino();
+        ew.create_file(root, "secret_s1.txt", 0o600, 0, 0, b"secret s1\n")
+            .unwrap();
+        ew.create_snapshot("enc_s1").unwrap();
+        ew.create_file(root, "secret_post.txt", 0o600, 0, 0, b"secret post\n")
+            .unwrap();
+        ew.change_key(DatasetKey::Raw(&key2)).unwrap();
+        let rb = ew.rollback_to_snapshot("enc_s1", false).unwrap();
+        assert_eq!(rb.destroyed_snapshots, 0);
+
+        let mut rz_out = ew.into_device();
+        let sc =
+            scrub_raidz_pool(&mut rz_out, false, &[("testpool", DatasetKey::Raw(&key2))]).unwrap();
+        assert!(sc.is_clean(), "encrypted RAIDZ1 rollback scrub: {sc:?}");
+        let pool = ZfsPool::open_with_probe(&rz_out, rz_out.leaf_probe().clone()).unwrap();
+        assert!(
+            pool.open_dataset("testpool", DatasetKey::Raw(&key1))
+                .is_err()
+        );
+        let ds = pool
+            .open_dataset("testpool", DatasetKey::Raw(&key2))
+            .unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        assert_eq!(
+            fs.read_file_all(fs.resolve_path("/secret_s1.txt", true).unwrap())
+                .unwrap(),
+            b"secret s1\n"
+        );
+        assert!(fs.resolve_path("/secret_post.txt", true).is_err());
+    }
+
+    // 4. Live OpenZFS 2.4.5 images (`plain.img` + `encraw.img`) rollback + optional export for
+    //    live OpenZFS `zdb -e -bbcc` / `zdb -e -d` / `curie-zfs-oracle verify`.
+    let v2_dir = PathBuf::from("/tmp/curie-zfs-oracle-fixtures-v2");
+    if v2_dir.join("plain.img").is_file() {
+        let plain_bytes = std::fs::read(v2_dir.join("plain.img")).unwrap();
+        let mut pw = ZfsDatasetWriter::open(VecDevice::new(plain_bytes), "plain").unwrap();
+        let root = pw.root_ino();
+        pw.create_file(root, "m5i_keep.txt", 0o644, 0, 0, b"OpenZFS plain s1\n")
+            .unwrap();
+        pw.create_snapshot("m5i_s1").unwrap();
+        pw.create_file(root, "m5i_drop.txt", 0o644, 0, 0, &vec![0x5au8; 8192])
+            .unwrap();
+        pw.create_snapshot("m5i_s2").unwrap();
+        pw.create_file(root, "m5i_drop2.txt", 0o644, 0, 0, b"drop2\n")
+            .unwrap();
+        pw.commit_txg().unwrap();
+
+        assert!(pw.rollback_to_snapshot("m5i_s1", false).is_err());
+        let rb = pw.rollback_to_snapshot("m5i_s1", true).unwrap();
+        assert_eq!(rb.destroyed_snapshots, 1);
+        let r2 = pw.root_ino();
+        pw.create_file(r2, "m5i_forward.txt", 0o644, 0, 0, b"forward ok\n")
+            .unwrap();
+        pw.commit_txg().unwrap();
+        let mut pdev = pw.into_device();
+        if let Ok(out) = std::env::var("MOSS_ZFS_M5I_PLAIN_OUT") {
+            std::fs::write(&out, pdev.as_slice()).unwrap();
+        }
+        assert!(scrub_pool(&mut pdev, false).unwrap().is_clean());
+    }
+
+    if v2_dir.join("encraw.img").is_file() {
+        let orig_key = std::fs::read(v2_dir.join("encrypted-raw.key")).unwrap();
+        let enc_bytes = std::fs::read(v2_dir.join("encraw.img")).unwrap();
+        let rotated = [0x4eu8; 32];
+        let mut ew = ZfsDatasetWriter::open_with_key(
+            VecDevice::new(enc_bytes),
+            "encraw",
+            DatasetKey::Raw(&orig_key),
+        )
+        .unwrap();
+        let root = ew.root_ino();
+        ew.create_file(root, "m5i_enc_keep.txt", 0o600, 0, 0, b"OpenZFS enc s1\n")
+            .unwrap();
+        ew.create_snapshot("m5i_enc_s1").unwrap();
+        ew.create_file(root, "m5i_enc_drop.txt", 0o600, 0, 0, &vec![0x7eu8; 8192])
+            .unwrap();
+        ew.create_snapshot("m5i_enc_s2").unwrap();
+        ew.change_key(DatasetKey::Raw(&rotated)).unwrap();
+
+        assert!(ew.rollback_to_snapshot("m5i_enc_s1", false).is_err());
+        let rb = ew.rollback_to_snapshot("m5i_enc_s1", true).unwrap();
+        assert_eq!(rb.destroyed_snapshots, 1);
+        let mut edev = ew.into_device();
+        if let (Ok(out_img), Ok(out_key)) = (
+            std::env::var("MOSS_ZFS_M5I_ENCRAW_OUT"),
+            std::env::var("MOSS_ZFS_M5I_KEY_OUT"),
+        ) {
+            std::fs::write(&out_img, edev.as_slice()).unwrap();
+            std::fs::write(&out_key, rotated).unwrap();
+        }
+        let sc = scrub_pool_with_keys(
+            &mut edev,
+            false,
+            &[
+                ("encraw", DatasetKey::Raw(&rotated)),
+                ("encraw/child", DatasetKey::Raw(&orig_key)),
+            ],
+        )
+        .unwrap();
+        assert!(sc.is_clean(), "encraw rollback scrub failed: {sc:?}");
+    }
+}

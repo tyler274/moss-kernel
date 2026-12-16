@@ -434,3 +434,117 @@ fn crash_chaos_raidz2_mid_txg_recovery() {
         );
     }
 }
+
+#[test]
+fn crash_prefix_atomic_snapshot_rollback() {
+    let init_img = common::build_minimal_synthetic_pool();
+    let mut writer =
+        ZfsDatasetWriter::open(VecDevice::new(init_img), "testpool").expect("open writer");
+    let root = writer.root_ino();
+    let ino_a = writer
+        .create_file(root, "keep.txt", 0o644, 0, 0, b"snapshot_s1_data\n")
+        .expect("create keep.txt");
+    let s1 = writer.create_snapshot("s1").expect("create s1");
+
+    // Intermediate writes + s2 + more writes
+    writer
+        .write_file(ino_a, 0, b"mutated_in_s2_!!!\n")
+        .expect("overwrite keep.txt");
+    let dir_post = writer
+        .create_dir(root, "post_s1_dir", 0o755, 0, 0)
+        .expect("create post_s1_dir");
+    writer
+        .create_file(dir_post, "orphan.bin", 0o644, 0, 0, &vec![0xabu8; 4096])
+        .expect("create orphan.bin");
+    let s2 = writer.create_snapshot("s2").expect("create s2");
+    writer
+        .create_file(root, "after_s2.txt", 0o644, 0, 0, b"after s2\n")
+        .expect("create after_s2");
+    let txg_pre_rb = writer.commit_txg().expect("commit after_s2").committed_txg;
+    assert_eq!(
+        s1.txg_summary.committed_txg + 1,
+        s2.txg_summary.committed_txg
+    );
+
+    let pre_rb_img = writer.into_device().into_inner();
+    let mut rec_writer =
+        ZfsDatasetWriter::open(RecordingDevice::new(pre_rb_img.clone()), "testpool")
+            .expect("open recording writer");
+    // Fail-closed check: non-recursive rollback when s2 exists must leave image untouched.
+    assert!(rec_writer.rollback_to_snapshot("s1", false).is_err());
+    assert!(rec_writer.into_device().take_writes().is_empty());
+
+    let mut rec_writer =
+        ZfsDatasetWriter::open(RecordingDevice::new(pre_rb_img.clone()), "testpool")
+            .expect("reopen recording writer");
+    let rb = rec_writer
+        .rollback_to_snapshot("s1", true)
+        .expect("recursive rollback to s1");
+    assert_eq!(rb.destroyed_snapshots, 1);
+    assert!(rb.freed_blocks > 0);
+    let rb_txg = rb.txg_summary.committed_txg;
+    assert_eq!(rb_txg, txg_pre_rb + 1);
+
+    let mut rec = rec_writer.into_device();
+    let writes = rec.take_writes();
+    assert!(!writes.is_empty());
+    let dev_size = pre_rb_img.len() as u64;
+    let first_ub_idx = writes
+        .iter()
+        .position(|w| is_uberblock_ring_write(dev_size, w.offset))
+        .expect("rollback TXG must write uberblocks");
+    assert!(first_ub_idx > 0);
+
+    // Every prefix BEFORE uberblock commit must recover pre-rollback state (TXG txg_pre_rb, s2 + post_s1_dir intact).
+    for prefix in 0..=first_ub_idx {
+        let mut crashed = pre_rb_img.clone();
+        for w in &writes[..prefix] {
+            let off = w.offset as usize;
+            crashed[off..off + w.data.len()].copy_from_slice(&w.data);
+        }
+        if prefix < first_ub_idx {
+            let torn = &writes[prefix];
+            let cut = (torn.data.len() / 2).max(1).min(torn.data.len() - 1);
+            let off = torn.offset as usize;
+            crashed[off..off + cut].copy_from_slice(&torn.data[..cut]);
+        }
+        let pool = ZfsPool::open(SliceDevice::new(&crashed)).expect("open pre-rb crashed");
+        assert_eq!(pool.txg(), txg_pre_rb);
+        let snaps = pool.list_snapshots("testpool").unwrap();
+        assert_eq!(snaps.len(), 2);
+        let ds = pool.open_dataset("testpool", DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        assert!(fs.resolve_path("/post_s1_dir/orphan.bin", true).is_ok());
+        assert!(fs.resolve_path("/after_s2.txt", true).is_ok());
+        let mut sc = VecDevice::new(crashed);
+        assert!(scrub_pool(&mut sc, false).unwrap().is_clean());
+    }
+
+    // Post-uberblock commit must elect rb_txg with s1 restored, s2 destroyed, post-snap files gone, and writable forward.
+    let mut committed = pre_rb_img;
+    for w in &writes[..=first_ub_idx] {
+        let off = w.offset as usize;
+        committed[off..off + w.data.len()].copy_from_slice(&w.data);
+    }
+    let pool = ZfsPool::open(SliceDevice::new(&committed)).expect("open committed rollback");
+    assert_eq!(pool.txg(), rb_txg);
+    let snaps = pool.list_snapshots("testpool").unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].name, "s1");
+    let ds = pool.open_dataset("testpool", DatasetKey::None).unwrap();
+    let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+    let k_ino = fs.resolve_path("/keep.txt", true).unwrap();
+    assert_eq!(fs.read_file_all(k_ino).unwrap(), b"snapshot_s1_data\n");
+    assert!(fs.resolve_path("/post_s1_dir", true).is_err());
+    assert!(fs.resolve_path("/after_s2.txt", true).is_err());
+
+    let mut follow = ZfsDatasetWriter::open(VecDevice::new(committed), "testpool")
+        .expect("reopen rolled-back pool");
+    let r = follow.root_ino();
+    follow
+        .create_file(r, "post_rb.txt", 0o644, 0, 0, b"clean forward TXG\n")
+        .unwrap();
+    follow.commit_txg().unwrap();
+    let mut final_dev = follow.into_device();
+    assert!(scrub_pool(&mut final_dev, false).unwrap().is_clean());
+}
