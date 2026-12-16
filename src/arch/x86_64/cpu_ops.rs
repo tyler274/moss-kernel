@@ -44,8 +44,6 @@ pub const IA32_TSC_AUX: u32 = 0xC000_0103;
 pub const IA32_PQR_ASSOC: u32 = 0x0000_0C8F;
 /// IA32_L3_MASK_0 MSR base (L3 Cache Allocation Technology CBM per CLOS).
 pub const IA32_L3_MASK_0: u32 = 0x0000_0C90;
-/// IA32_MBA_THRTL_0 MSR base (Memory Bandwidth Allocation delay per CLOS).
-pub const IA32_MBA_THRTL_0: u32 = 0x0000_0D50;
 
 /// IA32_EFER bit 0: System Call Extensions (SCE).
 pub const EFER_SCE: u64 = 1 << 0;
@@ -356,7 +354,8 @@ static LAST_PQR_ASSOC: [AtomicU64; crate::arch::x86_64::percpu::MAX_CPUS] =
 
 /// Probes x86_64 `CPUID` leaves and decodes them through `libkernel::cpu_features`.
 pub fn probe_cpu_features() -> CpuFeatures {
-    let max_leaf = cpuid(0, 0).eax;
+    let leaf0 = cpuid(0, 0);
+    let max_leaf = leaf0.eax;
     let max_ext_leaf = cpuid(0x8000_0000, 0).eax;
 
     let leaf1 = if max_leaf >= 1 {
@@ -379,6 +378,12 @@ pub fn probe_cpu_features() -> CpuFeatures {
         (cpuid(0x0D, 0), cpuid(0x0D, 1))
     } else {
         (CpuidResult::default(), CpuidResult::default())
+    };
+    let has_pqm = (leaf7.ebx & (1 << 12)) != 0;
+    let leaf0f_0 = if max_leaf >= 0x0F && has_pqm {
+        cpuid(0x0F, 0)
+    } else {
+        CpuidResult::default()
     };
     let has_pqe = (leaf7.ebx & (1 << 15)) != 0;
     let (leaf10_0, leaf10_1, leaf10_3) = if max_leaf >= 0x10 && has_pqe {
@@ -420,6 +425,9 @@ pub fn probe_cpu_features() -> CpuFeatures {
     CpuFeatures::from_cpuid_raw(CpuidRaw {
         max_leaf,
         max_ext_leaf,
+        leaf0_ebx: leaf0.ebx,
+        leaf0_ecx: leaf0.ecx,
+        leaf0_edx: leaf0.edx,
         leaf1_ebx: leaf1.ebx,
         leaf1_ecx: leaf1.ecx,
         leaf1_edx: leaf1.edx,
@@ -433,8 +441,11 @@ pub fn probe_cpu_features() -> CpuFeatures {
         leaf0d_0_edx: leaf0d_0.edx,
         leaf0d_1_eax: leaf0d_1.eax,
         leaf0d_1_ebx: leaf0d_1.ebx,
+        leaf0f_0_ebx: leaf0f_0.ebx,
+        leaf0f_0_edx: leaf0f_0.edx,
         leaf10_0_ebx: leaf10_0.ebx,
         leaf10_1_eax: leaf10_1.eax,
+        leaf10_1_ecx: leaf10_1.ecx,
         leaf10_1_edx: leaf10_1.edx,
         leaf10_3_eax: leaf10_3.eax,
         leaf10_3_edx: leaf10_3.edx,
@@ -592,11 +603,11 @@ pub fn program_qos_policy(
         unsafe { wrmsr(IA32_L3_MASK_0 + (clos_id as u32), cbm as u64) };
     }
     if let Some(delay) = mba_delay_pct
-        && features.flags.contains(CpuFeatureFlags::MBA)
+        && let Some(mba_base) = features.mba_msr_base()
         && clos_id <= features.mba_cos_max
     {
         let clamped = delay.min(features.mba_max_delay_pct);
-        unsafe { wrmsr(IA32_MBA_THRTL_0 + (clos_id as u32), clamped as u64) };
+        unsafe { wrmsr(mba_base + (clos_id as u32), clamped as u64) };
     }
     apply_task_qos(clos_id, rmid);
 }

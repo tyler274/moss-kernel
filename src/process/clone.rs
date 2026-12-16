@@ -242,9 +242,12 @@ pub async fn sys_clone(
                         .in_user_ns
                         .load(core::sync::atomic::Ordering::Acquire),
                 ),
-                partition_id: core::sync::atomic::AtomicU32::new(
+                partition_handle: SpinLock::new(
+                    current_task.partition_handle.lock_save_irq().clone(),
+                ),
+                qos_packed: core::sync::atomic::AtomicU32::new(
                     current_task
-                        .partition_id
+                        .qos_packed
                         .load(core::sync::atomic::Ordering::Acquire),
                 ),
                 fault_recovery: SpinLock::new(super::partition::TaskFaultRecovery::default()),

@@ -271,8 +271,10 @@ pub struct Task {
     pub in_user_ns: AtomicBool,
     /// Optional per-task private mount namespace table (`unshare(CLONE_NEWNS)`).
     pub mount_ns: SpinLock<Option<Arc<SpinLock<crate::fs::MountNamespace>>>>,
-    /// INTEGRITY-style isolation partition ID (`0` = root partition).
-    pub partition_id: core::sync::atomic::AtomicU32,
+    /// Shared INTEGRITY-style isolation partition record (`PartitionId(0)` = root).
+    pub partition_handle: SpinLock<Arc<partition::PartitionRecord>>,
+    /// Lock-free packed `(clos_id << 16) | rmid` for `context_switch` (`M6.5d`).
+    pub qos_packed: core::sync::atomic::AtomicU32,
     /// Per-task `RT-M6.4` fault recovery policy, checkpoint, and budget.
     pub fault_recovery: SpinLock<partition::TaskFaultRecovery>,
 }

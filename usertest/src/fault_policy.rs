@@ -202,7 +202,7 @@ fn test_kdebug_partition_telemetry() {
     );
     #[cfg(target_arch = "x86_64")]
     assert!(
-        kdebug.contains("qos: pqe="),
+        kdebug.contains("qos: vendor=") && kdebug.contains("pqe="),
         "missing x86_64 CPU QoS line in /proc/kdebug:\n{kdebug}"
     );
 }

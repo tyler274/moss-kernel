@@ -1,4 +1,10 @@
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(target_arch = "x86_64")]
@@ -16,6 +22,9 @@ use crate::process::ctx::UserCtx;
 use crate::process::thread_group::signal::{SigId, SigSet};
 use crate::sync::{OnceLock, SpinLock};
 use libkernel::proc::caps::CapabilitiesFlags;
+
+/// Maximum number of concurrent non-root user partitions retained globally.
+const MAX_PARTITIONS: usize = 4096;
 
 /// Outcome of consulting a task's `RT-M6.4` [`FaultPolicy`] on a synchronous
 /// Ring-3 fault (`#PF`, `#GP`, `#UD`, `#DE`, `#AC`).
@@ -64,6 +73,8 @@ pub struct PartitionRecord {
     pub caps: SpinLock<PartitionCaps>,
     pub policy: SpinLock<FaultPolicy>,
     pub qos: SpinLock<PartitionQosPolicy>,
+    /// Packed `(clos_id << 16) | rmid` for lock-free `context_switch` reads.
+    pub qos_packed: AtomicU32,
     pub quota: SpinLock<PartitionQuota>,
     pub health: SpinLock<HealthStatus>,
 }
@@ -83,88 +94,102 @@ impl PartitionRecord {
             caps: SpinLock::new(caps),
             policy: SpinLock::new(FaultPolicy::FailClosed),
             qos: SpinLock::new(PartitionQosPolicy::default()),
+            qos_packed: AtomicU32::new(0),
             quota: SpinLock::new(quota),
             health: SpinLock::new(HealthStatus::default()),
         }
     }
 }
 
-static PARTITIONS: OnceLock<SpinLock<BTreeMap<u32, Arc<PartitionRecord>>>> = OnceLock::new();
+static ROOT_PARTITION: OnceLock<Arc<PartitionRecord>> = OnceLock::new();
+static PARTITIONS: OnceLock<SpinLock<BTreeMap<u32, Weak<PartitionRecord>>>> = OnceLock::new();
 static NEXT_PARTITION_ID: AtomicU32 = AtomicU32::new(1);
 
-fn registry() -> &'static SpinLock<BTreeMap<u32, Arc<PartitionRecord>>> {
-    PARTITIONS.get_or_init(|| {
-        let mut map = BTreeMap::new();
-        map.insert(
-            PartitionId::ROOT.raw(),
+/// Returns the shared system root partition (`PartitionId(0)`).
+pub fn root_partition() -> Arc<PartitionRecord> {
+    ROOT_PARTITION
+        .get_or_init(|| {
             Arc::new(PartitionRecord::new(
                 PartitionId::ROOT,
                 String::from("kernel-root"),
                 0,
                 PartitionCaps::ROOT_ALL,
                 PartitionQuota::unbounded(),
-            )),
-        );
+            ))
+        })
+        .clone()
+}
+
+fn registry() -> &'static SpinLock<BTreeMap<u32, Weak<PartitionRecord>>> {
+    PARTITIONS.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        map.insert(PartitionId::ROOT.raw(), Arc::downgrade(&root_partition()));
         SpinLock::new(map)
     })
 }
 
-/// Returns the [`PartitionRecord`] for `id`, falling back to the root partition.
-pub fn get_partition(id: PartitionId) -> Arc<PartitionRecord> {
-    let reg = registry().lock_save_irq();
-    reg.get(&id.raw())
-        .cloned()
-        .or_else(|| reg.get(&PartitionId::ROOT.raw()).cloned())
-        .expect("root partition 0 must exist")
+fn alloc_partition_id(reg: &BTreeMap<u32, Weak<PartitionRecord>>) -> Result<PartitionId> {
+    for _ in 0..=MAX_PARTITIONS {
+        let cand = NEXT_PARTITION_ID.fetch_add(1, Ordering::Relaxed);
+        if cand != 0 && !reg.contains_key(&cand) {
+            return Ok(PartitionId(cand));
+        }
+    }
+    Err(KernelError::NoMemory)
 }
 
 /// Returns the partition bound to `task`.
+#[inline]
 pub fn partition_for_task(task: &Task) -> Arc<PartitionRecord> {
-    get_partition(PartitionId(task.partition_id.load(Ordering::Acquire)))
+    task.partition_handle.lock_save_irq().clone()
 }
 
-/// Returns the active `(clos_id, rmid)` QoS tag for `task`'s partition (`M6.5d`).
+/// Lock-free O(1) `(clos_id, rmid)` QoS read for x86_64 `context_switch` (`M6.5d`).
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn task_qos_ids(task: &Task) -> (u16, u16) {
-    let id = task.partition_id.load(Ordering::Acquire);
-    if id == PartitionId::ROOT.raw() {
-        return (0, 0);
-    }
-    let reg = registry().lock_save_irq();
-    if let Some(p) = reg.get(&id) {
-        let qos = *p.qos.lock_save_irq();
-        (qos.clos_id, qos.rmid)
-    } else {
-        (0, 0)
-    }
+    let packed = task.qos_packed.load(Ordering::Relaxed);
+    ((packed >> 16) as u16, (packed & 0xFFFF) as u16)
 }
 
 /// Ensures `task` has its own non-root partition record when opting into
-/// `RT-M6.4` fault recovery or `M6.5d` QoS control.
-pub fn ensure_user_partition(task: &Task) -> Arc<PartitionRecord> {
-    let existing = task.partition_id.load(Ordering::Acquire);
-    if existing != PartitionId::ROOT.raw() {
-        return get_partition(PartitionId(existing));
+/// `RT-M6.4` fault recovery or `M6.5d` QoS control, automatically reaping
+/// exited partitions and bounding active partitions to `MAX_PARTITIONS`.
+pub fn ensure_user_partition(task: &Task) -> Result<Arc<PartitionRecord>> {
+    {
+        let current = task.partition_handle.lock_save_irq();
+        if current.id != PartitionId::ROOT {
+            return Ok(current.clone());
+        }
     }
 
     let tgid = task.process.tgid.value() as u64;
-    let creds = task.creds.lock_save_irq();
     let mut caps = PartitionCaps::USER_DEFAULT;
-    if creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN) {
-        caps = PartitionCaps::ROOT_ALL;
+    {
+        let creds = task.creds.lock_save_irq();
+        if creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN) {
+            caps = PartitionCaps::ROOT_ALL;
+        }
     }
-    drop(creds);
 
-    let new_id = PartitionId(NEXT_PARTITION_ID.fetch_add(1, Ordering::Relaxed));
+    let mut reg = registry().lock_save_irq();
+    // Reap dead Weak partition entries left by exited tasks before admitting a new one.
+    reg.retain(|&id, weak| id == PartitionId::ROOT.raw() || weak.strong_count() > 0);
+    if reg.len() >= MAX_PARTITIONS {
+        return Err(KernelError::NoMemory);
+    }
+
+    let new_id = alloc_partition_id(&reg)?;
     let name = format!("tgid-{tgid}");
     // Default per-partition telemetry quota (64 MiB soft tracking budget).
     let quota = PartitionQuota::bounded(64 * 1024 * 1024);
     let rec = Arc::new(PartitionRecord::new(new_id, name, tgid, caps, quota));
+    reg.insert(new_id.raw(), Arc::downgrade(&rec));
+    drop(reg);
 
-    registry().lock_save_irq().insert(new_id.raw(), rec.clone());
-    task.partition_id.store(new_id.raw(), Ordering::Release);
-    rec
+    *task.partition_handle.lock_save_irq() = rec.clone();
+    task.qos_packed.store(0, Ordering::Release);
+    Ok(rec)
 }
 
 #[inline]
@@ -198,7 +223,7 @@ pub fn configure_fault_policy(
     arg4: u64,
 ) -> Result<usize> {
     let policy = FaultPolicy::from_raw(raw_policy).ok_or(KernelError::InvalidValue)?;
-    let part = ensure_user_partition(task);
+    let part = ensure_user_partition(task)?;
     if policy.allows_recovery()
         && !part
             .caps
@@ -209,6 +234,8 @@ pub fn configure_fault_policy(
     }
 
     let mut fr = task.fault_recovery.lock_save_irq();
+    // Always discard any unconsumed recovery frame across policy transitions.
+    fr.pending_recovered_ctx = None;
 
     match policy {
         FaultPolicy::FailClosed | FaultPolicy::PosixSigsegv | FaultPolicy::Userfaultfd => {
@@ -275,6 +302,15 @@ pub fn arm_checkpoint(
     custom_rip: u64,
     custom_rsp: u64,
 ) -> Result<usize> {
+    let part = ensure_user_partition(task)?;
+    if !part
+        .caps
+        .lock_save_irq()
+        .contains(PartitionCaps::FAULT_RECOVERY)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+
     if custom_rip != 0 {
         if !is_valid_user_addr(custom_rip) {
             return Err(KernelError::InvalidValue);
@@ -308,7 +344,7 @@ pub fn configure_partition_qos(
             .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)?;
     }
 
-    let part = ensure_user_partition(task);
+    let part = ensure_user_partition(task)?;
     if !part
         .caps
         .lock_save_irq()
@@ -328,27 +364,42 @@ pub fn configure_partition_qos(
     #[cfg(target_arch = "x86_64")]
     {
         let features = crate::arch::x86_64::cpu_ops::cpu_features();
+        if raw_cbm_mask != 0 && features.flags.contains(CpuFeatureFlags::CAT_L3) {
+            let mask = features
+                .sanitize_cat_l3_mask(raw_cbm_mask)
+                .ok_or(KernelError::InvalidValue)?;
+            policy.l3_cbm_mask = mask;
+        }
         if let Some(eff_clos) = features.effective_clos_id(clos_id) {
+            let eff_rmid = features.clamp_rmid(rmid);
             policy.clos_id = eff_clos;
-            let sanitized_cbm = if raw_cbm_mask != 0 {
-                features.sanitize_cat_l3_mask(raw_cbm_mask)
+            policy.rmid = eff_rmid;
+            let sanitized_cbm = (raw_cbm_mask != 0
+                && features.flags.contains(CpuFeatureFlags::CAT_L3))
+            .then_some(policy.l3_cbm_mask);
+            let clamped_mba = if mba_delay_pct != 0 && features.mba_msr_base().is_some() {
+                let d = mba_delay_pct.min(features.mba_max_delay_pct);
+                policy.mba_delay_pct = d;
+                Some(d)
             } else {
                 None
             };
-            if let Some(mask) = sanitized_cbm {
-                policy.l3_cbm_mask = mask;
-            }
             crate::arch::x86_64::cpu_ops::program_qos_policy(
                 eff_clos,
-                rmid,
+                eff_rmid,
                 sanitized_cbm,
-                (mba_delay_pct != 0 && features.flags.contains(CpuFeatureFlags::MBA))
-                    .then_some(mba_delay_pct),
+                clamped_mba,
             );
+        } else {
+            policy.clos_id = 0;
+            policy.rmid = 0;
         }
     }
 
+    let packed = ((policy.clos_id as u32) << 16) | (policy.rmid as u32);
     *part.qos.lock_save_irq() = policy;
+    part.qos_packed.store(packed, Ordering::Release);
+    task.qos_packed.store(packed, Ordering::Release);
     {
         let mut h = part.health.lock_save_irq();
         h.qos_updates = h.qos_updates.saturating_add(1);
@@ -468,9 +519,12 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
         let f = crate::arch::x86_64::cpu_ops::cpu_features();
         writeln!(
             w,
-            "qos: pqe={} pqm={} cat_l3={} mba={} cbm_bits={} cat_cos_max={} mba_cos_max={}",
+            "qos: vendor={:?} pqe={} pqm={} pqm_l3={} max_rmid={} cat_l3={} mba={} cbm_bits={} cat_cos_max={} mba_cos_max={}",
+            f.vendor,
             f.flags.contains(CpuFeatureFlags::PQE),
             f.flags.contains(CpuFeatureFlags::PQM),
+            f.pqm_l3_supported,
+            f.pqm_max_rmid,
             f.flags.contains(CpuFeatureFlags::CAT_L3),
             f.flags.contains(CpuFeatureFlags::MBA),
             f.cat_l3_cbm_bits,
@@ -479,8 +533,11 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
         )?;
     }
 
-    let snapshot: Vec<Arc<PartitionRecord>> =
-        registry().lock_save_irq().values().cloned().collect();
+    let snapshot: Vec<Arc<PartitionRecord>> = {
+        let mut reg = registry().lock_save_irq();
+        reg.retain(|&id, weak| id == PartitionId::ROOT.raw() || weak.strong_count() > 0);
+        reg.values().filter_map(Weak::upgrade).collect()
+    };
     writeln!(w, "partitions: count={}", snapshot.len())?;
     for part in snapshot {
         let policy = *part.policy.lock_save_irq();

@@ -129,12 +129,27 @@ impl BitAnd for CpuFeatureFlags {
     }
 }
 
+/// x86_64 CPU vendor decoded from `CPUID.0` (`EBX`/`EDX`/`ECX`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpuVendor {
+    /// Unknown or unrecognized vendor string.
+    #[default]
+    Unknown,
+    /// `GenuineIntel`.
+    Intel,
+    /// `AuthenticAMD`.
+    Amd,
+}
+
 /// Raw CPUID register snapshot consumed by [`CpuFeatures::from_cpuid_raw`].
 #[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuidRaw {
     pub max_leaf: u32,
     pub max_ext_leaf: u32,
+    pub leaf0_ebx: u32,
+    pub leaf0_ecx: u32,
+    pub leaf0_edx: u32,
     pub leaf1_ebx: u32,
     pub leaf1_ecx: u32,
     pub leaf1_edx: u32,
@@ -148,8 +163,11 @@ pub struct CpuidRaw {
     pub leaf0d_0_edx: u32,
     pub leaf0d_1_eax: u32,
     pub leaf0d_1_ebx: u32,
+    pub leaf0f_0_ebx: u32,
+    pub leaf0f_0_edx: u32,
     pub leaf10_0_ebx: u32,
     pub leaf10_1_eax: u32,
+    pub leaf10_1_ecx: u32,
     pub leaf10_1_edx: u32,
     pub leaf10_3_eax: u32,
     pub leaf10_3_edx: u32,
@@ -213,13 +231,17 @@ pub enum OneShotTimerMode {
 #[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuFeatures {
+    pub vendor: CpuVendor,
     pub flags: CpuFeatureFlags,
     pub clflush_size: u16,
     pub hw_xcr0_mask: u64,
     pub xsave_max_size: usize,
     pub xsaves_compacted_size: usize,
+    pub pqm_l3_supported: bool,
+    pub pqm_max_rmid: u16,
     pub cat_l3_cbm_bits: u8,
     pub cat_l3_cos_max: u16,
+    pub cat_l3_noncontiguous_cbm: bool,
     pub mba_max_delay_pct: u16,
     pub mba_cos_max: u16,
 }
@@ -227,6 +249,19 @@ pub struct CpuFeatures {
 impl CpuFeatures {
     /// Decodes a [`CpuidRaw`] snapshot into a validated [`CpuFeatures`] record.
     pub const fn from_cpuid_raw(raw: CpuidRaw) -> Self {
+        let vendor = if raw.leaf0_ebx == 0x6874_7541
+            && raw.leaf0_edx == 0x6974_6E65
+            && raw.leaf0_ecx == 0x444D_4163
+        {
+            CpuVendor::Amd
+        } else if raw.leaf0_ebx == 0x756E_6547
+            && raw.leaf0_edx == 0x4965_6E69
+            && raw.leaf0_ecx == 0x6C65_746E
+        {
+            CpuVendor::Intel
+        } else {
+            CpuVendor::Unknown
+        };
         let mut bits: u64 = 0;
 
         let clflush_size = if raw.max_leaf >= 1 {
@@ -380,10 +415,26 @@ impl CpuFeatures {
             bits |= CpuFeatureFlags::CLZERO.bits();
         }
 
-        // M6.5d: AMD/Intel Platform QoS Enforcement (`IA32_PQR_ASSOC`, `CAT_L3`, `MBA`)
-        // gated strictly on CPUID.07H.0:EBX[15] (PQE) and CPUID.10H geometry.
+        // M6.5d: AMD/Intel Platform QoS Monitoring (`CPUID.0FH.0`) & Enforcement
+        // (`IA32_PQR_ASSOC`, `CAT_L3`, `MBA`) gated strictly on `CPUID` leaves.
+        let mut pqm_l3_supported = false;
+        let mut pqm_max_rmid: u16 = 0;
+        if (bits & CpuFeatureFlags::PQM.bits()) != 0
+            && raw.max_leaf >= 0x0F
+            && (raw.leaf0f_0_edx & (1 << 1)) != 0
+        {
+            pqm_l3_supported = true;
+            // `IA32_PQR_ASSOC[9:0]` holds a 10-bit RMID on both AMD and Intel.
+            pqm_max_rmid = if raw.leaf0f_0_ebx > 0x3FF {
+                0x3FF
+            } else {
+                raw.leaf0f_0_ebx as u16
+            };
+        }
+
         let mut cat_l3_cbm_bits: u8 = 0;
         let mut cat_l3_cos_max: u16 = 0;
+        let mut cat_l3_noncontiguous_cbm = false;
         let mut mba_max_delay_pct: u16 = 0;
         let mut mba_cos_max: u16 = 0;
         if (bits & CpuFeatureFlags::PQE.bits()) != 0 && raw.max_leaf >= 0x10 {
@@ -392,6 +443,8 @@ impl CpuFeatures {
                 let cbm_len = ((raw.leaf10_1_eax & 0x1F) + 1) as u8;
                 cat_l3_cbm_bits = if cbm_len > 32 { 32 } else { cbm_len };
                 cat_l3_cos_max = (raw.leaf10_1_edx & 0xFFFF) as u16;
+                cat_l3_noncontiguous_cbm =
+                    matches!(vendor, CpuVendor::Amd) || (raw.leaf10_1_ecx & (1 << 3)) != 0;
             }
             if (raw.leaf10_0_ebx & (1 << 3)) != 0 {
                 bits |= CpuFeatureFlags::MBA.bits();
@@ -401,13 +454,17 @@ impl CpuFeatures {
         }
 
         Self {
+            vendor,
             flags: CpuFeatureFlags::from_bits_truncate(bits),
             clflush_size,
             hw_xcr0_mask,
             xsave_max_size,
             xsaves_compacted_size,
+            pqm_l3_supported,
+            pqm_max_rmid,
             cat_l3_cbm_bits,
             cat_l3_cos_max,
+            cat_l3_noncontiguous_cbm,
             mba_max_delay_pct,
             mba_cos_max,
         }
@@ -569,25 +626,53 @@ impl CpuFeatures {
         })
     }
 
+    /// Clamps `rmid` to the hardware-supported `CPUID.0FH.0:EBX` maximum RMID
+    /// (returning `0` when L3 PQM monitoring is absent).
+    #[inline]
+    pub const fn clamp_rmid(&self, rmid: u16) -> u16 {
+        if !self.pqm_l3_supported {
+            return 0;
+        }
+        let capped = if rmid > self.pqm_max_rmid {
+            self.pqm_max_rmid
+        } else {
+            rmid
+        };
+        capped & 0x3FF
+    }
+
     /// Computes the hardware `IA32_PQR_ASSOC` (`MSR 0x0C8F`) value for `(clos_id, rmid)`.
     ///
     /// Both AMD PQoS and Intel RDT place `CLOSID` in `bits [63:32]` and
-    /// `RMID` in `bits [9:0]` (if `PQM` is absent, `rmid` is masked to `0`).
+    /// `RMID` in `bits [9:0]` (clamped to `pqm_max_rmid`, or `0` when PQM is absent).
     #[inline]
     pub const fn encode_pqr_assoc(&self, requested_clos: u16, rmid: u16) -> Option<u64> {
         let Some(clos) = self.effective_clos_id(requested_clos) else {
             return None;
         };
-        let eff_rmid = if self.flags.contains(CpuFeatureFlags::PQM) {
-            (rmid as u64) & 0x3FF
-        } else {
-            0
-        };
+        let eff_rmid = self.clamp_rmid(rmid) as u64;
         Some(((clos as u64) << 32) | eff_rmid)
     }
 
-    /// Validates and masks an L3 Cache Bitmask (`CAT_L3`) against `cat_l3_cbm_bits`.
-    /// Returns `None` when `CAT_L3` is unsupported or the resulting mask is zero.
+    /// Returns the vendor-specific MBA throttling MSR base when `MBA` is supported.
+    ///
+    /// AMD (`AuthenticAMD`) uses `0xC000_0200 + clos_id`; Intel (`GenuineIntel`)
+    /// uses `0x0000_0D50 + clos_id`. Unknown vendors return `None`.
+    #[inline]
+    pub const fn mba_msr_base(&self) -> Option<u32> {
+        if !self.flags.contains(CpuFeatureFlags::MBA) {
+            return None;
+        }
+        match self.vendor {
+            CpuVendor::Amd => Some(0xC000_0200),
+            CpuVendor::Intel => Some(0x0000_0D50),
+            CpuVendor::Unknown => None,
+        }
+    }
+
+    /// Validates and masks an L3 Cache Bitmask (`CAT_L3`) against `cat_l3_cbm_bits`,
+    /// enforcing contiguous 1-bits unless AMD or `CPUID.10H.1:ECX[3]` permits
+    /// non-contiguous bitmasks.
     #[inline]
     pub const fn sanitize_cat_l3_mask(&self, raw_mask: u32) -> Option<u32> {
         if !self.flags.contains(CpuFeatureFlags::CAT_L3) || self.cat_l3_cbm_bits == 0 {
@@ -599,7 +684,16 @@ impl CpuFeatures {
             (1u32 << self.cat_l3_cbm_bits) - 1
         };
         let masked = raw_mask & valid_bits;
-        if masked == 0 { None } else { Some(masked) }
+        if masked == 0 {
+            return None;
+        }
+        if !self.cat_l3_noncontiguous_cbm {
+            let shifted = masked >> masked.trailing_zeros();
+            if (shifted & shifted.wrapping_add(1)) != 0 {
+                return None;
+            }
+        }
+        Some(masked)
     }
 }
 
@@ -611,7 +705,10 @@ mod tests {
         CpuidRaw {
             max_leaf: 0x10,
             max_ext_leaf: 0x8000_0026,
-            leaf1_ebx: 8 << 8, // 64-byte CLFLUSH
+            leaf0_ebx: 0x6874_7541,                                   // "Auth"
+            leaf0_ecx: 0x444D_4163,                                   // "cAMD"
+            leaf0_edx: 0x6974_6E65,                                   // "enti"
+            leaf1_ebx: 8 << 8,                                        // 64-byte CLFLUSH
             leaf1_ecx: (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30), // XSAVE|OSXSAVE|AVX|RDRAND (no TSC_DEADLINE)
             leaf1_edx: 1 << 26,                                       // SSE2
             leaf6_eax: 1 << 2,                                        // ARAT
@@ -637,8 +734,11 @@ mod tests {
             leaf0d_0_edx: 0,
             leaf0d_1_eax: (1 << 0) | (1 << 1) | (1 << 3), // XSAVEOPT|XSAVEC|XSAVES
             leaf0d_1_ebx: 2440,
-            leaf10_0_ebx: (1 << 1) | (1 << 3),       // CAT_L3 | MBA
-            leaf10_1_eax: 15,                        // 16 L3 cache ways (16 - 1)
+            leaf0f_0_ebx: 0x1FF,               // max_rmid = 511
+            leaf0f_0_edx: 1 << 1,              // L3 PQM monitoring
+            leaf10_0_ebx: (1 << 1) | (1 << 3), // CAT_L3 | MBA
+            leaf10_1_eax: 15,                  // 16 L3 cache ways (16 - 1)
+            leaf10_1_ecx: 0,
             leaf10_1_edx: 15,                        // 16 CLOS IDs (0..=15)
             leaf10_3_eax: 89,                        // 90% max MBA delay
             leaf10_3_edx: 7,                         // 8 MBA CLOS IDs (0..=7)
@@ -688,12 +788,27 @@ mod tests {
     #[test]
     fn amd_pqos_pqr_assoc_clamping_and_gating() {
         let f = CpuFeatures::from_cpuid_raw(zen5_raw());
+        assert_eq!(f.vendor, CpuVendor::Amd);
         assert!(f.supports_pqr_assoc());
         assert_eq!(f.cat_l3_cbm_bits, 16);
+        assert_eq!(f.pqm_max_rmid, 0x1FF);
+        assert_eq!(f.mba_msr_base(), Some(0xC000_0200));
         assert_eq!(f.effective_clos_id(99), Some(7)); // min(cat=15, mba=7)
         assert_eq!(f.encode_pqr_assoc(5, 0x123), Some((5u64 << 32) | 0x123));
+        assert_eq!(f.encode_pqr_assoc(5, 0x3FF), Some((5u64 << 32) | 0x1FF));
         assert_eq!(f.sanitize_cat_l3_mask(0x000F_FFFF), Some(0xFFFF));
         assert_eq!(f.sanitize_cat_l3_mask(0), None);
+
+        // Intel enforces contiguous CBM unless CPUID.10H.1:ECX[3] is set, and uses 0xD50 MBA MSR.
+        let mut intel_raw = zen5_raw();
+        intel_raw.leaf0_ebx = 0x756E_6547;
+        intel_raw.leaf0_edx = 0x4965_6E69;
+        intel_raw.leaf0_ecx = 0x6C65_746E;
+        let f_intel = CpuFeatures::from_cpuid_raw(intel_raw);
+        assert_eq!(f_intel.vendor, CpuVendor::Intel);
+        assert_eq!(f_intel.mba_msr_base(), Some(0x0000_0D50));
+        assert_eq!(f_intel.sanitize_cat_l3_mask(0b101), None);
+        assert_eq!(f_intel.sanitize_cat_l3_mask(0b1110), Some(0b1110));
 
         let mut no_pqe = zen5_raw();
         no_pqe.leaf7_0_ebx &= !(1 << 15);
@@ -712,6 +827,9 @@ mod kani_proofs {
         CpuidRaw {
             max_leaf: kani::any(),
             max_ext_leaf: kani::any(),
+            leaf0_ebx: kani::any(),
+            leaf0_ecx: kani::any(),
+            leaf0_edx: kani::any(),
             leaf1_ebx: kani::any(),
             leaf1_ecx: kani::any(),
             leaf1_edx: kani::any(),
@@ -725,8 +843,11 @@ mod kani_proofs {
             leaf0d_0_edx: kani::any(),
             leaf0d_1_eax: kani::any(),
             leaf0d_1_ebx: kani::any(),
+            leaf0f_0_ebx: kani::any(),
+            leaf0f_0_edx: kani::any(),
             leaf10_0_ebx: kani::any(),
             leaf10_1_eax: kani::any(),
+            leaf10_1_ecx: kani::any(),
             leaf10_1_edx: kani::any(),
             leaf10_3_eax: kani::any(),
             leaf10_3_edx: kani::any(),
@@ -815,14 +936,26 @@ mod kani_proofs {
                 f.flags.contains(CpuFeatureFlags::CAT_L3) || f.flags.contains(CpuFeatureFlags::MBA)
             );
             let clos = (pqr >> 32) as u16;
+            let eff_rmid = (pqr & 0xFFFF_FFFF) as u16;
             assert!(clos <= req_clos);
-            if !f.flags.contains(CpuFeatureFlags::PQM) {
-                assert_eq!(pqr & 0xFFFF_FFFF, 0);
+            assert!(eff_rmid <= f.pqm_max_rmid);
+            assert!(eff_rmid <= 0x3FF);
+            if !f.pqm_l3_supported {
+                assert_eq!(eff_rmid, 0);
             }
+        }
+        if let Some(mba_base) = f.mba_msr_base() {
+            assert!(f.flags.contains(CpuFeatureFlags::MBA));
+            assert!(matches!(f.vendor, CpuVendor::Amd | CpuVendor::Intel));
+            assert!(mba_base == 0xC000_0200 || mba_base == 0x0000_0D50);
         }
         if let Some(cbm) = f.sanitize_cat_l3_mask(mask) {
             assert!(f.flags.contains(CpuFeatureFlags::CAT_L3));
             assert_ne!(cbm, 0);
+            if !f.cat_l3_noncontiguous_cbm {
+                let s = cbm >> cbm.trailing_zeros();
+                assert_eq!(s & s.wrapping_add(1), 0);
+            }
         }
     }
 }

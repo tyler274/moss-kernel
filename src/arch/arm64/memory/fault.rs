@@ -131,7 +131,8 @@ pub fn handle_mem_fault(ctx: &mut ProcessCtx, exception: Exception, info: AbortI
     match run_mem_fault_handler(ctx.shared().vm.shared_vm(), exception, info, true) {
         Ok(FaultResolution::Resolved) => {}
         Ok(FaultResolution::Denied) => {
-            ctx.task().process.deliver_signal(SigId::SIGSEGV);
+            let fault_va = VA::from_value(info.far.unwrap_or(0) as usize);
+            deliver_sync_fault_signal(ctx.shared(), SigId::SIGSEGV, 1, fault_va);
         }
         Ok(FaultResolution::Deferred(fut)) => {
             let task = ctx.shared().clone();
