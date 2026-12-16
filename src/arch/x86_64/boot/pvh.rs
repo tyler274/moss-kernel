@@ -190,6 +190,15 @@ pub fn get_cmdline() -> Option<&'static str> {
     Some(unsafe { (&*PVH_INFO.get()).cmdline_str() })
 }
 
+/// Returns the parsed PVH physical memory map entries, if PVH boot info was initialized.
+pub fn memmap_entries() -> &'static [HvmMemmapEntry] {
+    if !PVH_INFO_READY.load(Ordering::Acquire) {
+        return &[];
+    }
+    // SAFETY: `PVH_INFO` is immutable once `PVH_INFO_READY` is true.
+    unsafe { (&*PVH_INFO.get()).memmap_entries() }
+}
+
 /// Returns `true` when Moss was booted via the UEFI EFI-stub (`moss-uefi`).
 pub fn is_uefi_boot() -> bool {
     if !PVH_INFO_READY.load(Ordering::Acquire) {

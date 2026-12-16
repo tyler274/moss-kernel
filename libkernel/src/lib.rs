@@ -61,6 +61,7 @@ pub mod fpu_state;
 #[cfg(feature = "fs")]
 pub mod fs;
 pub mod memory;
+pub mod pci;
 #[cfg(feature = "fs")]
 pub mod pod;
 #[cfg(feature = "proc")]

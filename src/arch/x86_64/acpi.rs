@@ -8,6 +8,79 @@ use core::{
 };
 
 use super::{cpu_ops, percpu::MAX_CPUS};
+use libkernel::pci::EcamSegment;
+
+/// Maximum number of PCIe ECAM allocation segments tracked from ACPI `MCFG`.
+pub const MAX_ECAM_SEGMENTS: usize = 4;
+
+/// Parsed ACPI `FADT` (`FACP`) power-management and reset descriptors.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FadtInfo {
+    pub present: bool,
+    pub pm_timer_blk: u32,
+    pub flags: u32,
+    pub reset_reg_space: u8,
+    pub reset_reg_addr: u64,
+    pub reset_value: u8,
+}
+
+/// Physical location of an optional ACPI IOMMU table (`IVRS` for AMD-Vi or
+/// `DMAR` for Intel VT-d).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AcpiTableSpan {
+    pub phys_addr: u64,
+    pub length: u32,
+}
+
+/// Discovered ACPI platform tables (`MCFG`, `FADT`, `IVRS`, `DMAR`).
+#[derive(Clone, Copy, Debug)]
+pub struct AcpiTables {
+    pub ecam_count: usize,
+    pub ecam_segments: [EcamSegment; MAX_ECAM_SEGMENTS],
+    pub fadt: FadtInfo,
+    pub ivrs: Option<AcpiTableSpan>,
+    pub dmar: Option<AcpiTableSpan>,
+}
+
+impl AcpiTables {
+    const fn empty() -> Self {
+        Self {
+            ecam_count: 0,
+            ecam_segments: [EcamSegment {
+                base_phys: 0,
+                segment: 0,
+                start_bus: 0,
+                end_bus: 0,
+            }; MAX_ECAM_SEGMENTS],
+            fadt: FadtInfo {
+                present: false,
+                pm_timer_blk: 0,
+                flags: 0,
+                reset_reg_space: 0,
+                reset_reg_addr: 0,
+                reset_value: 0,
+            },
+            ivrs: None,
+            dmar: None,
+        }
+    }
+
+    /// Returns the discovered PCIe ECAM allocation windows from ACPI `MCFG`.
+    #[inline]
+    pub fn ecam_segments(&self) -> &[EcamSegment] {
+        &self.ecam_segments[..self.ecam_count]
+    }
+}
+
+static ACPI_TABLES: SyncUnsafeCell<AcpiTables> = SyncUnsafeCell::new(AcpiTables::empty());
+
+/// Returns the ACPI platform tables (`MCFG`, `FADT`, `IVRS`, `DMAR`) discovered
+/// during early boot.
+#[inline]
+pub fn tables() -> &'static AcpiTables {
+    // SAFETY: `ACPI_TABLES` is written once during single-core early boot before APs start.
+    unsafe { &*ACPI_TABLES.get() }
+}
 
 /// Upper bound of the early bootstrap 4 GiB identity mapping.
 const EARLY_IDENTITY_LIMIT: usize = 0x1_0000_0000;
@@ -206,7 +279,11 @@ unsafe fn find_rsdp(rsdp_hint: usize) -> Option<(u8, u32, u64)> {
     None
 }
 
-unsafe fn find_madt(rsdp_hint: usize) -> Option<usize> {
+unsafe fn find_acpi_table(
+    rsdp_hint: usize,
+    sig: &[u8; 4],
+    min_len: usize,
+) -> Option<(usize, usize)> {
     let (revision, rsdt_pa, xsdt_pa) = unsafe { find_rsdp(rsdp_hint)? };
 
     // Prefer XSDT when ACPI 2.0+ provides a valid address within early identity memory.
@@ -218,10 +295,10 @@ unsafe fn find_madt(rsdp_hint: usize) -> Option<usize> {
                 let entries = (len - 36) / 8;
                 for i in 0..entries {
                     let sdt_pa = unsafe { read_u64_le(xsdt + 36 + i * 8) } as usize;
-                    if unsafe { matches_sig(sdt_pa, b"APIC") } {
+                    if unsafe { matches_sig(sdt_pa, sig) } {
                         let sdt_len = unsafe { read_u32_le(sdt_pa + 4) } as usize;
-                        if sdt_len >= 44 && unsafe { checksum_ok(sdt_pa, sdt_len) } {
-                            return Some(sdt_pa);
+                        if sdt_len >= min_len && unsafe { checksum_ok(sdt_pa, sdt_len) } {
+                            return Some((sdt_pa, sdt_len));
                         }
                     }
                 }
@@ -237,10 +314,10 @@ unsafe fn find_madt(rsdp_hint: usize) -> Option<usize> {
                 let entries = (len - 36) / 4;
                 for i in 0..entries {
                     let sdt_pa = unsafe { read_u32_le(rsdt + 36 + i * 4) } as usize;
-                    if unsafe { matches_sig(sdt_pa, b"APIC") } {
+                    if unsafe { matches_sig(sdt_pa, sig) } {
                         let sdt_len = unsafe { read_u32_le(sdt_pa + 4) } as usize;
-                        if sdt_len >= 44 && unsafe { checksum_ok(sdt_pa, sdt_len) } {
-                            return Some(sdt_pa);
+                        if sdt_len >= min_len && unsafe { checksum_ok(sdt_pa, sdt_len) } {
+                            return Some((sdt_pa, sdt_len));
                         }
                     }
                 }
@@ -249,6 +326,63 @@ unsafe fn find_madt(rsdp_hint: usize) -> Option<usize> {
     }
 
     None
+}
+
+unsafe fn find_madt(rsdp_hint: usize) -> Option<usize> {
+    unsafe { find_acpi_table(rsdp_hint, b"APIC", 44).map(|(pa, _)| pa) }
+}
+
+unsafe fn discover_platform_tables(rsdp_hint: usize) -> AcpiTables {
+    let mut out = AcpiTables::empty();
+
+    // Parse PCIe MCFG (36B ACPI header + 8B reserved + N * 16B allocation entries).
+    if let Some((mcfg_pa, mcfg_len)) = unsafe { find_acpi_table(rsdp_hint, b"MCFG", 44) } {
+        let mut off = 44usize;
+        while off + 16 <= mcfg_len && out.ecam_count < MAX_ECAM_SEGMENTS {
+            let base_phys = unsafe { read_u64_le(mcfg_pa + off) };
+            let segment = unsafe { read_u16_le(mcfg_pa + off + 8) };
+            let start_bus = unsafe { read_u8(mcfg_pa + off + 10) };
+            let end_bus = unsafe { read_u8(mcfg_pa + off + 11) };
+            if base_phys != 0 && start_bus <= end_bus {
+                out.ecam_segments[out.ecam_count] = EcamSegment {
+                    base_phys,
+                    segment,
+                    start_bus,
+                    end_bus,
+                };
+                out.ecam_count += 1;
+            }
+            off += 16;
+        }
+    }
+
+    // Parse FADT (`FACP`) for PM timer port, flags, and ACPI reset register.
+    if let Some((fadt_pa, fadt_len)) = unsafe { find_acpi_table(rsdp_hint, b"FACP", 116) } {
+        out.fadt.present = true;
+        out.fadt.pm_timer_blk = unsafe { read_u32_le(fadt_pa + 76) };
+        out.fadt.flags = unsafe { read_u32_le(fadt_pa + 112) };
+        if fadt_len >= 129 {
+            out.fadt.reset_reg_space = unsafe { read_u8(fadt_pa + 116) };
+            out.fadt.reset_reg_addr = unsafe { read_u64_le(fadt_pa + 120) };
+            out.fadt.reset_value = unsafe { read_u8(fadt_pa + 128) };
+        }
+    }
+
+    // Record AMD-Vi `IVRS` and Intel VT-d `DMAR` table locations for M6.4c IOMMU bringup.
+    if let Some((ivrs_pa, ivrs_len)) = unsafe { find_acpi_table(rsdp_hint, b"IVRS", 48) } {
+        out.ivrs = Some(AcpiTableSpan {
+            phys_addr: ivrs_pa as u64,
+            length: ivrs_len as u32,
+        });
+    }
+    if let Some((dmar_pa, dmar_len)) = unsafe { find_acpi_table(rsdp_hint, b"DMAR", 48) } {
+        out.dmar = Some(AcpiTableSpan {
+            phys_addr: dmar_pa as u64,
+            length: dmar_len as u32,
+        });
+    }
+
+    out
 }
 
 unsafe fn parse_acpi_madt(rsdp_hint: usize, bsp_apic_id: u32) -> Option<SmpTopology> {
@@ -492,9 +626,12 @@ pub unsafe fn discover_early(rsdp_hint: usize) -> &'static SmpTopology {
             fallback
         });
 
+    let platform = unsafe { discover_platform_tables(rsdp_hint) };
+
     // SAFETY: Single-core BSP early boot before APs are started.
     unsafe {
         *TOPOLOGY.get() = discovered;
+        *ACPI_TABLES.get() = platform;
     }
     TOPOLOGY_READY.store(true, Ordering::Release);
     topology()

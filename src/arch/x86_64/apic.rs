@@ -35,6 +35,10 @@ use super::{
 pub const IRQ_SPI_BASE_VECTOR: u8 = 0x20;
 /// Number of IOAPIC IRQ vectors routed (`0x20..=0x37`, covering all 24 IOAPIC pins).
 pub const IRQ_SPI_COUNT: usize = 24;
+/// First IDT vector dynamically allocated for PCIe MSI / MSI-X interrupts.
+pub const IRQ_MSI_BASE_VECTOR: u8 = 0x40;
+/// Number of PCIe MSI / MSI-X vectors (`0x40..=0x5F`).
+pub const IRQ_MSI_COUNT: usize = 32;
 /// Local APIC one-shot timer interrupt vector (`InterruptDescriptor::Ppi(0)`).
 pub const APIC_TIMER_VECTOR: u8 = 0xEC;
 /// Cross-CPU kernel IPI vector (`InterruptDescriptor::Ipi(0)` for `cpu_messenger`).
@@ -531,10 +535,60 @@ pub fn init_bsp() -> Result<()> {
     Ok(())
 }
 
+type MsiHandlerFn = fn(u8);
+
+static MSI_ALLOC_MASK: AtomicU64 = AtomicU64::new(0);
+static MSI_IRQ_COUNTS: [AtomicU64; IRQ_MSI_COUNT] = [const { AtomicU64::new(0) }; IRQ_MSI_COUNT];
+static MSI_HANDLERS: SpinLock<[Option<MsiHandlerFn>; IRQ_MSI_COUNT]> =
+    SpinLock::new([None; IRQ_MSI_COUNT]);
+
+/// Allocates a free x86_64 MSI / MSI-X IDT vector in `0x40..=0x5F` and
+/// optionally registers a fast IRQ callback invoked before EOI.
+pub fn alloc_msi_vector(handler: Option<MsiHandlerFn>) -> Option<u8> {
+    loop {
+        let cur = MSI_ALLOC_MASK.load(Ordering::Acquire);
+        let free_idx = (0..IRQ_MSI_COUNT).find(|&i| (cur & (1u64 << i)) == 0)?;
+        let next = cur | (1u64 << free_idx);
+        if MSI_ALLOC_MASK
+            .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Some(h) = handler {
+                MSI_HANDLERS.lock_save_irq()[free_idx] = Some(h);
+            }
+            return Some(IRQ_MSI_BASE_VECTOR + free_idx as u8);
+        }
+    }
+}
+
+/// Returns the number of MSI / MSI-X interrupts delivered on `vector`.
+pub fn msi_irq_count(vector: u8) -> u64 {
+    if vector < IRQ_MSI_BASE_VECTOR {
+        return 0;
+    }
+    let idx = (vector - IRQ_MSI_BASE_VECTOR) as usize;
+    if idx < IRQ_MSI_COUNT {
+        MSI_IRQ_COUNTS[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
 /// Hardware IRQ entry point invoked from `x86_64_exception_handler` for vectors `>= 32`.
 pub fn dispatch_irq(vector: u8) {
     if vector == APIC_SPURIOUS_VECTOR {
         SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    if vector >= IRQ_MSI_BASE_VECTOR && ((vector - IRQ_MSI_BASE_VECTOR) as usize) < IRQ_MSI_COUNT {
+        let idx = (vector - IRQ_MSI_BASE_VECTOR) as usize;
+        MSI_IRQ_COUNTS[idx].fetch_add(1, Ordering::Release);
+        let handler = MSI_HANDLERS.lock_save_irq()[idx];
+        if let Some(cb) = handler {
+            cb(vector);
+        }
+        send_eoi();
         return;
     }
 

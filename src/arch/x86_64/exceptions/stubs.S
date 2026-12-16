@@ -103,6 +103,39 @@ EXC_NO_ERR   52
 EXC_NO_ERR   53
 EXC_NO_ERR   54
 EXC_NO_ERR   55
+/* PCIe MSI / MSI-X dynamically allocated vectors (64..=95). */
+EXC_NO_ERR   64
+EXC_NO_ERR   65
+EXC_NO_ERR   66
+EXC_NO_ERR   67
+EXC_NO_ERR   68
+EXC_NO_ERR   69
+EXC_NO_ERR   70
+EXC_NO_ERR   71
+EXC_NO_ERR   72
+EXC_NO_ERR   73
+EXC_NO_ERR   74
+EXC_NO_ERR   75
+EXC_NO_ERR   76
+EXC_NO_ERR   77
+EXC_NO_ERR   78
+EXC_NO_ERR   79
+EXC_NO_ERR   80
+EXC_NO_ERR   81
+EXC_NO_ERR   82
+EXC_NO_ERR   83
+EXC_NO_ERR   84
+EXC_NO_ERR   85
+EXC_NO_ERR   86
+EXC_NO_ERR   87
+EXC_NO_ERR   88
+EXC_NO_ERR   89
+EXC_NO_ERR   90
+EXC_NO_ERR   91
+EXC_NO_ERR   92
+EXC_NO_ERR   93
+EXC_NO_ERR   94
+EXC_NO_ERR   95
 EXC_NO_ERR   236 /* APIC Timer (0xEC) */
 EXC_NO_ERR   240 /* Kernel IPI (0xF0) */
 EXC_NO_ERR   241 /* TLB Shootdown IPI (0xF1) */
@@ -334,6 +367,42 @@ __x86_64_irq_stub_table:
     .quad __exc_stub_53
     .quad __exc_stub_54
     .quad __exc_stub_55
+
+.p2align 3
+.global __x86_64_msi_stub_table
+__x86_64_msi_stub_table:
+    .quad __exc_stub_64
+    .quad __exc_stub_65
+    .quad __exc_stub_66
+    .quad __exc_stub_67
+    .quad __exc_stub_68
+    .quad __exc_stub_69
+    .quad __exc_stub_70
+    .quad __exc_stub_71
+    .quad __exc_stub_72
+    .quad __exc_stub_73
+    .quad __exc_stub_74
+    .quad __exc_stub_75
+    .quad __exc_stub_76
+    .quad __exc_stub_77
+    .quad __exc_stub_78
+    .quad __exc_stub_79
+    .quad __exc_stub_80
+    .quad __exc_stub_81
+    .quad __exc_stub_82
+    .quad __exc_stub_83
+    .quad __exc_stub_84
+    .quad __exc_stub_85
+    .quad __exc_stub_86
+    .quad __exc_stub_87
+    .quad __exc_stub_88
+    .quad __exc_stub_89
+    .quad __exc_stub_90
+    .quad __exc_stub_91
+    .quad __exc_stub_92
+    .quad __exc_stub_93
+    .quad __exc_stub_94
+    .quad __exc_stub_95
 
 .p2align 3
 .global __x86_64_apic_stub_table

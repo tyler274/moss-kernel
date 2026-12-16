@@ -18,6 +18,8 @@ pub const RFLAGS_DF: u64 = 1 << 10;
 
 /// IA32_APIC_BASE MSR.
 pub const IA32_APIC_BASE: u32 = 0x0000_001B;
+/// IA32_PAT MSR (Page Attribute Table: places WC at PAT index 4).
+pub const IA32_PAT: u32 = 0x0000_0277;
 /// IA32_TSC_DEADLINE MSR (Local APIC TSC-Deadline one-shot timer).
 pub const IA32_TSC_DEADLINE: u32 = 0x0000_06E0;
 /// IA32_XSS MSR (Extended Supervisor State mask for `XSAVES`/`XRSTORS`).
@@ -489,6 +491,17 @@ pub fn enable_cpu_features(cpu_id: usize) {
             in(reg) &raw const default_mxcsr,
             options(nostack, preserves_flags),
         );
+    }
+
+    // Program IA32_PAT on every CPU so PAT index 4 maps Write-Combining (WC)
+    // matching `libkernel::arch::x86_64::memory::pg_descriptors::MemoryType::WC`.
+    if (cpuid(1, 0).edx & (1 << 16)) != 0 {
+        unsafe {
+            wrmsr(
+                IA32_PAT,
+                libkernel::arch::x86_64::memory::pg_descriptors::IA32_PAT_DEFAULT_WITH_WC,
+            );
+        }
     }
 
     if cpu_id == 0 {

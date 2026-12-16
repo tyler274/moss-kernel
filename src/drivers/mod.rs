@@ -22,10 +22,16 @@ use crate::{
 
 pub mod chrdev;
 pub mod display;
+#[cfg(target_arch = "x86_64")]
+pub mod dma;
 pub mod fdt_prober;
 pub mod fs;
 pub mod init;
 pub mod interrupts;
+#[cfg(target_arch = "x86_64")]
+pub mod nvme;
+#[cfg(target_arch = "x86_64")]
+pub mod pci;
 pub mod probe;
 pub mod rng;
 pub mod rtc;

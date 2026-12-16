@@ -91,6 +91,38 @@ impl X86_64KernelAddressSpace {
         self.kernel_pml4
     }
 
+    /// Maps a physical MMIO region with an explicit x86 PAT [`MemoryType`]
+    /// (`MemoryType::UC` for device registers, `MemoryType::WC` for prefetchable
+    /// PCIe / GPU framebuffers).
+    pub fn map_mmio_with_type(
+        &mut self,
+        phys_range: PhysMemoryRegion,
+        mem_type: MemoryType,
+    ) -> Result<VA> {
+        let phys_mappable_region = phys_range.to_mappable_region();
+        let base_va = self.mmio_ptr;
+        let virt_range = VirtMemoryRegion::new(base_va, phys_mappable_region.region().size());
+
+        self.do_map(MapAttributes {
+            phys: phys_mappable_region.region(),
+            virt: virt_range,
+            mem_type,
+            perms: PtePermissions::rw(false),
+        })?;
+
+        self.mmio_ptr =
+            VA::from_value(self.mmio_ptr.value() + phys_mappable_region.region().size());
+
+        Ok(VA::from_value(
+            base_va.value() + phys_mappable_region.offset(),
+        ))
+    }
+
+    /// Maps a physical MMIO region with PAT Write-Combining (`MemoryType::WC`).
+    pub fn map_mmio_wc(&mut self, phys_range: PhysMemoryRegion) -> Result<VA> {
+        self.map_mmio_with_type(phys_range, MemoryType::WC)
+    }
+
     /// Pre-populates the top-level PML4 entry covering `MMIO_BASE` (`512 GiB` window)
     /// so every per-process and idle `X86_64ProcessAddressSpace` created from this
     /// point onward shares the same MMIO PDPT subtree, even for devices mapped later

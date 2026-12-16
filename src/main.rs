@@ -374,6 +374,107 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
         .expect("Could not launch x86_64 init process");
 }
 
+#[cfg(target_arch = "x86_64")]
+async fn run_x86_64_nvme_gpu_smoke() {
+    use libkernel::fs::BlockDevice;
+
+    let acpi_tables = arch::x86_64::acpi::tables();
+    let pci_devs = drivers::pci::devices();
+    let has_nvme = pci_devs
+        .iter()
+        .any(|d| d.class_code == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02);
+    let has_virtio_gpu = pci_devs
+        .iter()
+        .any(|d| d.vendor_id == 0x1AF4 && (d.device_id == 0x1050 || d.class_code == 0x03));
+    let has_xhci = pci_devs
+        .iter()
+        .any(|d| d.class_code == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30);
+
+    let pat_msr = unsafe { arch::x86_64::cpu_ops::rdmsr(arch::x86_64::cpu_ops::IA32_PAT) };
+    assert_eq!(
+        pat_msr,
+        libkernel::arch::x86_64::memory::pg_descriptors::IA32_PAT_DEFAULT_WITH_WC,
+        "IA32_PAT MSR did not configure WC at index 4"
+    );
+
+    if let Some(gpu) = pci_devs
+        .iter()
+        .find(|d| d.vendor_id == 0x1AF4 && d.device_id == 0x1050)
+    {
+        for (i, bar_opt) in gpu.bars.iter().enumerate() {
+            if let Some(bar @ libkernel::pci::PciBar::Memory { prefetchable, .. }) = *bar_opt {
+                let (va, sz) = drivers::pci::map_bar(bar).expect("virtio-gpu BAR map failed");
+                log::info!(
+                    "nvme-gpu-smoke: virtio-gpu BAR{i} mapped va=0x{:x} size=0x{sz:x} wc={prefetchable}",
+                    va.value()
+                );
+            }
+        }
+    }
+
+    assert!(
+        !acpi_tables.ecam_segments().is_empty(),
+        "ACPI MCFG ECAM missing"
+    );
+    assert!(acpi_tables.fadt.present, "ACPI FADT missing");
+    assert!(has_nvme, "PCIe NVMe controller not enumerated");
+    assert!(has_virtio_gpu, "PCIe virtio-gpu-pci not enumerated");
+    assert!(has_xhci, "PCIe qemu-xhci not enumerated");
+
+    let nvme = drivers::nvme::primary_nvme_device().expect("NVMe device not attached");
+    assert!(nvme.block_count() >= 1024, "NVMe capacity too small");
+
+    // Test 1: 4 KiB (PRP1 + optional PRP2) write + flush + read-back verification.
+    let lba_sz = nvme.block_size();
+    let io_blocks = 4096 / lba_sz;
+    let mut tx_4k = vec![0u8; 4096];
+    for (i, b) in tx_4k.iter_mut().enumerate() {
+        *b = ((i * 37) ^ 0xA5) as u8;
+    }
+    nvme.write(8, &tx_4k).await.expect("NVMe 4KiB write failed");
+    nvme.sync().await.expect("NVMe sync failed");
+    let mut rx_4k = vec![0u8; 4096];
+    nvme.read(8, &mut rx_4k)
+        .await
+        .expect("NVMe 4KiB read failed");
+    assert_eq!(rx_4k, tx_4k, "NVMe 4KiB readback mismatch");
+
+    // Test 2: 16 KiB multi-page (PRP1 + PRP-list) write + read-back verification.
+    let mut tx_16k = vec![0u8; 16 * 1024];
+    for (i, b) in tx_16k.iter_mut().enumerate() {
+        *b = ((i * 13) ^ 0x5C) as u8;
+    }
+    nvme.write((8 + io_blocks * 4) as u64, &tx_16k)
+        .await
+        .expect("NVMe 16KiB PRP-list write failed");
+    let mut rx_16k = vec![0u8; 16 * 1024];
+    nvme.read((8 + io_blocks * 4) as u64, &mut rx_16k)
+        .await
+        .expect("NVMe 16KiB PRP-list read failed");
+    assert_eq!(rx_16k, tx_16k, "NVMe 16KiB PRP-list readback mismatch");
+    assert!(
+        nvme.irq_count() > 0,
+        "Expected hardware MSI-X/MSI interrupts from NVMe completions"
+    );
+
+    arch::x86_64::serial::write_fmt(format_args!(
+        "[nvme-gpu-smoke] PASS: ecam_segs={}, pcie_devs={}, fadt={}, ivrs={}, pat=0x{:x}, nvme=\"{}\" ({}x{}B), irq_mode={:?}, msi_irqs={}\n",
+        acpi_tables.ecam_segments().len(),
+        pci_devs.len(),
+        acpi_tables.fadt.present,
+        acpi_tables.ivrs.is_some(),
+        pat_msr,
+        nvme.model(),
+        nvme.block_count(),
+        nvme.block_size(),
+        nvme.interrupt_mode(),
+        nvme.irq_count(),
+    ));
+    arch::x86_64::serial::write_fmt(format_args!("MOSS_NVME_GPU_SMOKE_PASS\n"));
+    arch::x86_64::serial::write_fmt(format_args!("CURIE_FC_EXIT=0\n"));
+    ArchImpl::power_off();
+}
+
 struct KOptions {
     init: Option<PathBuf>,
     root_fs: Option<String>,
@@ -383,6 +484,8 @@ struct KOptions {
     trace_syscalls: bool,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     debug_faults: bool,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    nvme_gpu_smoke: bool,
 }
 
 fn normalize_rootfs_name(name: &str) -> String {
@@ -408,6 +511,7 @@ fn parse_args(args: &str) -> KOptions {
         init_args: Vec::new(),
         trace_syscalls: false,
         debug_faults: false,
+        nvme_gpu_smoke: false,
     };
 
     // Separate Moss `--option` arguments from standard Linux/Firecracker
@@ -449,6 +553,9 @@ fn parse_args(args: &str) -> KOptions {
                 }
                 Opt::Long("trace-syscalls") => kopts.trace_syscalls = true,
                 Opt::Long("debug-faults") => kopts.debug_faults = true,
+                Opt::Long("nvme-gpu-smoke") | Opt::Long("pcie-smoke") => {
+                    kopts.nvme_gpu_smoke = true;
+                }
                 Opt::Long(x) => warn!("Unknown option {x}"),
                 Opt::Short(x) => warn!("Unknown option {x}"),
             },
@@ -474,6 +581,8 @@ pub fn kmain(args: String, ctx_frame: *mut UserCtx) {
             kopts.root_fs.as_deref(),
         );
         arch::x86_64::boot::smp::run_elymalloc_smp_stress_test();
+        drivers::pci::probe_all(&args);
+        drivers::nvme::probe_pci_nvme();
         drivers::virtio::probe_x86_64(&args);
 
         // Transition all CPUs into Moss's EEVDF scheduler and launch init from the
@@ -486,7 +595,9 @@ pub fn kmain(args: String, ctx_frame: *mut UserCtx) {
         {
             let mut ctx = unsafe { ProcessCtx::from_current() };
             let ctx2 = unsafe { ctx.clone() };
-            if drivers::virtio::primary_block_device().is_some() {
+            if kopts.nvme_gpu_smoke {
+                spawn_kernel_work(&mut ctx, run_x86_64_nvme_gpu_smoke());
+            } else if drivers::virtio::primary_block_device().is_some() {
                 spawn_kernel_work(&mut ctx, launch_x86_64_init(ctx2, kopts));
             } else {
                 spawn_kernel_work(

@@ -5,7 +5,7 @@ use core::{arch::asm, cell::SyncUnsafeCell, mem::size_of};
 use super::{
     apic::{
         APIC_IPI_VECTOR, APIC_SPURIOUS_VECTOR, APIC_TIMER_VECTOR, APIC_TLB_SHOOTDOWN_VECTOR,
-        IRQ_SPI_BASE_VECTOR, IRQ_SPI_COUNT,
+        IRQ_MSI_BASE_VECTOR, IRQ_MSI_COUNT, IRQ_SPI_BASE_VECTOR, IRQ_SPI_COUNT,
     },
     gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS},
 };
@@ -73,6 +73,7 @@ static IDT: SyncUnsafeCell<Idt> = SyncUnsafeCell::new(Idt([IdtEntry::missing(); 
 unsafe extern "C" {
     static __x86_64_exception_stub_table: [usize; 32];
     static __x86_64_irq_stub_table: [usize; IRQ_SPI_COUNT];
+    static __x86_64_msi_stub_table: [usize; IRQ_MSI_COUNT];
     static __x86_64_apic_stub_table: [usize; 4];
 }
 
@@ -114,6 +115,13 @@ pub unsafe fn init() {
         for i in 0..IRQ_SPI_COUNT {
             let vec = IRQ_SPI_BASE_VECTOR as usize + i;
             let stub_addr = irq_stubs.add(i).read();
+            idt.0[vec] = IdtEntry::interrupt_gate(stub_addr, KERNEL_CS, 0);
+        }
+
+        let msi_stubs = (&raw const __x86_64_msi_stub_table).cast::<usize>();
+        for i in 0..IRQ_MSI_COUNT {
+            let vec = IRQ_MSI_BASE_VECTOR as usize + i;
+            let stub_addr = msi_stubs.add(i).read();
             idt.0[vec] = IdtEntry::interrupt_gate(stub_addr, KERNEL_CS, 0);
         }
 
