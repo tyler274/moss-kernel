@@ -750,6 +750,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-perf"
+version = "0.2.2"
+dependencies = [
+ "bitflags 2.11.1",
+ "loom",
+ "proptest",
+]
+
+[[package]]
 name = "libkernel-proc"
 version = "0.2.2"
 dependencies = [

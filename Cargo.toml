@@ -18,6 +18,7 @@ members = [
     "crates/libkernel-fs-tmpfs",
     "crates/libkernel-proc-vm",
     "crates/libkernel-vmm",
+    "crates/libkernel-perf",
     "libkernel",
     "moss-macros",
     "uefi-stub",

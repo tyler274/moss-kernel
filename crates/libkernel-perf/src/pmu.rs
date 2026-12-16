@@ -1,0 +1,592 @@
+//! AMD Zen 5 PMU (`PerfMonV2`/`LBRv2`), Instruction-Based Sampling (`IBS`), and
+//! Platform QoS Monitoring (`PQM` CMT/MBM) pure-safe capability and MSR decoders.
+
+use crate::PerfError;
+
+/// Architectural CPUID leaf for AMD `PerfMonV2` and `LBRv2`.
+pub const CPUID_AMD_PERFMON_V2: u32 = 0x8000_0022;
+/// Architectural CPUID leaf for AMD `IBS` (Instruction-Based Sampling).
+pub const CPUID_AMD_IBS: u32 = 0x8000_001B;
+
+/// Base MSR for AMD `PerfMonV2` `PERF_CTL` event selectors (`0xC001_0200 + 2 * idx`).
+pub const MSR_AMD_PERFMON_V2_CTL_BASE: u32 = 0xC001_0200;
+/// Base MSR for AMD `PerfMonV2` `PERF_CTR` counters (`0xC001_0201 + 2 * idx`).
+pub const MSR_AMD_PERFMON_V2_CTR_BASE: u32 = 0xC001_0201;
+/// AMD `PerfMonV2` global control MSR (`PerfCntrGlobalCtl`, Linux
+/// `MSR_AMD64_PERF_CNTR_GLOBAL_CTL`).
+pub const MSR_AMD_PERF_CTL_GLOBAL: u32 = 0xC000_0301;
+/// AMD `PerfMonV2` global status MSR (`PerfCntrGlobalStatus`, Linux
+/// `MSR_AMD64_PERF_CNTR_GLOBAL_STATUS`).
+pub const MSR_AMD_PERF_STATUS_GLOBAL: u32 = 0xC000_0300;
+/// AMD Platform QoS Monitoring `QM_EVTSEL` MSR.
+pub const MSR_IA32_QM_EVTSEL: u32 = 0x0C8D;
+/// AMD Platform QoS Monitoring `QM_CTR` MSR.
+pub const MSR_IA32_QM_CTR: u32 = 0x0C8E;
+
+/// Reserved bits in AMD `PERF_CTL` / `PERFEVTSEL` MSRs that must always be zero:
+/// bit 21, bits 39:36, and bits 63:42.
+pub const PERF_EVT_SEL_RESERVED_MASK: u64 = (1u64 << 21) | (0xFu64 << 36) | (!0u64 << 42);
+
+/// Parsed capabilities from AMD `CPUID.8000_0022H` (`PerfMonV2` + `LBRv2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PerfMonV2Capabilities {
+    /// Whether `PerfMonV2` global control/status MSRs are supported (`EAX[0]`).
+    pub perfmon_v2: bool,
+    /// Whether `LBRv2` stack freeze/capture is supported (`EAX[1]`).
+    pub lbr_v2: bool,
+    /// Whether `LBR` and `PMC` freeze-on-PMI is supported (`EAX[2]`).
+    pub lbr_pmc_freeze: bool,
+    /// Number of core performance monitor counters (`EBX[3:0]`).
+    pub num_core_pmc: u8,
+    /// Depth of the `LBRv2` branch stack (`EBX[9:4]`).
+    pub lbr_stack_size: u8,
+    /// Number of Data Fabric PMCs (`EBX[15:10]`).
+    pub num_df_pmc: u8,
+    /// Number of Unified Memory Controller PMCs (`EBX[21:16]`).
+    pub num_umc_pmc: u8,
+}
+
+impl PerfMonV2Capabilities {
+    /// Decodes `CPUID.8000_0022H` output registers `(eax, ebx, _ecx, _edx)`.
+    pub const fn from_cpuid(eax: u32, ebx: u32, _ecx: u32, _edx: u32) -> Self {
+        let perfmon_v2 = (eax & 1) != 0;
+        let lbr_v2 = (eax & (1 << 1)) != 0;
+        let lbr_pmc_freeze = (eax & (1 << 2)) != 0;
+        let num_core_pmc = (ebx & 0x0F) as u8;
+        let lbr_stack_size = ((ebx >> 4) & 0x3F) as u8;
+        let num_df_pmc = ((ebx >> 10) & 0x3F) as u8;
+        let num_umc_pmc = ((ebx >> 16) & 0x3F) as u8;
+        Self {
+            perfmon_v2,
+            lbr_v2,
+            lbr_pmc_freeze,
+            num_core_pmc,
+            lbr_stack_size,
+            num_df_pmc,
+            num_umc_pmc,
+        }
+    }
+}
+
+/// Parsed capabilities from AMD `CPUID.8000_001BH` (`IBS_FETCH` / `IBS_OP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IbsCapabilities {
+    /// `IBS` feature flags valid (`EAX[0]`).
+    pub feature_flags_valid: bool,
+    /// Instruction fetch sampling supported (`EAX[1]`).
+    pub fetch_sam: bool,
+    /// Instruction op execution sampling supported (`EAX[2]`).
+    pub op_sam: bool,
+    /// Read/write access to op counter (`EAX[3]`).
+    pub rd_wr_op_cnt: bool,
+    /// Op counting mode (`EAX[4]`).
+    pub op_cnt: bool,
+    /// Branch target address reporting (`EAX[5]`).
+    pub brn_trgt: bool,
+    /// 27-bit extended op counter (`EAX[6]`).
+    pub op_cnt_ext: bool,
+    /// RIP invalid indication supported (`EAX[7]`).
+    pub rip_invalid_chk: bool,
+    /// Fused branch micro-op indication (`EAX[8]`).
+    pub op_brn_fuse: bool,
+    /// Extended `IBS_FETCH_CTL` MSR supported (`EAX[9]`).
+    pub fetch_ctl_extd: bool,
+    /// `IBS_OP_DATA4` MSR supported (`EAX[10]`).
+    pub op_data4: bool,
+    /// Zen 4/5 L3 miss-only IBS filtering (`EAX[11]`).
+    pub l3_miss_only: bool,
+}
+
+impl IbsCapabilities {
+    /// Decodes `CPUID.8000_001BH` `EAX`.
+    pub const fn from_cpuid_eax(eax: u32) -> Self {
+        Self {
+            feature_flags_valid: (eax & (1 << 0)) != 0,
+            fetch_sam: (eax & (1 << 1)) != 0,
+            op_sam: (eax & (1 << 2)) != 0,
+            rd_wr_op_cnt: (eax & (1 << 3)) != 0,
+            op_cnt: (eax & (1 << 4)) != 0,
+            brn_trgt: (eax & (1 << 5)) != 0,
+            op_cnt_ext: (eax & (1 << 6)) != 0,
+            rip_invalid_chk: (eax & (1 << 7)) != 0,
+            op_brn_fuse: (eax & (1 << 8)) != 0,
+            fetch_ctl_extd: (eax & (1 << 9)) != 0,
+            op_data4: (eax & (1 << 10)) != 0,
+            l3_miss_only: (eax & (1 << 11)) != 0,
+        }
+    }
+}
+
+/// Configuration for an AMD `PERF_CTL` / `PERFEVTSEL` core performance counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PerfEvtSel {
+    /// 12-bit event selector (`[11:8]` -> MSR `[35:32]`, `[7:0]` -> MSR `[7:0]`).
+    pub event_id: u16,
+    /// 8-bit event unit mask (`[15:8]`).
+    pub unit_mask: u8,
+    /// Count events in Ring 3 / user mode (`[16]`).
+    pub user: bool,
+    /// Count events in Ring 0 / OS mode (`[17]`).
+    pub os: bool,
+    /// Enable edge detection (`[18]`).
+    pub edge: bool,
+    /// Pin control (`[19]`).
+    pub pin_control: bool,
+    /// Enable PMI overflow interrupt (`[20]`).
+    pub interrupt: bool,
+    /// Enable performance counter (`[22]`).
+    pub enable: bool,
+    /// Invert counter mask comparison (`[23]`).
+    pub invert: bool,
+    /// 8-bit counter threshold mask (`[31:24]`).
+    pub cmask: u8,
+    /// Count only while in host context (`[40]`).
+    pub host_only: bool,
+    /// Count only while in guest context (`[41]`).
+    pub guest_only: bool,
+}
+
+impl PerfEvtSel {
+    /// Encodes this configuration into a raw 64-bit `PERFEVTSEL` MSR value,
+    /// rejecting any `event_id > 0x0FFF` and guaranteeing zero reserved bits.
+    pub const fn encode(self) -> Result<u64, PerfError> {
+        if self.event_id > 0x0FFF {
+            return Err(PerfError::InvalidValue);
+        }
+        let low = (self.event_id & 0x00FF) as u64;
+        let high = ((self.event_id >> 8) & 0x0F) as u64;
+        let mut raw = low | ((self.unit_mask as u64) << 8) | ((self.cmask as u64) << 24);
+        raw |= high << 32;
+        if self.user {
+            raw |= 1 << 16;
+        }
+        if self.os {
+            raw |= 1 << 17;
+        }
+        if self.edge {
+            raw |= 1 << 18;
+        }
+        if self.pin_control {
+            raw |= 1 << 19;
+        }
+        if self.interrupt {
+            raw |= 1 << 20;
+        }
+        if self.enable {
+            raw |= 1 << 22;
+        }
+        if self.invert {
+            raw |= 1 << 23;
+        }
+        if self.host_only {
+            raw |= 1 << 40;
+        }
+        if self.guest_only {
+            raw |= 1 << 41;
+        }
+        Ok(raw)
+    }
+
+    /// Validates and decodes a raw `PERFEVTSEL` MSR value, failing closed if any
+    /// reserved architectural bit (`PERF_EVT_SEL_RESERVED_MASK`) is set.
+    pub const fn decode(raw: u64) -> Result<Self, PerfError> {
+        if (raw & PERF_EVT_SEL_RESERVED_MASK) != 0 {
+            return Err(PerfError::ReservedBitSet);
+        }
+        let event_low = (raw & 0xFF) as u16;
+        let event_high = ((raw >> 32) & 0x0F) as u16;
+        Ok(Self {
+            event_id: event_low | (event_high << 8),
+            unit_mask: ((raw >> 8) & 0xFF) as u8,
+            user: (raw & (1 << 16)) != 0,
+            os: (raw & (1 << 17)) != 0,
+            edge: (raw & (1 << 18)) != 0,
+            pin_control: (raw & (1 << 19)) != 0,
+            interrupt: (raw & (1 << 20)) != 0,
+            enable: (raw & (1 << 22)) != 0,
+            invert: (raw & (1 << 23)) != 0,
+            cmask: ((raw >> 24) & 0xFF) as u8,
+            host_only: (raw & (1 << 40)) != 0,
+            guest_only: (raw & (1 << 41)) != 0,
+        })
+    }
+}
+
+/// Page size decoded from AMD IBS TLB page-size fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbsPageSize {
+    /// 4 KiB page (`0`).
+    Size4K,
+    /// 2 MiB page (`1`).
+    Size2M,
+    /// 1 GiB page (`2`).
+    Size1G,
+    /// Reserved encoding (`3`).
+    Reserved,
+}
+
+impl IbsPageSize {
+    const fn from_bits(bits: u64) -> Self {
+        match bits & 0x3 {
+            0 => Self::Size4K,
+            1 => Self::Size2M,
+            2 => Self::Size1G,
+            _ => Self::Reserved,
+        }
+    }
+}
+
+/// Decoded AMD `IBS_FETCH` sample from `IBS_FETCH_CTL`, `IBS_FETCH_LINADDR`, and `IBS_FETCH_PHYSADDR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IbsFetchSample {
+    /// Linear instruction fetch address (`MSRC001_1031`).
+    pub lin_addr: u64,
+    /// Physical instruction fetch address (`MSRC001_1032`) if `phys_addr_valid` is set.
+    pub phys_addr: Option<u64>,
+    /// Fetch latency in core cycles (`IBS_FETCH_CTL[47:32]`).
+    pub fetch_latency_cycles: u16,
+    /// Fetch sample valid (`IBS_FETCH_CTL[49]`).
+    pub valid: bool,
+    /// Fetch completed (`IBS_FETCH_CTL[50]`).
+    pub completed: bool,
+    /// L1 instruction cache miss (`IBS_FETCH_CTL[51]`).
+    pub ic_miss: bool,
+    /// L1 instruction TLB miss (`IBS_FETCH_CTL[55]`).
+    pub l1_tlb_miss: bool,
+    /// L2 instruction TLB miss (`IBS_FETCH_CTL[56]`).
+    pub l2_tlb_miss: bool,
+    /// L2 instruction cache miss (`IBS_FETCH_CTL[58]`).
+    pub l2_miss: bool,
+    /// L1 TLB page size (`IBS_FETCH_CTL[54:53]`).
+    pub l1_tlb_page_size: IbsPageSize,
+}
+
+impl IbsFetchSample {
+    /// Decodes an IBS fetch sample from its three hardware MSR values.
+    pub const fn from_msrs(fetch_ctl: u64, lin_addr: u64, phys_addr: u64) -> Self {
+        let phys_valid = (fetch_ctl & (1 << 52)) != 0;
+        Self {
+            lin_addr,
+            phys_addr: if phys_valid { Some(phys_addr) } else { None },
+            fetch_latency_cycles: ((fetch_ctl >> 32) & 0xFFFF) as u16,
+            valid: (fetch_ctl & (1 << 49)) != 0,
+            completed: (fetch_ctl & (1 << 50)) != 0,
+            ic_miss: (fetch_ctl & (1 << 51)) != 0,
+            l1_tlb_miss: (fetch_ctl & (1 << 55)) != 0,
+            l2_tlb_miss: (fetch_ctl & (1 << 56)) != 0,
+            l2_miss: (fetch_ctl & (1 << 58)) != 0,
+            l1_tlb_page_size: IbsPageSize::from_bits(fetch_ctl >> 53),
+        }
+    }
+}
+
+/// AMD `IBS_OP_DATA2[2:0]` (`DataSrc`) memory/cache hierarchy source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbsDataSource {
+    /// No valid cache/memory source (`0`).
+    None,
+    /// Local L3 cache or peer cache in local CCX (`1` or `2`).
+    LocalCache(u8),
+    /// Local DRAM (`3`).
+    Dram,
+    /// Remote CCX / cross-socket cache or memory (`4`..=`6`).
+    Remote(u8),
+    /// MMIO / I/O space (`7`).
+    Io,
+}
+
+impl IbsDataSource {
+    /// Decodes the 3-bit `IBS_OP_DATA2[2:0]` field.
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0x7 {
+            0 => Self::None,
+            v @ (1 | 2) => Self::LocalCache(v),
+            3 => Self::Dram,
+            v @ (4..=6) => Self::Remote(v),
+            _ => Self::Io,
+        }
+    }
+}
+
+/// Cache/TLB miss latency attribution derived from an `IbsOpSample`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheMissAttribution {
+    /// Decoded memory/cache hierarchy data source.
+    pub data_source: IbsDataSource,
+    /// Whether the sample experienced an L1 D-cache miss.
+    pub l1_dc_miss: bool,
+    /// Whether the sample experienced an L1 or L2 D-TLB miss.
+    pub dtlb_miss: bool,
+    /// Data-cache miss latency in core cycles (`IBS_OP_DATA3[47:32]`).
+    pub dc_miss_latency_cycles: u16,
+    /// Total tag-to-retire latency in core cycles (`IBS_OP_DATA[31:16]`).
+    pub tag_to_retire_cycles: u16,
+}
+
+/// Decoded AMD `IBS_OP` execution sample from `IBS_OP_CTL`, `IBS_OP_RIP`, `IBS_OP_DATA[1..3]`,
+/// and optional D-cache linear/physical address MSRs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IbsOpSample {
+    /// Instruction linear RIP (`MSRC001_1034`) if `rip_invalid` is false.
+    pub rip: Option<u64>,
+    /// Data cache linear address (`MSRC001_1038`) if `dc_lin_addr_valid` is true.
+    pub dc_lin_addr: Option<u64>,
+    /// Data cache physical address (`MSRC001_1039`) if `dc_phys_addr_valid` is true.
+    pub dc_phys_addr: Option<u64>,
+    /// Sample valid (`IBS_OP_CTL[18]`).
+    pub valid: bool,
+    /// Completion-to-retire cycles (`IBS_OP_DATA[15:0]`).
+    pub comp_to_retire_cycles: u16,
+    /// Tag-to-retire cycles (`IBS_OP_DATA[31:16]`).
+    pub tag_to_retire_cycles: u16,
+    /// Branch mispredicted (`IBS_OP_DATA[36]`).
+    pub branch_mispredicted: bool,
+    /// Branch retired (`IBS_OP_DATA[37]`).
+    pub branch_retired: bool,
+    /// Load operation (`IBS_OP_DATA3[0]`).
+    pub load_op: bool,
+    /// Store operation (`IBS_OP_DATA3[1]`).
+    pub store_op: bool,
+    /// L1 D-TLB miss (`IBS_OP_DATA3[2]`).
+    pub dc_l1_tlb_miss: bool,
+    /// L2 D-TLB miss (`IBS_OP_DATA3[3]`).
+    pub dc_l2_tlb_miss: bool,
+    /// L1 D-cache miss (`IBS_OP_DATA3[7]`).
+    pub dc_miss: bool,
+    /// Data-cache miss latency in core cycles (`IBS_OP_DATA3[47:32]`).
+    pub dc_miss_latency_cycles: u16,
+    /// Data source decoded from `IBS_OP_DATA2[2:0]`.
+    pub data_source: IbsDataSource,
+    /// Remote node access flag (`IBS_OP_DATA2[4]`).
+    pub remote_node: bool,
+    /// Cache hit state (`IBS_OP_DATA2[5]`).
+    pub cache_hit_state: bool,
+}
+
+impl IbsOpSample {
+    /// Decodes an IBS op sample from hardware MSRs.
+    pub const fn from_msrs(
+        op_ctl: u64,
+        op_rip: u64,
+        op_data1: u64,
+        op_data2: u64,
+        op_data3: u64,
+        dc_lin_ad: u64,
+        dc_phys_ad: u64,
+    ) -> Self {
+        // `IBS_OP_DATA[38]` = `op_rip_invalid`; `IBS_OP_DATA3[17]` = `dc_lin_addr_valid`;
+        // `IBS_OP_DATA3[18]` = `dc_phy_addr_valid` (AMD PPR, Linux `asm/amd/ibs.h`).
+        let rip_invalid = (op_data1 & (1 << 38)) != 0;
+        let dc_lin_valid = (op_data3 & (1 << 17)) != 0;
+        let dc_phys_valid = (op_data3 & (1 << 18)) != 0;
+
+        Self {
+            rip: if rip_invalid { None } else { Some(op_rip) },
+            dc_lin_addr: if dc_lin_valid { Some(dc_lin_ad) } else { None },
+            dc_phys_addr: if dc_phys_valid {
+                Some(dc_phys_ad)
+            } else {
+                None
+            },
+            valid: (op_ctl & (1 << 18)) != 0,
+            comp_to_retire_cycles: (op_data1 & 0xFFFF) as u16,
+            tag_to_retire_cycles: ((op_data1 >> 16) & 0xFFFF) as u16,
+            branch_mispredicted: (op_data1 & (1 << 36)) != 0,
+            branch_retired: (op_data1 & (1 << 37)) != 0,
+            load_op: (op_data3 & (1 << 0)) != 0,
+            store_op: (op_data3 & (1 << 1)) != 0,
+            dc_l1_tlb_miss: (op_data3 & (1 << 2)) != 0,
+            dc_l2_tlb_miss: (op_data3 & (1 << 3)) != 0,
+            dc_miss: (op_data3 & (1 << 7)) != 0,
+            dc_miss_latency_cycles: ((op_data3 >> 32) & 0xFFFF) as u16,
+            data_source: IbsDataSource::from_bits((op_data2 & 0x7) as u8),
+            remote_node: (op_data2 & (1 << 4)) != 0,
+            cache_hit_state: (op_data2 & (1 << 5)) != 0,
+        }
+    }
+
+    /// Returns memory/cache/TLB latency attribution for this op sample.
+    pub const fn cache_miss_attribution(&self) -> CacheMissAttribution {
+        CacheMissAttribution {
+            data_source: self.data_source,
+            l1_dc_miss: self.dc_miss,
+            dtlb_miss: self.dc_l1_tlb_miss || self.dc_l2_tlb_miss,
+            dc_miss_latency_cycles: self.dc_miss_latency_cycles,
+            tag_to_retire_cycles: self.tag_to_retire_cycles,
+        }
+    }
+}
+
+/// Platform QoS Monitoring (`PQM` / CMT / MBM) event identifier written to `IA32_QM_EVTSEL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PqmEventId {
+    /// L3 cache occupancy (`CMT`, event `0x01`).
+    L3Occupancy = 0x01,
+    /// Total external memory bandwidth (`MBM`, event `0x02`).
+    TotalMemBandwidth = 0x02,
+    /// Local DRAM memory bandwidth (`MBM`, event `0x03`).
+    LocalMemBandwidth = 0x03,
+}
+
+/// Decoded `IA32_QM_CTR` sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PqmQmCtr {
+    /// Raw hardware unit count (`bits 61:0`).
+    pub raw_units: u64,
+    /// Scaled byte count (`raw_units * unit_scale_bytes`).
+    pub bytes: u64,
+}
+
+impl PqmQmCtr {
+    /// Encodes an `IA32_QM_EVTSEL` selector for `(event, rmid)` (validating 10-bit `rmid <= 0x3FF`).
+    pub const fn encode_evtsel(event: PqmEventId, rmid: u16) -> Result<u64, PerfError> {
+        if rmid > 0x03FF {
+            return Err(PerfError::InvalidValue);
+        }
+        Ok((event as u64) | ((rmid as u64) << 32))
+    }
+
+    /// Decodes an `IA32_QM_CTR` (`0xC8E`) reading and multiplies by `unit_scale_bytes`.
+    /// Fails closed on hardware `Unavailable` (bit 63), `Error` (bit 62), or overflow.
+    pub const fn decode(raw: u64, unit_scale_bytes: u64) -> Result<Self, PerfError> {
+        const UNAVAILABLE: u64 = 1u64 << 63;
+        const ERROR: u64 = 1u64 << 62;
+        if (raw & (UNAVAILABLE | ERROR)) != 0 {
+            return Err(PerfError::HardwareUnavailable);
+        }
+        let raw_units = raw & ((1u64 << 62) - 1);
+        let Some(bytes) = raw_units.checked_mul(unit_scale_bytes) else {
+            return Err(PerfError::Overflow);
+        };
+        Ok(Self { raw_units, bytes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpuid_perfmon_v2_and_ibs_decode() {
+        // EBX layout per Linux `union cpuid_0x80000022_ebx`: core[3:0], lbr[9:4], df[15:10],
+        // umc[21:16].
+        let pm = PerfMonV2Capabilities::from_cpuid(
+            0x7,
+            (0x3F << 26) | (12 << 16) | (63 << 10) | (16 << 4) | 6,
+            0,
+            0,
+        );
+        assert!(pm.perfmon_v2);
+        assert!(pm.lbr_v2);
+        assert!(pm.lbr_pmc_freeze);
+        assert_eq!(pm.num_core_pmc, 6);
+        assert_eq!(pm.lbr_stack_size, 16);
+        assert_eq!(pm.num_df_pmc, 63);
+        assert_eq!(pm.num_umc_pmc, 12);
+        assert_eq!(MSR_AMD_PERF_STATUS_GLOBAL, 0xC000_0300);
+        assert_eq!(MSR_AMD_PERF_CTL_GLOBAL, 0xC000_0301);
+
+        let ibs = IbsCapabilities::from_cpuid_eax(0x0FFF);
+        assert!(ibs.feature_flags_valid);
+        assert!(ibs.fetch_sam);
+        assert!(ibs.op_sam);
+        assert!(ibs.l3_miss_only);
+    }
+
+    #[test]
+    fn perfevtsel_roundtrip_and_reserved_bit_rejection() {
+        let cfg = PerfEvtSel {
+            event_id: 0x076,
+            unit_mask: 0x00,
+            user: true,
+            os: true,
+            enable: true,
+            interrupt: true,
+            host_only: true,
+            ..Default::default()
+        };
+        let raw = cfg.encode().unwrap();
+        assert_eq!(raw & PERF_EVT_SEL_RESERVED_MASK, 0);
+        assert_eq!(PerfEvtSel::decode(raw), Ok(cfg));
+
+        assert_eq!(
+            PerfEvtSel::decode(raw | (1u64 << 21)),
+            Err(PerfError::ReservedBitSet)
+        );
+        assert_eq!(
+            PerfEvtSel::decode(raw | (1u64 << 37)),
+            Err(PerfError::ReservedBitSet)
+        );
+        assert_eq!(
+            PerfEvtSel::decode(raw | (1u64 << 42)),
+            Err(PerfError::ReservedBitSet)
+        );
+        assert_eq!(
+            PerfEvtSel {
+                event_id: 0x1000,
+                ..Default::default()
+            }
+            .encode(),
+            Err(PerfError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn ibs_op_and_pqm_decoding() {
+        let op = IbsOpSample::from_msrs(
+            1 << 18,
+            0xFFFF_8000_0010_0000,
+            // `op_brn_fuse` (bit 39) must not be mistaken for `op_rip_invalid` (bit 38).
+            (180u64 << 16) | 12 | (1 << 36) | (1 << 37) | (1 << 39),
+            // data_src_lo = 3 (DRAM), rmt_node (bit 4), cache_hit_st (bit 5).
+            3 | (1 << 4) | (1 << 5),
+            // `l2_miss` (bit 20) and `sw_pf` (bit 21) must not be mistaken for address-valid bits.
+            (142u64 << 32) | (1 << 0) | (1 << 2) | (1 << 7) | (1 << 20) | (1 << 21),
+            0x0000_7FFF_0000_1234,
+            0x0000_0001_0000_1234,
+        );
+        assert!(op.valid);
+        assert_eq!(op.rip, Some(0xFFFF_8000_0010_0000));
+        assert!(op.remote_node);
+        assert!(op.cache_hit_state);
+        assert_eq!(op.dc_lin_addr, None);
+        assert_eq!(op.dc_phys_addr, None);
+        let attr = op.cache_miss_attribution();
+        assert_eq!(attr.data_source, IbsDataSource::Dram);
+        assert!(attr.l1_dc_miss);
+        assert!(attr.dtlb_miss);
+        assert_eq!(attr.dc_miss_latency_cycles, 142);
+        assert_eq!(attr.tag_to_retire_cycles, 180);
+
+        let op = IbsOpSample::from_msrs(
+            1 << 18,
+            0xFFFF_8000_0010_0000,
+            1 << 38,
+            1 << 3,
+            (1 << 17) | (1 << 18),
+            0x0000_7FFF_0000_1234,
+            0x0000_0001_0000_1234,
+        );
+        assert_eq!(op.rip, None);
+        assert!(!op.remote_node);
+        assert!(!op.cache_hit_state);
+        assert_eq!(op.dc_lin_addr, Some(0x0000_7FFF_0000_1234));
+        assert_eq!(op.dc_phys_addr, Some(0x0000_0001_0000_1234));
+
+        let qm = PqmQmCtr::decode(100, 64).unwrap();
+        assert_eq!(qm.bytes, 6400);
+        assert_eq!(
+            PqmQmCtr::decode(1 << 63, 64),
+            Err(PerfError::HardwareUnavailable)
+        );
+        assert_eq!(
+            PqmQmCtr::decode(1 << 62, 64),
+            Err(PerfError::HardwareUnavailable)
+        );
+        assert_eq!(
+            PqmQmCtr::decode(u64::MAX >> 2, 16),
+            Err(PerfError::Overflow)
+        );
+    }
+}
