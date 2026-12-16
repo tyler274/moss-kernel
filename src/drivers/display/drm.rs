@@ -150,7 +150,8 @@ async fn copy_drm_string(ptr: usize, len_field: &mut usize, value: &[u8]) -> Res
         let to_copy = user_cap.min(value.len());
         copy_to_user_slice(&value[..to_copy], UA::from_value(ptr)).await?;
         if user_cap > to_copy {
-            copy_to_user(TUA::<u8>::from_value(ptr + to_copy), 0u8).await?;
+            let nul_addr = ptr.checked_add(to_copy).ok_or(KernelError::Fault)?;
+            copy_to_user(TUA::<u8>::from_value(nul_addr), 0u8).await?;
         }
     }
     Ok(())
@@ -170,17 +171,26 @@ impl FileOps for DrmFileOps {
         Box::pin(async { Ok(()) })
     }
 
-    fn mmap_shared(&mut self, offset: u64, len: usize) -> Option<(Arc<SharedAnon>, u64)> {
-        let map_len = u64::try_from(len).ok()?;
+    fn mmap_shared(&mut self, offset: u64, len: usize) -> Option<Result<(Arc<SharedAnon>, u64)>> {
+        if len == 0 {
+            return Some(Err(KernelError::InvalidValue));
+        }
+        let Ok(map_len) = u64::try_from(len) else {
+            return Some(Err(KernelError::InvalidValue));
+        };
+        let Some(end) = offset.checked_add(map_len) else {
+            return Some(Err(KernelError::InvalidValue));
+        };
         let guard = self.dumb_buffers.lock_save_irq();
         for buf in guard.values() {
-            let end = offset.checked_add(map_len)?;
-            let buf_end = buf.map_offset.checked_add(buf.size)?;
-            if offset >= buf.map_offset && end <= buf_end {
-                return Some((buf.backing.clone(), offset - buf.map_offset));
+            if let Some(buf_end) = buf.map_offset.checked_add(buf.size)
+                && offset >= buf.map_offset
+                && end <= buf_end
+            {
+                return Some(Ok((buf.backing.clone(), offset - buf.map_offset)));
             }
         }
-        None
+        Some(Err(KernelError::InvalidValue))
     }
 
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
@@ -312,7 +322,11 @@ impl FileOps for DrmFileOps {
                 req.handle = handle;
                 req.pitch = pitch;
                 req.size = aligned_size;
-                copy_to_user(TUA::<DrmModeCreateDumb>::from_value(argp), req).await?;
+                if let Err(e) = copy_to_user(TUA::<DrmModeCreateDumb>::from_value(argp), req).await
+                {
+                    self.dumb_buffers.lock_save_irq().remove(&handle);
+                    return Err(e);
+                }
                 Ok(0)
             }
             DRM_IOCTL_MODE_MAP_DUMB => {

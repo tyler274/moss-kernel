@@ -164,7 +164,8 @@ pub async fn sys_mmap(
                     )),
                     String::from("/memfd:anon"),
                 )
-            } else if let Some((backing, sub_offset)) = dev_backing {
+            } else if let Some(dev_res) = dev_backing {
+                let (backing, sub_offset) = dev_res?;
                 if (prot & PROT_WRITE) != 0
                     && !open_flags.intersects(
                         libkernel::fs::OpenFlags::O_RDWR | libkernel::fs::OpenFlags::O_WRONLY,
@@ -188,6 +189,12 @@ pub async fn sys_mmap(
                     return Err(KernelError::NotPermitted);
                 }
                 let inode = file_inode.ok_or(KernelError::BadFd)?;
+                if matches!(
+                    inode.getattr().await?.file_type,
+                    libkernel::fs::FileType::CharDevice(_)
+                ) {
+                    return Err(KernelError::NotSupported);
+                }
                 let backing = get_or_create_shared_file_backing(inode);
                 (
                     VMAreaKind::SharedAnon(VMSharedMapping::new_at_offset(
@@ -198,7 +205,20 @@ pub async fn sys_mmap(
                 )
             }
         } else {
+            let device_mapped = {
+                let mut guard = file.lock().await;
+                guard.0.mmap_shared(0, 0).is_some()
+            };
+            if device_mapped {
+                return Err(KernelError::InvalidValue);
+            }
             let inode = file.inode().ok_or(KernelError::BadFd)?;
+            if matches!(
+                inode.getattr().await?.file_type,
+                libkernel::fs::FileType::CharDevice(_)
+            ) {
+                return Err(KernelError::NotSupported);
+            }
             let name = file
                 .path()
                 .map(|x| x.as_str().to_string())

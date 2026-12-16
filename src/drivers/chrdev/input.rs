@@ -215,11 +215,12 @@ impl FileOps for UinputFileOps {
 
     async fn writeat(&mut self, buf: UA, count: usize, _offset: u64) -> Result<usize> {
         if let Some(ref dev) = self.active {
-            let n_events = count / size_of::<InputEvent>();
+            let ev_sz = size_of::<InputEvent>();
+            let n_events = (count / ev_sz).min(MAX_QUEUED_EVENTS);
             if n_events == 0 {
                 return Err(KernelError::InvalidValue);
             }
-            let mut raw = vec![0u8; n_events * size_of::<InputEvent>()];
+            let mut raw = vec![0u8; n_events * ev_sz];
             copy_from_user_slice(buf, &mut raw).await?;
 
             let now = uptime();
@@ -288,8 +289,18 @@ impl FileOps for UinputFileOps {
                     if reg.len() >= MAX_UINPUT_DEVS {
                         return Err(KernelError::NoMemory);
                     }
-                    let idx = NEXT_EVENT_INDEX.fetch_add(1, Ordering::Relaxed);
-                    let minor = 64u64 + u64::from(idx);
+                    let mut chosen: Option<(u32, u64)> = None;
+                    for _ in 0..=MAX_UINPUT_DEVS {
+                        let idx = NEXT_EVENT_INDEX.fetch_add(1, Ordering::Relaxed);
+                        let minor = 64u64 + u64::from(idx);
+                        if !reg.contains_key(&minor) {
+                            chosen = Some((idx, minor));
+                            break;
+                        }
+                    }
+                    let Some((idx, minor)) = chosen else {
+                        return Err(KernelError::NoMemory);
+                    };
                     let node_name = format!("event{idx}");
                     let dev = Arc::new(InputDeviceState::new(
                         minor,
@@ -303,7 +314,7 @@ impl FileOps for UinputFileOps {
                     (minor, node_name, dev)
                 };
 
-                devfs().mknod_in_dir(
+                if let Err(e) = devfs().mknod_in_dir(
                     "input",
                     &node_name,
                     CharDevDescriptor {
@@ -311,7 +322,10 @@ impl FileOps for UinputFileOps {
                         minor,
                     },
                     FilePermissions::from_bits_retain(0o666),
-                )?;
+                ) {
+                    input_registry().lock_save_irq().remove(&minor);
+                    return Err(e);
+                }
                 self.active = Some(dev);
                 Ok(0)
             }

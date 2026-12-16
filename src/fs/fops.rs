@@ -204,16 +204,20 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// Returns a `(backing, sub_offset)` pair when a device file (e.g. DRM
-    /// `/dev/dri/card0` dumb buffer) supports `MAP_SHARED` `mmap` at `offset`.
+    /// Returns `Some(Ok((backing, sub_offset)))` when a device file (e.g. DRM
+    /// `/dev/dri/card0` dumb buffer) supports `MAP_SHARED` `mmap` at `offset`,
+    /// `Some(Err(err))` when a device-mappable fd rejects `offset`/`len`, or
+    /// `None` for non-device files.
     fn mmap_shared(
         &mut self,
         _offset: u64,
         _len: usize,
-    ) -> Option<(
-        alloc::sync::Arc<crate::memory::shared_anon::SharedAnon>,
-        u64,
-    )> {
+    ) -> Option<
+        Result<(
+            alloc::sync::Arc<crate::memory::shared_anon::SharedAnon>,
+            u64,
+        )>,
+    > {
         None
     }
 }
