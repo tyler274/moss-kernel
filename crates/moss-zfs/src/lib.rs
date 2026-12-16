@@ -96,9 +96,9 @@ pub use nvlist::{
 pub use pool::{DatasetInfo, DatasetKey, OpenedDataset, SnapshotInfo, ZfsPool};
 pub use raidz::{
     MAX_RAIDZ_DATA_COLS, RaidzCol, RaidzFailurePattern, RaidzGeometry, RaidzMap, RaidzParity,
-    RaidzVdev, gf256_inv, gf256_mul, gf256_mul2, gf256_pow2, raidz_generate_byte_parity,
-    raidz_generate_parity, raidz_map_geometry, raidz_reconstruct_byte_stripe,
-    raidz_reconstruct_slices, vdev_raidz_map_alloc,
+    RaidzVdev, RaidzVerifyReport, gf256_inv, gf256_mul, gf256_mul2, gf256_pow2, open_raidz_slices,
+    raidz_generate_byte_parity, raidz_generate_parity, raidz_map_geometry,
+    raidz_reconstruct_byte_stripe, raidz_reconstruct_slices, vdev_raidz_map_alloc,
 };
 pub use sa::{
     DMU_OT_SA, DMU_OT_ZNODE, SA_HDR_MIN_SIZE, SA_MAGIC, SaAttrDef, SaDecoded, SaTable, ZplSaAttrs,

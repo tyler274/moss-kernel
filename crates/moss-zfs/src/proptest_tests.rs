@@ -763,4 +763,91 @@ proptest! {
         let img = writer.into_device().into_inner();
         verify_pool_state(img, &committed_tree, &snaps, &clones);
     }
+
+    #[test]
+    fn prop_raidz_borrowed_slices_mount_and_verify_parity(
+        is_raidz2 in any::<bool>(),
+        extra_cols in 0usize..=1usize,
+        payload_len in 64usize..=2048usize,
+        seed in any::<u8>(),
+        corrupt_parity_col in 0usize..=1usize,
+    ) {
+        let (parity, dcols) = if is_raidz2 {
+            (RaidzParity::Raidz2, 4 + extra_cols)
+        } else {
+            (RaidzParity::Raidz1, 3 + extra_cols)
+        };
+        let mut disks = common::build_minimal_synthetic_raidz_pool(parity, dcols);
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| seed.wrapping_add((i * 17) as u8))
+            .collect();
+
+        {
+            let mut_slices: Vec<Option<&mut [u8]>> =
+                disks.iter_mut().map(|d| Some(d.as_mut_slice())).collect();
+            let rz_mut = zfs_root::RaidzVdev::from_borrowed_mut_slices(mut_slices)
+                .expect("from_borrowed_mut_slices");
+            let mut writer = ZfsDatasetWriter::open(rz_mut, "testpool").expect("open writer");
+            let root = writer.root_ino();
+            writer
+                .create_file(root, "slice_probe.bin", 0o644, 0, 0, &payload)
+                .expect("create file");
+            writer.create_snapshot("slice_snap").expect("create snapshot");
+        }
+
+        // 1. Healthy borrowed slice mount & full read-only parity + checksum audit.
+        {
+            let ro_slices: Vec<Option<&[u8]>> =
+                disks.iter().map(|d| Some(d.as_slice())).collect();
+            let rz_ro = zfs_root::open_raidz_slices(&ro_slices).expect("open_raidz_slices");
+            let report = rz_ro
+                .verify_all_leaves_parity()
+                .expect("verify_all_leaves_parity");
+            prop_assert!(report.is_clean(), "expected clean parity report: {report:?}");
+            prop_assert!(report.blocks_verified > 0);
+            prop_assert!(report.stripes_verified > 0);
+
+            // Degraded slice mount within redundancy bound reads exact file + snapshot bytes.
+            let mut deg_slices = ro_slices.clone();
+            deg_slices[0] = None;
+            if is_raidz2 {
+                deg_slices[dcols - 1] = None;
+            }
+            let deg_rz =
+                zfs_root::RaidzVdev::from_borrowed_slices(&deg_slices).expect("degraded slices");
+            let pool =
+                ZfsPool::open_with_probe(&deg_rz, deg_rz.leaf_probe().clone()).expect("open pool");
+            for spec in ["testpool", "testpool@slice_snap"] {
+                let ds = pool.open_dataset(spec, DatasetKey::None).expect("open ds");
+                let fs = ZplFilesystem::open(pool.device(), &ds).expect("open fs");
+                let ino = fs.resolve_path("/slice_probe.bin", true).expect("resolve");
+                prop_assert_eq!(fs.read_file_all(ino).expect("read"), payload.as_slice());
+            }
+
+            // Exceeding redundancy fails closed.
+            let mut over_deg = deg_slices;
+            over_deg[1] = None;
+            prop_assert_eq!(
+                zfs_root::RaidzVdev::from_borrowed_slices(&over_deg).err(),
+                Some(ZfsError::RaidzReconstructionFailed)
+            );
+        }
+
+        // 2. Corrupt data region of one parity/leaf disk silently -> parity_mismatches > 0 or checksum_errors > 0.
+        let target_disk = corrupt_parity_col % dcols;
+        let data_start = zfs_root::VDEV_LABEL_START_SIZE as usize;
+        let data_end = disks[target_disk].len() - (zfs_root::VDEV_LABEL_END_SIZE as usize);
+        for b in &mut disks[target_disk][data_start..data_end] {
+            *b ^= 0xA5;
+        }
+        let ro_slices: Vec<Option<&[u8]>> = disks.iter().map(|d| Some(d.as_slice())).collect();
+        let corrupt_rz = zfs_root::open_raidz_slices(&ro_slices).expect("open corrupted slices");
+        let report = corrupt_rz
+            .verify_all_leaves_parity()
+            .expect("verify detects silent corruption");
+        prop_assert!(
+            report.parity_mismatches > 0 || report.checksum_errors > 0,
+            "silent disk corruption must be reported: {report:?}"
+        );
+    }
 }

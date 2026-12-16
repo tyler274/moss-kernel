@@ -10,11 +10,13 @@
 //!   and 2-disk (RAIDZ2) failure patterns including `(Data, Data)`, `(Data, P)`,
 //!   `(Data, Q)`, and `(P, Q)`.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::blkptr::Dva;
+use crate::blkptr::{BLKPTR_SIZE, Blkptr, Dva};
+use crate::dmu::{DnodePhys, ObjsetPhys, read_mos_directory_info};
 use crate::error::ZfsError;
 use crate::label::{
     VDEV_LABEL_END_SIZE, VDEV_LABEL_SIZE, VDEV_LABEL_START_SIZE, VDEV_LABELS, VDEV_PHYS_OFFSET,
@@ -25,7 +27,10 @@ use crate::nvlist::{NvValue, VdevTreeConfig};
 use crate::uberblock::{
     ElectedUberblock, Uberblock, compare_uberblocks, uberblock_size_for_ashift,
 };
-use crate::{BlockDevice, BlockDeviceMut, DvaScrubOutcome};
+use crate::zio::{ZioReadContext, verify_bp_checksum};
+use crate::{
+    BlockDevice, BlockDeviceMut, DatasetKey, DvaScrubOutcome, SliceDevice, SliceDeviceMut, ZfsPool,
+};
 
 /// Maximum data columns supported by `GF(2^8)` (`2` has multiplicative order `255`).
 pub const MAX_RAIDZ_DATA_COLS: usize = 254;
@@ -731,6 +736,78 @@ pub struct RaidzVdev<D: BlockDevice> {
     latency_hist: crate::metrics::ZioLatencyHistogram,
 }
 
+/// Summary returned by [`RaidzVdev::verify_all_leaves_parity`] (`#![no_std]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RaidzVerifyReport {
+    /// Number of child disk slots that are present and not explicitly faulted.
+    pub online_leaves: usize,
+    /// Total configured RAIDZ column width (`dcols`).
+    pub total_leaves: usize,
+    /// Minimum count of valid `L0..L3` labels observed across online leaf disks.
+    pub min_valid_labels: usize,
+    /// Number of non-hole, non-embedded block pointers verified across reachable objsets.
+    pub blocks_verified: u64,
+    /// Number of RAIDZ DVA stripes whose data and parity (`P`/`Q`) columns were checked.
+    pub stripes_verified: u64,
+    /// Number of RAIDZ parity (`P`/`Q`) mismatches detected across leaf disks.
+    pub parity_mismatches: u64,
+    /// Number of block checksum or erasure reconstruction failures detected.
+    pub checksum_errors: u64,
+}
+
+impl RaidzVerifyReport {
+    /// Returns `true` when all leaves have valid labels, zero parity mismatches, and zero checksum errors.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        self.online_leaves == self.total_leaves
+            && self.min_valid_labels == VDEV_LABELS
+            && self.parity_mismatches == 0
+            && self.checksum_errors == 0
+    }
+}
+
+/// Open a read-only multi-disk RAIDZ1/RAIDZ2 vdev directly from borrowed byte slices (`#![no_std]`).
+pub fn open_raidz_slices<'a>(
+    slices: &[Option<&'a [u8]>],
+) -> Result<RaidzVdev<SliceDevice<'a>>, ZfsError> {
+    RaidzVdev::from_borrowed_slices(slices)
+}
+
+impl<'a> RaidzVdev<SliceDevice<'a>> {
+    /// Open a read-only RAIDZ1/RAIDZ2 vdev from borrowed leaf disk slices (`#![no_std]`),
+    /// suitable for bare-metal kernel boot or ramdisk mounts without `std`.
+    pub fn from_borrowed_slices(slices: &[Option<&'a [u8]>]) -> Result<Self, ZfsError> {
+        Self::from_borrowed_slices_at_txg(slices, None)
+    }
+
+    /// Open a read-only RAIDZ1/RAIDZ2 vdev from borrowed leaf disk slices capped at `max_txg`.
+    pub fn from_borrowed_slices_at_txg(
+        slices: &[Option<&'a [u8]>],
+        max_txg: Option<u64>,
+    ) -> Result<Self, ZfsError> {
+        let disks: Vec<Option<SliceDevice<'a>>> =
+            slices.iter().map(|s| s.map(SliceDevice::new)).collect();
+        Self::open_at_txg(disks, max_txg)
+    }
+}
+
+impl<'a> RaidzVdev<SliceDeviceMut<'a>> {
+    /// Open a read-write RAIDZ1/RAIDZ2 vdev from borrowed mutable leaf slices (`#![no_std]`).
+    pub fn from_borrowed_mut_slices(slices: Vec<Option<&'a mut [u8]>>) -> Result<Self, ZfsError> {
+        let disks: Vec<Option<SliceDeviceMut<'a>>> = slices
+            .into_iter()
+            .map(|s| s.map(SliceDeviceMut::new))
+            .collect();
+        Self::open(disks)
+    }
+}
+
+struct StripeReadCols {
+    map: RaidzMap,
+    col_bufs: Vec<Vec<u8>>,
+    io_failed_cols: Vec<usize>,
+}
+
 impl<D: BlockDevice> RaidzVdev<D> {
     /// Open a RAIDZ1/RAIDZ2 vdev from leaf child disks (where `None` denotes an absent/offline
     /// disk) matching `vdev_tree.children` GUIDs from healthy leaf vdev labels.
@@ -1031,20 +1108,12 @@ impl<D: BlockDevice> RaidzVdev<D> {
                 && end <= self.leaf_size)
     }
 
-    fn read_raidz_logical(
-        &self,
-        dva_offset: u64,
-        psize: usize,
-        mut verify: Option<VerifyFn<'_>>,
-    ) -> Result<Vec<u8>, ZfsError> {
-        if psize == 0 {
-            return Ok(Vec::new());
-        }
+    fn read_stripe_cols(&self, dva_offset: u64, psize: usize) -> Result<StripeReadCols, ZfsError> {
         let sector_size = 1usize << self.ashift;
         let aligned_size = psize
             .div_ceil(sector_size)
             .checked_mul(sector_size)
-            .ok_or(ZfsError::InvalidRaidz("RAIDZ read size overflow"))?;
+            .ok_or(ZfsError::InvalidRaidz("RAIDZ stripe size overflow"))?;
         let map = vdev_raidz_map_alloc(
             dva_offset,
             aligned_size as u64,
@@ -1056,8 +1125,7 @@ impl<D: BlockDevice> RaidzVdev<D> {
         let mut col_bufs: Vec<Vec<u8>> = Vec::with_capacity(map.cols.len());
         let mut io_failed_cols: Vec<usize> = Vec::new();
         for (c_idx, col) in map.cols.iter().enumerate() {
-            let col_len = col.size as usize;
-            let mut buf = vec![0u8; col_len];
+            let mut buf = vec![0u8; col.size as usize];
             let failed = match &self.disks[col.devidx] {
                 Some(disk) if (self.faulted_mask & (1u32 << col.devidx)) == 0 => {
                     match VDEV_LABEL_START_SIZE.checked_add(col.offset) {
@@ -1072,6 +1140,277 @@ impl<D: BlockDevice> RaidzVdev<D> {
             }
             col_bufs.push(buf);
         }
+        Ok(StripeReadCols {
+            map,
+            col_bufs,
+            io_failed_cols,
+        })
+    }
+
+    fn verify_dva_stripe_parity(
+        &self,
+        dva: &Dva,
+        psize: usize,
+        verify: &mut dyn FnMut(&[u8]) -> bool,
+        report: &mut RaidzVerifyReport,
+    ) -> Result<Option<Vec<u8>>, ZfsError> {
+        report.stripes_verified += 1;
+        if psize == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let StripeReadCols {
+            map,
+            col_bufs,
+            io_failed_cols,
+        } = self.read_stripe_cols(dva.offset(), psize)?;
+        let nparity = self.parity.nparity();
+        if io_failed_cols.len() > nparity {
+            report.checksum_errors += 1;
+            return Ok(None);
+        }
+        if io_failed_cols.is_empty() {
+            let raw = assemble_raidz_data(&col_bufs, map.firstdatacol, psize);
+            if verify(&raw) {
+                let data_refs: Vec<&[u8]> = col_bufs[map.firstdatacol..]
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect();
+                let stripe_len = map.cols[0].size as usize;
+                let mut exp_p = vec![0u8; stripe_len];
+                let mut exp_q = if nparity == 2 {
+                    Some(vec![0u8; stripe_len])
+                } else {
+                    None
+                };
+                raidz_generate_parity(self.parity, &data_refs, &mut exp_p, exp_q.as_deref_mut())?;
+                if col_bufs[0] != exp_p {
+                    report.parity_mismatches += 1;
+                }
+                if let Some(ref eq) = exp_q
+                    && col_bufs[1] != *eq
+                {
+                    report.parity_mismatches += 1;
+                }
+                return Ok(Some(raw));
+            }
+        }
+        // Missing disk or checksum failure on raw data: fall back to full erasure recovery.
+        match self.read_raidz_logical(dva.offset(), psize, Some(verify)) {
+            Ok(recovered) => {
+                report.checksum_errors += 1;
+                Ok(Some(recovered))
+            }
+            Err(_) => {
+                report.checksum_errors += 1;
+                Ok(None)
+            }
+        }
+    }
+
+    fn verify_bp_tree_parity(
+        &self,
+        bp: &Blkptr,
+        ctx: &ZioReadContext<'_>,
+        visited: &mut BTreeSet<(u64, u64, u64)>,
+        report: &mut RaidzVerifyReport,
+        is_meta_dnode_leaf: bool,
+    ) -> Result<Option<Vec<u8>>, ZfsError> {
+        if bp.is_hole() || bp.is_embedded() {
+            return Ok(None);
+        }
+        let key = (bp.dva[0].words[0], bp.dva[0].words[1], bp.logical_birth());
+        if !visited.insert(key) {
+            return Ok(None);
+        }
+
+        report.blocks_verified += 1;
+        let need_payload = bp.level() > 0 || is_meta_dnode_leaf;
+        let mut decoded_good: Option<Vec<u8>> = None;
+        let mut had_valid_dva = false;
+        let mut had_good_dva = false;
+
+        if bp.is_gang() {
+            if let Ok(read) = crate::zio::read_block(self, bp, ctx) {
+                had_good_dva = true;
+                if need_payload {
+                    decoded_good = Some(read.data);
+                }
+            } else {
+                report.checksum_errors += 1;
+            }
+            had_valid_dva = true;
+        } else {
+            let Some(cksum_algo) = bp.checksum() else {
+                report.checksum_errors += 1;
+                return Ok(None);
+            };
+            let psize = bp.psize() as usize;
+            let salt = ctx.checksum_salt.as_ref();
+            for dva in bp.dva {
+                if !dva.is_valid() {
+                    continue;
+                }
+                had_valid_dva = true;
+                let mut check = |raw: &[u8]| verify_bp_checksum(bp, cksum_algo, raw, salt).is_ok();
+                if self
+                    .verify_dva_stripe_parity(&dva, psize, &mut check, report)?
+                    .is_some()
+                {
+                    had_good_dva = true;
+                }
+            }
+            if had_good_dva && need_payload {
+                decoded_good = crate::zio::read_block(self, bp, ctx).ok().map(|r| r.data);
+            }
+        }
+        if had_valid_dva && !had_good_dva {
+            return Ok(None);
+        }
+
+        if let Some(ref data) = decoded_good {
+            if bp.level() > 0 {
+                let bo = bp.byte_order();
+                for chunk in data.as_chunks::<BLKPTR_SIZE>().0 {
+                    let child_bp = Blkptr::from_bytes(chunk, bo);
+                    self.verify_bp_tree_parity(
+                        &child_bp,
+                        ctx,
+                        visited,
+                        report,
+                        is_meta_dnode_leaf,
+                    )?;
+                }
+            } else if is_meta_dnode_leaf {
+                let bo = bp.byte_order();
+                let mut off = 0usize;
+                while off + 512 <= data.len() {
+                    if data[off] != 0
+                        && let Ok(dn) = DnodePhys::parse(&data[off..], bo)
+                    {
+                        for &cbp in &dn.blkptrs {
+                            self.verify_bp_tree_parity(&cbp, ctx, visited, report, false)?;
+                        }
+                        if let Some(ref spill) = dn.spill_bp {
+                            self.verify_bp_tree_parity(spill, ctx, visited, report, false)?;
+                        }
+                        off += (dn.dn_extra_slots as usize + 1) * 512;
+                        continue;
+                    }
+                    off += 512;
+                }
+            }
+        }
+
+        Ok(decoded_good)
+    }
+
+    /// Verify all online leaf vdev labels (`L0..L3`) and all reachable MOS, dataset, and
+    /// snapshot RAIDZ stripes (`P`/`Q` parity and block checksums) read-only (`#![no_std]`).
+    pub fn verify_all_leaves_parity(&self) -> Result<RaidzVerifyReport, ZfsError> {
+        let mut online_leaves = 0usize;
+        let mut min_valid_labels = VDEV_LABELS;
+        for col_idx in 0..self.dcols {
+            if (self.faulted_mask & (1u32 << col_idx)) != 0 {
+                min_valid_labels = 0;
+                continue;
+            }
+            let Some(ref disk) = self.disks[col_idx] else {
+                min_valid_labels = 0;
+                continue;
+            };
+            online_leaves += 1;
+            let expected_guid = self.child_guids[col_idx];
+            let mut valid = 0usize;
+            for l_idx in 0..VDEV_LABELS {
+                if let Ok(lbl) = read_vdev_label(disk, l_idx)
+                    && lbl.config.pool_guid == self.pool_guid
+                    && lbl.config.guid == expected_guid
+                {
+                    valid += 1;
+                }
+            }
+            min_valid_labels = min_valid_labels.min(valid);
+        }
+        if self.dcols.saturating_sub(online_leaves) > self.parity.nparity() {
+            return Err(ZfsError::RaidzReconstructionFailed);
+        }
+
+        let mut report = RaidzVerifyReport {
+            online_leaves,
+            total_leaves: self.dcols,
+            min_valid_labels,
+            ..RaidzVerifyReport::default()
+        };
+
+        let rootbp = self.leaf_probe.active_uberblock.uberblock.rootbp;
+        let mut mos_ctx = ZioReadContext::default();
+        let mut visited: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
+        let Some(mos_bytes) =
+            self.verify_bp_tree_parity(&rootbp, &mos_ctx, &mut visited, &mut report, true)?
+        else {
+            return Ok(report);
+        };
+        let mos = ObjsetPhys::parse(&mos_bytes, rootbp.byte_order())?;
+        if let Ok(salt) = read_mos_directory_info(self, &mos) {
+            mos_ctx.checksum_salt = salt.1;
+        }
+        for &bp in &mos.meta_dnode.blkptrs {
+            self.verify_bp_tree_parity(&bp, &mos_ctx, &mut visited, &mut report, true)?;
+        }
+        if let Some(ref spill) = mos.meta_dnode.spill_bp {
+            self.verify_bp_tree_parity(spill, &mos_ctx, &mut visited, &mut report, false)?;
+        }
+
+        let pool = ZfsPool::open_with_probe(self, self.leaf_probe.clone())?;
+        let ds_list = pool.list_datasets()?;
+        let mut all_specs: Vec<alloc::string::String> =
+            ds_list.iter().map(|d| d.name.clone()).collect();
+        for ds in &ds_list {
+            for snap in pool.list_snapshots(&ds.name)? {
+                all_specs.push(alloc::format!("{}@{}", ds.name, snap.name));
+            }
+        }
+        for spec in &all_specs {
+            if let Ok(opened) = pool.open_dataset(spec, DatasetKey::None) {
+                let ds_ctx = opened.zio_context();
+                let ds_bp = opened.dsl_dataset.bp;
+                if let Some(ds_bytes) =
+                    self.verify_bp_tree_parity(&ds_bp, &ds_ctx, &mut visited, &mut report, true)?
+                {
+                    let objset = ObjsetPhys::parse(&ds_bytes, ds_bp.byte_order())?;
+                    for &bp in &objset.meta_dnode.blkptrs {
+                        self.verify_bp_tree_parity(&bp, &ds_ctx, &mut visited, &mut report, true)?;
+                    }
+                    if let Some(ref spill) = objset.meta_dnode.spill_bp {
+                        self.verify_bp_tree_parity(
+                            spill,
+                            &ds_ctx,
+                            &mut visited,
+                            &mut report,
+                            false,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn read_raidz_logical(
+        &self,
+        dva_offset: u64,
+        psize: usize,
+        mut verify: Option<VerifyFn<'_>>,
+    ) -> Result<Vec<u8>, ZfsError> {
+        if psize == 0 {
+            return Ok(Vec::new());
+        }
+        let StripeReadCols {
+            map,
+            col_bufs,
+            io_failed_cols,
+        } = self.read_stripe_cols(dva_offset, psize)?;
 
         if io_failed_cols.len() > self.parity.nparity() {
             return Err(ZfsError::RaidzReconstructionFailed);
@@ -1618,40 +1957,14 @@ impl<D: BlockDeviceMut> BlockDeviceMut for RaidzVdev<D> {
                 repaired_bytes: 0,
             }));
         }
-        let sector_size = 1usize << self.ashift;
-        let aligned_size = match psize.div_ceil(sector_size).checked_mul(sector_size) {
-            Some(v) => v,
-            None => return Some(Err(ZfsError::InvalidRaidz("RAIDZ scrub size overflow"))),
-        };
-        let map = match vdev_raidz_map_alloc(
-            dva.offset(),
-            aligned_size as u64,
-            self.ashift,
-            self.dcols,
-            self.parity,
-        ) {
-            Ok(m) => m,
+        let StripeReadCols {
+            map,
+            col_bufs,
+            io_failed_cols,
+        } = match self.read_stripe_cols(dva.offset(), psize) {
+            Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-
-        let mut col_bufs: Vec<Vec<u8>> = Vec::with_capacity(map.cols.len());
-        let mut io_failed_cols: Vec<usize> = Vec::new();
-        for (c_idx, col) in map.cols.iter().enumerate() {
-            let mut buf = vec![0u8; col.size as usize];
-            let failed = match &self.disks[col.devidx] {
-                Some(disk) if (self.faulted_mask & (1u32 << col.devidx)) == 0 => {
-                    match VDEV_LABEL_START_SIZE.checked_add(col.offset) {
-                        Some(phys) => disk.read_at(phys, &mut buf).is_err(),
-                        None => true,
-                    }
-                }
-                _ => true,
-            };
-            if failed {
-                io_failed_cols.push(c_idx);
-            }
-            col_bufs.push(buf);
-        }
 
         let nparity = self.parity.nparity();
         if io_failed_cols.len() > nparity {
@@ -2160,5 +2473,28 @@ mod tests {
         for col in 0..3 {
             raidz.set_col_faulted(col, false).unwrap();
         }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn raidz_borrowed_slices_mount_and_verify_parity_report() {
+        let dev_size = (VDEV_LABEL_START_SIZE as usize) + (1usize << 20) + 64 * 1024;
+        let disks = build_synth_raidz2_disks(4, dev_size, 12);
+        let mut slices: Vec<Option<&[u8]>> = disks.iter().map(|b| Some(b.as_slice())).collect();
+        let rz = open_raidz_slices(&slices).expect("open_raidz_slices");
+        assert_eq!(rz.parity(), RaidzParity::Raidz2);
+        assert_eq!(rz.dcols(), 4);
+
+        // Two missing slices still mount cleanly on RAIDZ2; three must fail closed.
+        slices[0] = None;
+        slices[2] = None;
+        let degraded =
+            RaidzVdev::from_borrowed_slices(&slices).expect("dual-degraded RAIDZ2 slice mount");
+        assert_eq!(degraded.degraded_mask(), (1 << 0) | (1 << 2));
+        slices[1] = None;
+        assert_eq!(
+            RaidzVdev::from_borrowed_slices(&slices).err(),
+            Some(ZfsError::RaidzReconstructionFailed)
+        );
     }
 }
