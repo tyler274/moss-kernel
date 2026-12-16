@@ -763,7 +763,7 @@ fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     type DiffMeta = (u64, u32, u64, [u64; 2], u64);
 
     fn walk_dir(
-        zpl: &ZplFilesystem<'_, &FileDevice>,
+        zpl: &ZplFilesystem<'_, FileDevice>,
         dir_ino: u64,
         prefix: &str,
         visited: &mut BTreeSet<u64>,

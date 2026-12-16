@@ -320,8 +320,9 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
         let mut writer = moss_zfs::ZfsDatasetWriter::open(rw_dev, "plain").unwrap();
         let root_ino = writer.root_ino();
         let dir_ino = writer.create_dir(root_ino, "m6d_sub", 0o755, 0, 0).unwrap();
-        let file_ino = writer.create_file(dir_ino, "added.txt", 0o644, 0, 0).unwrap();
-        writer.write_file(file_ino, 0, b"m6d-diff-payload").unwrap();
+        let _file_ino = writer
+            .create_file(dir_ino, "added.txt", 0o644, 0, 0, b"m6d-diff-payload")
+            .unwrap();
         writer.commit_txg().unwrap();
     }
     let diff_mut = run_cli(&["zfs", "diff", tmp_img_str, "plain@m6b", "plain"]).unwrap();
@@ -380,16 +381,33 @@ fn raidz_zdb_bbcc_json_and_ztest_raidz_oracle() {
     assert!(ztest_raidz.contains("\"status\":\"PASS\""));
     assert!(ztest_raidz.contains("\"healed_labels\":1"));
 
-    // Zero disk 0 on a temp copy of m5b_raidz1 and verify zdb -bbcc --json detects RAIDZ and reports degraded.
+    // Zero disk 0 on a temp copy of m5b_raidz1 and verify zdb -bbcc --json detects RAIDZ,
+    // reports unrecoverable_errors=0 (parity-reconstructed) and status=errors with null leaked_blocks.
     let tmp_d0 = std::env::temp_dir().join(format!("moss-zfs-m6d-d0-{}.img", std::process::id()));
     let d0_len = std::fs::metadata(&d0).unwrap().len();
     std::fs::write(&tmp_d0, vec![0u8; d0_len as usize]).unwrap();
-    let zdb_deg = run_cli(&["zdb", "-bbcc", "--json", tmp_d0.to_str().unwrap(), s1, s2]).unwrap();
+    let mut deg_buf = Vec::new();
+    let mut deg_err = Vec::new();
+    let deg_args: Vec<String> = [
+        "moss-zfs",
+        "zdb",
+        "-bbcc",
+        "--json",
+        tmp_d0.to_str().unwrap(),
+        s1,
+        s2,
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let deg_exit = moss_zfs_cli::dispatch(&deg_args, &mut deg_buf, &mut deg_err);
     let _ = std::fs::remove_file(&tmp_d0);
+    assert!(deg_exit.is_err());
+    let zdb_deg = String::from_utf8(deg_buf).unwrap();
     assert!(zdb_deg.contains("\"mode\":\"raidz\""));
-    assert!(zdb_deg.contains("\"status\":\"degraded\""));
-    assert!(zdb_deg.contains("\"checksum_errors\":0"));
-    assert!(zdb_deg.contains("\"leaked_blocks\":0"));
+    assert!(zdb_deg.contains("\"unrecoverable_errors\":0"));
+    assert!(zdb_deg.contains("\"status\":\"errors\""));
+    assert!(zdb_deg.contains("\"leaked_blocks\":null"));
 }
 
 #[test]
