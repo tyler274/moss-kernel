@@ -21,40 +21,44 @@ impl SecretKeyMaterial {
         }
     }
 
-    /// Load a 32-byte raw key from `path` (or hex-encoded 64-char file).
+    /// Construct from mutually exclusive `--key` / `--passphrase` CLI options.
+    pub fn from_flags(
+        raw_key_path: Option<&str>,
+        passphrase: Option<&str>,
+    ) -> Result<Self, String> {
+        match (raw_key_path, passphrase) {
+            (Some(_), Some(_)) => Err(String::from(
+                "--key and --passphrase are mutually exclusive",
+            )),
+            (Some(path), None) => Self::from_raw_key_file(path),
+            (None, Some(pw)) => Ok(Self::from_passphrase(pw)),
+            (None, None) => Ok(Self::none()),
+        }
+    }
+
+    /// Load a 32-byte raw key from `path` (or hex-encoded 64-char ASCII file), zeroizing the
+    /// temporary file buffer on all return paths.
     pub fn from_raw_key_file(path: impl AsRef<Path>) -> Result<Self, String> {
-        let data = fs::read(path.as_ref())
+        let mut data = fs::read(path.as_ref())
             .map_err(|e| format!("failed to read key file `{}`: {e}", path.as_ref().display()))?;
-        let trimmed = if data.len() == 32 {
-            data
-        } else {
-            let s = String::from_utf8(data)
-                .map_err(|_| String::from("raw key file must be 32 bytes or 64-char hex"))?;
-            let s = s.trim();
-            if s.len() != 64 {
-                return Err(format!(
-                    "expected 32-byte raw key or 64 hex chars, got {} chars",
-                    s.len()
-                ));
-            }
-            let mut out = Vec::with_capacity(32);
-            let bytes = s.as_bytes();
-            let mut i = 0;
-            while i < 64 {
-                let hi = hex_nibble(bytes[i])?;
-                let lo = hex_nibble(bytes[i + 1])?;
-                out.push((hi << 4) | lo);
-                i += 2;
-            }
-            out
-        };
+        if data.len() == 32 {
+            return Ok(Self {
+                raw_bytes: Some(data),
+                passphrase_bytes: None,
+            });
+        }
+
+        let res = decode_hex_key_bytes(&data);
+        data.fill(0);
+        core::hint::black_box(data.as_slice());
+        let decoded = res?;
         Ok(Self {
-            raw_bytes: Some(trimmed),
+            raw_bytes: Some(decoded),
             passphrase_bytes: None,
         })
     }
 
-    /// Store passphrase bytes (trimmed of trailing newline if loaded from a file).
+    /// Store passphrase bytes.
     #[must_use]
     pub fn from_passphrase(passphrase: &str) -> Self {
         Self {
@@ -87,6 +91,33 @@ impl Drop for SecretKeyMaterial {
             core::hint::black_box(pw.as_slice());
         }
     }
+}
+
+fn decode_hex_key_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut start = 0;
+    let mut end = data.len();
+    while start < end && data[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && data[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let trimmed = &data[start..end];
+    if trimmed.len() != 64 {
+        return Err(format!(
+            "expected 32-byte raw key or 64 hex chars, got {} bytes",
+            trimmed.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(32);
+    let mut i = 0;
+    while i < 64 {
+        let hi = hex_nibble(trimmed[i])?;
+        let lo = hex_nibble(trimmed[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
 }
 
 fn hex_nibble(b: u8) -> Result<u8, String> {

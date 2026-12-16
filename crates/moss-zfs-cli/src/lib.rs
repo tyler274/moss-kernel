@@ -11,6 +11,32 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use moss_zfs::{BlockDevice, BlockDeviceMut, FileDevice, ZfsError};
+
+/// Read-only wrapper around [`FileDevice`] implementing [`BlockDeviceMut`] fail-closed so
+/// non-repair scrub / `zdb -bbcc` works on `0444` / read-only pool images.
+pub struct ReadOnlyScrubDevice(pub FileDevice);
+
+impl BlockDevice for ReadOnlyScrubDevice {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+        self.0.read_at(offset, buf)
+    }
+}
+
+impl BlockDeviceMut for ReadOnlyScrubDevice {
+    fn write_at(&mut self, _offset: u64, _data: &[u8]) -> Result<(), ZfsError> {
+        Err(ZfsError::ReadOnlyDataset)
+    }
+
+    fn flush(&mut self) -> Result<(), ZfsError> {
+        Ok(())
+    }
+}
+
 /// Run the multi-call `moss-zfs` CLI using process arguments.
 pub fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().collect();

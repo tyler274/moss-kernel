@@ -369,22 +369,42 @@ fn run_pool_cow_and_chaos(
             report.valid_labels, report.checksum_errors
         ));
     }
+    if chaos_flips > 0 && report.repaired_labels < 1 {
+        return Err(format!(
+            "expected at least 1 repaired label after {chaos_flips} L0 bit-flips, got {}",
+            report.repaired_labels
+        ));
+    }
 
-    // Verify all written files read back bit-identically.
+    // Verify all written files, snapshot, and clone read back bit-identically.
     let pool = ZfsPool::open(&mem).map_err(|e| format!("reopen pool: {e}"))?;
-    let ds = pool
-        .open_dataset(&pool_name, moss_zfs::DatasetKey::None)
-        .map_err(|e| format!("reopen dataset: {e}"))?;
-    let zpl = ZplFilesystem::open(&mem, &ds).map_err(|e| format!("open ZPL: {e}"))?;
-    for (name, expected) in &expected_files {
-        let ino = zpl
-            .resolve_path(name, true)
-            .map_err(|e| format!("resolve `{name}`: {e}"))?;
-        let got = zpl
-            .read_file_all(ino)
-            .map_err(|e| format!("read `{name}`: {e}"))?;
-        if &got != expected {
-            return Err(format!("data mismatch on `{name}` after CoW+scrub"));
+    let snaps = pool
+        .list_snapshots(&pool_name)
+        .map_err(|e| format!("list_snapshots `{pool_name}`: {e}"))?;
+    if !snaps.iter().any(|s| s.name == "ztest_snap") {
+        return Err(String::from(
+            "snapshot `ztest_snap` missing after CoW commit",
+        ));
+    }
+
+    for target_ds in [pool_name.clone(), format!("{pool_name}/ztest_clone")] {
+        let ds = pool
+            .open_dataset(&target_ds, moss_zfs::DatasetKey::None)
+            .map_err(|e| format!("reopen dataset `{target_ds}`: {e}"))?;
+        let zpl =
+            ZplFilesystem::open(&mem, &ds).map_err(|e| format!("open ZPL `{target_ds}`: {e}"))?;
+        for (name, expected) in &expected_files {
+            let ino = zpl
+                .resolve_path(name, true)
+                .map_err(|e| format!("resolve `{name}` in `{target_ds}`: {e}"))?;
+            let got = zpl
+                .read_file_all(ino)
+                .map_err(|e| format!("read `{name}` in `{target_ds}`: {e}"))?;
+            if &got != expected {
+                return Err(format!(
+                    "data mismatch on `{name}` in `{target_ds}` after CoW+scrub"
+                ));
+            }
         }
     }
 

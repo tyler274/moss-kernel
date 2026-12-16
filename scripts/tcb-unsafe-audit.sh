@@ -14,6 +14,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-proc"
     "crates/libkernel-proc-vm"
     "crates/moss-zfs"
+    "crates/moss-zfs-cli"
 )
 
 AUDITED_CRATES=(

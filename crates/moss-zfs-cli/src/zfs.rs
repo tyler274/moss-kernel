@@ -103,10 +103,14 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             .vdev_tree
             .asize
             .unwrap_or(0);
+        let root_name = &pool.probe().best_label().config.name;
         let datasets = pool
             .list_datasets()
             .map_err(|e| format!("list datasets `{img}`: {e}"))?;
-        let root_used = datasets.first().map_or(0, |d| d.used_bytes);
+        let root_used = datasets
+            .iter()
+            .find(|d| d.name == *root_name)
+            .map_or(0, |d| d.used_bytes);
         let avail = asize.saturating_sub(root_used);
 
         for ds in &datasets {
@@ -241,13 +245,7 @@ fn parse_key_and_positionals(args: &[String]) -> Result<(SecretKeyMaterial, Vec<
         i += 1;
     }
 
-    let key_mat = if let Some(ref path) = raw_key_path {
-        SecretKeyMaterial::from_raw_key_file(path)?
-    } else if let Some(ref pw) = passphrase {
-        SecretKeyMaterial::from_passphrase(pw)
-    } else {
-        SecretKeyMaterial::none()
-    };
+    let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
     Ok((key_mat, pos))
 }
 

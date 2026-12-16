@@ -4,10 +4,11 @@
 use std::io::Write;
 
 use moss_zfs::{
-    DatasetKey, FileDevice, FileDeviceMut, VdevProbe, ZfsPool, ZplFilesystem, probe_vdev,
-    read_mos_directory_info, scrub_pool, scrub_pool_with_keys,
+    DatasetKey, FileDevice, VdevProbe, ZfsPool, ZplFilesystem, probe_vdev, read_mos_directory_info,
+    scrub_pool, scrub_pool_with_keys,
 };
 
+use crate::ReadOnlyScrubDevice;
 use crate::key::SecretKeyMaterial;
 
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
@@ -65,13 +66,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         dump_datasets = 1;
     }
 
-    let key_mat = if let Some(ref path) = raw_key_path {
-        SecretKeyMaterial::from_raw_key_file(path)?
-    } else if let Some(ref pw) = passphrase {
-        SecretKeyMaterial::from_passphrase(pw)
-    } else {
-        SecretKeyMaterial::none()
-    };
+    let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
 
     for img in &images {
         if show_labels {
@@ -243,12 +238,14 @@ fn dump_mos_and_datasets(
 }
 
 fn run_bbcc(path: &str, key_mat: &SecretKeyMaterial, out: &mut dyn Write) -> Result<(), String> {
-    let mut dev = FileDeviceMut::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
-    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{path}`: {e}"))?;
+    let raw_dev = FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
+    let pool = ZfsPool::open(&raw_dev).map_err(|e| format!("open pool `{path}`: {e}"))?;
     let datasets = pool
         .list_datasets()
         .map_err(|e| format!("list datasets `{path}`: {e}"))?;
     drop(pool);
+
+    let mut dev = ReadOnlyScrubDevice(raw_dev);
 
     let report = match key_mat.as_dataset_key() {
         DatasetKey::None => scrub_pool(&mut dev, false),

@@ -2,10 +2,13 @@
 
 use std::io::Write;
 
-use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsPool, scrub_pool, scrub_pool_with_keys};
+use moss_zfs::{
+    BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, ScrubReport, ZfsError,
+    ZfsPool, scrub_pool, scrub_pool_with_keys,
+};
 
-use crate::format_bytes;
 use crate::key::SecretKeyMaterial;
+use crate::{ReadOnlyScrubDevice, format_bytes};
 
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -39,10 +42,11 @@ fn pool_size_alloc_free(pool: &ZfsPool<&FileDevice>) -> (u64, u64, u64) {
         .vdev_tree
         .asize
         .unwrap_or(0);
+    let pool_name = &pool.probe().best_label().config.name;
     let alloc = pool
         .list_datasets()
         .ok()
-        .and_then(|ds| ds.into_iter().next())
+        .and_then(|ds| ds.into_iter().find(|d| d.name == *pool_name))
         .map_or(0, |d| d.used_bytes);
     let free = asize.saturating_sub(alloc);
     (asize, alloc, free)
@@ -155,9 +159,14 @@ fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let datasets = pool
             .list_datasets()
             .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+        let state = if pool.probe().valid_label_count() == 4 {
+            "ONLINE"
+        } else {
+            "DEGRADED"
+        };
         let _ = writeln!(
             out,
-            "   pool: {}\n     id: {}\n  state: ONLINE\n datasets: {} (txg={})",
+            "   pool: {}\n     id: {}\n  state: {state}\n datasets: {} (txg={})",
             cfg.name,
             cfg.pool_guid,
             datasets.len(),
@@ -203,35 +212,27 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         return Err(String::from("missing pool image path"));
     }
 
-    let key_mat = if let Some(ref path) = raw_key_path {
-        SecretKeyMaterial::from_raw_key_file(path)?
-    } else if let Some(ref pw) = passphrase {
-        SecretKeyMaterial::from_passphrase(pw)
-    } else {
-        SecretKeyMaterial::none()
-    };
+    let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
 
     for img in &images {
-        let mut dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
-        let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
-        let pool_name = pool.probe().best_label().config.name.clone();
-        let datasets = pool
-            .list_datasets()
-            .map_err(|e| format!("list datasets `{img}`: {e}"))?;
-        drop(pool);
+        let (pool_name, datasets) = {
+            let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+            let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+            let pool_name = pool.probe().best_label().config.name.clone();
+            let datasets = pool
+                .list_datasets()
+                .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+            (pool_name, datasets)
+        };
 
-        let report = match key_mat.as_dataset_key() {
-            DatasetKey::None => scrub_pool(&mut dev, repair),
-            key => {
-                let keys: Vec<(String, DatasetKey<'_>)> = datasets
-                    .iter()
-                    .filter(|d| d.is_encrypted)
-                    .map(|d| (d.name.clone(), key))
-                    .collect();
-                let refs: Vec<(&str, DatasetKey<'_>)> =
-                    keys.iter().map(|(n, k)| (n.as_str(), *k)).collect();
-                scrub_pool_with_keys(&mut dev, repair, &refs)
-            }
+        let report = if repair {
+            let mut dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+            run_scrub(&mut dev, true, key_mat.as_dataset_key(), &datasets)
+        } else {
+            let mut dev = ReadOnlyScrubDevice(
+                FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?,
+            );
+            run_scrub(&mut dev, false, key_mat.as_dataset_key(), &datasets)
         }
         .map_err(|e| format!("scrub `{img}`: {e}"))?;
 
@@ -253,6 +254,27 @@ fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn run_scrub<D: BlockDeviceMut>(
+    dev: &mut D,
+    repair: bool,
+    key: DatasetKey<'_>,
+    datasets: &[DatasetInfo],
+) -> Result<ScrubReport, ZfsError> {
+    match key {
+        DatasetKey::None => scrub_pool(dev, repair),
+        k => {
+            let keys: Vec<(String, DatasetKey<'_>)> = datasets
+                .iter()
+                .filter(|d| d.is_encrypted)
+                .map(|d| (d.name.clone(), k))
+                .collect();
+            let refs: Vec<(&str, DatasetKey<'_>)> =
+                keys.iter().map(|(n, k)| (n.as_str(), *k)).collect();
+            scrub_pool_with_keys(dev, repair, &refs)
+        }
+    }
 }
 
 fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {

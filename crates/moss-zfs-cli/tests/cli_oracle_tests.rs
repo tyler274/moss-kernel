@@ -52,7 +52,36 @@ fn secret_key_material_parses_passphrase_and_hex_and_zeroizes_on_drop() {
     std::fs::write(&tmp, hex_key).unwrap();
     let mat = SecretKeyMaterial::from_raw_key_file(&tmp).unwrap();
     let _ = std::fs::remove_file(&tmp);
-    assert!(matches!(mat.as_dataset_key(), moss_zfs::DatasetKey::Raw(b) if b.len() == 32));
+    assert!(matches!(
+        mat.as_dataset_key(),
+        moss_zfs::DatasetKey::Raw(b) if b.len() == 32
+    ));
+    assert!(SecretKeyMaterial::from_flags(Some("a"), Some("b")).is_err());
+}
+
+#[test]
+fn readonly_pool_inspection_works_on_0444_image() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(dir) = oracle_dir() else {
+        eprintln!("skipping 0444 read-only test: no oracle fixtures directory");
+        return;
+    };
+    let ro_path = std::env::temp_dir().join(format!("moss-zfs-cli-ro-{}.img", std::process::id()));
+    std::fs::copy(dir.join("plain.img"), &ro_path).unwrap();
+    let mut perms = std::fs::metadata(&ro_path).unwrap().permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&ro_path, perms).unwrap();
+
+    let ro_str = ro_path.to_str().unwrap();
+    let zdb_out = run_cli(&["zdb", "-bbcc", ro_str]).unwrap();
+    assert!(zdb_out.contains("checksum_errors=0 valid_labels=4/4"));
+    let scrub_out = run_cli(&["zpool", "scrub", ro_str]).unwrap();
+    assert!(scrub_out.contains("checksum_errors=0"));
+
+    let mut perms_w = std::fs::metadata(&ro_path).unwrap().permissions();
+    perms_w.set_mode(0o644);
+    let _ = std::fs::set_permissions(&ro_path, perms_w);
+    let _ = std::fs::remove_file(&ro_path);
 }
 
 #[test]
