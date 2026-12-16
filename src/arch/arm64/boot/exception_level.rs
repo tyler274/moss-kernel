@@ -1,7 +1,8 @@
 use super::park_cpu;
 use aarch64_cpu::asm;
 use aarch64_cpu::registers::{
-    CurrentEL, ELR_EL2, ELR_EL3, HCR_EL2, Readable, SCR_EL3, SP_EL1, SPSR_EL2, SPSR_EL3, Writeable,
+    CNTHCTL_EL2, CurrentEL, ELR_EL2, ELR_EL3, HCR_EL2, Readable, SCR_EL3, SP_EL1, SPSR_EL2,
+    SPSR_EL3, Writeable,
 };
 use core::arch::asm;
 
@@ -30,6 +31,10 @@ pub extern "C" fn transition_to_el1(stack_addr: u64) {
                     + SPSR_EL2::A::Masked,
             );
             HCR_EL2.write(HCR_EL2::RW::EL1IsAarch64);
+            // With E2H clear, grant EL1 the physical counter and timer on every
+            // CPU. The timer driver uses CNTPCT and CNTP_*; no EL2 trap handler
+            // remains after eret, and firmware need not have enabled either.
+            CNTHCTL_EL2.write(CNTHCTL_EL2::EL1PCTEN::SET + CNTHCTL_EL2::EL1PCEN::SET);
             ELR_EL2.set(ret_address);
         }
         Some(CurrentEL::EL::Value::EL3) => {
