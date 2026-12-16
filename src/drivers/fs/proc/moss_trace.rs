@@ -113,7 +113,9 @@ impl Inode for ProcMossWireInode {
         let off = offset as usize;
         let end = usize::min(bytes.len().saturating_sub(off), buf.len());
         if end == 0 {
-            *guard = None;
+            // Keep the cached snapshot intact across EOF so multi-syscall readers
+            // (`read_to_end` doing a trailing EOF probe after `RegFile::readat`)
+            // never re-snapshot a longer frame stream past `off`.
             return Ok(0);
         }
         buf[..end].copy_from_slice(&bytes[off..off + end]);
