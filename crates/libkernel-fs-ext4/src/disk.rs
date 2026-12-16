@@ -14,7 +14,7 @@ pub(super) struct DiskLayout {
     inodes_count: u32,
     descriptor_size: usize,
     descriptor_start: u64,
-    blocks_count: u64,
+    pub fs_bytes: u64,
     checksum_seed: Option<u32>,
 }
 
@@ -49,7 +49,7 @@ fn crc32c(mut crc: u32, bytes: &[u8]) -> u32 {
 }
 
 impl DiskLayout {
-    pub async fn load<CPU: CpuOps>(dev: &Ext4Device<CPU>) -> Result<Self> {
+    pub async fn load(dev: &BlockBuffer) -> Result<Self> {
         let mut sb = [0; 1024];
         dev.read_at(1024, &mut sb).await?;
         let log_block_size = u32_at(&sb, 0x18);
@@ -104,7 +104,10 @@ impl DiskLayout {
             inodes_count: u32_at(&sb, 0),
             descriptor_size,
             descriptor_start: (u64::from(u32_at(&sb, 0x14)) + 1) * block_size,
-            blocks_count,
+            fs_bytes: blocks_count
+                .checked_mul(block_size)
+                .filter(|&size| size >= 2048)
+                .ok_or(FsError::InvalidFs)?,
             checksum_seed,
         })
     }
@@ -136,14 +139,7 @@ impl DiskLayout {
             .checked_mul(self.block_size)
             .and_then(|start| start.checked_add(u64::from(slot) * self.inode_size as u64))
             .ok_or(FsError::InvalidFs)?;
-        let end = offset
-            .checked_add(self.inode_size as u64)
-            .ok_or(FsError::InvalidFs)?;
-        let disk_size = self
-            .blocks_count
-            .checked_mul(self.block_size)
-            .ok_or(FsError::InvalidFs)?;
-        if table == 0 || end > disk_size {
+        if table == 0 {
             return Err(FsError::InvalidFs.into());
         }
         let mut bytes = vec![0; self.inode_size];

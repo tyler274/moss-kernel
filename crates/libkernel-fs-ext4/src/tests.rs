@@ -4,6 +4,44 @@ use libkernel_core::test::MockCpuOps;
 use libkernel_vfs::BlockDevice;
 use std::{fs, os::unix::fs::FileExt, process::Command};
 
+#[tokio::test]
+async fn extent_guard_precedes_block_io() {
+    // A backend larger than the filesystem must not mask an out-of-range I/O.
+    struct LastSector;
+    #[async_trait]
+    impl BlockDevice for LastSector {
+        async fn read(&self, block: u64, bytes: &mut [u8]) -> Result<()> {
+            assert_eq!((block, bytes.len()), (7, 512));
+            bytes.fill(0xab);
+            Ok(())
+        }
+        async fn write(&self, block: u64, bytes: &[u8]) -> Result<()> {
+            assert_eq!((block, bytes.len()), (7, 512));
+            assert_eq!(bytes[511], 0xcd);
+            Ok(())
+        }
+        fn block_size(&self) -> usize {
+            512
+        }
+        async fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let dev = Ext4Device::<MockCpuOps> {
+        buffer: BlockBuffer::new(Box::new(LastSector)),
+        fs_bytes: 4096,
+        writes: Mutex::new(()),
+    };
+    let mut byte = [0];
+    dev.read(4095, &mut byte).await.unwrap();
+    assert_eq!(byte, [0xab]);
+    dev.write(4095, &[0xcd]).await.unwrap();
+    for offset in [4095, 4096, u64::MAX] {
+        assert!(dev.read(offset, &mut [0; 2]).await.is_err());
+        assert!(dev.write(offset, &[0; 2]).await.is_err());
+    }
+}
+
 struct ImageDevice(fs::File);
 
 #[async_trait]

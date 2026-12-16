@@ -862,6 +862,9 @@ fn validate_rename_replace(source_kind: FileType, target: &TmpFsDirEnt) -> Resul
     Ok(())
 }
 
+#[cfg(any(test, kani))]
+mod vfs_policy;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,6 +917,65 @@ mod tests {
     fn setup_fs() -> Arc<TestTmpFs> {
         init_allocator();
         TmpFs::new(1)
+    }
+
+    #[tokio::test]
+    async fn vfs_symlink_budget_on_tmpfs() {
+        use libkernel_core::error::syscall_error::{ELOOP, kern_err_to_syscall};
+
+        // A single directory keeps the walk independent of kernel mount state.
+        async fn walk(root: &dyn Inode, first: &str) -> Result<InodeId> {
+            let mut node = root.lookup(first).await?;
+            let mut used = 0;
+            while node.getattr().await?.file_type == FileType::Symlink {
+                used = vfs_policy::charge_link(used, true, true).ok_or(FsError::Loop)?;
+                node = root.lookup(node.readlink().await?.as_str()).await?;
+            }
+            Ok(node.id())
+        }
+
+        let fs = TestTmpFs::new(1);
+        let root = fs.root_inode().await.unwrap();
+        let end = root
+            .create("0", FileType::Directory, FilePermissions::empty(), None)
+            .await
+            .unwrap();
+        for i in 1..=41 {
+            root.symlink(&i.to_string(), Path::new(&(i - 1).to_string()))
+                .await
+                .unwrap();
+        }
+        root.symlink("loop", Path::new("loop")).await.unwrap();
+        assert_eq!(walk(&*root, "40").await.unwrap(), end.id());
+        for first in ["41", "loop"] {
+            let err = walk(&*root, first).await.unwrap_err();
+            assert_eq!(kern_err_to_syscall(err), ELOOP);
+        }
+    }
+
+    #[tokio::test]
+    async fn vfs_should_remove_suid_on_tmpfs() {
+        let (_, reg) = setup_env();
+        for (mode, cap, expected) in [
+            (0o6757, false, 0o0757),
+            (0o6747, false, 0o2747),
+            (0o6757, true, 0o6757),
+        ] {
+            let mut attr = reg.getattr().await.unwrap();
+            attr.permissions = FilePermissions::from_bits_retain(mode);
+            reg.setattr(attr).await.unwrap();
+            assert_eq!(reg.write_at(0, b"x").await.unwrap(), 1);
+            let mut attr = reg.getattr().await.unwrap();
+            // The syscall, not tmpfs, supplies CAP_FSETID and updates permissions.
+            let out = vfs_policy::after_write(
+                attr.permissions.bits(),
+                attr.file_type == FileType::File,
+                cap,
+            );
+            attr.permissions = FilePermissions::from_bits_retain(out);
+            reg.setattr(attr).await.unwrap();
+            assert_eq!(reg.getattr().await.unwrap().permissions.bits(), expected);
+        }
     }
 
     #[tokio::test]

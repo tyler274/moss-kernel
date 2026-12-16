@@ -47,6 +47,7 @@ use log::error;
 
 mod cache;
 mod disk;
+mod extent;
 #[cfg(test)]
 mod tests;
 use cache::InodeCache;
@@ -56,15 +57,22 @@ use disk::DiskLayout;
 // for distinct inodes, which may occupy the same device sector.
 struct Ext4Device<CPU: CpuOps> {
     buffer: BlockBuffer,
+    fs_bytes: u64,
     writes: Mutex<(), CPU>,
 }
 
 impl<CPU: CpuOps> Ext4Device<CPU> {
     async fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        if !extent::fits(offset, bytes.len() as u64, self.fs_bytes) {
+            return Err(FsError::InvalidFs.into());
+        }
         self.buffer.read_at(offset, bytes).await
     }
 
     async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        if !extent::fits(offset, bytes.len() as u64, self.fs_bytes) {
+            return Err(FsError::InvalidFs.into());
+        }
         let _write = self.writes.lock().await;
         self.buffer.write_at(offset, bytes).await
     }
@@ -961,15 +969,17 @@ where
 
     /// Construct a new EXT4 filesystem instance.
     pub async fn new(dev: BlockBuffer, id: u64) -> Result<Arc<Self>> {
+        // Bound all extent-derived I/O, including ext4plus's mount-time reads.
+        let disk = DiskLayout::load(&dev).await?;
         let dev_arc = Arc::new(Ext4Device {
             buffer: dev,
+            fs_bytes: disk.fs_bytes,
             writes: Mutex::new(()),
         });
         let inner =
             Ext4::load_with_writer(Box::new(dev_arc.clone()), Some(Box::new(dev_arc.clone())))
                 .await
                 .map_err(ext4_err)?;
-        let disk = DiskLayout::load(&dev_arc).await?;
         Ok(Arc::new_cyclic(|weak| Self {
             inner,
             id,

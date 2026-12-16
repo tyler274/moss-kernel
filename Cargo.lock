@@ -687,6 +687,7 @@ dependencies = [
  "libkernel-sync",
  "libkernel-vfs",
  "log",
+ "proptest",
  "tokio",
 ]
 
@@ -724,6 +725,7 @@ dependencies = [
  "libkernel-memory",
  "libkernel-sync",
  "libkernel-vfs",
+ "proptest",
  "tokio",
 ]
 

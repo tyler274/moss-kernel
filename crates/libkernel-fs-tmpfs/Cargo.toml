@@ -13,6 +13,7 @@ libkernel-sync = { workspace = true }
 libkernel-vfs = { workspace = true }
 
 [dev-dependencies]
+proptest = "1.6"
 libkernel-core = { workspace = true, features = ["test-utils"] }
 libkernel-memory = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true }
