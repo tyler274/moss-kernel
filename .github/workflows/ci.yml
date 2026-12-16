@@ -216,3 +216,22 @@ jobs:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
         run: |
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync
+
+  tier2-verus-verification:
+    name: Tier 2 — Verus unbounded formal proofs (kernel + Moss-ZFS)
+    needs: tier0-lint-and-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Cache Verus binary & archive
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/moss-verus
+          key: verus-0.2026.12.13.c2ee748-x86-linux
+
+      - name: Verify all Verus formal proof modules
+        run: ./scripts/run-verus.sh
