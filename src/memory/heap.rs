@@ -65,6 +65,8 @@ pub struct HeapHealthSnapshot {
     pub buddy_total_pages: usize,
     pub buddy_free_pages: usize,
     pub mi_secure: bool,
+    pub quarantine_cap_bytes: usize,
+    pub zero_on_free: bool,
 }
 
 /// Captures a lock-free telemetry snapshot of `ElyMalloc` VMM backing and buddy health.
@@ -75,7 +77,18 @@ pub fn health_snapshot() -> HeapHealthSnapshot {
         .get()
         .map_or((0, 0), |a| (a.total_pages(), a.free_pages()));
 
+    // ElyMalloc exposes policy, not live TLS ring occupancy. Resolve the private
+    // extension indices by name so a reordered option table cannot misreport them.
+    use elymalloc_core::options;
+    let option = |name| {
+        options::NAMES
+            .iter()
+            .position(|&key| key == name)
+            .map(|i| i as i32)
+    };
     HeapHealthSnapshot {
+        quarantine_cap_bytes: option("quarantine").map_or(0, options::get_size),
+        zero_on_free: option("zero_on_free").is_some_and(options::is_enabled),
         alloc_calls: VMM_ALLOC_CALLS.load(Ordering::Relaxed),
         free_calls: VMM_FREE_CALLS.load(Ordering::Relaxed),
         pages_allocated,
@@ -103,6 +116,13 @@ pub fn format_health_report(w: &mut impl fmt::Write) -> fmt::Result {
         s.pages_freed,
         s.oom_count,
         s.corruption_events,
+    )?;
+    writeln!(
+        w,
+        "slab_quarantine: enabled={} per_cpu_cap_bytes={} zero_on_free={}",
+        s.quarantine_cap_bytes != 0,
+        s.quarantine_cap_bytes,
+        s.zero_on_free,
     )?;
     writeln!(
         w,

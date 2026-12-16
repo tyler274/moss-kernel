@@ -536,6 +536,12 @@ pub fn map_bar(bar: PciBar) -> Result<(VA, usize)> {
     Ok((va, size as usize))
 }
 
+/// Check that firmware enabled BAR access without granting a device DMA access.
+pub fn memory_space_enabled(bdf: PciBdf) -> bool {
+    let cmd = config_read16(bdf, PCI_COMMAND_OFFSET);
+    cmd != u16::MAX && cmd & PCI_CMD_MEMORY_SPACE != 0
+}
+
 /// Enables PCI memory space + bus mastering on `bdf`.
 pub fn enable_bus_master(bdf: PciBdf) {
     let cmd = config_read16(bdf, PCI_COMMAND_OFFSET);

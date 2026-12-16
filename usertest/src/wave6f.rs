@@ -291,7 +291,22 @@ fn test_nvidia_rm_control_and_drm_gem_single_fetch() {
             libc::ioctl(fd, ioc_rw(200, size_of::<NvIoctlCardInfo>()), &raw mut card),
             0
         );
-        assert_eq!(card.valid, 0);
+        let attached = std::path::Path::new("/dev/nvidia0").exists();
+        assert_eq!(card.valid, u32::from(attached));
+        if attached {
+            assert_eq!(card.vendor_id, 0x10de);
+        }
+        for nr in [201, 206] {
+            let mut value = 0u32;
+            assert_eq!(
+                libc::ioctl(fd, ioc_rw(nr, size_of::<u32>()), &raw mut value),
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EOPNOTSUPP)
+            );
+        }
 
         let mut rm = NvOs54ControlParams {
             h_client: 1,
@@ -312,7 +327,11 @@ fn test_nvidia_rm_control_and_drm_gem_single_fetch() {
         );
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ENODEV)
+            Some(if attached {
+                libc::EOPNOTSUPP
+            } else {
+                libc::ENODEV
+            })
         );
         libc::close(fd);
 

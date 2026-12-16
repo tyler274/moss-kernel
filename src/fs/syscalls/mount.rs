@@ -139,6 +139,28 @@ pub async fn sys_mount(
         s => s,
     };
 
+    // Only an explicit, privileged read-only ZFS source may name multiple raw devices.
+    // Do not interpret an arbitrary mount data string as a device list.
+    let mount_options = if fs_name == "zfs" {
+        if let Some(source) = dev_name.filter(|s| s.starts_with("raidz:")) {
+            if ctx
+                .shared()
+                .in_user_ns
+                .load(core::sync::atomic::Ordering::Acquire)
+            {
+                return Err(libkernel::error::FsError::PermissionDenied.into());
+            }
+            if !flags.contains(MountFlags::MS_RDONLY) {
+                return Err(KernelError::InvalidValue);
+            }
+            Some(source)
+        } else {
+            None
+        }
+    } else {
+        mount_options
+    };
+
     #[cfg(target_arch = "x86_64")]
     let blkdev = dev_name.and_then(|name| {
         crate::drivers::virtio::block_device_by_name(name).or_else(|| {

@@ -10,6 +10,36 @@ use std::path::Path;
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 
+#[cfg(target_arch = "x86_64")]
+fn test_raidz_mount_rejects_invalid_sources() {
+    // None of these sources refers to a device. A missing leaf must be explicit,
+    // and the kernel must reject requests for a writable aggregate before probing.
+    for (source, flags) in [
+        (c"raidz:missing:missing", 0),
+        (c"raidz:missing:missing", libc::MS_RDONLY),
+        (c"raidz:missing::missing", libc::MS_RDONLY),
+        (c"raidz:missing:unknown", libc::MS_RDONLY),
+    ] {
+        let rc = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                c"/tmp".as_ptr(),
+                c"zfs".as_ptr(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+register_test!(test_raidz_mount_rejects_invalid_sources);
+
 fn test_opendir() {
     let path = CString::new("/").unwrap();
     unsafe {

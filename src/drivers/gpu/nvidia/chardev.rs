@@ -147,7 +147,7 @@ fn format_ctl_status() -> String {
     let mut out = format!("nvidia: active (gpus={})\n", gpus.len());
     for (idx, g) in gpus.iter().enumerate() {
         out.push_str(&format!(
-            "nvidia{idx}: {:04x}:{:04x} bdf={:02x}:{:02x}.{} arch={} chip={} (0x{:x} rev {}.{}) name=\"{}\" bar0={}MiB bar1={}MiB wpr2={} gsp_rm={}\n",
+            "nvidia{idx}: {:04x}:{:04x} bdf={:02x}:{:02x}.{} arch={} chip={} (0x{:x} rev {}.{}) name=\"{}\" bar0={}MiB bar1={}MiB wpr2={} gsp_rm={} gsp_queue=checked gsp_boot=not_started\n",
             g.vendor_id,
             g.device_id,
             g.bus,
@@ -284,13 +284,7 @@ impl FileOps for NvidiaFileOps {
                 if ioc_size < size_of::<u32>() {
                     return Err(KernelError::InvalidValue);
                 }
-                let _val = SingleFetchGuard::from_single_copy(
-                    copy_from_user(TUA::<u32>::from_value(argp)).await?,
-                )
-                .validate(|_| Ok(()))
-                .map_err(|_| KernelError::InvalidValue)?
-                .consume();
-                Ok(0)
+                Err(KernelError::OpNotSupported)
             }
             NV_ESC_RM_CONTROL => {
                 if ioc_size != size_of::<NvOs54ControlParams>() {
@@ -318,7 +312,7 @@ impl FileOps for NvidiaFileOps {
                 let params_bytes = snap
                     .take_bytes(req.params_size as usize)
                     .map_err(|_| KernelError::InvalidValue)?;
-                let _seq = super::submit_rm_control(0, req.cmd, params_bytes)?;
+                super::submit_rm_control(0, req.cmd, params_bytes)?;
                 Ok(0)
             }
             NV_ESC_RM_ALLOC | NV_ESC_RM_FREE => {

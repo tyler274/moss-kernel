@@ -6,6 +6,8 @@
 //! (`--rootfs=zfs`, `mount -t zfs`, `--automount=/zfs,zfs`, and secondary ZFS
 //! disk auto-mount) with Copy-on-Write TXG commits.
 
+mod vdev;
+
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
@@ -112,7 +114,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         | ZfsIoctlRequest::SnapshotListNext(ds) => {
             if let Some(m) = find_mount_for_name(&mounts, ds) {
                 let _ = m.flush_if_dirty();
-                match ZfsPool::open(m.dev.clone()) {
+                match m.dev.open_pool() {
                     Ok(pool) => match pool.open_dataset(ds, DatasetKey::None) {
                         Ok(opened) => (
                             ReplyStatus::Ok,
@@ -133,21 +135,43 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
                 let _ = m.flush_if_dirty();
                 let mut dev = m.dev.clone();
                 let repair = matches!(r.mode, ScanMode::ScrubRepair);
-                match moss_zfs::scrub_pool(&mut dev, repair) {
-                    Ok(rep) => {
-                        let st = if rep.checksum_errors > 0 {
-                            ReplyStatus::IoChecksum
-                        } else {
-                            ReplyStatus::Ok
-                        };
-                        (
-                            st,
-                            m.rw.lock_save_irq().dataset.dsl_dataset.creation_txg,
-                            rep.checksum_errors,
-                            rep.bytes_examined,
-                        )
+                if let SharedZfsDev::Raidz(v) = &dev {
+                    // Single-vdev label scrub is never valid for a RAIDZ leaf set.
+                    let txg = v.leaf_probe().active_uberblock.uberblock.txg;
+                    if repair {
+                        (ReplyStatus::ReadOnly, txg, 0, 0)
+                    } else {
+                        match v.verify_all_leaves_parity() {
+                            Ok(rep) => {
+                                let errors =
+                                    rep.checksum_errors.saturating_add(rep.parity_mismatches);
+                                let status = if rep.is_clean() {
+                                    ReplyStatus::Ok
+                                } else {
+                                    ReplyStatus::IoChecksum
+                                };
+                                (status, txg, errors, 0)
+                            }
+                            Err(_) => (ReplyStatus::IoChecksum, txg, 1, 0),
+                        }
                     }
-                    Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+                } else {
+                    match moss_zfs::scrub_pool(&mut dev, repair) {
+                        Ok(rep) => {
+                            let st = if rep.checksum_errors > 0 {
+                                ReplyStatus::IoChecksum
+                            } else {
+                                ReplyStatus::Ok
+                            };
+                            (
+                                st,
+                                m.rw.lock_save_irq().dataset.dsl_dataset.creation_txg,
+                                rep.checksum_errors,
+                                rep.bytes_examined,
+                            )
+                        }
+                        Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+                    }
                 }
             } else {
                 (ReplyStatus::NotFound, 0, 0, 0)
@@ -365,26 +389,31 @@ impl MossZfsBlockAdapter {
     }
 }
 
-#[derive(Clone)]
-struct SharedZfsDev(Arc<MossZfsBlockAdapter>);
+type SharedZfsDev = vdev::SharedDev<MossZfsBlockAdapter>;
 
-impl ZfsBlockDevice for SharedZfsDev {
+impl ZfsBlockDevice for MossZfsBlockAdapter {
     fn size(&self) -> u64 {
-        self.0.size_bytes
+        self.size_bytes
     }
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), ZfsError> {
-        self.0.read_at_inner(offset, out)
+        self.read_at_inner(offset, out)
     }
 }
 
 impl ZfsBlockDeviceMut for SharedZfsDev {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> core::result::Result<(), ZfsError> {
-        self.0.write_at_inner(offset, data)
+        match self {
+            Self::Leaf(d) => d.write_at_inner(offset, data),
+            Self::Raidz(_) => Err(ZfsError::ReadOnlyDataset),
+        }
     }
 
     fn flush(&mut self) -> core::result::Result<(), ZfsError> {
-        self.0.flush_inner()
+        match self {
+            Self::Leaf(d) => d.flush_inner(),
+            Self::Raidz(_) => Ok(()),
+        }
     }
 }
 
@@ -460,8 +489,12 @@ pub struct MossZfsFilesystem {
 impl MossZfsFilesystem {
     /// Opens an OpenZFS pool on `dev` and mounts its root dataset via ZPL.
     pub fn mount(dev: Box<dyn VfsBlockDevice>, fs_id: u64) -> Result<Arc<Self>> {
-        let adapter = SharedZfsDev(Arc::new(MossZfsBlockAdapter::new(dev)?));
-        let pool = ZfsPool::open(adapter.clone()).map_err(zfs_err_to_kernel)?;
+        let adapter = SharedZfsDev::Leaf(Arc::new(MossZfsBlockAdapter::new(dev)?));
+        Self::mount_vdev(adapter, fs_id)
+    }
+
+    fn mount_vdev(adapter: SharedZfsDev, fs_id: u64) -> Result<Arc<Self>> {
+        let pool = adapter.open_pool().map_err(zfs_err_to_kernel)?;
         let pool_name = String::from(pool.name());
         let txg = pool.txg();
         let dataset = pool
@@ -471,12 +504,23 @@ impl MossZfsFilesystem {
             let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
             zpl.root_ino()
         };
-        let writer = match ZfsDatasetWriter::open(adapter.clone(), &pool_name) {
-            Ok(w) => Some(w),
-            Err(err) => {
-                info!("zfs: pool \"{pool_name}\" mounted read-only ({err})");
+        let writer = match &adapter {
+            SharedZfsDev::Raidz(v) => {
+                info!(
+                    "zfs: {:?} width={} degraded_mask={:#x}",
+                    v.parity(),
+                    v.dcols(),
+                    v.degraded_mask()
+                );
                 None
             }
+            SharedZfsDev::Leaf(_) => match ZfsDatasetWriter::open(adapter.clone(), &pool_name) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    info!("zfs: pool \"{pool_name}\" mounted read-only ({err})");
+                    None
+                }
+            },
         };
         let rw_mode = if writer.is_some() { "rw" } else { "ro" };
         info!("zfs: mounted pool \"{pool_name}\" (txg={txg}, root_ino={root_ino}, mode={rw_mode})");
@@ -544,7 +588,7 @@ impl Filesystem for MossZfsFilesystem {
             files_free: 0,
             name_length: 255,
             fragment_size: CACHE_BLOCK_SIZE as u64,
-            flags: 0,
+            flags: u64::from(self.state.rw.lock_save_irq().writer.is_none()), // ST_RDONLY
         })
     }
 
@@ -932,6 +976,27 @@ impl Driver for ZfsDriver {
 
 #[async_trait]
 impl FilesystemDriver for ZfsDriver {
+    #[cfg(target_arch = "x86_64")]
+    async fn construct_with_options(
+        &self,
+        fs_id: u64,
+        device: Option<Box<dyn VfsBlockDevice>>,
+        options: Option<&str>,
+    ) -> Result<Arc<dyn Filesystem>> {
+        let Some(source) = options.filter(|s| s.starts_with("raidz:")) else {
+            return self.construct(fs_id, device).await;
+        };
+        let adapter = SharedZfsDev::open_raidz(source, |name| {
+            let dev = match name.strip_prefix("/dev/").unwrap_or(name) {
+                "nvme0n1" => crate::drivers::nvme::primary_nvme_block_device(),
+                _ => crate::drivers::virtio::block_device_by_name(name),
+            }?;
+            MossZfsBlockAdapter::new(dev).ok()
+        })
+        .map_err(zfs_err_to_kernel)?;
+        Ok(MossZfsFilesystem::mount_vdev(adapter, fs_id)?)
+    }
+
     async fn construct(
         &self,
         fs_id: u64,

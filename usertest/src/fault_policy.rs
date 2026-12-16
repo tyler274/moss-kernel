@@ -211,6 +211,19 @@ register_test!(test_fault_policy_checkpoint_and_restart);
 
 fn test_kdebug_partition_telemetry() {
     let kdebug = fs::read_to_string("/proc/kdebug").expect("read /proc/kdebug");
+    let policy = kdebug
+        .lines()
+        .find(|line| line.starts_with("slab_quarantine: "))
+        .expect("quarantine policy");
+    let value = |key| {
+        policy
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(key))
+            .unwrap()
+    };
+    let cap = value("per_cpu_cap_bytes=").parse::<usize>().unwrap();
+    assert_eq!(value("enabled=").parse::<bool>().unwrap(), cap != 0);
+    assert!(value("zero_on_free=").parse::<bool>().is_ok());
     assert!(
         kdebug.contains("partitions: count="),
         "missing partition health section in /proc/kdebug:\n{kdebug}"

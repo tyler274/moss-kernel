@@ -24,6 +24,7 @@ fn test_nvidia_chardev_telemetry() {
         let gpu0 = std::fs::read_to_string("/dev/nvidia0")
             .expect("/dev/nvidia0 should be readable when GPU attached");
         assert!(gpu0.starts_with("nvidia0: "));
+        assert!(ctl.contains("gsp_queue=checked gsp_boot=not_started"));
     }
 }
 

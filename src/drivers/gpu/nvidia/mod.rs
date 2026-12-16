@@ -15,9 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_arch = "x86_64")]
-use libkernel::pci::nvidia::{
-    GspEventCode, NVIDIA_VENDOR_ID, NvArch, PCI_CLASS_DISPLAY, lookup_pci_device,
-};
+use libkernel::pci::nvidia::{NVIDIA_VENDOR_ID, NvArch, PCI_CLASS_DISPLAY, lookup_pci_device};
 #[cfg(target_arch = "x86_64")]
 use log::{debug, info, warn};
 
@@ -56,7 +54,15 @@ pub fn probe_pci_nvidia() -> usize {
         .filter(|d| d.vendor_id == NVIDIA_VENDOR_ID && d.class_code == PCI_CLASS_DISPLAY)
     {
         let table_entry = lookup_pci_device(dev.vendor_id, dev.device_id);
-        pci::enable_bus_master(dev.bdf);
+        // Discovery does not need DMA. Leave bus mastering and interrupt masks
+        // untouched until the driver can authenticate and boot GSP firmware.
+        if !pci::memory_space_enabled(dev.bdf) {
+            warn!(
+                "nvidia: BAR decoding disabled for {:?}; skipping discovery",
+                dev.bdf
+            );
+            continue;
+        }
 
         let (mmio, layout) = match regs::NvidiaMmio::map_from_pci(dev) {
             Ok(mapped) => mapped,
@@ -77,7 +83,6 @@ pub fn probe_pci_nvidia() -> usize {
             continue;
         };
 
-        let _ = mmio.mask_all_interrupts();
         let wpr2 = mmio.read_wpr2();
 
         let mut gsp = match gsp::GspRpcChannel::allocate() {
@@ -88,9 +93,10 @@ pub fn probe_pci_nvidia() -> usize {
             }
         };
 
-        // Stage initial NOP frame in CMDQ to verify checksum & ring framing locally
-        // (without touching GSP RISC-V reset until firmware blob loading lands).
-        let _ = gsp.enqueue_command(GspEventCode::Nop, &[]);
+        if let Err(e) = gsp.check_boot_queue() {
+            warn!("nvidia: GSP-RM command queue self-check failed: {e}");
+            continue;
+        }
 
         let arch = if !matches!(chip.arch, NvArch::Unknown(_)) {
             chip.arch
@@ -156,21 +162,18 @@ pub fn probe_pci_nvidia() -> usize {
     count
 }
 
-/// Dispatches an `NV_ESC_RM_CONTROL` request over the attached GPU's
-/// `GspRpcChannel`. Fails closed with `FsError::NoDevice` when dormant.
-pub fn submit_rm_control(gpu_idx: usize, cmd: u32, params: &[u8]) -> libkernel::error::Result<u32> {
+/// A local queue write is not an RM completion. Until authenticated firmware
+/// and reply matching are available, never queue untrusted commands or claim success.
+pub fn submit_rm_control(
+    gpu_idx: usize,
+    _cmd: u32,
+    _params: &[u8],
+) -> libkernel::error::Result<()> {
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut gpus = NVIDIA_GPUS.lock_save_irq();
-        let Some(gpu) = gpus.get_mut(gpu_idx) else {
-            return Err(libkernel::error::FsError::NoDevice.into());
-        };
-        let _bar0 = gpu.mmio.bar1_va();
-        gpu.gsp.submit_rm_control(cmd, params)
+    if gpu_idx < NVIDIA_GPUS.lock_save_irq().len() {
+        return Err(libkernel::error::KernelError::OpNotSupported);
     }
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (gpu_idx, cmd, params);
-        Err(libkernel::error::FsError::NoDevice.into())
-    }
+    let _ = gpu_idx;
+    Err(libkernel::error::FsError::NoDevice.into())
 }
