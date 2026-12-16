@@ -11,7 +11,7 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|snapshot|clone|send|recv> [args...]",
+            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|send|recv> [args...]",
         ));
     };
     let rest = &args[1..];
@@ -19,7 +19,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zfs <list|get|ls|cat|snapshot|clone|send|recv> [args...]"
+                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|send|recv> [args...]"
             );
             Ok(())
         }
@@ -29,6 +29,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "cat" => cmd_cat(rest, out),
         "snapshot" => cmd_snapshot(rest, out),
         "clone" => cmd_clone(rest, out),
+        "destroy" => cmd_destroy(rest, out),
+        "set" => cmd_set(rest, out),
         "send" => cmd_send(rest, out),
         "recv" | "receive" => cmd_recv(rest, out),
         other => Err(format!("unknown zfs subcommand `{other}`")),
@@ -693,4 +695,63 @@ fn cmd_recv(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn cmd_destroy(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+    let mut recursive = false;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.as_str() {
+            "-r" | "-R" | "-f" => recursive = true,
+            _ => filtered.push(arg.clone()),
+        }
+    }
+    let (key_mat, pos) = parse_key_and_positionals(&filtered)?;
+    if pos.len() < 2 {
+        return Err(String::from(
+            "usage: zfs destroy [-r] [-f] [--key <file>|--passphrase <pw>] <pool.img> <dataset[@snap]>",
+        ));
+    }
+    let _ = recursive;
+    let img = &pos[0];
+    let target = &pos[1];
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let ds_name = target.split_once('@').map_or(target.as_str(), |(d, _)| d);
+    let writer = match key_mat.as_dataset_key() {
+        DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
+        key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
+    }
+    .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
+    drop(writer);
+    Err(format!(
+        "destroy `{target}` is not yet supported by moss_zfs::ZfsDatasetWriter"
+    ))
+}
+
+fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+    let (key_mat, pos) = parse_key_and_positionals(args)?;
+    if pos.len() < 3 {
+        return Err(String::from(
+            "usage: zfs set [--key <file>|--passphrase <pw>] <prop=value> <pool.img> <dataset>",
+        ));
+    }
+    let prop_kv = &pos[0];
+    let (prop, val) = prop_kv
+        .split_once('=')
+        .ok_or_else(|| format!("property `{prop_kv}` must be `<prop>=<value>`"))?;
+    if prop.is_empty() || val.is_empty() {
+        return Err(format!("invalid property assignment `{prop_kv}`"));
+    }
+    let img = &pos[1];
+    let ds_name = &pos[2];
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let writer = match key_mat.as_dataset_key() {
+        DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
+        key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
+    }
+    .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
+    drop(writer);
+    Err(format!(
+        "setting `{prop}={val}` on `{ds_name}` is not yet supported by moss_zfs::ZfsDatasetWriter"
+    ))
 }

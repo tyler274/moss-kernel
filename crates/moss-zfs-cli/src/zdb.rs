@@ -27,14 +27,16 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
-                    "usage: zdb [-l] [-u] [-d|-dd] [-bbcc] [--key <file>] [--passphrase <pw>] <pool.img...>"
+                    "usage: zdb [-l] [-u] [-d|-dd|-ddd|-dddd] [-bbcc] [--key <file>] [--passphrase <pw>] <pool.img...>"
                 );
                 return Ok(());
             }
             "-l" => show_labels = true,
             "-u" => show_uberblocks = true,
             "-d" => dump_datasets = dump_datasets.max(1),
-            "-dd" => dump_datasets = 2,
+            "-dd" => dump_datasets = dump_datasets.max(2),
+            "-ddd" => dump_datasets = dump_datasets.max(3),
+            "-dddd" => dump_datasets = 4,
             "-b" | "-bb" | "-bc" | "-bcc" | "-bbcc" => check_blocks = true,
             "--key" | "--raw-key-file" => {
                 i += 1;
@@ -220,6 +222,22 @@ fn dump_mos_and_datasets(
             } else {
                 DatasetKey::None
             };
+            if detail >= 3
+                && let Ok(snaps) = pool.list_snapshots(&ds.name)
+            {
+                for snap in snaps {
+                    let _ = writeln!(
+                        out,
+                        "  Snapshot {}@{}: guid={} ctime={} used={} refer={}",
+                        ds.name,
+                        snap.name,
+                        snap.guid,
+                        snap.creation_time,
+                        snap.unique_bytes,
+                        snap.referenced_bytes
+                    );
+                }
+            }
             if let Ok(opened) = pool.open_dataset(&ds.name, key)
                 && let Ok(zpl) = ZplFilesystem::open(&dev, &opened)
                 && let Ok(entries) = zpl.readdir(zpl.root_ino())
@@ -231,6 +249,43 @@ fn dump_mos_and_datasets(
                     zpl.zpl_version(),
                     entries.len()
                 );
+                if detail >= 3 {
+                    for entry in entries {
+                        if entry.name == "." || entry.name == ".." {
+                            continue;
+                        }
+                        if let Ok(st) = zpl.stat(entry.ino)
+                            && let Ok(dn) = zpl.read_inode_dnode(entry.ino)
+                        {
+                            let _ = writeln!(
+                                out,
+                                "    Object {}: name='{}' type={} mode={:o} uid={} gid={} size={} links={} gen={} blksz={}",
+                                entry.ino,
+                                entry.name,
+                                dn.dn_type,
+                                st.mode,
+                                st.uid,
+                                st.gid,
+                                st.size,
+                                st.nlink,
+                                st.generation,
+                                u64::from(dn.dn_datablkszsec) * 512
+                            );
+                        }
+                        if detail >= 4 {
+                            if entry.d_type == 4
+                                && let Ok(sub) = zpl.readdir(entry.ino)
+                            {
+                                let _ = writeln!(out, "      ZAP dir_entries={}", sub.len());
+                            }
+                            if let Ok(xattrs) = zpl.list_xattrs(entry.ino)
+                                && !xattrs.is_empty()
+                            {
+                                let _ = writeln!(out, "      SA xattrs={xattrs:?}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }

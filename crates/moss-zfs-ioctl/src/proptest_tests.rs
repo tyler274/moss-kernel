@@ -80,6 +80,11 @@ proptest! {
 
         // Truncating the stream must fail closed.
         prop_assert!(validate_drr_stream(&stream[..stream.len() - 8]).is_err());
+
+        // Flipping a byte in a record header/payload must fail Fletcher4 checksum.
+        let mut bad = stream;
+        bad[crate::drr::DRR_RECORD_SIZE + 8] ^= 1;
+        prop_assert_eq!(validate_drr_stream(&bad), Err(DrrError::ChecksumMismatch));
     }
 }
 

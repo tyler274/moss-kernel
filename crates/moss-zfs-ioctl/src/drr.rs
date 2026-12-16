@@ -83,6 +83,8 @@ pub enum DrrError {
     GuidMismatch,
     /// Invalid `DRR_WRITE` offset/size.
     InvalidWriteRange,
+    /// `DRR_END.drr_checksum` did not match running Fletcher4 stream checksum.
+    ChecksumMismatch,
 }
 
 /// Summary produced by validating a complete `DRR_*` send stream.
@@ -136,11 +138,37 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
+/// Incremental OpenZFS Fletcher-4 checksum over little-endian `u32` words.
+///
+/// Matches OpenZFS `fletcher_4_incremental_native(buf, size / 4 * 4, zcp)` used
+/// by `dmu_send` / `zstream`.
+pub fn fletcher4_incremental(cksum: &mut [u64; 4], data: &[u8]) {
+    let mut a = cksum[0];
+    let mut b = cksum[1];
+    let mut c = cksum[2];
+    let mut d = cksum[3];
+
+    let (chunks, _rem) = data.as_chunks::<4>();
+    for chunk in chunks {
+        let w = u32::from_le_bytes(*chunk) as u64;
+        a = a.wrapping_add(w);
+        b = b.wrapping_add(a);
+        c = c.wrapping_add(b);
+        d = d.wrapping_add(c);
+    }
+
+    cksum[0] = a;
+    cksum[1] = b;
+    cksum[2] = c;
+    cksum[3] = d;
+}
+
 /// Validates a complete OpenZFS send stream (`DRR_BEGIN` .. `DRR_END`).
 pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> {
     let mut off = 0usize;
     let mut seen_begin = false;
     let mut seen_end = false;
+    let mut cksum = [0u64; 4];
     let mut summary = DrrStreamSummary {
         toname: String::new(),
         toguid: 0,
@@ -271,6 +299,15 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
                 if !seen_begin {
                     return Err(DrrError::MissingBegin);
                 }
+                let end_cksum = [
+                    read_u64_le(body, 0).ok_or(DrrError::Truncated)?,
+                    read_u64_le(body, 8).ok_or(DrrError::Truncated)?,
+                    read_u64_le(body, 16).ok_or(DrrError::Truncated)?,
+                    read_u64_le(body, 24).ok_or(DrrError::Truncated)?,
+                ];
+                if end_cksum != cksum {
+                    return Err(DrrError::ChecksumMismatch);
+                }
                 let toguid = read_u64_le(body, 32).ok_or(DrrError::Truncated)?;
                 if toguid != summary.toguid {
                     return Err(DrrError::GuidMismatch);
@@ -286,6 +323,9 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
             .ok_or(DrrError::Truncated)?;
         if next_off > stream.len() {
             return Err(DrrError::Truncated);
+        }
+        if drr_type != DrrType::End {
+            fletcher4_incremental(&mut cksum, &stream[off..next_off]);
         }
         off = next_off;
     }
@@ -304,6 +344,7 @@ pub fn validate_drr_stream(stream: &[u8]) -> Result<DrrStreamSummary, DrrError> 
 #[derive(Clone, Debug)]
 pub struct DrrStreamEncoder {
     toguid: u64,
+    cksum: [u64; 4],
     buf: Vec<u8>,
 }
 
@@ -333,7 +374,9 @@ impl DrrStreamEncoder {
 
         let mut buf = Vec::new();
         buf.extend_from_slice(&rec);
-        Ok(Self { toguid, buf })
+        let mut cksum = [0u64; 4];
+        fletcher4_incremental(&mut cksum, &rec);
+        Ok(Self { toguid, cksum, buf })
     }
 
     /// Appends a `DRR_OBJECT` record (bonus payload is 8-byte padded, `drr_payloadlen == 0`).
@@ -355,6 +398,7 @@ impl DrrStreamEncoder {
         rec[28..32].copy_from_slice(&(bonus.len() as u32).to_le_bytes());
         rec[40..48].copy_from_slice(&self.toguid.to_le_bytes());
         self.buf.extend_from_slice(&rec);
+        fletcher4_incremental(&mut self.cksum, &rec);
         self.push_padded_payload(bonus);
         Ok(())
     }
@@ -376,6 +420,8 @@ impl DrrStreamEncoder {
         rec[40..48].copy_from_slice(&self.toguid.to_le_bytes());
         self.buf.extend_from_slice(&rec);
         self.buf.extend_from_slice(data);
+        fletcher4_incremental(&mut self.cksum, &rec);
+        fletcher4_incremental(&mut self.cksum, data);
         Ok(())
     }
 
@@ -388,12 +434,17 @@ impl DrrStreamEncoder {
         rec[24..32].copy_from_slice(&length.to_le_bytes());
         rec[32..40].copy_from_slice(&self.toguid.to_le_bytes());
         self.buf.extend_from_slice(&rec);
+        fletcher4_incremental(&mut self.cksum, &rec);
     }
 
-    /// Appends `DRR_END` and returns the finalized stream bytes.
+    /// Appends `DRR_END` with the running Fletcher-4 `drr_checksum` and returns the stream bytes.
     pub fn finish(mut self) -> Vec<u8> {
         let mut rec = [0u8; DRR_RECORD_SIZE];
         rec[0..4].copy_from_slice(&(DrrType::End as u32).to_le_bytes());
+        rec[8..16].copy_from_slice(&self.cksum[0].to_le_bytes());
+        rec[16..24].copy_from_slice(&self.cksum[1].to_le_bytes());
+        rec[24..32].copy_from_slice(&self.cksum[2].to_le_bytes());
+        rec[32..40].copy_from_slice(&self.cksum[3].to_le_bytes());
         rec[40..48].copy_from_slice(&self.toguid.to_le_bytes());
         self.buf.extend_from_slice(&rec);
         self.buf
@@ -401,10 +452,13 @@ impl DrrStreamEncoder {
 
     fn push_padded_payload(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
+        fletcher4_incremental(&mut self.cksum, data);
         let rem = data.len() & 7;
         if rem != 0 {
             let pad = 8 - rem;
-            self.buf.extend_from_slice(&[0u8; 8][..pad]);
+            let zeros = [0u8; 8];
+            self.buf.extend_from_slice(&zeros[..pad]);
+            fletcher4_incremental(&mut self.cksum, &zeros[..pad]);
         }
     }
 }

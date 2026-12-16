@@ -123,18 +123,32 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 }
 
 fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    if args.is_empty() {
+    let mut only_unhealthy = false;
+    let mut images: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-x" => only_unhealthy = true,
+            "-v" | "-L" => {}
+            s if s.starts_with('-') => return Err(format!("unknown zpool status flag `{s}`")),
+            img => images.push(img.to_string()),
+        }
+    }
+    if images.is_empty() {
         return Err(String::from("missing pool image path"));
     }
-    for img in args {
+    let mut any_unhealthy = false;
+    for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
         let cfg = &pool.probe().best_label().config;
-        let state = if pool.probe().valid_label_count() == 4 {
-            "ONLINE"
-        } else {
-            "DEGRADED"
-        };
+        let healthy = pool.probe().valid_label_count() == 4;
+        if only_unhealthy && healthy {
+            continue;
+        }
+        if !healthy {
+            any_unhealthy = true;
+        }
+        let state = if healthy { "ONLINE" } else { "DEGRADED" };
         let vdev_name = cfg.vdev_tree.path.as_deref().unwrap_or(img.as_str());
 
         let _ = writeln!(out, "  pool: {}", cfg.name);
@@ -145,14 +159,35 @@ fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let _ = writeln!(out, "\t  {vdev_name:<9} {state:<9}    0     0     0\n");
         let _ = writeln!(out, "errors: No known data errors");
     }
+    if only_unhealthy && !any_unhealthy {
+        let _ = writeln!(out, "all pools are healthy");
+    }
     Ok(())
 }
 
 fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    if args.is_empty() {
+    let mut no_mount = false;
+    let mut images: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-N" => no_mount = true,
+            "-f" => {}
+            "-o" => {
+                i += 1;
+                if args.get(i).is_none() {
+                    return Err(String::from("-o requires a property=value argument"));
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("unknown zpool import flag `{s}`")),
+            img => images.push(img.to_string()),
+        }
+        i += 1;
+    }
+    if images.is_empty() {
         return Err(String::from("missing pool image path"));
     }
-    for img in args {
+    for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("import `{img}`: {e}"))?;
         let cfg = &pool.probe().best_label().config;
@@ -166,7 +201,7 @@ fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         };
         let _ = writeln!(
             out,
-            "   pool: {}\n     id: {}\n  state: {state}\n datasets: {} (txg={})",
+            "   pool: {}\n     id: {}\n  state: {state}\n datasets: {} (txg={}, nomount={no_mount})",
             cfg.name,
             cfg.pool_guid,
             datasets.len(),

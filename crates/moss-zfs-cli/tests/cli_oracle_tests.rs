@@ -285,6 +285,22 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
         );
     }
 
+    // 9. zdb -dddd, zpool import -N, zpool status -x, zfs clone, and fail-closed destroy/set
+    let status_x = run_cli(&["zpool", "status", "-x", plain_str]).unwrap();
+    assert_eq!(status_x.trim(), "all pools are healthy");
+
+    let import_n = run_cli(&["zpool", "import", "-N", plain_str]).unwrap();
+    assert!(import_n.contains("nomount=true"));
+
+    run_cli(&["zfs", "clone", tmp_img_str, "plain@m6b", "m6c_clone"]).unwrap();
+    let zdb_dddd = run_cli(&["zdb", "-dddd", tmp_img_str]).unwrap();
+    assert!(zdb_dddd.contains("Snapshot plain@m6b:"));
+    assert!(zdb_dddd.contains("Object "));
+    assert!(zdb_dddd.contains("Dataset plain/m6c_clone:"));
+
+    assert!(run_cli(&["zfs", "destroy", tmp_img_str, "plain@m6b"]).is_err());
+    assert!(run_cli(&["zfs", "set", "compression=lz4", tmp_img_str, "plain"]).is_err());
+
     let _ = std::fs::remove_file(&tmp_img);
     let _ = std::fs::remove_file(&tmp_stream);
 }
