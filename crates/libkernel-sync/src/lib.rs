@@ -14,6 +14,9 @@ mod loom_tests;
 #[cfg(all(test, not(loom), not(miri)))]
 mod proptest_tests;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 pub mod condvar;
 pub mod mpsc;
 pub mod mutex;

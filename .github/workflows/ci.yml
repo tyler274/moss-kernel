@@ -199,6 +199,7 @@ jobs:
           cargo kani --package libkernel-rt
           cargo kani --package libkernel-riscv64
           cargo kani --package libkernel-proc-vm
+          cargo kani --package libkernel-sync
 
   tier2-loom-verification:
     name: Tier 2 — TCB Audit, Loom & Miri Tree Borrows (all libkernel crates)

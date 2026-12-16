@@ -293,3 +293,51 @@ fn loom_pi_mutex_priority_boost_and_handoff() {
         assert_eq!(mu.owner_effective_prio(), 0);
     });
 }
+
+#[test]
+fn loom_pi_mutex_multi_lock_and_three_thread_handoff() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(1);
+    builder.max_branches = 10_000;
+    builder.check(|| {
+        let m1 = Arc::new(PiMutex::<MockCpuOps>::new());
+        let m2 = Arc::new(PiMutex::<MockCpuOps>::new());
+        assert!(m1.try_lock_or_donate(1, 10));
+        assert!(m2.try_lock_or_donate(1, 10));
+
+        let m1_a = Arc::clone(&m1);
+        let t_med = thread::spawn(move || m1_a.try_lock_or_donate(2, 50));
+
+        let m1_b = Arc::clone(&m1);
+        let m2_b = Arc::clone(&m2);
+        let t_high = thread::spawn(move || {
+            assert!(!m2_b.try_lock_or_donate(3, 95));
+            m1_b.try_lock_or_donate(3, 95)
+        });
+
+        // Concurrently unlock & hand off m1 while t_med and t_high contend on m1
+        // and while task 1 still holds m2.
+        let handoff = m1.unlock_and_handoff();
+        let acq_med = t_med.join().unwrap();
+        let acq_high = t_high.join().unwrap();
+
+        match handoff {
+            None => assert!(acq_med ^ acq_high),
+            Some((winner, prio)) => {
+                assert!(!acq_med && !acq_high);
+                assert!(winner == 2 || winner == 3);
+                assert!(prio == 50 || prio == 95);
+            }
+        }
+        assert_eq!(m1.owner_effective_prio(), 95);
+        assert_eq!(m2.owner_effective_prio(), 95);
+
+        while m1.unlock_and_handoff().is_some() {}
+        assert_eq!(m1.owner_effective_prio(), 0);
+        // Draining m1 leaves m2's boost (95) intact.
+        assert_eq!(m2.owner_effective_prio(), 95);
+        assert_eq!(m2.unlock_and_handoff(), Some((3, 95)));
+        assert_eq!(m2.unlock_and_handoff(), None);
+        assert_eq!(m2.owner_effective_prio(), 0);
+    });
+}
