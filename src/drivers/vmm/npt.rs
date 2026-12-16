@@ -9,13 +9,13 @@ use core::{
 
 use libkernel::{
     error::{KernelError, Result},
-    memory::{PAGE_SIZE, allocators::phys::PageAllocation},
+    memory::{PAGE_SIZE, address::PA, allocators::phys::PageAllocation},
 };
 use libkernel_vmm::{
     VmmError,
     npt::{
         MAX_NPT_GPA_END, MAX_NPT_HPA_END, NPT_PAGE_MASK, NPT_PTE_PRESENT, NPT_PTE_USER,
-        NPT_PTE_WRITE, NptPerm, encode_npt_leaf_pte, npt_indices,
+        NPT_PTE_WRITE, NptPerm, NptSlot, NptSpace, encode_npt_leaf_pte, npt_indices,
     },
 };
 
@@ -25,6 +25,7 @@ use crate::{
         dma::DmaBuffer,
         iommu::amd_vi::{self, AmdViDomain},
     },
+    memory::PageOffsetTranslator,
 };
 
 fn vmm_err_to_kernel(err: VmmError) -> KernelError {
@@ -111,6 +112,76 @@ impl NptPageTable {
     #[inline]
     pub fn iommu_domain(&self) -> Option<&AmdViDomain> {
         self.iommu_domain.as_ref()
+    }
+
+    /// Resolves a 4 KiB-aligned guest `gpa` to `(hpa, readonly)` if backed by a slot.
+    pub fn translate_gpa(&self, gpa: u64) -> Option<(u64, bool)> {
+        let page_gpa = gpa & !NPT_PAGE_MASK;
+        self.slots
+            .iter()
+            .find_map(|s| s.translate_page(page_gpa).map(|hpa| (hpa, s.readonly)))
+    }
+
+    /// Builds a `libkernel_vmm::npt::NptSpace` snapshot mirroring all active L0
+    /// guest slots and current leaf permissions for two-level shadow NPT sync.
+    pub fn build_npt_space(&self) -> NptSpace {
+        let mut space = NptSpace::new();
+        let mut slot_seq = 1u32;
+        for s in &self.slots {
+            let perm = if s.readonly { NptPerm::RO } else { NptPerm::RW };
+            for (idx, pg) in s.pages.iter().enumerate() {
+                let gpa = s.guest_phys_addr + (idx as u64) * (PAGE_SIZE as u64);
+                let hpa = pg.region().start_address().value() as u64;
+                if space
+                    .add_slot(NptSlot {
+                        slot_id: slot_seq,
+                        guest_phys_addr: gpa,
+                        memory_size: PAGE_SIZE as u64,
+                        host_phys_base: hpa,
+                    })
+                    .is_ok()
+                {
+                    let _ = space.map_page(gpa, perm);
+                }
+                slot_seq = slot_seq.saturating_add(1);
+            }
+        }
+        space
+    }
+
+    /// Reads one 4 KiB guest page at `gpa` into `dst` via the kernel direct map.
+    pub fn read_guest_page(&self, gpa: u64, dst: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        if (gpa & NPT_PAGE_MASK) != 0 {
+            return Err(KernelError::InvalidValue);
+        }
+        let (hpa, _) = self.translate_gpa(gpa).ok_or(KernelError::Fault)?;
+        let ptr = PA::from_value(hpa as usize)
+            .to_va::<PageOffsetTranslator>()
+            .as_ptr() as *const u8;
+        // SAFETY: `hpa` belongs to a pinned `PageAllocation` inside `self.slots` and `PAGE_SIZE == 4096`.
+        unsafe {
+            ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), PAGE_SIZE);
+        }
+        Ok(())
+    }
+
+    /// Writes one 4 KiB guest page at `gpa` from `src`, rejecting read-only slots.
+    pub fn write_guest_page(&self, gpa: u64, src: &[u8; PAGE_SIZE]) -> Result<()> {
+        if (gpa & NPT_PAGE_MASK) != 0 {
+            return Err(KernelError::InvalidValue);
+        }
+        let (hpa, readonly) = self.translate_gpa(gpa).ok_or(KernelError::Fault)?;
+        if readonly {
+            return Err(KernelError::NotPermitted);
+        }
+        let ptr = PA::from_value(hpa as usize)
+            .to_va::<PageOffsetTranslator>()
+            .as_ptr_mut() as *mut u8;
+        // SAFETY: `hpa` belongs to a pinned writable `PageAllocation` inside `self.slots`.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), ptr, PAGE_SIZE);
+        }
+        Ok(())
     }
 
     #[inline]

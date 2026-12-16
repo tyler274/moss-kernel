@@ -5,11 +5,12 @@
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 use async_trait::async_trait;
 use core::{
-    mem::{align_of, size_of},
+    mem::{align_of, offset_of, size_of},
     pin::Pin,
 };
 
@@ -32,11 +33,18 @@ use libkernel_vmm::{
         KVM_SET_USER_MEMORY_REGION, KvmRegs, KvmRun, KvmRunIo, KvmRunMmio,
         KvmUserspaceMemoryRegion, exit_reason,
     },
-    vcpu_sync::VcpuRunCoordinator,
+    nested::{
+        CPUID_AMD_SVM, NestedExitDecision, NestedSvmState, SvmFeatures, Vmcb12,
+        classify_nested_exit,
+    },
+    npt::NptPerm,
+    shadow_npt::ShadowNptTable,
+    vcpu_sync::{NestedTlbCoordinator, VcpuRunCoordinator},
     vmcb::{
         EFER_SVME, INTERCEPT_CLGI, INTERCEPT_CPUID, INTERCEPT_HLT, INTERCEPT_IOIO_PROT,
         INTERCEPT_MSR_PROT, INTERCEPT_SHUTDOWN, INTERCEPT_SKINIT, INTERCEPT_STGI, INTERCEPT_VMLOAD,
-        INTERCEPT_VMMCALL, INTERCEPT_VMRUN, INTERCEPT_VMSAVE, NP_ENABLE_BIT, Vmcb, VmcbSeg,
+        INTERCEPT_VMMCALL, INTERCEPT_VMRUN, INTERCEPT_VMSAVE, NP_ENABLE_BIT,
+        TLB_CONTROL_DO_NOTHING, TLB_CONTROL_FLUSH_ALL_ASID, Vmcb, VmcbControlArea, VmcbSeg,
     },
     vmexit::VmExitReason,
 };
@@ -59,13 +67,19 @@ use crate::{
     kernel_driver,
     memory::{
         shared_anon::SharedAnon,
-        uaccess::{UserCopyable, copy_from_user, copy_to_user},
+        uaccess::{
+            UserCopyable, copy_from_user, copy_from_user_slice, copy_to_user, copy_to_user_slice,
+        },
     },
     process::fd_table::FdFlags,
     sched::current_work,
     sync::SpinLock,
 };
-use libkernel_security::{SecurityError, toctou::SingleFetchGuard, uaccess::validate_user_slice};
+use libkernel_security::{
+    SecurityError,
+    toctou::{CopyOnceSlice, SingleFetchGuard},
+    uaccess::validate_user_slice,
+};
 
 use super::npt::{KvmMemorySlot, NptPageTable};
 
@@ -75,9 +89,40 @@ const INTERCEPT_INVLPGA: u32 = 1 << 26;
 const INTERCEPT_XSETBV: u32 = 1 << 13;
 const KVM_CHECK_EXTENSION: usize = 0xAE03;
 const KVM_GET_VCPU_MMAP_SIZE: usize = 0xAE04;
+const KVM_CAP_NESTED_STATE: usize = 157;
+const KVM_GET_NESTED_STATE: usize = 0xC080_AEBE;
+const KVM_SET_NESTED_STATE: usize = 0x4080_AEBF;
+const KVM_STATE_NESTED_FORMAT_SVM: u16 = 1;
+const KVM_STATE_NESTED_GUEST_MODE: u16 = 0x0001;
+const KVM_STATE_NESTED_RUN_PENDING: u16 = 0x0002;
+const KVM_STATE_NESTED_GIF_SET: u16 = 0x0100;
+const KVM_STATE_NESTED_ALLOWED_FLAGS: u16 =
+    KVM_STATE_NESTED_GUEST_MODE | KVM_STATE_NESTED_RUN_PENDING | KVM_STATE_NESTED_GIF_SET;
+const KVM_STATE_NESTED_HEADER_SIZE: usize = 128;
+const KVM_STATE_NESTED_SVM_VMCB_SIZE: usize = PAGE_SIZE;
+const KVM_STATE_NESTED_SVM_MAX_SIZE: usize =
+    KVM_STATE_NESTED_HEADER_SIZE + KVM_STATE_NESTED_SVM_VMCB_SIZE;
 const KVM_MEM_READONLY: u32 = 1 << 1;
 const KVM_IO_DATA_OFFSET: usize = 2048;
 const MAX_KERNEL_EXITS_PER_RUN: usize = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserKvmNestedStateHeader {
+    flags: u16,
+    format: u16,
+    size: u32,
+    vmcb_pa: u64,
+    gpat: u64,
+    pad: [u8; 104],
+}
+
+const _: () = {
+    assert!(size_of::<UserKvmNestedStateHeader>() == KVM_STATE_NESTED_HEADER_SIZE);
+};
+
+// SAFETY: `UserKvmNestedStateHeader` is a fixed 128-byte `#[repr(C)]` POD struct.
+unsafe impl UserCopyable for UserKvmNestedStateHeader {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -192,6 +237,7 @@ fn kvm_seg_to_vmcb(s: KvmSegment) -> VmcbSeg {
 /// strict-isolation `AMD-Vi` IOMMU domain.
 pub struct KvmVm {
     npt: SpinLock<NptPageTable>,
+    nested_tlb: NestedTlbCoordinator,
     next_vcpu_id: SpinLock<u32>,
     vcpus: SpinLock<Vec<Weak<KvmVcpu>>>,
 }
@@ -205,6 +251,7 @@ impl KvmVm {
         };
         Ok(Self {
             npt: SpinLock::new(NptPageTable::new(iommu_domain)?),
+            nested_tlb: NestedTlbCoordinator::new(),
             next_vcpu_id: SpinLock::new(0),
             vcpus: SpinLock::new(Vec::new()),
         })
@@ -217,6 +264,7 @@ impl KvmVm {
     }
 
     fn notify_npt_update(&self) {
+        let _ = self.nested_tlb.invalidate_l0_mapping();
         let mut vcpus = self.vcpus.lock_save_irq();
         vcpus.retain(|w| {
             if let Some(v) = w.upgrade() {
@@ -292,6 +340,7 @@ impl KvmVm {
 
 struct KvmVcpuInner {
     vmcb_page: DmaBuffer,
+    vmcb02_page: DmaBuffer,
     iopm_page: DmaBuffer,
     msrpm_page: DmaBuffer,
     gprs: SvmGuestGprs,
@@ -299,6 +348,14 @@ struct KvmVcpuInner {
     apic_base: u64,
     last_npt_gen: u64,
     pending_io_in: Option<(u8, usize)>,
+    nested_enabled: bool,
+    nested_run_pending: bool,
+    nested_gpat: u64,
+    nested_epoch: Option<u64>,
+    nested: NestedSvmState,
+    shadow_npt: ShadowNptTable,
+    shadow_npt_hw: NptPageTable,
+    cached_vmcb12: Option<Vmcb>,
 }
 
 impl KvmVcpuInner {
@@ -308,8 +365,10 @@ impl KvmVcpuInner {
             assert!(align_of::<Vmcb>() == PAGE_SIZE);
         }
         let mut vmcb_page = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
+        let vmcb02_page = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
         let mut iopm_page = DmaBuffer::alloc_zeroed(3 * PAGE_SIZE)?;
         let mut msrpm_page = DmaBuffer::alloc_zeroed(2 * PAGE_SIZE)?;
+        let shadow_npt_hw = NptPageTable::new(None)?;
         iopm_page.as_mut_slice().fill(0xFF);
         msrpm_page.as_mut_slice().fill(0xFF);
 
@@ -388,8 +447,13 @@ impl KvmVcpuInner {
         vmcb.save.rflags = 0x2;
         vmcb.save.rip = 0xFFF0;
 
+        let svm_leaf = cpu_ops::cpuid(CPUID_AMD_SVM, 0);
+        let svm_features =
+            SvmFeatures::from_cpuid(svm_leaf.eax, svm_leaf.ebx, svm_leaf.ecx, svm_leaf.edx);
+
         Ok(Self {
             vmcb_page,
+            vmcb02_page,
             iopm_page,
             msrpm_page,
             gprs: SvmGuestGprs::default(),
@@ -397,6 +461,14 @@ impl KvmVcpuInner {
             apic_base: 0xFEE0_0900,
             last_npt_gen: 0,
             pending_io_in: None,
+            nested_enabled: false,
+            nested_run_pending: false,
+            nested_gpat: 0,
+            nested_epoch: None,
+            nested: NestedSvmState::new(svm_features),
+            shadow_npt: ShadowNptTable::new(),
+            shadow_npt_hw,
+            cached_vmcb12: None,
         })
     }
 
@@ -413,8 +485,42 @@ impl KvmVcpuInner {
     }
 
     #[inline]
-    fn vmcb_pa(&self) -> u64 {
-        self.vmcb_page.phys_addr()
+    fn vmcb02(&self) -> &Vmcb {
+        // SAFETY: `vmcb02_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
+        unsafe { &*(self.vmcb02_page.as_slice().as_ptr() as *const Vmcb) }
+    }
+
+    #[inline]
+    fn vmcb02_mut(&mut self) -> &mut Vmcb {
+        // SAFETY: `vmcb02_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
+        unsafe { &mut *(self.vmcb02_page.as_mut_ptr() as *mut Vmcb) }
+    }
+
+    #[inline]
+    fn active_vmcb(&self) -> &Vmcb {
+        if self.nested.in_guest_mode {
+            self.vmcb02()
+        } else {
+            self.vmcb()
+        }
+    }
+
+    #[inline]
+    fn active_vmcb_mut(&mut self) -> &mut Vmcb {
+        if self.nested.in_guest_mode {
+            self.vmcb02_mut()
+        } else {
+            self.vmcb_mut()
+        }
+    }
+
+    #[inline]
+    fn active_vmcb_pa(&self) -> u64 {
+        if self.nested.in_guest_mode {
+            self.vmcb02_page.phys_addr()
+        } else {
+            self.vmcb_page.phys_addr()
+        }
     }
 
     fn keep_backing_pages_alive(&self) -> (u64, u64) {
@@ -629,27 +735,70 @@ impl KvmVcpu {
                 }
             }
 
-            if st.vmcb().validate().is_err() {
+            if st.active_vmcb().validate().is_err() {
                 out_run.exit_reason = exit_reason::FAIL_ENTRY;
                 break;
             }
 
-            let vmcb_pa = st.vmcb_pa();
+            let vmcb_pa = st.active_vmcb_pa();
             let gprs_ptr: *mut SvmGuestGprs = &raw mut st.gprs;
-            // SAFETY: `st` holds unique access to `vmcb_page` and `gprs` while running.
+            // SAFETY: `st` holds unique access to active VMCB and `gprs` while running.
             if unsafe { svm::run_vcpu(vmcb_pa, &mut *gprs_ptr) }.is_err() {
                 out_run.exit_reason = exit_reason::FAIL_ENTRY;
                 break;
             }
-            st.vmcb_mut().control.tlb_control = 0;
+            st.active_vmcb_mut().control.tlb_control = TLB_CONTROL_DO_NOTHING;
 
-            let ctrl = &st.vmcb().control;
-            let reason = VmExitReason::decode(
-                ctrl.exit_code,
-                ctrl.exit_info1,
-                ctrl.exit_info2,
-                ctrl.next_rip,
-            );
+            let reason = {
+                let ctrl = &st.active_vmcb().control;
+                VmExitReason::decode(
+                    ctrl.exit_code,
+                    ctrl.exit_info1,
+                    ctrl.exit_info2,
+                    ctrl.next_rip,
+                )
+            };
+
+            if st.nested.in_guest_mode
+                && let Some(vmcb01_saved) = st.nested.vmcb01_saved
+                && let Some(mut vmcb12) = st.cached_vmcb12
+            {
+                let shadow_only = match reason {
+                    VmExitReason::NestedPageFault { gpa, .. } => {
+                        self.vm.npt.lock_save_irq().translate_gpa(gpa).is_some()
+                            && st.shadow_npt.lookup(gpa & !0xFFF).is_none()
+                    }
+                    _ => false,
+                };
+                if matches!(
+                    classify_nested_exit(&vmcb01_saved, &vmcb12, reason, shadow_only),
+                    NestedExitDecision::ReflectToL1
+                ) {
+                    let mut vmcb01_mut = *st.vmcb();
+                    let vmcb02_copy = *st.vmcb02();
+                    if st
+                        .nested
+                        .reflect_vmexit_to_l1(&mut vmcb01_mut, &mut vmcb12, &vmcb02_copy)
+                        .is_ok()
+                    {
+                        *st.vmcb_mut() = vmcb01_mut;
+                        st.cached_vmcb12 = Some(vmcb12);
+                        if let Some(epoch) = st.nested_epoch.take() {
+                            let _ = self.vm.nested_tlb.exit_l2(epoch);
+                        }
+                        if let Some(v12_gpa) = st.nested.vmcb12_gpa {
+                            let bytes = vmcb_to_bytes(&vmcb12);
+                            let _ = self
+                                .vm
+                                .npt
+                                .lock_save_irq()
+                                .write_guest_page(v12_gpa, &bytes);
+                        }
+                        st.vmcb_mut().control.tlb_control = TLB_CONTROL_FLUSH_ALL_ASID;
+                        continue;
+                    }
+                }
+            }
 
             match reason {
                 VmExitReason::Intr | VmExitReason::Nmi => {
@@ -692,20 +841,69 @@ impl KvmVcpu {
                     }
                 }
                 VmExitReason::Cpuid => {
-                    let leaf = st.vmcb().save.rax as u32;
+                    let leaf = st.active_vmcb().save.rax as u32;
                     let subleaf = st.gprs.rcx as u32;
                     let mut res = cpu_ops::cpuid(leaf, subleaf);
-                    if leaf == 0x8000_0001 {
-                        // Hide CPUID SVM capability bit (ECX[2]) from unprivileged guests.
+                    if leaf == 0x8000_0001 && !st.nested_enabled {
+                        // Hide CPUID SVM capability bit (ECX[2]) unless nested SVM is enabled.
                         res.ecx &= !(1 << 2);
                     }
-                    st.vmcb_mut().save.rax = res.eax as u64;
+                    st.active_vmcb_mut().save.rax = res.eax as u64;
                     st.gprs.rbx = res.ebx as u64;
                     st.gprs.rcx = res.ecx as u64;
                     st.gprs.rdx = res.edx as u64;
-                    let next = st.vmcb().control.next_rip;
-                    let rip = st.vmcb().save.rip;
-                    st.vmcb_mut().save.rip = if next > rip { next } else { rip + 2 };
+                    let next = st.active_vmcb().control.next_rip;
+                    let rip = st.active_vmcb().save.rip;
+                    st.active_vmcb_mut().save.rip = if next > rip { next } else { rip + 2 };
+                    continue;
+                }
+                VmExitReason::Vmrun => {
+                    if !st.nested_enabled || st.nested.in_guest_mode {
+                        out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                        break;
+                    }
+                    let vmcb12_gpa = st.vmcb().save.rax;
+                    let mut raw_buf = [0u8; PAGE_SIZE];
+                    if self
+                        .vm
+                        .npt
+                        .lock_save_irq()
+                        .read_guest_page(vmcb12_gpa, &mut raw_buf)
+                        .is_err()
+                    {
+                        out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                        break;
+                    }
+                    let raw_vmcb12 = bytes_to_vmcb(&raw_buf);
+                    let Ok(vmcb12) = Vmcb12::new(vmcb12_gpa, raw_vmcb12, st.nested.features) else {
+                        out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                        break;
+                    };
+                    self.sync_nested_shadow_npt(&mut st);
+                    let Some((epoch, need_flush)) = self.vm.nested_tlb.try_enter_l2() else {
+                        out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                        break;
+                    };
+                    let flush_by_asid = st.nested.features.flush_by_asid;
+                    let tlb_ctrl = if need_flush {
+                        TLB_CONTROL_FLUSH_ALL_ASID
+                    } else {
+                        st.shadow_npt.consume_tlb_control(flush_by_asid)
+                    };
+                    let vmcb01 = *st.vmcb();
+                    let shadow_ncr3 = st.shadow_npt_hw.root_pa();
+                    let l2_asid = vmcb12.raw.control.guest_asid.max(1);
+                    let Ok(vmcb02) =
+                        st.nested
+                            .enter_l2(&vmcb01, &vmcb12, shadow_ncr3, l2_asid, tlb_ctrl)
+                    else {
+                        let _ = self.vm.nested_tlb.exit_l2(epoch);
+                        out_run.exit_reason = exit_reason::FAIL_ENTRY;
+                        break;
+                    };
+                    *st.vmcb02_mut() = vmcb02;
+                    st.nested_epoch = Some(epoch);
+                    st.cached_vmcb12 = Some(vmcb12.raw);
                     continue;
                 }
                 VmExitReason::Ioio {
@@ -760,6 +958,192 @@ impl KvmVcpu {
         self.write_kvm_run(&out_run)?;
         Ok(0)
     }
+
+    fn sync_nested_shadow_npt(&self, st: &mut KvmVcpuInner) {
+        let l0_space = self.vm.npt.lock_save_irq().build_npt_space();
+        if st.shadow_npt.sync_with_l0(&l0_space) > 0 {
+            for m in l0_space.mappings() {
+                if let Some(sm) = st.shadow_npt.lookup(m.gpa) {
+                    let _ = st
+                        .shadow_npt_hw
+                        .map_4k(sm.l2_gpa, sm.l0_hpa, sm.effective_perm);
+                }
+            }
+        }
+    }
+
+    fn set_nested_state(
+        &self,
+        hdr: UserKvmNestedStateHeader,
+        vmcb12_bytes: Option<Vec<u8>>,
+    ) -> Result<()> {
+        if hdr.format != KVM_STATE_NESTED_FORMAT_SVM
+            || (hdr.flags & !KVM_STATE_NESTED_ALLOWED_FLAGS) != 0
+            || (hdr.size as usize) < KVM_STATE_NESTED_HEADER_SIZE
+            || (hdr.size as usize) > KVM_STATE_NESTED_SVM_MAX_SIZE
+        {
+            return Err(KernelError::InvalidValue);
+        }
+
+        let mut st = self.state.lock_save_irq();
+        if (hdr.flags & KVM_STATE_NESTED_GUEST_MODE) != 0 {
+            let Some(bytes) = vmcb12_bytes else {
+                return Err(KernelError::InvalidValue);
+            };
+            if bytes.len() != PAGE_SIZE {
+                return Err(KernelError::InvalidValue);
+            }
+            let raw_vmcb12 = bytes_to_vmcb(&bytes);
+            let vmcb12 = Vmcb12::new(hdr.vmcb_pa, raw_vmcb12, st.nested.features)
+                .map_err(|_| KernelError::InvalidValue)?;
+
+            if st.nested.in_guest_mode
+                && let Some(epoch) = st.nested_epoch.take()
+            {
+                let _ = self.vm.nested_tlb.exit_l2(epoch);
+                st.nested.in_guest_mode = false;
+                if let Some(saved01) = st.nested.vmcb01_saved.take() {
+                    *st.vmcb_mut() = saved01;
+                }
+            }
+
+            let l0_space = self.vm.npt.lock_save_irq().build_npt_space();
+            let _ = st.shadow_npt.sync_with_l0(&l0_space);
+            if l0_space.lookup(hdr.vmcb_pa).is_some()
+                && let Ok(entry) =
+                    st.shadow_npt
+                        .map_l2_page(&l0_space, hdr.vmcb_pa, hdr.vmcb_pa, NptPerm::RW)
+            {
+                let _ = st
+                    .shadow_npt_hw
+                    .map_4k(entry.l2_gpa, entry.l0_hpa, entry.effective_perm);
+            }
+
+            let (epoch, need_flush) = self
+                .vm
+                .nested_tlb
+                .try_enter_l2()
+                .ok_or(KernelError::InUse)?;
+            let flush_by_asid = st.nested.features.flush_by_asid;
+            let tlb_ctrl = if need_flush {
+                TLB_CONTROL_FLUSH_ALL_ASID
+            } else {
+                st.shadow_npt.consume_tlb_control(flush_by_asid)
+            };
+            let vmcb01 = *st.vmcb();
+            let shadow_ncr3 = st.shadow_npt_hw.root_pa();
+            let l2_asid = vmcb12.raw.control.guest_asid.max(1);
+            let vmcb02 = match st
+                .nested
+                .enter_l2(&vmcb01, &vmcb12, shadow_ncr3, l2_asid, tlb_ctrl)
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = self.vm.nested_tlb.exit_l2(epoch);
+                    return Err(KernelError::InvalidValue);
+                }
+            };
+            *st.vmcb02_mut() = vmcb02;
+            st.nested_epoch = Some(epoch);
+            st.cached_vmcb12 = Some(vmcb12.raw);
+        } else if st.nested.in_guest_mode {
+            if let Some(epoch) = st.nested_epoch.take() {
+                let _ = self.vm.nested_tlb.exit_l2(epoch);
+            }
+            if let Some(saved01) = st.nested.vmcb01_saved.take() {
+                *st.vmcb_mut() = saved01;
+            }
+            st.nested.in_guest_mode = false;
+            st.nested.vmcb12_gpa = None;
+            st.cached_vmcb12 = None;
+        }
+
+        st.nested_enabled = true;
+        st.nested.l1_gif = (hdr.flags & KVM_STATE_NESTED_GIF_SET) != 0;
+        st.nested_run_pending = (hdr.flags & KVM_STATE_NESTED_RUN_PENDING) != 0;
+        st.nested_gpat = hdr.gpat;
+        Ok(())
+    }
+
+    fn get_nested_state(
+        &self,
+        buf_size: u32,
+    ) -> Result<(UserKvmNestedStateHeader, Option<Vec<u8>>)> {
+        if (buf_size as usize) < KVM_STATE_NESTED_HEADER_SIZE {
+            return Err(KernelError::InvalidValue);
+        }
+        let st = self.state.lock_save_irq();
+        let mut flags = 0u16;
+        if st.nested.l1_gif {
+            flags |= KVM_STATE_NESTED_GIF_SET;
+        }
+        if st.nested.in_guest_mode {
+            flags |= KVM_STATE_NESTED_GUEST_MODE;
+        }
+        if st.nested_run_pending {
+            flags |= KVM_STATE_NESTED_RUN_PENDING;
+        }
+
+        let need_vmcb = st.nested.in_guest_mode;
+        let reported_size = if need_vmcb {
+            KVM_STATE_NESTED_SVM_MAX_SIZE as u32
+        } else {
+            KVM_STATE_NESTED_HEADER_SIZE as u32
+        };
+
+        let hdr = UserKvmNestedStateHeader {
+            flags,
+            format: KVM_STATE_NESTED_FORMAT_SVM,
+            size: reported_size,
+            vmcb_pa: st.nested.vmcb12_gpa.unwrap_or(0),
+            gpat: st.nested_gpat,
+            pad: [0; 104],
+        };
+
+        let data = if need_vmcb && buf_size >= reported_size {
+            let mut bytes = vec![0u8; PAGE_SIZE];
+            bytes.copy_from_slice(&st.vmcb02_page.as_slice()[..PAGE_SIZE]);
+            // Never leak L0 host-physical table pointers to userspace.
+            for off in [
+                offset_of!(VmcbControlArea, iopm_base_pa),
+                offset_of!(VmcbControlArea, msrpm_base_pa),
+                offset_of!(VmcbControlArea, ncr3),
+                offset_of!(VmcbControlArea, avic_apic_bar),
+                offset_of!(VmcbControlArea, guest_pa_of_ghcb),
+                offset_of!(VmcbControlArea, avic_backing_page_ptr),
+                offset_of!(VmcbControlArea, avic_logical_table_ptr),
+                offset_of!(VmcbControlArea, avic_physical_table_ptr),
+                offset_of!(VmcbControlArea, vmsa_ptr),
+            ] {
+                bytes[off..off + 8].fill(0);
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+
+        Ok((hdr, data))
+    }
+}
+
+#[inline]
+fn bytes_to_vmcb(bytes: &[u8]) -> Vmcb {
+    // SAFETY: `Vmcb` is a 4096-byte `#[repr(C)]` POD value; unaligned read copies all 4096 bytes.
+    unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const Vmcb) }
+}
+
+#[inline]
+fn vmcb_to_bytes(vmcb: &Vmcb) -> [u8; PAGE_SIZE] {
+    let mut out = [0u8; PAGE_SIZE];
+    // SAFETY: `Vmcb` is 4096 bytes with no uninitialized padding assumptions beyond raw bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            vmcb as *const Vmcb as *const u8,
+            out.as_mut_ptr(),
+            PAGE_SIZE,
+        );
+    }
+    out
 }
 
 struct KvmSystemFileOps;
@@ -782,10 +1166,13 @@ impl FileOps for KvmSystemFileOps {
         match request {
             x if x == KVM_GET_API_VERSION as usize => Ok(KVM_API_VERSION as usize),
             KVM_GET_VCPU_MMAP_SIZE => Ok(PAGE_SIZE),
-            KVM_CHECK_EXTENSION => {
+            KVM_CHECK_EXTENSION => match argp {
                 // KVM_CAP_USER_MEMORY (3), KVM_CAP_NR_VCPUS (9), KVM_CAP_MAX_VCPUS (66)
-                Ok(usize::from(matches!(argp, 3 | 9 | 66)))
-            }
+                3 | 9 | 66 => Ok(1),
+                // KVM_CAP_NESTED_STATE (157) returns max nested state buffer size.
+                KVM_CAP_NESTED_STATE => Ok(KVM_STATE_NESTED_SVM_MAX_SIZE),
+                _ => Ok(0),
+            },
             x if x == KVM_CREATE_VM as usize => {
                 let vm = Arc::new(KvmVm::new()?);
                 let file = Arc::new(OpenFile::new(
@@ -923,6 +1310,64 @@ impl FileOps for KvmVcpuFileOps {
                 Ok(0)
             }
             x if x == KVM_RUN as usize => self.vcpu.run_loop(),
+            KVM_GET_NESTED_STATE => {
+                let hdr_in = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<UserKvmNestedStateHeader>::from_value(argp)).await?,
+                )
+                .validate(|h| {
+                    if (h.size as usize) < KVM_STATE_NESTED_HEADER_SIZE {
+                        return Err(SecurityError::Einval);
+                    }
+                    Ok(())
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let (hdr_out, data) = self.vcpu.get_nested_state(hdr_in.size)?;
+                copy_to_user(TUA::<UserKvmNestedStateHeader>::from_value(argp), hdr_out).await?;
+                if let Some(bytes) = data {
+                    let data_ua = argp
+                        .checked_add(KVM_STATE_NESTED_HEADER_SIZE)
+                        .ok_or(KernelError::Fault)?;
+                    copy_to_user_slice(&bytes, UA::from_value(data_ua)).await?;
+                }
+                Ok(0)
+            }
+            KVM_SET_NESTED_STATE => {
+                let hdr = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<UserKvmNestedStateHeader>::from_value(argp)).await?,
+                )
+                .validate(|h| {
+                    if h.format != KVM_STATE_NESTED_FORMAT_SVM
+                        || (h.flags & !KVM_STATE_NESTED_ALLOWED_FLAGS) != 0
+                        || (h.size as usize) < KVM_STATE_NESTED_HEADER_SIZE
+                        || (h.size as usize) > KVM_STATE_NESTED_SVM_MAX_SIZE
+                    {
+                        return Err(SecurityError::Einval);
+                    }
+                    Ok(())
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let vmcb12_bytes = if (hdr.flags & KVM_STATE_NESTED_GUEST_MODE) != 0 {
+                    if (hdr.size as usize) < KVM_STATE_NESTED_SVM_MAX_SIZE {
+                        return Err(KernelError::InvalidValue);
+                    }
+                    let data_ua = argp
+                        .checked_add(KVM_STATE_NESTED_HEADER_SIZE)
+                        .ok_or(KernelError::Fault)?;
+                    let mut raw = vec![0u8; PAGE_SIZE];
+                    copy_from_user_slice(UA::from_value(data_ua), &mut raw).await?;
+                    let mut snap = CopyOnceSlice::from_kernel_snapshot(&raw);
+                    let slice = snap
+                        .take_bytes(PAGE_SIZE)
+                        .map_err(|_| KernelError::InvalidValue)?;
+                    Some(slice.to_vec())
+                } else {
+                    None
+                };
+                self.vcpu.set_nested_state(hdr, vmcb12_bytes)?;
+                Ok(0)
+            }
             _ => Err(KernelError::NotATty),
         }
     }
