@@ -33,7 +33,26 @@ unsafe fn raw_prctl(op: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64 
     ret
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn raw_prctl(op: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            inlateout("x0") op as i64 => ret,
+            in("x1") arg1,
+            in("x2") arg2,
+            in("x3") arg3,
+            in("x4") arg4,
+            in("x8") libc::SYS_prctl as u64,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 unsafe fn raw_prctl(op: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64 {
     unsafe { libc::syscall(libc::SYS_prctl, op, arg1, arg2, arg3, arg4) as i64 }
