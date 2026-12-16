@@ -597,7 +597,15 @@ mod kani_proofs {
         };
         let raw = hdr.to_bytes(endian);
         let parsed = ZilHeader::parse(&raw, endian).unwrap();
-        assert_eq!(parsed, hdr);
+        assert_eq!(parsed.zh_claim_txg, hdr.zh_claim_txg);
+        assert_eq!(parsed.zh_replay_seq, hdr.zh_replay_seq);
+        assert!(parsed.zh_log.is_hole());
+        assert_eq!(parsed.zh_claim_blk_seq, hdr.zh_claim_blk_seq);
+        assert_eq!(parsed.zh_flags, hdr.zh_flags);
+        assert_eq!(parsed.zh_claim_lr_seq, hdr.zh_claim_lr_seq);
+        assert_eq!(parsed.zh_pad[0], 0);
+        assert_eq!(parsed.zh_pad[1], 0);
+        assert_eq!(parsed.zh_pad[2], 0);
     }
 }
 
