@@ -770,3 +770,63 @@ fn send_recv_drr_stream_roundtrip_and_fail_closed() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn zts_suite_and_bench_simd_and_openzfs_zdb_oracle() {
+    let zts_dir = std::env::temp_dir().join(format!("moss-zfs-m6j-zts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&zts_dir);
+    let zts_dir_str = zts_dir.to_str().unwrap();
+
+    let zts_json = run_cli(&["zts-suite", "--keep-dir", zts_dir_str, "--json"]).unwrap();
+    assert!(
+        zts_json.contains("\"status\":\"PASS\"")
+            && zts_json.contains("\"stages_passed\":10,\"stages_total\":10")
+            && !zts_json.contains("\"passed\":false"),
+        "zts-suite unexpected output: {zts_json}"
+    );
+
+    // Live OpenZFS 2.4.5 differential verification on the surviving zts-suite pools.
+    for pool_name in ["zts_single", "zts_raidz1"] {
+        if let Ok(zdb_bbcc) = std::process::Command::new("zdb")
+            .args(["-e", "-p", zts_dir_str, "-bbcc", pool_name])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_bbcc.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_bbcc.stderr);
+            assert!(
+                zdb_bbcc.status.success(),
+                "OpenZFS zdb -e -bbcc {pool_name} failed ({}): stdout={stdout} stderr={stderr}",
+                zdb_bbcc.status
+            );
+            assert!(
+                stdout.contains("No leaks (block sum matches space maps exactly)"),
+                "OpenZFS zdb -e -bbcc {pool_name} leak check failed: stdout={stdout} stderr={stderr}"
+            );
+        }
+        if let Ok(zdb_d) = std::process::Command::new("zdb")
+            .args(["-e", "-p", zts_dir_str, "-d", pool_name])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_d.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_d.stderr);
+            assert!(
+                zdb_d.status.success(),
+                "OpenZFS zdb -e -d {pool_name} failed ({}): stdout={stdout} stderr={stderr}",
+                zdb_d.status
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&zts_dir);
+
+    let bench_json = run_cli(&["bench-simd", "--bytes", "65536", "--json"]).unwrap();
+    assert!(
+        bench_json.contains("\"verified\":true")
+            && bench_json.contains("\"name\":\"fletcher4_native\"")
+            && bench_json.contains("\"name\":\"sha256_zio\"")
+            && bench_json.contains("\"name\":\"blake3_zio\"")
+            && bench_json.contains("\"name\":\"raidz1_p_erasure\"")
+            && bench_json.contains("\"name\":\"raidz2_pq_erasure\"")
+            && !bench_json.contains("\"match\":false"),
+        "bench-simd unexpected output: {bench_json}"
+    );
+}

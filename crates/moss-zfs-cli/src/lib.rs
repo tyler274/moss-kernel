@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bench_simd;
 pub mod format;
 pub mod key;
 pub mod redteam;
@@ -7,6 +8,7 @@ pub mod zdb;
 pub mod zfs;
 pub mod zpool;
 pub mod ztest;
+pub mod zts;
 
 use std::env;
 use std::io::{self, Write};
@@ -59,7 +61,9 @@ pub fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
         .unwrap_or("moss-zfs");
 
     let (applet, rest) = match prog {
-        "zdb" | "zpool" | "zfs" | "ztest" | "redteam-audit" => (prog, args.get(1..).unwrap_or(&[])),
+        "zdb" | "zpool" | "zfs" | "ztest" | "redteam-audit" | "zts-suite" | "bench-simd" => {
+            (prog, args.get(1..).unwrap_or(&[]))
+        }
         _ => {
             let Some(sub) = args.get(1).map(String::as_str) else {
                 let _ = writeln!(err, "{}", usage());
@@ -74,9 +78,8 @@ pub fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
                     let _ = writeln!(out, "moss-zfs {}", env!("CARGO_PKG_VERSION"));
                     return Ok(());
                 }
-                "zdb" | "zpool" | "zfs" | "ztest" | "redteam-audit" => {
-                    (sub, args.get(2..).unwrap_or(&[]))
-                }
+                "zdb" | "zpool" | "zfs" | "ztest" | "redteam-audit" | "zts-suite"
+                | "bench-simd" => (sub, args.get(2..).unwrap_or(&[])),
                 other => {
                     let _ = writeln!(err, "unknown subcommand `{other}`\n{}", usage());
                     return Err(ExitCode::from(2));
@@ -91,6 +94,8 @@ pub fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
         "zfs" => zfs::run(rest, out),
         "ztest" => ztest::run(rest, out),
         "redteam-audit" => redteam::run(rest, out),
+        "zts-suite" => zts::run(rest, out),
+        "bench-simd" => bench_simd::run(rest, out),
         _ => unreachable!(),
     };
 
@@ -124,5 +129,5 @@ pub fn format_bytes(bytes: u64, parseable: bool) -> String {
 }
 
 fn usage() -> &'static str {
-    "usage: moss-zfs <zdb|zpool|zfs|ztest|redteam-audit> [args...]"
+    "usage: moss-zfs <zdb|zpool|zfs|ztest|redteam-audit|zts-suite|bench-simd> [args...]"
 }
