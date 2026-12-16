@@ -2,7 +2,7 @@
 
 use super::spinlock::SpinLockIrq;
 use crate::mutex::Mutex;
-use core::cell::UnsafeCell;
+use crate::sync_prim::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use libkernel_core::CpuOps;
 
@@ -99,7 +99,7 @@ impl<T: ?Sized, CPU: CpuOps> Deref for AsyncRwlockReadGuard<'_, T, CPU> {
     fn deref(&self) -> &T {
         // SAFETY: This is safe because the existence of this guard guarantees
         // we have read access to the data without any writers.
-        unsafe { &*self.rwlock.data.get() }
+        self.rwlock.data.with(|ptr| unsafe { &*ptr })
     }
 }
 
@@ -114,7 +114,7 @@ impl<T: ?Sized, CPU: CpuOps> Deref for AsyncRwlockWriteGuard<'_, T, CPU> {
     fn deref(&self) -> &T {
         // SAFETY: This is safe because the existence of this guard guarantees
         // we have exclusive access to the data.
-        unsafe { &*self.rwlock.data.get() }
+        self.rwlock.data.with(|ptr| unsafe { &*ptr })
     }
 }
 
@@ -122,7 +122,7 @@ impl<T: ?Sized, CPU: CpuOps> DerefMut for AsyncRwlockWriteGuard<'_, T, CPU> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: This is safe because the existence of this guard guarantees
         // we have exclusive access to the data.
-        unsafe { &mut *self.rwlock.data.get() }
+        self.rwlock.data.with_mut(|ptr| unsafe { &mut *ptr })
     }
 }
 

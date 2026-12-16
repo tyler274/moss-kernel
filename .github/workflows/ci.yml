@@ -186,3 +186,33 @@ jobs:
           cargo kani --package libkernel-memory --all-features
           cargo kani --package libkernel-arch
           cargo kani --package libkernel-fs-squashfs
+
+  tier2-loom-verification:
+    name: Tier 2 — Loom concurrency & Miri Tree Borrows (libkernel-sync)
+    needs: tier0-lint-and-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust (nightly for Miri + Loom)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+          rustflags: ""
+
+      - name: Run Loom exhaustive concurrency models (libkernel-sync)
+        env:
+          RUSTFLAGS: "--cfg loom"
+          LOOM_MAX_PREEMPTIONS: "2"
+        run: |
+          cargo test --target x86_64-unknown-linux-gnu --release -p libkernel-sync --lib loom_tests
+
+      - name: Run Miri Tree Borrows checks (libkernel-sync)
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
+        run: |
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync

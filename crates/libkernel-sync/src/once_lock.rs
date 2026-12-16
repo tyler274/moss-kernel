@@ -16,7 +16,16 @@ pub struct OnceLock<T, CPU: CpuOps> {
 
 impl<T, CPU: CpuOps> OnceLock<T, CPU> {
     /// Creates a new, empty `OnceLock`.
+    #[cfg(not(all(test, loom)))]
     pub const fn new() -> Self {
+        OnceLock {
+            inner: SpinLockIrq::new(None),
+        }
+    }
+
+    /// Creates a new, empty `OnceLock` (non-`const` under `cfg(loom)`).
+    #[cfg(all(test, loom))]
+    pub fn new() -> Self {
         OnceLock {
             inner: SpinLockIrq::new(None),
         }

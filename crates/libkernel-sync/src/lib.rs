@@ -3,10 +3,13 @@
 //! All primitives are generic over [`CpuOps`](libkernel_core::CpuOps) so they
 //! can disable/restore interrupts on the local core.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, loom)), no_std)]
 #![warn(missing_docs)]
 
 extern crate alloc;
+
+#[cfg(all(test, loom))]
+mod loom_tests;
 
 pub mod condvar;
 pub mod mpsc;
@@ -15,4 +18,5 @@ pub mod once_lock;
 pub mod per_cpu;
 pub mod rwlock;
 pub mod spinlock;
+mod sync_prim;
 pub mod waker_set;

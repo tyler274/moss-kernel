@@ -52,7 +52,7 @@ libkernel-fs-tmpfs = { path = "crates/libkernel-fs-tmpfs" }
 libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [workspace.lints.clippy]
 semicolon_if_nothing_returned = "warn"

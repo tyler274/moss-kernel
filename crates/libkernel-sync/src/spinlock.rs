@@ -1,14 +1,13 @@
 //! Low-level spin lock primitives.
 
-use core::cell::UnsafeCell;
-use core::hint::spin_loop;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use libkernel_core::CpuOps;
+
+use crate::sync_prim::{AtomicBool, Ordering, UnsafeCell, spin_loop};
 
 /// A spinlock that also disables interrupts on the local core while held.
 ///
@@ -25,7 +24,18 @@ unsafe impl<T: ?Sized + Send, CPU: CpuOps> Sync for SpinLockIrq<T, CPU> {}
 
 impl<T, CPU: CpuOps> SpinLockIrq<T, CPU> {
     /// Creates a new IRQ-safe spinlock.
+    #[cfg(not(all(test, loom)))]
     pub const fn new(data: T) -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            _phantom: PhantomData,
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    /// Creates a new IRQ-safe spinlock (non-`const` under `cfg(loom)`).
+    #[cfg(all(test, loom))]
+    pub fn new(data: T) -> Self {
         Self {
             lock: AtomicBool::new(false),
             _phantom: PhantomData,
@@ -124,7 +134,7 @@ impl<'a, T: ?Sized + 'a, CPU: CpuOps> SpinLockIrqGuard<'a, T, CPU> {
         // reference to the data. We never dereference `orig` ourselves, so the `&mut T`
         // given to `f` is unique. On success `orig` is `ManuallyDrop`'d, so the lock
         // stays held and is released by the returned guard instead.
-        let data = NonNull::from(f(unsafe { orig.lock.data.get().as_mut_unchecked() }));
+        let data = NonNull::from(orig.lock.data.with_mut(|ptr| f(unsafe { &mut *ptr })));
         let orig = ManuallyDrop::new(orig);
         SpinLockIrqMappedGuard {
             data,
@@ -173,7 +183,7 @@ impl<'a, T: ?Sized + 'a, CPU: CpuOps> SpinLockIrqGuard<'a, T, CPU> {
         // given to `f` is unique. On success `orig` is `ManuallyDrop`'d, so the lock
         // stays held and is released by the returned guard instead.
         let data = NonNull::from(
-            match f(unsafe { orig.lock.data.get().as_mut_unchecked() }) {
+            match orig.lock.data.with_mut(|ptr| f(unsafe { &mut *ptr })) {
                 Some(x) => x,
                 None => return Err(orig),
             },
@@ -197,7 +207,7 @@ impl<'a, T: ?Sized, CPU: CpuOps> Deref for SpinLockIrqGuard<'a, T, CPU> {
         // SAFETY: The spinlock is held, guaranteeing exclusive access.
         // Interrupts are disabled on the local core, preventing re-entrant
         // access from an interrupt handler on this same core.
-        unsafe { &*self.lock.data.get() }
+        self.lock.data.with(|ptr| unsafe { &*ptr })
     }
 }
 
@@ -219,7 +229,7 @@ impl<'a, T: ?Sized, CPU: CpuOps> DerefMut for SpinLockIrqGuard<'a, T, CPU> {
         // SAFETY: The spinlock is held, guaranteeing exclusive access.
         // Interrupts are disabled on the local core, preventing re-entrant
         // access from an interrupt handler on this same core.
-        unsafe { &mut *self.lock.data.get() }
+        self.lock.data.with_mut(|ptr| unsafe { &mut *ptr })
     }
 }
 
