@@ -150,16 +150,15 @@ fn loom_pg_walk_concurrent_pte_flag_protect_race() {
             }
         });
 
-        // Thread 2 unmaps (zaps to invalid 0).
+        // Thread 2 unmaps (zaps to invalid 0) and observes either `initial` or `rw_pte`.
         let s_unmap = Arc::clone(&slot);
-        let t_unmap = thread::spawn(move || {
-            s_unmap.store(0, Ordering::Release);
-        });
+        let t_unmap = thread::spawn(move || s_unmap.swap(0, Ordering::AcqRel));
 
         t_prot.join().unwrap();
-        t_unmap.join().unwrap();
+        let prev = t_unmap.join().unwrap();
+        assert!(prev == initial.as_raw() || prev == rw_pte.as_raw());
 
-        let final_raw = slot.load(Ordering::Acquire);
-        assert!(final_raw == 0 || final_raw == rw_pte.as_raw());
+        // An unmapped page (0) must never be resurrected by a racing protect CAS.
+        assert_eq!(slot.load(Ordering::Acquire), 0);
     });
 }

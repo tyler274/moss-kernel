@@ -31,6 +31,22 @@ STRICT_SAFETY_CRATES=(
     "crates/libkernel-arch"
 )
 
+# Ensure every crate under crates/ is explicitly classified.
+for dir in crates/*; do
+    [[ -d "${dir}" ]] || continue
+    found=0
+    for c in "${PURE_SAFE_CRATES[@]}" "${AUDITED_CRATES[@]}"; do
+        if [[ "${dir}" == "${c}" ]]; then
+            found=1
+            break
+        fi
+    done
+    if [[ "${found}" -eq 0 ]]; then
+        echo "ERROR: unclassified crate directory ${dir}; add it to PURE_SAFE_CRATES or AUDITED_CRATES" >&2
+        exit 1
+    fi
+done
+
 count_loc() {
     local dir="$1"
     if [[ ! -d "${dir}" ]]; then
@@ -44,17 +60,35 @@ echo "=== Pure-Safe Crate Audit (#![forbid(unsafe_code)]) ==="
 pure_safe_loc=0
 for crate in "${PURE_SAFE_CRATES[@]}"; do
     lib_rs="${crate}/src/lib.rs"
-    if ! grep -q '#!\[forbid(unsafe_code)\]' "${lib_rs}"; then
+    if ! grep -qE '^[[:space:]]*#!\[forbid\(unsafe_code\)\]' "${lib_rs}"; then
         echo "ERROR: ${lib_rs} is missing #![forbid(unsafe_code)]" >&2
         exit 1
     fi
-    # Check for any non-comment `unsafe` token in production sources (outside tests).
+    # Check for any non-comment `unsafe` token in production sources (brace-aware #[cfg(test)] skip).
     violations="$(awk '
-        FNR == 1 { in_test = 0 }
-        /^#\[cfg\(test\)\]/ { in_test = 1 }
-        in_test { next }
+        function count_braces(s,    n, i, ch) {
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") { depth++; saw_open = 1 }
+                else if (ch == "}") { depth-- }
+                else if (ch == ";" && !saw_open) { pending_test = 0 }
+            }
+            if (saw_open && depth <= 0) { in_test = 0; pending_test = 0; saw_open = 0; depth = 0 }
+        }
+        FNR == 1 { in_test = 0; pending_test = 0; saw_open = 0; depth = 0 }
         /^[[:space:]]*\/\// { next }
-        /#!\[forbid\(unsafe_code\)\]/ { next }
+        /^[[:space:]]*#\[cfg\(test\)\]/ { pending_test = 1; depth = 0; saw_open = 0; next }
+        pending_test {
+            in_test = 1
+            count_braces($0)
+            next
+        }
+        in_test {
+            count_braces($0)
+            next
+        }
+        /^[[:space:]]*#!\[forbid\(unsafe_code\)\]/ { next }
         /(^|[^a-zA-Z0-9_])unsafe([^a-zA-Z0-9_]|$)/ {
             printf "%s:%d: %s\n", FILENAME, FNR, $0
         }
@@ -76,11 +110,29 @@ for crate in "${AUDITED_CRATES[@]}"; do
     loc="$(count_loc "${crate}/src")"
     tcb_loc=$((tcb_loc + loc))
     undoc="$(awk '
-        FNR == 1 { delete line; in_test = 0 }
-        /^#\[cfg\(test\)\]/ { in_test = 1 }
+        function count_braces(s,    n, i, ch) {
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") { depth++; saw_open = 1 }
+                else if (ch == "}") { depth-- }
+                else if (ch == ";" && !saw_open) { pending_test = 0 }
+            }
+            if (saw_open && depth <= 0) { in_test = 0; pending_test = 0; saw_open = 0; depth = 0 }
+        }
+        FNR == 1 { delete line; in_test = 0; pending_test = 0; saw_open = 0; depth = 0 }
         { line[FNR] = $0 }
-        in_test { next }
         /^[[:space:]]*\/\// { next }
+        /^[[:space:]]*#\[cfg\(test\)\]/ { pending_test = 1; depth = 0; saw_open = 0; next }
+        pending_test {
+            in_test = 1
+            count_braces($0)
+            next
+        }
+        in_test {
+            count_braces($0)
+            next
+        }
         /(^|[^a-zA-Z0-9_])unsafe[[:space:]]*\{/ {
             ok = 0
             for (k = FNR - 8; k <= FNR; k++) {
