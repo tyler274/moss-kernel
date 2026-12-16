@@ -2006,6 +2006,72 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let mos_ctx = ZioReadContext::default();
         let mut ds_delta = SpaceDelta::default();
 
+        // Preflight validate snapshot/clone preconditions before mutating dataset state
+        // or writing Phase 1 blocks so duplicate/missing-name failures remain atomic.
+        match &action {
+            CommitAction::Normal | CommitAction::WriteDirtyZil(_) => {}
+            CommitAction::CreateSnapshot { snap_name } => {
+                if self.dsl_dataset.snapnames_zapobj == 0 {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                let snap_zap_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    self.dsl_dataset.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                let snap_zap_blk = read_dnode_block(&self.dev, &snap_zap_dn, 0, &mos_ctx)?;
+                let zbt = snap_zap_dn
+                    .endian
+                    .read_u64(snap_zap_blk[0..8].try_into().unwrap());
+                if zbt != ZBT_MICRO {
+                    return Err(ZfsError::InvalidDmuObject("snapshot ZAP must be microZAP"));
+                }
+                if parse_micro_zap(&snap_zap_blk, snap_zap_dn.endian)?
+                    .into_iter()
+                    .any(|ent| ent.name == *snap_name)
+                {
+                    return Err(ZfsError::AlreadyExists);
+                }
+            }
+            CommitAction::CreateClone {
+                snap_name,
+                clone_name,
+            } => {
+                if self.dsl_dataset.snapnames_zapobj == 0 {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                let snap_zap_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    self.dsl_dataset.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                let snap_zap_blk = read_dnode_block(&self.dev, &snap_zap_dn, 0, &mos_ctx)?;
+                let snap_entries = parse_micro_zap(&snap_zap_blk, snap_zap_dn.endian)?;
+                if !snap_entries.iter().any(|e| e.name == *snap_name) {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                let parent_dir_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dsl_dir_obj, &mos_ctx)?;
+                let parent_dir_phys =
+                    DslDirPhys::parse(&parent_dir_dn.bonus, parent_dir_dn.endian)?;
+                let parent_child_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    parent_dir_phys.child_dir_zapobj,
+                    &mos_ctx,
+                )?;
+                let pchild_blk = read_dnode_block(&self.dev, &parent_child_dn, 0, &mos_ctx)?;
+                if parse_micro_zap(&pchild_blk, parent_child_dn.endian)?
+                    .into_iter()
+                    .any(|ent| ent.name == *clone_name)
+                {
+                    return Err(ZfsError::AlreadyExists);
+                }
+            }
+        }
+
         // -------------------------------------------------------------------
         // Phase 1: Flush dataset dirty blocks & dnodes -> new dataset objset
         // -------------------------------------------------------------------

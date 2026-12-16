@@ -11,6 +11,9 @@ description = "Pure-Rust no_std OpenZFS on-disk structures, checksums, XDR nvlis
 default = []
 std = []
 
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 

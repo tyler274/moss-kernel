@@ -35,6 +35,8 @@ pub mod label;
 pub mod loom_tests;
 pub mod nvlist;
 pub mod pool;
+#[cfg(all(test, not(target_os = "none"), not(miri), not(loom)))]
+mod proptest_tests;
 pub mod raidz;
 pub mod sa;
 pub mod scrub;

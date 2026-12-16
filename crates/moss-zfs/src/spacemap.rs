@@ -379,36 +379,49 @@ impl ExtentTree {
             .checked_add(len)
             .ok_or(ZfsError::InvalidSpaceMap("extent end overflow"))?;
 
+        let merge_prev =
+            if let Some((&prev_start, &prev_len)) = self.ranges.range(..=start).next_back() {
+                let prev_end = prev_start + prev_len;
+                if prev_end > start {
+                    return Err(ZfsError::InvalidSpaceMap(
+                        "overlapping extent inserted into range tree",
+                    ));
+                }
+                if prev_end == start {
+                    Some((prev_start, prev_len))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let merge_next = if let Some((&next_start, &next_len)) = self.ranges.range(start..).next() {
+            if next_start < end {
+                return Err(ZfsError::InvalidSpaceMap(
+                    "overlapping extent inserted into range tree",
+                ));
+            }
+            if next_start == end {
+                Some((next_start, next_len))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut new_start = start;
         let mut new_end = end;
-
-        // Check predecessor (largest key <= start).
-        if let Some((&prev_start, &prev_len)) = self.ranges.range(..=start).next_back() {
-            let prev_end = prev_start + prev_len;
-            if prev_end > start {
-                return Err(ZfsError::InvalidSpaceMap(
-                    "overlapping extent inserted into range tree",
-                ));
-            }
-            if prev_end == start {
-                self.ranges.remove(&prev_start);
-                self.total_bytes -= prev_len;
-                new_start = prev_start;
-            }
+        if let Some((prev_start, prev_len)) = merge_prev {
+            self.ranges.remove(&prev_start);
+            self.total_bytes -= prev_len;
+            new_start = prev_start;
         }
-
-        // Check successor (smallest key > start).
-        if let Some((&next_start, &next_len)) = self.ranges.range(start..).next() {
-            if next_start < new_end {
-                return Err(ZfsError::InvalidSpaceMap(
-                    "overlapping extent inserted into range tree",
-                ));
-            }
-            if next_start == new_end {
-                self.ranges.remove(&next_start);
-                self.total_bytes -= next_len;
-                new_end = next_start + next_len;
-            }
+        if let Some((next_start, next_len)) = merge_next {
+            self.ranges.remove(&next_start);
+            self.total_bytes -= next_len;
+            new_end = next_start + next_len;
         }
 
         let merged_len = new_end - new_start;

@@ -1,0 +1,57 @@
+[workspace]
+
+[package]
+name = "moss-zfs-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+moss-zfs = { path = "..", features = ["std"] }
+
+[[bin]]
+name = "xdr_nvlist"
+path = "fuzz_targets/xdr_nvlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blkptr_gang"
+path = "fuzz_targets/blkptr_gang.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compress_codecs"
+path = "fuzz_targets/compress_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zap_sa"
+path = "fuzz_targets/zap_sa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spacemap_sm1_sm2"
+path = "fuzz_targets/spacemap_sm1_sm2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raidz_reconstruct"
+path = "fuzz_targets/raidz_reconstruct.rs"
+test = false
+doc = false
+bench = false
