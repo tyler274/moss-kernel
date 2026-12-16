@@ -1,0 +1,19 @@
+[package]
+name = "moss-ttd"
+version = "0.2.2"
+edition = "2024"
+description = "Host time-travel debugging engine, Pernosco WriteIndex queries, GDB RSP reverse server, and moss-wire demux CLI for Moss"
+license = "MIT"
+
+[dependencies]
+libkernel-ttd = { path = "../libkernel-ttd" }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
+[[bin]]
+name = "moss-ttd"
+path = "src/main.rs"
+
+[lints]
+workspace = true

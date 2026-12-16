@@ -948,6 +948,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moss-ttd"
+version = "0.2.2"
+dependencies = [
+ "libkernel-ttd",
+ "proptest",
+]
+
+[[package]]
 name = "moss-uefi"
 version = "0.1.0"
 
