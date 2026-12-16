@@ -24,6 +24,7 @@ mod socket;
 mod uinput;
 mod wave6e;
 mod wave6f;
+mod wave6g;
 
 pub struct Test {
     pub test_text: &'static str,
