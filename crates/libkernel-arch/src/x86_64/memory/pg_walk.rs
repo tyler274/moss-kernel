@@ -66,6 +66,7 @@ impl RecursiveWalker<PTE> for PTable {
         A: PageAllocator,
         F: FnMut(VA, PTE) -> PTE,
     {
+        // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
         unsafe {
             ctx.mapper.with_page_table(table_pa, |pgtable| {
                 let table = Self::from_ptr(pgtable);
@@ -217,6 +218,7 @@ macro_rules! impl_root_translator {
                     va: Address<M, ()>,
                     ctx: &mut WalkContext<PM, I>,
                 ) -> libkernel_core::error::Result<Option<(Address<M::TransTyp, ()>, usize, PtePermissions)>> {
+                    // SAFETY: `table_pa` is a valid page table PA mapped via `ctx.mapper`.
                     let desc = unsafe {
                         ctx.mapper.with_page_table(table_pa, |pgtable| {
                             Self::from_ptr(pgtable).get_desc(VA::from_value(va.value()))
@@ -246,6 +248,7 @@ impl Translator for PTable {
         ctx: &mut WalkContext<PM, I>,
     ) -> libkernel_core::error::Result<Option<(Address<M::TransTyp, ()>, usize, PtePermissions)>>
     {
+        // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
         let desc = unsafe {
             ctx.mapper.with_page_table(table_pa, |pgtable| {
                 Self::from_ptr(pgtable).get_desc(VA::from_value(va.value()))

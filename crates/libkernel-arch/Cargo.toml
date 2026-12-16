@@ -16,5 +16,8 @@ tock-registers = { workspace = true }
 libkernel-core = { workspace = true, features = ["test-utils"] }
 libkernel-memory = { workspace = true, features = ["test-utils"] }
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = { workspace = true }
+
 [lints]
 workspace = true

@@ -35,6 +35,7 @@ impl RecursiveTeardownWalker for PTable {
         let mut cursor = 0;
 
         loop {
+            // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
             let next_item = unsafe {
                 ctx.mapper.with_page_table(table_pa, |pgtable| {
                     let table = PTable::from_ptr(pgtable);
@@ -61,6 +62,7 @@ impl RecursiveTeardownWalker for PTable {
                     if !matches!(action, TeardownAction::Skip) {
                         // Clear the leaf PTE before releasing the data frame.
                         if matches!(action, TeardownAction::FreeAndClear) {
+                            // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
                             unsafe {
                                 ctx.mapper.with_page_table(table_pa, |pgtable| {
                                     PTable::from_ptr(pgtable).set_desc(
@@ -125,6 +127,7 @@ where
     let mut cursor = 0;
 
     loop {
+        // SAFETY: `pml4_table` is a valid PML4 page table PA mapped via `ctx.mapper`.
         let next_item = unsafe {
             ctx.mapper.with_page_table(pml4_table, |pml4_tbl| {
                 let table = PML4Table::from_ptr(pml4_tbl);
@@ -160,6 +163,7 @@ where
                     )?;
 
                     if matches!(action, TeardownAction::FreeAndClear) {
+                        // SAFETY: `pml4_table` is a valid PML4 page table PA mapped via `ctx.mapper`.
                         unsafe {
                             ctx.mapper.with_page_table(pml4_table, |pml4_tbl| {
                                 PML4Table::from_ptr(pml4_tbl).set_desc(

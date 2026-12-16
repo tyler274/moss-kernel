@@ -1,7 +1,10 @@
 //! Architecture-specific paging and memory-translation primitives.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, loom)), no_std)]
 #![warn(missing_docs)]
+
+#[cfg(all(test, loom))]
+mod loom_tests;
 
 pub mod arm64;
 pub mod x86_64;

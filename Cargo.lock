@@ -588,6 +588,7 @@ dependencies = [
  "libkernel-core",
  "libkernel-memory",
  "log",
+ "loom",
  "paste",
  "tock-registers",
 ]

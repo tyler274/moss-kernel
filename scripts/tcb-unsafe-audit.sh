@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+PURE_SAFE_CRATES=(
+    "crates/libkernel-cpu"
+    "crates/libkernel-fs-ext4"
+    "crates/libkernel-fs-fat32"
+    "crates/libkernel-fs-squashfs"
+    "crates/libkernel-pci"
+    "crates/libkernel-proc"
+    "crates/libkernel-proc-vm"
+    "crates/moss-zfs"
+)
+
+AUDITED_CRATES=(
+    "crates/libkernel-core"
+    "crates/libkernel-arch"
+    "crates/libkernel-sync"
+    "crates/libkernel-memory"
+    "crates/libkernel-vfs"
+    "crates/libkernel-fs-tmpfs"
+    "crates/moss-zfs-simd"
+)
+
+STRICT_SAFETY_CRATES=(
+    "crates/libkernel-core"
+    "crates/libkernel-arch"
+)
+
+count_loc() {
+    local dir="$1"
+    if [[ ! -d "${dir}" ]]; then
+        echo 0
+        return
+    fi
+    find "${dir}" -name '*.rs' -print0 | xargs -0 cat 2>/dev/null | wc -l
+}
+
+echo "=== Pure-Safe Crate Audit (#![forbid(unsafe_code)]) ==="
+pure_safe_loc=0
+for crate in "${PURE_SAFE_CRATES[@]}"; do
+    lib_rs="${crate}/src/lib.rs"
+    if ! grep -q '#!\[forbid(unsafe_code)\]' "${lib_rs}"; then
+        echo "ERROR: ${lib_rs} is missing #![forbid(unsafe_code)]" >&2
+        exit 1
+    fi
+    # Check for any non-comment `unsafe` token in production sources (outside tests).
+    violations="$(awk '
+        FNR == 1 { in_test = 0 }
+        /^#\[cfg\(test\)\]/ { in_test = 1 }
+        in_test { next }
+        /^[[:space:]]*\/\// { next }
+        /#!\[forbid\(unsafe_code\)\]/ { next }
+        /(^|[^a-zA-Z0-9_])unsafe([^a-zA-Z0-9_]|$)/ {
+            printf "%s:%d: %s\n", FILENAME, FNR, $0
+        }
+    ' $(find "${crate}/src" -name '*.rs' | sort))"
+    if [[ -n "${violations}" ]]; then
+        echo "ERROR: unsafe token found in pure-safe crate ${crate}:" >&2
+        echo "${violations}" >&2
+        exit 1
+    fi
+    loc="$(count_loc "${crate}/src")"
+    pure_safe_loc=$((pure_safe_loc + loc))
+    printf "  %-32s %6d LOC (forbid(unsafe_code), 0 violations)\n" "${crate}" "${loc}"
+done
+
+echo ""
+echo "=== Audited TCB Crate Breakdown ==="
+tcb_loc=0
+for crate in "${AUDITED_CRATES[@]}"; do
+    loc="$(count_loc "${crate}/src")"
+    tcb_loc=$((tcb_loc + loc))
+    undoc="$(awk '
+        FNR == 1 { delete line; in_test = 0 }
+        /^#\[cfg\(test\)\]/ { in_test = 1 }
+        { line[FNR] = $0 }
+        in_test { next }
+        /^[[:space:]]*\/\// { next }
+        /(^|[^a-zA-Z0-9_])unsafe[[:space:]]*\{/ {
+            ok = 0
+            for (k = FNR - 8; k <= FNR; k++) {
+                if (k >= 1 && (line[k] ~ /SAFETY:/ || line[k] ~ /# Safety/)) ok = 1
+            }
+            if (!ok) printf "%s:%d: %s\n", FILENAME, FNR, $0
+        }
+    ' $(find "${crate}/src" -name '*.rs' | sort))"
+    undoc_count=0
+    if [[ -n "${undoc}" ]]; then
+        undoc_count="$(printf "%s\n" "${undoc}" | wc -l)"
+    fi
+    printf "  %-32s %6d LOC (%d undocumented unsafe blocks)\n" "${crate}" "${loc}" "${undoc_count}"
+    for strict in "${STRICT_SAFETY_CRATES[@]}"; do
+        if [[ "${crate}" == "${strict}" ]] && [[ "${undoc_count}" -gt 0 ]]; then
+            echo "ERROR: ${crate} has undocumented unsafe blocks:" >&2
+            echo "${undoc}" >&2
+            exit 1
+        fi
+    done
+done
+
+kernel_src_loc="$(count_loc "src")"
+tcb_loc=$((tcb_loc + kernel_src_loc))
+printf "  %-32s %6d LOC\n" "src/" "${kernel_src_loc}"
+
+total_loc=$((pure_safe_loc + tcb_loc))
+pct_tenths=$((pure_safe_loc * 1000 / total_loc))
+echo ""
+echo "=== Summary ==="
+printf "  Pure-safe LOC: %d / %d (%d.%d%%)\n" "${pure_safe_loc}" "${total_loc}" "$((pct_tenths / 10))" "$((pct_tenths % 10))"
+printf "  Audited TCB LOC: %d / %d\n" "${tcb_loc}" "${total_loc}"
+echo "TCB unsafe audit PASSED."

@@ -34,6 +34,7 @@ impl RecursiveTeardownWalker for L3Table {
         let mut cursor = 0;
 
         loop {
+            // SAFETY: `table_pa` is a valid L3 page table PA mapped via `ctx.mapper`.
             let next_item = unsafe {
                 ctx.mapper.with_page_table(table_pa, |pgtable| {
                     let table = L3Table::from_ptr(pgtable);
@@ -60,6 +61,7 @@ impl RecursiveTeardownWalker for L3Table {
                     if !matches!(action, TeardownAction::Skip) {
                         // Clear the leaf PTE before releasing the data frame.
                         if matches!(action, TeardownAction::FreeAndClear) {
+                            // SAFETY: `table_pa` is a valid L3 page table PA mapped via `ctx.mapper`.
                             unsafe {
                                 ctx.mapper.with_page_table(table_pa, |pgtable| {
                                     L3Table::from_ptr(pgtable).set_desc(
@@ -123,6 +125,7 @@ where
     let mut cursor = 0;
 
     loop {
+        // SAFETY: `l0_table` is a valid L0 page table PA mapped via `ctx.mapper`.
         let next_item = unsafe {
             ctx.mapper.with_page_table(l0_table, |pgtable| {
                 let table = L0Table::from_ptr(pgtable);
@@ -149,6 +152,7 @@ where
                     L1Table::tear_down(l1_addr, ctx, entry_va, 1, &mut control, &mut deallocator)?;
 
                     if matches!(action, TeardownAction::FreeAndClear) {
+                        // SAFETY: `l0_table` is a valid L0 page table PA mapped via `ctx.mapper`.
                         unsafe {
                             ctx.mapper.with_page_table(l0_table, |pgtable| {
                                 L0Table::from_ptr(pgtable).set_desc(

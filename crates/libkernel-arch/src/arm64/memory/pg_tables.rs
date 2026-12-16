@@ -36,6 +36,7 @@ macro_rules! impl_pgtable {
 
             fn get_idx(self, idx: usize) -> Self::Descriptor {
                 debug_assert!(idx < Self::DESCRIPTORS_PER_PAGE);
+                // SAFETY: `self.base` points to a mapped 4 KiB page table of `DESCRIPTORS_PER_PAGE` u64 entries and `idx` is in bounds.
                 let raw = unsafe { self.base.add(idx).read_volatile() };
                 Self::Descriptor::from_raw(raw)
             }
@@ -45,6 +46,7 @@ macro_rules! impl_pgtable {
             }
 
             fn set_desc(self, va: VA, desc: Self::Descriptor, invalidator: &impl TLBInvalidator) {
+                // SAFETY: `self.base` points to a mapped 4 KiB page table and `Self::pg_index(va)` is in bounds.
                 unsafe {
                     libkernel_memory::paging::update_descriptor(
                         self.base.add(Self::pg_index(va)), va, desc, invalidator,
@@ -232,6 +234,7 @@ where
     I: TLBInvalidator,
 {
     if L::Descriptor::could_map(phys_region, va) {
+        // SAFETY: `table` is a valid page table PA mapped via `ctx.mapper` for exclusive update.
         unsafe {
             // Before creating a new mapping, check if one already exists.
             if ctx
@@ -278,6 +281,7 @@ where
     PM: PageTableMapper,
     I: TLBInvalidator,
 {
+    // SAFETY: `table` is a valid page table PA mapped via `ctx.mapper`.
     unsafe {
         let desc = ctx
             .mapper

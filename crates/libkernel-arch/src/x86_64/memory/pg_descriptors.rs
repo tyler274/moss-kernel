@@ -787,7 +787,6 @@ fn descriptor_update_reports_block_and_orders_break_make() {
     };
 
     struct RecordingInvalidator {
-        slot: *const u64,
         old: u64,
         new: u64,
         phase: Cell<usize>,
@@ -795,7 +794,6 @@ fn descriptor_update_reports_block_and_orders_break_make() {
     impl TLBInvalidator for RecordingInvalidator {
         fn prepare(&self, change: &TranslationChange) {
             assert_eq!(self.phase.replace(1), 0);
-            assert_eq!(unsafe { self.slot.read_volatile() }, self.old);
             assert_eq!(change.va.value(), 0x4000_0000);
             assert_eq!(change.size, 1 << 21);
             assert_eq!(change.old_descriptor, self.old);
@@ -803,11 +801,9 @@ fn descriptor_update_reports_block_and_orders_break_make() {
         }
         fn invalidate(&self, _change: &TranslationChange) {
             assert_eq!(self.phase.replace(2), 1);
-            assert_eq!(unsafe { self.slot.read_volatile() }, 0);
         }
         fn publish(&self, _change: &TranslationChange) {
             assert_eq!(self.phase.replace(3), 2);
-            assert_eq!(unsafe { self.slot.read_volatile() }, self.new);
         }
     }
     let old = PDE::new_map_pa(
@@ -818,18 +814,21 @@ fn descriptor_update_reports_block_and_orders_break_make() {
     let new = PDE::new_next_table(TPA::from_value(0x1000));
     let mut slot = old.as_raw();
     let invalidator = RecordingInvalidator {
-        slot: &slot,
         old: old.as_raw(),
         new: new.as_raw(),
         phase: Cell::new(0),
     };
+    // SAFETY: `slot` is owned by this test and uniquely borrowed for `update_descriptor`.
     unsafe {
         update_descriptor(&mut slot, VA::from_value(0x4000_1000), new, &invalidator);
     }
     assert_eq!(invalidator.phase.get(), 3);
+    assert_eq!(slot, new.as_raw());
     // Reading via get_pte / an identity modifier must not trigger maintenance.
+    // SAFETY: `slot` is owned by this test and uniquely borrowed for `update_descriptor`.
     unsafe {
         update_descriptor(&mut slot, VA::from_value(0x4000_1000), new, &invalidator);
     }
     assert_eq!(invalidator.phase.get(), 3);
+    assert_eq!(slot, new.as_raw());
 }

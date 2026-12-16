@@ -53,6 +53,7 @@ impl RecursiveWalker<L3Descriptor> for L3Table {
         A: PageAllocator,
         F: FnMut(VA, L3Descriptor) -> L3Descriptor,
     {
+        // SAFETY: `table_pa` is a valid L3 page table PA mapped via `ctx.mapper`.
         unsafe {
             ctx.mapper.with_page_table(table_pa, |pgtable| {
                 let table = L3Table::from_ptr(pgtable);
