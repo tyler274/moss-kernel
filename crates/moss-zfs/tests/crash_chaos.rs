@@ -29,6 +29,9 @@ struct RecordedWrite {
 struct RecordingDevice {
     inner: VecDevice,
     writes: Vec<RecordedWrite>,
+    barriers: Vec<usize>,
+    fail_barrier: Option<usize>,
+    drop_labels: bool,
 }
 
 impl RecordingDevice {
@@ -36,6 +39,9 @@ impl RecordingDevice {
         Self {
             inner: VecDevice::new(img),
             writes: Vec::new(),
+            barriers: Vec::new(),
+            fail_barrier: None,
+            drop_labels: false,
         }
     }
 
@@ -64,11 +70,86 @@ impl BlockDeviceMut for RecordingDevice {
             offset,
             data: data.to_vec(),
         });
+        if self.drop_labels && is_uberblock_ring_write(self.size(), offset) {
+            return Ok(());
+        }
         self.inner.write_at(offset, data)
     }
 
     fn flush(&mut self) -> Result<(), ZfsError> {
+        self.barriers.push(self.writes.len());
+        if self.fail_barrier == Some(self.barriers.len()) {
+            return Err(ZfsError::IoError(-5));
+        }
         self.inner.flush()
+    }
+}
+
+#[test]
+fn sync_plain_head_checks_both_barriers_and_reimport() {
+    for (fail_barrier, drop_labels) in [
+        (None, false),
+        (Some(1), false),
+        (Some(2), false),
+        (None, true),
+    ] {
+        let mut dev = RecordingDevice::new(common::build_minimal_synthetic_pool());
+        dev.fail_barrier = fail_barrier;
+        dev.drop_labels = drop_labels;
+        let old_txg = ZfsPool::open(&dev).unwrap().txg();
+        let mut writer = ZfsDatasetWriter::open(dev, "testpool").unwrap();
+        let root = writer.root_ino();
+        let dir = writer.create_dir(root, "dir", 0o755, 0, 0).unwrap();
+        let ino = writer.create_file(dir, "tmp", 0o644, 0, 0, &[]).unwrap();
+        writer.write_file(ino, 0, b"durable").unwrap();
+        writer.rename(dir, "tmp", dir, "ready").unwrap();
+        writer.create_file(dir, "gone", 0o644, 0, 0, &[]).unwrap();
+        writer.unlink(dir, "gone").unwrap();
+        let result = writer.commit_and_reopen();
+        if fail_barrier.is_some() {
+            assert!(matches!(result, Err(ZfsError::IoError(-5))));
+        } else if drop_labels {
+            assert!(matches!(result, Err(ZfsError::InvalidDmuObject(_))));
+        } else {
+            result.unwrap();
+        }
+        let dev = writer.into_device();
+        let first = dev.barriers[0];
+        assert!(first > 0);
+        assert!(
+            dev.writes[..first]
+                .iter()
+                .all(|w| !is_uberblock_ring_write(dev.size(), w.offset))
+        );
+        if fail_barrier == Some(1) {
+            assert_eq!(dev.writes.len(), first);
+        } else {
+            assert_eq!(dev.barriers, [first, first + 4]);
+            assert!(
+                dev.writes[first..]
+                    .iter()
+                    .all(|w| is_uberblock_ring_write(dev.size(), w.offset))
+            );
+        }
+        // This memory device retains submitted writes even on a failed final flush.
+        let bytes = dev.into_inner();
+        let pool = ZfsPool::open(SliceDevice::new(&bytes)).unwrap();
+        let ds = pool.open_dataset("testpool", DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+        if fail_barrier == Some(1) || drop_labels {
+            assert_eq!(pool.txg(), old_txg);
+            assert!(matches!(
+                fs.lookup(root, "dir"),
+                Err(ZfsError::PathNotFound)
+            ));
+        } else {
+            assert_eq!(pool.txg(), old_txg + 1);
+            let ready = fs.resolve_path("/dir/ready", true).unwrap();
+            assert_eq!(fs.read_file_all(ready).unwrap(), b"durable");
+            for name in ["tmp", "gone"] {
+                assert!(matches!(fs.lookup(dir, name), Err(ZfsError::PathNotFound)));
+            }
+        }
     }
 }
 

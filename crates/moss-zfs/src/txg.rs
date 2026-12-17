@@ -1734,6 +1734,29 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         Ok(txg_summary)
     }
 
+    /// Commit a plain head and verify that a fresh import selects exactly its MOS and ZPL.
+    /// On error the publication point may already have passed. Discard this writer;
+    /// retrying a partially drained TXG is not safe.
+    pub fn commit_and_reopen(&mut self) -> Result<crate::OpenedDataset, ZfsError> {
+        if self.crypt_key.is_some() {
+            return Err(ZfsError::ReadOnlyDataset);
+        }
+        let summary = self.commit_txg()?;
+        let pool = ZfsPool::open(&self.dev)?;
+        if pool.txg() != summary.committed_txg
+            || pool.probe().active_uberblock.uberblock.rootbp != summary.new_rootbp
+        {
+            return Err(ZfsError::InvalidDmuObject("unexpected committed MOS"));
+        }
+        let dataset = pool.open_dataset(&self.dataset_name, DatasetKey::None)?;
+        if dataset.dsl_dataset.bp != summary.new_dataset_bp
+            || crate::ZplFilesystem::open(&self.dev, &dataset)?.root_ino() != self.root_dir_ino
+        {
+            return Err(ZfsError::InvalidDmuObject("unexpected committed dataset"));
+        }
+        Ok(dataset)
+    }
+
     /// Execute an atomic CoW TXG commit while driving [`TxgCoordinator`] through its
     /// 3-phase `Open -> Quiescing -> Syncing -> Committed` rollover and promoting any
     /// deferred-free extents in `metaslab_guard` after uberblock persistence succeeds.

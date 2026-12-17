@@ -40,7 +40,7 @@ use libkernel::{
 use log::{info, warn};
 use moss_zfs::{
     BlockDevice as ZfsBlockDevice, BlockDeviceMut as ZfsBlockDeviceMut, DatasetKey, OpenedDataset,
-    ScalarAccel, ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem, ZplNodeType, ZplStat,
+    ScalarAccel, ZfsDatasetWriter, ZfsError, ZplFilesystem, ZplNodeType, ZplStat,
 };
 
 use crate::{drivers::Driver, fs::FilesystemDriver, sync::SpinLock};
@@ -99,7 +99,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
     let (status, txg, checksum_errors, bytes) = match &req {
         ZfsIoctlRequest::PoolStats(r) => {
             if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
-                let _ = m.flush_if_dirty();
+                m.flush_if_dirty()?;
                 let rw = m.rw.lock_save_irq();
                 let guid_or_txg = rw.dataset.dsl_dataset.creation_txg;
                 (ReplyStatus::Ok, guid_or_txg, 0, m.dev.size())
@@ -111,7 +111,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         | ZfsIoctlRequest::DatasetListNext(ds)
         | ZfsIoctlRequest::SnapshotListNext(ds) => {
             if let Some(m) = find_mount_for_name(&mounts, ds) {
-                let _ = m.flush_if_dirty();
+                m.flush_if_dirty()?;
                 match m.dev.open_pool() {
                     Ok(pool) => match pool.open_dataset(ds, DatasetKey::None) {
                         Ok(opened) => (
@@ -130,8 +130,11 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         }
         ZfsIoctlRequest::PoolScan(r) | ZfsIoctlRequest::PoolScrub(r) => {
             if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                m.flush_if_dirty()?;
                 m.dev.scan(r.mode, |repair| {
-                    let _ = m.flush_if_dirty();
+                    if repair && m.rw.lock_save_irq().writer.is_none() {
+                        return (ReplyStatus::ReadOnly, 0, 0, 0);
+                    }
                     match moss_zfs::scrub_pool(&mut m.dev.clone(), repair) {
                         Ok(rep) => {
                             let st = if rep.checksum_errors > 0 {
@@ -162,7 +165,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         }
         ZfsIoctlRequest::PoolExport(r) => {
             if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
-                let _ = m.flush_if_dirty();
+                m.flush_if_dirty()?;
                 (ReplyStatus::Ok, 1, 0, m.dev.size())
             } else {
                 (ReplyStatus::NotFound, 0, 0, 0)
@@ -413,15 +416,16 @@ impl ZfsMountState {
         if !rw.dirty {
             return Ok(());
         }
-        let writer = rw
-            .writer
-            .as_mut()
-            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
-        writer.commit_txg().map_err(zfs_err_to_kernel)?;
-        let pool = ZfsPool::open(self.dev.clone()).map_err(zfs_err_to_kernel)?;
-        rw.dataset = pool
-            .open_dataset(&self.pool_name, DatasetKey::None)
-            .map_err(zfs_err_to_kernel)?;
+        // Dirty without a writer means publication failed. Keep sync/read errors
+        // sticky until remount: the last barrier may have failed after label I/O.
+        let writer = rw.writer.as_mut().ok_or(FsError::InvalidInput)?;
+        match writer.commit_and_reopen() {
+            Ok(dataset) => rw.dataset = dataset,
+            Err(err) => {
+                rw.writer = None;
+                return Err(zfs_err_to_kernel(err));
+            }
+        }
         rw.dirty = false;
         Ok(())
     }
