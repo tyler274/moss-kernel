@@ -219,3 +219,73 @@ fn test_cbs_runtime_idle_refill() {
 }
 
 register_test!(test_cbs_runtime_idle_refill);
+
+fn test_cbs_runtime_remote_refill() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    const SET_CBS_BUDGET: u64 = 0x4d4f_5358;
+    const BUDGET: u64 = 10_000_000;
+    let tid = Arc::new(AtomicU64::new(0));
+    let progress = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let tid = tid.clone();
+        let progress = progress.clone();
+        let stop = stop.clone();
+        thread::spawn(move || {
+            assert_eq!(
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_prctl,
+                        SET_CBS_BUDGET,
+                        BUDGET,
+                        2_000_000_000u64,
+                        0u64,
+                        0u64,
+                    )
+                },
+                0
+            );
+            tid.store(unsafe { libc::syscall(libc::SYS_gettid) } as u64, SeqCst);
+            while !stop.load(SeqCst) {
+                progress.fetch_add(1, SeqCst);
+            }
+        })
+    };
+    let start = Instant::now();
+    while tid.load(SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    thread::sleep(Duration::from_millis(70));
+    let before = progress.load(SeqCst);
+    assert_ne!(before, 0);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(progress.load(SeqCst), before, "worker did not throttle");
+
+    // sched_attr v0: size and SCHED_DEADLINE, flags, nice/priority, Q, D, P.
+    let attr = [48u64 | (6 << 32), 0, 0, BUDGET, 100_000_000, 100_000_000];
+    let start = Instant::now();
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_sched_setattr,
+                tid.load(SeqCst),
+                attr.as_ptr(),
+                0u64,
+            )
+        },
+        0
+    );
+    while progress.load(SeqCst) == before && start.elapsed() < Duration::from_millis(500) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let elapsed = start.elapsed();
+    stop.store(true, SeqCst);
+    println!("CBS remote refill: {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(500), "stale CBS deadline");
+    worker.join().unwrap();
+}
+
+register_test!(test_cbs_runtime_remote_refill);

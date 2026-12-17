@@ -87,8 +87,16 @@ pub struct PartitionRecord {
     pub health: SpinLock<HealthStatus>,
     pub rt_id: Option<RtPartitionId>,
     pub rt_fault_state: SpinLock<Option<PartitionFaultState>>,
-    pub rt_cbs: SpinLock<Option<CbsServerState>>,
+    rt_cbs: SpinLock<PartitionCbs>,
     pub rt_budget: AtomicPartitionBudget,
+}
+
+#[derive(Default)]
+struct PartitionCbs {
+    server: Option<CbsServerState>,
+    // Conservative until the next replacement: a timer may already have
+    // resumed a waiter, in which case the extra recheck is harmless.
+    waiters: crate::sched::sched_task::CpuMask,
 }
 
 impl PartitionRecord {
@@ -114,7 +122,7 @@ impl PartitionRecord {
             health: SpinLock::new(HealthStatus::default()),
             rt_id,
             rt_fault_state: SpinLock::new(None),
-            rt_cbs: SpinLock::new(None),
+            rt_cbs: SpinLock::new(PartitionCbs::default()),
             rt_budget: AtomicPartitionBudget::new(u64::MAX),
         }
     }
@@ -196,15 +204,26 @@ pub fn configure_partition_cbs(task: &Task, runtime_ns: u64, period_ns: u64) -> 
         period_ns,
     };
     let _ = admission_check(&[params], (CBS_BANDWIDTH_SCALE * 95) / 100).map_err(map_rt_err)?;
-    let mut server = part.rt_cbs.lock_save_irq();
-    let srv = CbsServerState::new(params, monotonic_now_ns()).map_err(map_rt_err)?;
-    part.rt_budget.replenish(runtime_ns).map_err(map_rt_err)?;
-    *server = Some(srv);
-    drop(server);
+    let waiters = replace_cbs(&part, params)?;
+    crate::sched::recheck_cbs(waiters);
     // Recompute the preemption timer after this syscall's future completes:
     // the new budget may be shorter than the current scheduler slice.
     crate::sched::request_yield();
     Ok(0)
+}
+
+/// Return the CPUs to notify after releasing the server lock.
+pub fn replace_cbs(
+    part: &PartitionRecord,
+    params: CbsParams,
+) -> Result<crate::sched::sched_task::CpuMask> {
+    let mut cbs = part.rt_cbs.lock_save_irq();
+    let srv = CbsServerState::new(params, monotonic_now_ns()).map_err(map_rt_err)?;
+    part.rt_budget
+        .replenish(params.runtime_ns)
+        .map_err(map_rt_err)?;
+    cbs.server = Some(srv);
+    Ok(core::mem::take(&mut cbs.waiters))
 }
 
 pub enum CbsDispatch {
@@ -221,7 +240,7 @@ pub fn charge_cbs_runtime(task: &Task, elapsed_ns: u64) -> CbsDispatch {
         return CbsDispatch::Ready(None);
     }
     let mut server = part.rt_cbs.lock_save_irq();
-    let Some(srv) = server.as_mut() else {
+    let Some(srv) = server.server.as_mut() else {
         return CbsDispatch::Ready(None);
     };
     let now = monotonic_now_ns();
@@ -243,6 +262,10 @@ pub fn charge_cbs_runtime(task: &Task, elapsed_ns: u64) -> CbsDispatch {
     }
     let until_refill = srv.deadline_ns.saturating_sub(now);
     if throttled {
+        // Register under the same lock as replacement, before publishing
+        // the deferred task to the CPU-private queue. No wakeup can be lost.
+        let cpu = crate::kernel::cpu_id::CpuId::this().value();
+        server.waiters[cpu / 8] |= 1 << (cpu % 8);
         CbsDispatch::Throttled(Duration::from_nanos(until_refill))
     } else {
         CbsDispatch::Ready(Some(Duration::from_nanos(
@@ -766,6 +789,7 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
             let server = part.rt_cbs.lock_save_irq();
             let (budget, quarantined) = part.rt_budget.snapshot();
             let (repl, throttled) = server
+                .server
                 .as_ref()
                 .map_or((0, false), |c| (c.replenishments, c.throttled));
             (budget, quarantined, repl, throttled)

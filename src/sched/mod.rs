@@ -8,7 +8,7 @@ use crate::sched::sched_task::{CPU_MASK_SIZE, CpuMask};
 use crate::{per_cpu_private, per_cpu_shared, process::TASK_LIST};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::fmt::Debug;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 use core::time::Duration;
 use log::warn;
@@ -280,14 +280,38 @@ impl SchedState {
     }
 }
 
+/// Only the owning CPU may inspect its deferred queue. Publish the request
+/// before waking an idle CPU; IRQ return runs the dispatcher even with no mail.
+pub(crate) fn recheck_cbs(waiters: CpuMask) {
+    for cpu in 0..ArchImpl::cpu_count() {
+        if waiters[cpu / 8] & (1 << (cpu % 8)) == 0 {
+            continue;
+        }
+        SHARED_SCHED_STATE
+            .get_by_cpu(cpu)
+            .cbs_changed
+            .store(true, Ordering::Release);
+        if cpu == CpuId::this().value() {
+            request_yield();
+        } else {
+            #[cfg(feature = "smp")]
+            crate::interrupts::get_interrupt_root()
+                .expect("online CPU without interrupt controller")
+                .raise_ipi(cpu);
+        }
+    }
+}
+
 pub struct SharedSchedState {
     pub total_runq_weight: AtomicU64,
+    cbs_changed: AtomicBool,
 }
 
 impl SharedSchedState {
     pub fn new() -> Self {
         Self {
             total_runq_weight: AtomicU64::new(0),
+            cbs_changed: AtomicBool::new(false),
         }
     }
 }

@@ -109,10 +109,23 @@ impl RunQueue {
         let mut next_task = None;
         let mut deferred_drops: Vec<RunnableTask> = Vec::new();
 
-        if self.next_refill.is_some_and(|when| when <= now) {
+        let changed = &super::SHARED_SCHED_STATE.get().cbs_changed;
+        let recheck = changed.load(Ordering::Acquire) && changed.swap(false, Ordering::Acquire);
+        if recheck || self.next_refill.is_some_and(|when| when <= now) {
             self.next_refill = None;
             for i in (0..self.throttled.len()).rev() {
-                let when = self.throttled[i].0;
+                let (when, task) = &mut self.throttled[i];
+                // A different partition on this CPU may still be exhausted.
+                // Refresh its timer without putting it back into EEVDF.
+                if recheck
+                    && !task.work.state.is_finished()
+                    && let CbsDispatch::Throttled(delay) = charge_cbs_runtime(&task.work.task, 0)
+                {
+                    *when = now + delay;
+                } else if recheck {
+                    *when = now;
+                }
+                let when = *when;
                 if when > now {
                     self.next_refill = Some(self.next_refill.map_or(when, |d| d.min(when)));
                     continue;
