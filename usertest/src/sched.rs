@@ -10,7 +10,7 @@ thread_local! {
     static YIELD_MARKER: Cell<usize> = const { Cell::new(0) };
 }
 
-fn test_sched_yield_context() {
+fn set_watchdog(seconds: i64) {
     // Every registered test runs in a child process. Turn a lost-thread/join
     // hang into a failed test, even if the corrupted thread cannot panic.
     unsafe {
@@ -21,7 +21,7 @@ fn test_sched_yield_context() {
                 tv_usec: 0,
             },
             it_value: libc::timeval {
-                tv_sec: 60,
+                tv_sec: seconds,
                 tv_usec: 0,
             },
         };
@@ -30,7 +30,10 @@ fn test_sched_yield_context() {
             0
         );
     }
+}
 
+fn test_sched_yield_context() {
+    set_watchdog(60);
     let barrier = Arc::new(Barrier::new(2));
     let threads: Vec<_> = (1..=2)
         .map(|marker| {
@@ -58,16 +61,155 @@ fn test_sched_yield_context() {
         assert_eq!(thread.join().unwrap(), index + 1);
     }
 
-    unsafe {
-        let timer: libc::itimerval = std::mem::zeroed();
-        assert_eq!(
-            libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()),
-            0
-        );
-    }
+    set_watchdog(0);
 }
 
 register_test!(test_sched_yield_context);
+
+fn cbs_snapshot(report: &str, id: u64) -> (u64, u64, bool) {
+    let prefix = format!("part[{id}] ");
+    let line = report
+        .lines()
+        .find(|l| l.trim_start().starts_with(&prefix))
+        .unwrap();
+    let field = |key: &str| {
+        line.split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap()
+    };
+    (
+        field("rt_budget=").parse().unwrap(),
+        field("cbs_repl=").parse().unwrap(),
+        field("cbs_throttled=").parse().unwrap(),
+    )
+}
+
+fn test_cbs_runtime_contention() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    const PARTITION_ACL: u64 = 0x4d4f_5357;
+    const SET_CBS_BUDGET: u64 = 0x4d4f_5358;
+    const LIMIT: Duration = Duration::from_secs(3);
+    set_watchdog(6); // Also bound scope exit if a deferred worker never wakes.
+    let start = Instant::now();
+    let stop = AtomicBool::new(false);
+    let ids = [AtomicU64::new(0), AtomicU64::new(0)];
+    let work = [AtomicU64::new(0), AtomicU64::new(0)];
+    thread::scope(|scope| {
+        // Leave the lower-priority server runnable across several FIFO refills.
+        for (i, budget, period) in [
+            (0, 900_000_000u64, 2_000_000_000u64),
+            (1, 20_000_000, 150_000_000),
+        ] {
+            let id = &ids[i];
+            let progress = &work[i];
+            let stopped = &stop;
+            scope.spawn(move || {
+                let part = unsafe {
+                    libc::syscall(libc::SYS_prctl, PARTITION_ACL, 3u64, 0u64, 0u64, 0u64)
+                };
+                assert!(part > 0);
+                assert_eq!(
+                    unsafe {
+                        libc::syscall(libc::SYS_prctl, SET_CBS_BUDGET, budget, period, 0u64, 0u64)
+                    },
+                    0
+                );
+                if i == 1 {
+                    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+                    param.sched_priority = 50;
+                    assert_eq!(
+                        unsafe {
+                            libc::syscall(libc::SYS_sched_setscheduler, 0, libc::SCHED_FIFO, &param)
+                        },
+                        0,
+                        "{}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                id.store(part as u64, SeqCst);
+                while !stopped.load(SeqCst) && start.elapsed() < LIMIT {
+                    for j in 0..10_000 {
+                        black_box(j);
+                    }
+                    progress.fetch_add(1, SeqCst);
+                }
+            });
+        }
+        while ids.iter().any(|id| id.load(SeqCst) == 0) {
+            assert!(start.elapsed() < LIMIT, "CBS setup timed out");
+            thread::yield_now();
+        }
+        let [low, high] = ids.each_ref().map(|id| id.load(SeqCst));
+        assert_ne!(low, high);
+        let mut suspended = None;
+        let mut cycles = 0;
+        let mut peer_ran = false;
+        while start.elapsed() < LIMIT && cycles < 2 {
+            // Bracket counter reads with telemetry: never charge post-refill
+            // work to an earlier exhaustion if preempted inside /proc/kdebug.
+            let [peer, fifo] = work.each_ref().map(|n| n.load(SeqCst));
+            let report = std::fs::read_to_string("/proc/kdebug").unwrap();
+            let (remaining, _, blocked) = cbs_snapshot(&report, low);
+            assert!(
+                !blocked && remaining > 0,
+                "sibling ran out before FIFO resumed"
+            );
+            let (budget, repl, throttled) = cbs_snapshot(&report, high);
+            if let Some((base, before, sibling, when)) = suspended {
+                assert!(
+                    start.elapsed() - when < Duration::from_millis(400),
+                    "FIFO starved"
+                );
+                if repl == base {
+                    assert!(throttled && budget == 0);
+                    assert_eq!(fifo, before, "FIFO ran while throttled");
+                    peer_ran |= peer > sibling;
+                } else if throttled {
+                    // On one CPU the observer may only run once FIFO has
+                    // exhausted the *next* grant. Require actual work too.
+                    assert_eq!(repl, base + 1);
+                    let elapsed = start.elapsed() - when;
+                    // Setup can consume part of the first observation window.
+                    if cycles > 0 {
+                        assert!(
+                            elapsed >= Duration::from_millis(75),
+                            "early refill: {elapsed:?}"
+                        );
+                    }
+                    // The refill can race the pre-snapshot counter read.
+                    let fifo = work[1].load(SeqCst);
+                    assert!(fifo > before, "no FIFO work after refill");
+                    assert!(peer_ran, "sibling stalled while FIFO throttled");
+                    cycles += 1;
+                    println!(
+                        "CBS contention: FIFO {high} refill={repl} elapsed={elapsed:?} work={} sibling {low} work={} budget={remaining}",
+                        fifo - before,
+                        peer - sibling
+                    );
+                    suspended = None;
+                    peer_ran = false;
+                }
+            }
+            if suspended.is_none() && throttled {
+                assert_eq!(budget, 0);
+                suspended = Some((
+                    repl,
+                    work[1].load(SeqCst),
+                    work[0].load(SeqCst),
+                    start.elapsed(),
+                ));
+            }
+            thread::yield_now();
+        }
+        stop.store(true, SeqCst);
+        assert_eq!(cycles, 2, "missing consecutive FIFO replenishments");
+    });
+    set_watchdog(0);
+}
+
+register_test!(test_cbs_runtime_contention);
 
 fn test_cbs_runtime() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -112,24 +254,7 @@ fn test_cbs_runtime() {
         thread::yield_now();
     }
     let id = partition.load(SeqCst);
-    let prefix = format!("part[{id}] ");
-    let snapshot = || {
-        let report = std::fs::read_to_string("/proc/kdebug").unwrap();
-        let line = report
-            .lines()
-            .find(|l| l.trim_start().starts_with(&prefix))
-            .unwrap();
-        let field = |key: &str| {
-            line.split_whitespace()
-                .find_map(|s| s.strip_prefix(key))
-                .unwrap()
-        };
-        (
-            field("rt_budget=").parse::<u64>().unwrap(),
-            field("cbs_repl=").parse::<u64>().unwrap(),
-            field("cbs_throttled=").parse::<bool>().unwrap(),
-        )
-    };
+    let snapshot = || cbs_snapshot(&std::fs::read_to_string("/proc/kdebug").unwrap(), id);
     let mut exhausted = None;
     let mut continued = 0;
     let mut observed_at = None;
