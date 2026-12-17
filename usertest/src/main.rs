@@ -522,6 +522,9 @@ fn run_suite<'a>(
 }
 
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(landlock::EXEC_PROBE) {
+        return landlock::exec_probe();
+    }
     println!("Running userspace tests ...");
     run_suite(inventory::iter::<Test>, std::env::args().nth(1).as_deref())
 }
