@@ -260,8 +260,8 @@ impl<T: Send, CPU: CpuOps> PerCpuInitializer for PerCpu<T, CPU> {
             values.push((self.initializer)());
         }
 
-        // SAFETY: The caller is responsible for upholding the safety contract.
-        let old = unsafe { self.values.replace(Some(values.into_boxed_slice())) };
+        // SAFETY: The caller guarantees exclusive access during boot initialization.
+        let old = unsafe { self.values.get().replace(Some(values.into_boxed_slice())) };
 
         if old.is_some() {
             panic!("PerCpu::init called more than once on the same variable");
