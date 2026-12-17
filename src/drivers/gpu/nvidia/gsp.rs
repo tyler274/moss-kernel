@@ -136,10 +136,7 @@ impl GspRpcChannel {
             .poll_status(1)
             .map_err(|_| KernelError::InvalidValue)?
             .ok_or(KernelError::InvalidValue)?;
-        if header.sequence != seq
-            || header.function != GspEventCode::Nop.to_raw()
-            || !payload.is_empty()
-        {
+        if !super::boot::matches_loopback(&header, seq, &payload) {
             return Err(KernelError::InvalidValue);
         }
         self.statq_buf.as_mut_slice()[..PAGE_SIZE].fill(0);
@@ -155,16 +152,9 @@ impl GspRpcChannel {
         &mut self,
         hw_write_ptr: u32,
     ) -> core::result::Result<Option<(GspRpcHeader, Vec<u8>)>, GspRpcError> {
-        self.statq_state.write_ptr = hw_write_ptr % self.statq_state.capacity;
-        let slot = match self.statq_state.try_pop() {
-            Ok(s) => s,
-            Err(GspRpcError::RingEmpty) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        fence(Ordering::SeqCst);
-        let off = self.statq_state.slot_byte_offset(slot);
-        let raw = &self.statq_buf.as_slice()[off..off + PAGE_SIZE];
-        let (hdr, payload) = GspRpcHeader::parse_and_verify(raw)?;
-        Ok(Some((hdr, payload.to_vec())))
+        super::boot::consume_status(&mut self.statq_state, hw_write_ptr, |off| {
+            fence(Ordering::SeqCst);
+            self.statq_buf.as_slice()[off..off + PAGE_SIZE].to_vec()
+        })
     }
 }

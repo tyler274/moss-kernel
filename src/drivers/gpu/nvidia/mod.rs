@@ -3,6 +3,8 @@
 //!
 //! Gracefully dormant when no PCI `0x10DE` display GPU is attached.
 
+#[cfg(target_arch = "x86_64")]
+pub mod boot;
 pub mod chardev;
 #[cfg(target_arch = "x86_64")]
 pub mod gsp;
