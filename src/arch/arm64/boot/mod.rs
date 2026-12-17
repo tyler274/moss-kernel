@@ -117,14 +117,15 @@ fn arch_init_stage2(frame: *mut ExceptionState) -> *mut ExceptionState {
     SCTLR_EL1.modify(SCTLR_EL1::NTWE::DontTrap + SCTLR_EL1::NTWI::DontTrap);
 
     exceptions_init().expect("Failed to initialize exceptions");
-    ArchImpl::enable_interrupts();
-
+    // Device probing arms the timer, whose IRQ handler reads the per-CPU wakeup queue.
+    ArchImpl::disable_interrupts();
     unsafe { run_initcalls() };
     probe_for_fdt_devices();
 
+    // SAFETY: Only the boot CPU is running and IRQs remain masked until all slots exist.
     unsafe { setup_percpu(cpu_count()) };
-
     cpu_messenger_init(cpu_count());
+    ArchImpl::enable_interrupts();
 
     if let Err(e) = vdso_init() {
         panic!("VDSO setup failed: {e}");
