@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod landlock;
 pub mod mitigations;
 pub mod ptrace;
 pub mod seccomp;
