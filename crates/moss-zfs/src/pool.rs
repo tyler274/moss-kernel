@@ -394,6 +394,27 @@ impl<D: BlockDevice> ZfsPool<D> {
         Ok(snaps)
     }
 
+    /// Open an explicitly selected encrypted filesystem head for a read-only mount.
+    /// Unlike `open_dataset`, never interpret an empty or relative name as a pool path.
+    pub fn open_encrypted_head(
+        &self,
+        name: &str,
+        key: DatasetKey<'_>,
+    ) -> Result<OpenedDataset, ZfsError> {
+        let mut components = name.split('/');
+        if components.next() != Some(self.name())
+            || components.any(str::is_empty)
+            || name.contains('@')
+        {
+            return Err(ZfsError::DatasetNotFound);
+        }
+        let dataset = self.open_dataset(name, key)?;
+        if dataset.crypt_key.is_none() {
+            return Err(ZfsError::InvalidDmuObject("expected an encrypted dataset"));
+        }
+        Ok(dataset)
+    }
+
     /// Open a dataset or snapshot by spec (`"pool"`, `"pool/child"`, `"pool/nested@snap1"`, etc.).
     ///
     /// For encrypted datasets/snapshots, unwraps `com.datto:crypto_key_obj` using `key`

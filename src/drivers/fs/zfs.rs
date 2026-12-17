@@ -463,19 +463,30 @@ pub struct MossZfsFilesystem {
 }
 
 impl MossZfsFilesystem {
-    /// Opens an OpenZFS pool on `dev` and mounts its root dataset via ZPL.
-    pub fn mount(dev: Box<dyn VfsBlockDevice>, fs_id: u64) -> Result<Arc<Self>> {
+    /// Mount the default pool root, or an explicitly selected encrypted head read-only.
+    /// Only the unwrapped dataset key is retained, not the supplied wrapping key.
+    pub fn mount(
+        dev: Box<dyn VfsBlockDevice>,
+        fs_id: u64,
+        encrypted: Option<(&str, DatasetKey<'_>)>,
+    ) -> Result<Arc<Self>> {
         let adapter = SharedZfsDev::Leaf(Arc::new(MossZfsBlockAdapter::new(dev)?));
-        Self::mount_vdev(adapter, fs_id)
+        Self::mount_vdev(adapter, fs_id, encrypted)
     }
 
-    fn mount_vdev(adapter: SharedZfsDev, fs_id: u64) -> Result<Arc<Self>> {
+    fn mount_vdev(
+        adapter: SharedZfsDev,
+        fs_id: u64,
+        encrypted: Option<(&str, DatasetKey<'_>)>,
+    ) -> Result<Arc<Self>> {
         let pool = adapter.open_pool().map_err(zfs_err_to_kernel)?;
         let pool_name = String::from(pool.name());
         let txg = pool.txg();
-        let dataset = pool
-            .open_dataset(&pool_name, DatasetKey::None)
-            .map_err(zfs_err_to_kernel)?;
+        let dataset = match encrypted {
+            Some((name, key)) => pool.open_encrypted_head(name, key),
+            None => pool.open_dataset(&pool_name, DatasetKey::None),
+        }
+        .map_err(zfs_err_to_kernel)?;
         let root_ino = {
             let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
             zpl.root_ino()
@@ -490,6 +501,7 @@ impl MossZfsFilesystem {
                 );
                 None
             }
+            SharedZfsDev::Leaf(_) if dataset.crypt_key.is_some() => None,
             SharedZfsDev::Leaf(_) => match ZfsDatasetWriter::open(adapter.clone(), &pool_name) {
                 Ok(w) => Some(w),
                 Err(err) => {
@@ -971,7 +983,7 @@ impl FilesystemDriver for ZfsDriver {
             MossZfsBlockAdapter::new(dev).ok()
         })
         .map_err(zfs_err_to_kernel)?;
-        Ok(MossZfsFilesystem::mount_vdev(adapter, fs_id)?)
+        Ok(MossZfsFilesystem::mount_vdev(adapter, fs_id, None)?)
     }
 
     async fn construct(
@@ -980,7 +992,7 @@ impl FilesystemDriver for ZfsDriver {
         device: Option<Box<dyn VfsBlockDevice>>,
     ) -> Result<Arc<dyn Filesystem>> {
         match device {
-            Some(dev) => Ok(MossZfsFilesystem::mount(dev, fs_id)?),
+            Some(dev) => Ok(MossZfsFilesystem::mount(dev, fs_id, None)?),
             None => {
                 warn!("Could not mount zfs with no block device");
                 Err(KernelError::InvalidValue)

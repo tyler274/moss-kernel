@@ -1029,6 +1029,78 @@ fn locked_encryptionroot_follows_directory_not_head() {
 }
 
 #[test]
+fn encrypted_mount_requires_exact_head_and_inherited_key() {
+    use moss_zfs::{
+        DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem,
+    };
+    let img = std::env::temp_dir().join(format!("moss-mount-{}.img", std::process::id()));
+    std::fs::File::create_new(&img)
+        .unwrap()
+        .set_len(128 * 1024 * 1024)
+        .unwrap();
+    let paths = [img.to_str().unwrap().into()];
+    let key = || DatasetKey::Raw(&[0x42; 32]);
+    run_cli(&["zpool", "create", "-f", "tank", img.to_str().unwrap()]).unwrap();
+    {
+        let plain = ZfsPool::open(FileDevice::open(&img).unwrap()).unwrap();
+        assert!(matches!(
+            plain.open_encrypted_head("tank", key()),
+            Err(ZfsError::InvalidDmuObject(_))
+        ));
+    }
+    moss_zfs_cli::format::format_encrypted_pool("tank", 12, 0, &paths, true, &key()).unwrap();
+    let child = "tank/ROOT/curie";
+    for (parent, name) in [("tank", "ROOT"), ("tank/ROOT", "curie")] {
+        let mut w =
+            ZfsDatasetWriter::open_with_key(FileDeviceMut::open(&img).unwrap(), parent, key())
+                .unwrap();
+        w.create_snapshot("base").unwrap();
+        w.create_clone("base", name).unwrap();
+    }
+    {
+        let mut w =
+            ZfsDatasetWriter::open_with_key(FileDeviceMut::open(&img).unwrap(), child, key())
+                .unwrap();
+        w.create_file(w.root_ino(), "marker", 0o600, 0, 0, b"child only")
+            .unwrap();
+        w.commit_txg().unwrap();
+    }
+    let pool = ZfsPool::open(FileDevice::open(&img).unwrap()).unwrap();
+    let open = |name: &str, key| pool.open_encrypted_head(name, key);
+    assert!(matches!(
+        open(child, DatasetKey::None),
+        Err(ZfsError::MissingEncryptionKey)
+    ));
+    assert!(matches!(
+        open(child, DatasetKey::Raw(&[0x43; 32])),
+        Err(ZfsError::MacVerificationFailed)
+    ));
+    let wrapping = moss_zfs::WrappingKey::from_raw_slice(&[0x42; 32]).unwrap();
+    let ds = open(child, DatasetKey::Wrapping(&wrapping)).unwrap();
+    let root = open("tank", key()).unwrap();
+    assert_ne!(ds.dataset_obj, root.dataset_obj);
+    let root_zpl = ZplFilesystem::open(pool.device(), &root).unwrap();
+    assert!(root_zpl.lookup(root_zpl.root_ino(), "marker").is_err());
+    let zpl = ZplFilesystem::open(pool.device(), &ds).unwrap();
+    let file = zpl.lookup(zpl.root_ino(), "marker").unwrap();
+    assert_eq!(zpl.read_file_all(file.ino).unwrap(), b"child only");
+    for name in [
+        "",
+        "ROOT/curie",
+        "tank//ROOT/curie",
+        "tank/ROOT/curie/",
+        "tank/ROOT@base",
+        "tank/ROOT/missing",
+    ] {
+        assert!(
+            matches!(open(name, key()), Err(ZfsError::DatasetNotFound)),
+            "accepted {name:?}"
+        );
+    }
+    std::fs::remove_file(img).unwrap();
+}
+
+#[test]
 fn scrub_wait_and_recursive_descending_sort() {
     let img = std::env::temp_dir().join(format!("moss-zfs-m6m-{}.img", std::process::id()));
     std::fs::File::create_new(&img)
