@@ -200,6 +200,33 @@ impl<D: BlockDevice> ZfsPool<D> {
         }
     }
 
+    /// Resolve the pool's `bootfs` to a live filesystem name without unlocking it.
+    /// Only an unset property returns `None`; a stale object must not select the pool root.
+    pub fn bootfs(&self) -> Result<Option<String>, ZfsError> {
+        let ctx = self.mos_context();
+        let directory = read_dnode(&self.dev, &self.mos.meta_dnode, 1, &ctx)?;
+        let props_obj = match zap_lookup(&self.dev, &directory, "pool_props", &ctx) {
+            Ok(entry) => entry.as_u64()?,
+            Err(ZfsError::ZapKeyNotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let props = read_dnode(&self.dev, &self.mos.meta_dnode, props_obj, &ctx)?;
+        let target = match zap_lookup(&self.dev, &props, "bootfs", &ctx) {
+            Ok(entry) => entry.as_u64()?,
+            Err(ZfsError::ZapKeyNotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if target == 0 {
+            return Ok(None);
+        }
+        // OpenZFS stores the objset ID (DSL dataset object), not the DSL directory.
+        self.list_datasets()?
+            .into_iter()
+            .find(|ds| ds.head_dataset_obj == target)
+            .map(|ds| Some(ds.name))
+            .ok_or(ZfsError::DatasetNotFound)
+    }
+
     /// Recursively list all user datasets in the pool (excluding internal `$ORIGIN`/`$FREE`/`$MOS`).
     pub fn list_datasets(&self) -> Result<Vec<DatasetInfo>, ZfsError> {
         let mut out = Vec::new();

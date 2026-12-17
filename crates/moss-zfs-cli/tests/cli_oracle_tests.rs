@@ -5,6 +5,37 @@ use std::path::PathBuf;
 use moss_zfs_cli::key::SecretKeyMaterial;
 use moss_zfs_cli::{dispatch, format_bytes};
 
+use moss_zfs as zfs_root;
+#[path = "../../moss-zfs/tests/common/mod.rs"]
+mod common;
+
+#[test]
+fn zpool_get_bootfs_resolves_nested_head_or_fails_closed() {
+    let img = std::env::temp_dir().join(format!("moss-bootfs-{}.img", std::process::id()));
+    let get = |bytes: Vec<u8>| {
+        std::fs::write(&img, bytes).unwrap();
+        let result = run_cli(&[
+            "zpool",
+            "get",
+            "-H",
+            "-o",
+            "value",
+            "bootfs",
+            img.to_str().unwrap(),
+        ]);
+        std::fs::remove_file(&img).unwrap();
+        result
+    };
+    assert_eq!(
+        get(common::build_boot_pool(18)).unwrap(),
+        "testpool/ROOT/curie\n"
+    );
+    assert_eq!(get(common::build_boot_pool(3)).unwrap(), "testpool\n");
+    assert_eq!(get(common::build_minimal_synthetic_pool()).unwrap(), "-\n");
+    assert_eq!(get(common::build_boot_pool(0)).unwrap(), "-\n");
+    assert!(get(common::build_boot_pool(17)).is_err());
+}
+
 fn oracle_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("MOSS_ZFS_ORACLE_DIR") {
         let pb = PathBuf::from(p);

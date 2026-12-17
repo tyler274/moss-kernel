@@ -320,6 +320,7 @@ fn build_pool_disks(
     raidz: Option<(RaidzParity, usize)>,
     crypto: Option<DatasetKey<'_>>,
     mos_block_size: usize,
+    bootfs: Option<u64>,
 ) -> Vec<Vec<u8>> {
     let mut b = PoolBuilder::new(raidz);
     let e = b.endian;
@@ -461,15 +462,24 @@ fn build_pool_disks(
     }
     let ds_bp = write_ds(&mut b, &ds_objset, DMU_OT_OBJSET, 0, 1);
 
-    let obj_dir_blk = encode_micro_zap(
-        &[("root_dataset", 2), ("empty_bpobj", 29)],
-        0x5a46_5311,
-        512,
-        e,
-    )
-    .unwrap();
+    let mut directory = vec![("root_dataset", 2), ("empty_bpobj", 29)];
+    let boot_blocks = bootfs.map(|obj| {
+        directory.push(("pool_props", 6));
+        let props = encode_micro_zap(&[("bootfs", obj)], 0x5a46_5319, 512, e).unwrap();
+        let children = encode_micro_zap(&[("curie", 17)], 0x5a46_531a, 512, e).unwrap();
+        (
+            b.alloc_and_write(&props, 32, 0, 1),
+            b.alloc_and_write(&children, DMU_OT_DSL_DIR_CHILD_MAP, 0, 1),
+        )
+    });
+    let obj_dir_blk = encode_micro_zap(&directory, 0x5a46_5311, 512, e).unwrap();
     let obj_dir_bp = b.alloc_and_write(&obj_dir_blk, DMU_OT_OBJECT_DIRECTORY, 0, 1);
-    let child_dir_blk = encode_micro_zap(&[], 0x5a46_5312, 512, e).unwrap();
+    let children: &[(&str, u64)] = if bootfs.is_some() {
+        &[("ROOT", 14)]
+    } else {
+        &[]
+    };
+    let child_dir_blk = encode_micro_zap(children, 0x5a46_5312, 512, e).unwrap();
     let child_dir_bp = b.alloc_and_write(&child_dir_blk, DMU_OT_DSL_DIR_CHILD_MAP, 0, 1);
     let props_blk = encode_micro_zap(&[], 0x5a46_5313, 512, e).unwrap();
     let props_bp = b.alloc_and_write(&props_blk, DMU_OT_DSL_PROPS, 0, 1);
@@ -652,6 +662,24 @@ fn build_pool_disks(
         }
     };
     write_dn(&mut mos_dnodes, 3, &dset_dn);
+    if let Some((props, children)) = boot_blocks {
+        write_dn(&mut mos_dnodes, 6, &make_zap_dn(32, props, 512, e));
+        write_dn(
+            &mut mos_dnodes,
+            16,
+            &make_zap_dn(DMU_OT_DSL_DIR_CHILD_MAP, children, 512, e),
+        );
+        for (dir, parent, map) in [(14u64, 2, 16), (17, 14, 0)] {
+            let mut dd = ddir_dn.clone();
+            dd.bonus[8..16].copy_from_slice(&e.write_u64(dir + 1));
+            dd.bonus[16..24].copy_from_slice(&e.write_u64(parent));
+            dd.bonus[32..40].copy_from_slice(&e.write_u64(map));
+            let mut ds = dset_dn.clone();
+            ds.bonus[..8].copy_from_slice(&e.write_u64(dir));
+            write_dn(&mut mos_dnodes, dir as usize, &dd);
+            write_dn(&mut mos_dnodes, dir as usize + 1, &ds);
+        }
+    }
     write_dn(
         &mut mos_dnodes,
         4,
@@ -914,20 +942,33 @@ fn build_pool_disks(
 
 /// Build a self-contained 8 MiB single-vdev OpenZFS pool containing dataset `"testpool"`.
 pub fn build_minimal_synthetic_pool() -> Vec<u8> {
-    build_pool_disks(None, None, 16384).pop().unwrap()
+    build_pool_disks(None, None, 16384, None).pop().unwrap()
 }
 
 /// The writer reserves objects 0..64. Three 16 KiB MOS blocks leave only
 /// 32 slots, too few for four clones and three snapshots. Double the block
 /// size for the stateful oracle without changing the minimal fixtures.
 pub fn build_snapshot_stress_pool() -> Vec<u8> {
-    build_pool_disks(None, None, 32768).pop().unwrap()
+    build_pool_disks(None, None, 32768, None).pop().unwrap()
+}
+
+/// Locked MOS traversal fixture: the child heads reuse the encrypted root objset.
+/// Root head is 3; testpool/ROOT/curie has directory 17 and head 18.
+pub fn build_boot_pool(bootfs: u64) -> Vec<u8> {
+    build_pool_disks(
+        None,
+        Some(DatasetKey::Raw(&[0x42; 32])),
+        16384,
+        Some(bootfs),
+    )
+    .pop()
+    .unwrap()
 }
 
 /// Build a self-contained multi-disk RAIDZ1/RAIDZ2 OpenZFS pool (`8 MiB` per disk)
 /// containing dataset `"testpool"`.
 pub fn build_minimal_synthetic_raidz_pool(parity: RaidzParity, dcols: usize) -> Vec<Vec<u8>> {
-    build_pool_disks(Some((parity, dcols)), None, 16384)
+    build_pool_disks(Some((parity, dcols)), None, 16384, None)
 }
 
 /// Build a self-contained multi-disk encrypted (`AES-256-GCM`) RAIDZ1/RAIDZ2 OpenZFS pool
@@ -937,5 +978,5 @@ pub fn build_minimal_synthetic_encrypted_raidz_pool(
     dcols: usize,
     key: DatasetKey<'_>,
 ) -> Vec<Vec<u8>> {
-    build_pool_disks(Some((parity, dcols)), Some(key), 16384)
+    build_pool_disks(Some((parity, dcols)), Some(key), 16384, None)
 }

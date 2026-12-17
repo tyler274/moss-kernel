@@ -775,7 +775,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let prop_arg = pos[0].to_lowercase();
     const VALID_POOL_PROPS: &[&str] = &[
         "name", "size", "alloc", "free", "capacity", "guid", "version", "ashift", "txg", "health",
-        "readonly",
+        "readonly", "bootfs",
     ];
     if prop_arg != "all" {
         for p in prop_arg.split(',').map(str::trim) {
@@ -799,7 +799,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         } else {
             "DEGRADED"
         };
-        let props: Vec<(&str, String)> = vec![
+        let mut props: Vec<(&str, String)> = vec![
             ("name", cfg.name.clone()),
             ("size", format_bytes(size, parseable)),
             ("alloc", format_bytes(alloc, parseable)),
@@ -822,6 +822,12 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             ("health", String::from(health)),
             ("readonly", String::from("off")),
         ];
+        if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == "bootfs") {
+            let bootfs = pool
+                .bootfs()
+                .map_err(|e| format!("resolve bootfs `{img}`: {e}"))?;
+            props.push(("bootfs", bootfs.unwrap_or_else(|| String::from("-"))));
+        }
         for (k, v) in &props {
             if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == *k) {
                 let mut row = Vec::with_capacity(fields.len());
@@ -830,6 +836,8 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                         "name" => cfg.name.as_str(),
                         "property" => *k,
                         "value" => v.as_str(),
+                        "source" if *k == "bootfs" && v == "-" => "default",
+                        "source" if *k == "bootfs" => "local",
                         "source" => "-",
                         _ => unreachable!(),
                     };
