@@ -7,13 +7,15 @@ use alloc::{
 };
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use elymalloc_core::{ArenaConfig, ArenaQuota};
 #[cfg(target_arch = "x86_64")]
 use libkernel::cpu_features::CpuFeatureFlags;
 use libkernel::error::{KernelError, Result};
 use libkernel::fault_recovery::{FaultPolicy, RecoveryBudget, RecoveryDecision};
-use libkernel::partition::{
-    HealthStatus, PartitionCaps, PartitionId, PartitionQosPolicy, PartitionQuota,
-};
+use libkernel::partition::{HealthStatus, PartitionCaps, PartitionId, PartitionQosPolicy};
+
+mod quota;
+use quota::Checkpoint;
 
 use crate::arch::UserContextOps;
 use crate::drivers::timer::uptime;
@@ -49,12 +51,11 @@ pub enum FaultRecoveryOutcome {
 }
 
 /// Per-task `RT-M6.4` fault-recovery state attached to [`Task`].
-#[derive(Clone)]
 pub struct TaskFaultRecovery {
     pub policy: FaultPolicy,
     pub explicit: bool,
     pub budget: RecoveryBudget,
-    pub checkpoint: Option<UserCtx>,
+    checkpoint: Option<Checkpoint<UserCtx>>,
     pub pending_recovered_ctx: Option<UserCtx>,
     pub restart_cold: bool,
 }
@@ -83,7 +84,7 @@ pub struct PartitionRecord {
     pub qos: SpinLock<PartitionQosPolicy>,
     /// Packed `(clos_id << 16) | rmid` for lock-free `context_switch` reads.
     pub qos_packed: AtomicU32,
-    pub quota: SpinLock<PartitionQuota>,
+    quota: Arc<ArenaQuota>,
     pub health: SpinLock<HealthStatus>,
     pub rt_id: Option<RtPartitionId>,
     pub rt_fault_state: SpinLock<Option<PartitionFaultState>>,
@@ -105,7 +106,7 @@ impl PartitionRecord {
         name: String,
         owner_tgid: u64,
         caps: PartitionCaps,
-        quota: PartitionQuota,
+        quota: ArenaConfig,
     ) -> Self {
         let rt_id = u16::try_from(id.raw())
             .ok()
@@ -118,7 +119,7 @@ impl PartitionRecord {
             policy: SpinLock::new(FaultPolicy::FailClosed),
             qos: SpinLock::new(PartitionQosPolicy::default()),
             qos_packed: AtomicU32::new(0),
-            quota: SpinLock::new(quota),
+            quota: Arc::new(ArenaQuota::new(quota)),
             health: SpinLock::new(HealthStatus::default()),
             rt_id,
             rt_fault_state: SpinLock::new(None),
@@ -283,7 +284,7 @@ pub fn root_partition() -> Arc<PartitionRecord> {
                 String::from("kernel-root"),
                 0,
                 PartitionCaps::ROOT_ALL,
-                PartitionQuota::unbounded(),
+                ArenaConfig::unlimited(),
             ))
         })
         .clone()
@@ -350,8 +351,8 @@ pub fn ensure_user_partition(task: &Task) -> Result<Arc<PartitionRecord>> {
 
     let new_id = alloc_partition_id(&reg)?;
     let name = format!("tgid-{tgid}");
-    // Default per-partition telemetry quota (64 MiB soft tracking budget).
-    let quota = PartitionQuota::bounded(64 * 1024 * 1024);
+    // Hard payload limit for partition-owned recovery checkpoints only.
+    let quota = ArenaConfig::partition(64 * 1024 * 1024);
     let rec = Arc::new(PartitionRecord::new(new_id, name, tgid, caps, quota));
     reg.insert(new_id.raw(), Arc::downgrade(&rec));
     drop(reg);
@@ -413,9 +414,6 @@ pub fn configure_fault_policy(
     }
 
     let mut fr = task.fault_recovery.lock_save_irq();
-    // Always discard any unconsumed recovery frame across policy transitions.
-    fr.pending_recovered_ctx = None;
-
     match policy {
         FaultPolicy::FailClosed | FaultPolicy::PosixSigsegv | FaultPolicy::Userfaultfd => {
             fr.policy = policy;
@@ -444,9 +442,10 @@ pub fn configure_fault_policy(
             };
             #[cfg(target_arch = "x86_64")]
             crate::arch::x86_64::cpu_ops::sanitize_fpu_area(&mut snapshot.fpu.bytes);
+            Checkpoint::save(&mut fr.checkpoint, &part.quota, snapshot)
+                .map_err(|_| KernelError::NoMemory)?;
             fr.policy = policy;
             fr.explicit = true;
-            fr.checkpoint = Some(snapshot);
             fr.restart_cold = false;
             fr.budget = RecoveryBudget::new(max_faults, 1_000_000_000);
         }
@@ -466,14 +465,17 @@ pub fn configure_fault_policy(
             };
             #[cfg(target_arch = "x86_64")]
             crate::arch::x86_64::cpu_ops::sanitize_fpu_area(&mut snapshot.fpu.bytes);
+            Checkpoint::save(&mut fr.checkpoint, &part.quota, snapshot)
+                .map_err(|_| KernelError::NoMemory)?;
             fr.policy = policy;
             fr.explicit = true;
-            fr.checkpoint = Some(snapshot);
             fr.restart_cold = cold;
             fr.budget = RecoveryBudget::new(max_restarts, 5_000_000_000);
         }
     }
 
+    // Only discard pending recovery after a successful transition.
+    fr.pending_recovered_ctx = None;
     let now_ns = monotonic_now_ns();
     let rt_cfg = match policy {
         FaultPolicy::FailClosed | FaultPolicy::PosixSigsegv | FaultPolicy::Userfaultfd => {
@@ -553,7 +555,8 @@ pub fn arm_checkpoint(
     #[cfg(target_arch = "x86_64")]
     crate::arch::x86_64::cpu_ops::sanitize_fpu_area(&mut snapshot.fpu.bytes);
     let mut fr = task.fault_recovery.lock_save_irq();
-    fr.checkpoint = Some(snapshot);
+    Checkpoint::save(&mut fr.checkpoint, &part.quota, snapshot)
+        .map_err(|_| KernelError::NoMemory)?;
     Ok(0)
 }
 
@@ -688,7 +691,7 @@ pub fn try_recover_sync_fault(
         }
         FaultPolicy::SafeResumeCheckpoint => {
             #[allow(clippy::clone_on_copy)]
-            let Some(mut cp) = fr.checkpoint.clone() else {
+            let Some(mut cp) = fr.checkpoint.as_ref().map(Checkpoint::get).cloned() else {
                 part.health
                     .lock_save_irq()
                     .record_escalation(vector, fault_addr, now_ns);
@@ -717,7 +720,7 @@ pub fn try_recover_sync_fault(
         FaultPolicy::RestartPartition => {
             let cold = fr.restart_cold;
             #[allow(clippy::clone_on_copy)]
-            let Some(mut cp) = fr.checkpoint.clone() else {
+            let Some(mut cp) = fr.checkpoint.as_ref().map(Checkpoint::get).cloned() else {
                 part.health
                     .lock_save_irq()
                     .record_escalation(vector, fault_addr, now_ns);
@@ -725,7 +728,7 @@ pub fn try_recover_sync_fault(
             };
             match fr.budget.record_fault(now_ns) {
                 RecoveryDecision::Allow => {
-                    let _reclaimed = part.quota.lock_save_irq().reclaim_all();
+                    // Restart retains live checkpoints, including those of sibling tasks.
                     if cold {
                         *task.robust_list.lock_save_irq() = None;
                         *task.last_fault_info.lock_save_irq() = None;
@@ -783,7 +786,7 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
         let policy = *part.policy.lock_save_irq();
         let caps = *part.caps.lock_save_irq();
         let qos = *part.qos.lock_save_irq();
-        let quota = *part.quota.lock_save_irq();
+        let quota = part.quota.stats();
         let health = *part.health.lock_save_irq();
         let (rt_budget, rt_quarantined, cbs_repl, cbs_throttled) = {
             let server = part.rt_cbs.lock_save_irq();
@@ -801,7 +804,7 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
             .map_or(0, |s| s.total_faults());
         writeln!(
             w,
-            "  part[{}] name={} tgid={} state={} policy={:?} caps=0x{:x} clos={} rmid={} cbm=0x{:x} mba={} recoveries={} escalations={} warm_restarts={} cold_restarts={} heap={}/{} reclaimed={} rt_quarantined={} rt_faults={} rt_budget={} cbs_repl={} cbs_throttled={}",
+            "  part[{}] name={} tgid={} state={} policy={:?} caps=0x{:x} clos={} rmid={} cbm=0x{:x} mba={} recoveries={} escalations={} warm_restarts={} cold_restarts={} heap={}/{} reclaimed=0 checkpoint_rejections={} rt_quarantined={} rt_faults={} rt_budget={} cbs_repl={} cbs_throttled={}",
             part.id.raw(),
             part.name,
             part.owner_tgid.load(Ordering::Relaxed),
@@ -816,9 +819,9 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
             health.escalations,
             health.warm_restarts,
             health.cold_restarts,
-            quota.heap_used_bytes,
-            quota.heap_limit_bytes,
-            quota.heap_reclaimed_bytes,
+            quota.live_bytes,
+            part.quota.max_bytes(),
+            quota.quota_rejections,
             rt_quarantined,
             rt_faults,
             rt_budget,
