@@ -78,21 +78,40 @@ fn test_cbs_runtime() {
     const BUDGET: u64 = 30_000_000;
     const PERIOD: u64 = 300_000_000;
 
-    // Start the competing thread before opting the caller into a partition.
+    // Only the worker opts in. A correctly suspended worker cannot observe
+    // its own throttle flag, so the independent peer must sample it.
     let stop = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(AtomicU64::new(0));
-    let peer = {
+    let partition = Arc::new(AtomicU64::new(0));
+    let worker = {
         let stop = stop.clone();
         let progress = progress.clone();
+        let partition = partition.clone();
         thread::spawn(move || {
+            let id =
+                unsafe { libc::syscall(libc::SYS_prctl, PARTITION_ACL, 3u64, 0u64, 0u64, 0u64) };
+            assert!(id > 0);
+            assert_eq!(
+                unsafe {
+                    libc::syscall(libc::SYS_prctl, SET_CBS_BUDGET, BUDGET, PERIOD, 0u64, 0u64)
+                },
+                0
+            );
+            partition.store(id as u64, SeqCst);
             while !stop.load(SeqCst) {
+                for i in 0..100_000 {
+                    black_box(i);
+                }
                 progress.fetch_add(1, SeqCst);
-                thread::yield_now();
             }
         })
     };
-    let id = unsafe { libc::syscall(libc::SYS_prctl, PARTITION_ACL, 3u64, 0u64, 0u64, 0u64) };
-    assert!(id > 0);
+    let start = Instant::now();
+    while partition.load(SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    let id = partition.load(SeqCst);
     let prefix = format!("part[{id}] ");
     let snapshot = || {
         let report = std::fs::read_to_string("/proc/kdebug").unwrap();
@@ -111,45 +130,48 @@ fn test_cbs_runtime() {
             field("cbs_throttled=").parse::<bool>().unwrap(),
         )
     };
-    assert_eq!(
-        unsafe { libc::syscall(libc::SYS_prctl, SET_CBS_BUDGET, BUDGET, PERIOD, 0u64, 0u64) },
-        0
-    );
-    let start = Instant::now();
     let mut exhausted = None;
     let mut continued = 0;
+    let mut observed_at = None;
+    let mut peer_progress = 0;
     let mut replenished = false;
     while start.elapsed() < Duration::from_secs(3) {
-        for i in 0..100_000 {
-            black_box(i);
-        }
+        // Read before the snapshot so a refill racing with the read cannot
+        // attribute post-refill work to the exhausted period.
+        let iterations = progress.load(SeqCst);
         let (budget, repl, throttled) = snapshot();
         assert!(budget <= BUDGET);
         if exhausted.is_none() && throttled {
             assert_eq!(budget, 0);
             exhausted = Some((repl, progress.load(SeqCst)));
+            observed_at = Some(Instant::now());
             println!("CBS exhausted: budget={budget} repl={repl} throttled={throttled}");
-        } else if let Some((base, _)) = exhausted {
-            if repl == base && throttled && budget == 0 {
-                continued += 1;
+        } else if let Some((base, before)) = exhausted {
+            if repl == base {
+                assert!(throttled);
+                assert_eq!(budget, 0);
+                continued = iterations - before;
+                peer_progress += 1;
             }
-            if repl > base && !throttled && budget > 0 {
-                println!("CBS replenished: budget={budget} repl={repl} throttled={throttled}");
+            if repl > base && !throttled && budget > 0 && iterations > before {
+                let paused = observed_at.unwrap().elapsed();
+                println!(
+                    "CBS replenished: budget={budget} repl={repl} throttled={throttled} paused={paused:?}"
+                );
+                assert!(paused >= Duration::from_millis(100));
                 replenished = true;
                 break;
             }
         }
+        thread::yield_now();
     }
-    let end = progress.load(SeqCst);
     stop.store(true, SeqCst);
-    peer.join().unwrap();
+    worker.join().unwrap();
     let (_, before) = exhausted.expect("no exhausted CBS server observed");
-    println!(
-        "CBS: peer progress={} workload iterations while throttled={continued}",
-        end - before
-    );
+    println!("CBS: peer progress={peer_progress} workload iterations while throttled={continued}");
+    assert!(before > 0);
     assert!(replenished);
-    assert!(end > before);
+    assert!(peer_progress > 0);
     assert_eq!(
         continued, 0,
         "workload kept executing with exhausted CBS budget"
@@ -157,3 +179,43 @@ fn test_cbs_runtime() {
 }
 
 register_test!(test_cbs_runtime);
+
+fn test_cbs_runtime_idle_refill() {
+    use std::time::{Duration, Instant};
+
+    // No polling peer or sleep timer to drive the runqueue. The CBS timer
+    // must wake an otherwise idle CPU and resume this task on its own.
+    const SET_CBS_BUDGET: u64 = 0x4d4f_5358;
+    let start = Instant::now();
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_prctl,
+                SET_CBS_BUDGET,
+                30_000_000u64,
+                300_000_000u64,
+                0u64,
+                0u64,
+            )
+        },
+        0
+    );
+    let mut previous = start.elapsed();
+    let mut pauses = 0;
+    while previous < Duration::from_secs(2) {
+        for i in 0..100_000 {
+            black_box(i);
+        }
+        let elapsed = start.elapsed();
+        if elapsed - previous >= Duration::from_millis(100) {
+            pauses += 1;
+            if pauses == 2 {
+                break;
+            }
+        }
+        previous = elapsed;
+    }
+    assert_eq!(pauses, 2, "expected two timer-driven CBS suspensions");
+}
+
+register_test!(test_cbs_runtime_idle_refill);

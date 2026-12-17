@@ -236,8 +236,10 @@ pub async fn sys_sched_setattr(
             u64::try_from(crate::drivers::timer::uptime().as_nanos()).unwrap_or(u64::MAX),
         ) {
             let part = crate::process::partition::partition_for_task(&task);
-            *part.rt_cbs.lock_save_irq() = Some(srv);
-            let _ = part.rt_budget.replenish(runtime_ns);
+            let mut server = part.rt_cbs.lock_save_irq();
+            if part.rt_budget.replenish(runtime_ns).is_ok() {
+                *server = Some(srv);
+            }
         }
 
         let now = crate::drivers::timer::now();

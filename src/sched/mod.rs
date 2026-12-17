@@ -132,7 +132,7 @@ fn schedule() {
 }
 
 /// Request a voluntary yield without switching the in-flight syscall's task.
-fn request_yield() {
+pub(crate) fn request_yield() {
     SCHED_STATE.borrow_mut().run_q.request_yield();
 }
 

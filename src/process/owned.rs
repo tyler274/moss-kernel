@@ -180,20 +180,10 @@ impl OwnedTask {
 
     pub fn update_accounting(&self, curr_time: Option<Instant>) {
         let now = curr_time.unwrap_or_else(|| now().unwrap());
-        let prev_ticks = self
-            .last_account
-            .load(core::sync::atomic::Ordering::Relaxed);
         if self.in_syscall {
             self.update_stime(now);
         } else {
             self.update_utime(now);
-        }
-        let after_ticks = self
-            .last_account
-            .load(core::sync::atomic::Ordering::Relaxed);
-        let delta_ticks = after_ticks.saturating_sub(prev_ticks) as u64;
-        if delta_ticks > 0 {
-            super::partition::charge_cbs_runtime(self, delta_ticks.saturating_mul(10_000_000));
         }
     }
 }

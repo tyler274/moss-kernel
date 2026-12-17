@@ -196,30 +196,58 @@ pub fn configure_partition_cbs(task: &Task, runtime_ns: u64, period_ns: u64) -> 
         period_ns,
     };
     let _ = admission_check(&[params], (CBS_BANDWIDTH_SCALE * 95) / 100).map_err(map_rt_err)?;
-    let now_ns = monotonic_now_ns();
-    let srv = CbsServerState::new(params, now_ns).map_err(map_rt_err)?;
-    *part.rt_cbs.lock_save_irq() = Some(srv);
+    let mut server = part.rt_cbs.lock_save_irq();
+    let srv = CbsServerState::new(params, monotonic_now_ns()).map_err(map_rt_err)?;
     part.rt_budget.replenish(runtime_ns).map_err(map_rt_err)?;
+    *server = Some(srv);
+    drop(server);
+    // Recompute the preemption timer after this syscall's future completes:
+    // the new budget may be shorter than the current scheduler slice.
+    crate::sched::request_yield();
     Ok(0)
 }
 
-/// Charges elapsed runtime (`ns`) against the task partition's `libkernel_rt`
-/// CBS server and atomic budget tracker.
-#[inline]
-pub fn charge_cbs_runtime(task: &Task, elapsed_ns: u64) {
-    if elapsed_ns == 0 {
-        return;
-    }
-    let part = partition_for_task(task);
+pub enum CbsDispatch {
+    Ready(Option<core::time::Duration>),
+    Throttled(core::time::Duration),
+}
+
+/// Charge a completed dispatch interval, or check eligibility with zero elapsed.
+/// Serialize the shared server and budget mirror across all member CPUs.
+pub fn charge_cbs_runtime(task: &Task, elapsed_ns: u64) -> CbsDispatch {
+    use core::time::Duration;
+    let part = task.partition_handle.lock_save_irq();
     if part.id == PartitionId::ROOT {
-        return;
+        return CbsDispatch::Ready(None);
     }
-    let _ = part.rt_budget.try_consume(elapsed_ns);
-    let mut cbs_guard = part.rt_cbs.lock_save_irq();
-    if let Some(ref mut srv) = *cbs_guard {
-        let now_ns = monotonic_now_ns();
-        let _throttled = srv.consume_and_check_throttle(elapsed_ns, now_ns);
+    let mut server = part.rt_cbs.lock_save_irq();
+    let Some(srv) = server.as_mut() else {
+        return CbsDispatch::Ready(None);
+    };
+    let now = monotonic_now_ns();
+    // Split a dispatch crossing a period boundary. Never apply the arrival
+    // rule early: frequent syscalls would keep refilling a running server.
+    let expired = now >= srv.deadline_ns;
+    let period_start = srv.deadline_ns.saturating_sub(srv.params.period_ns);
+    let charge = if expired {
+        let since_deadline = now - srv.deadline_ns;
+        srv.on_job_arrival(now);
+        elapsed_ns.min(since_deadline)
+    } else {
+        // Another CPU may already have advanced this shared server.
+        elapsed_ns.min(now.saturating_sub(period_start))
+    };
+    let throttled = srv.consume_and_check_throttle(charge, now);
+    if expired || charge != 0 {
         let _ = part.rt_budget.replenish(srv.remaining_budget_ns);
+    }
+    let until_refill = srv.deadline_ns.saturating_sub(now);
+    if throttled {
+        CbsDispatch::Throttled(Duration::from_nanos(until_refill))
+    } else {
+        CbsDispatch::Ready(Some(Duration::from_nanos(
+            srv.remaining_budget_ns.min(until_refill),
+        )))
     }
 }
 
@@ -734,17 +762,19 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
         let qos = *part.qos.lock_save_irq();
         let quota = *part.quota.lock_save_irq();
         let health = *part.health.lock_save_irq();
-        let (rt_budget, rt_quarantined) = part.rt_budget.snapshot();
+        let (rt_budget, rt_quarantined, cbs_repl, cbs_throttled) = {
+            let server = part.rt_cbs.lock_save_irq();
+            let (budget, quarantined) = part.rt_budget.snapshot();
+            let (repl, throttled) = server
+                .as_ref()
+                .map_or((0, false), |c| (c.replenishments, c.throttled));
+            (budget, quarantined, repl, throttled)
+        };
         let rt_faults = part
             .rt_fault_state
             .lock_save_irq()
             .as_ref()
             .map_or(0, |s| s.total_faults());
-        let (cbs_repl, cbs_throttled) = part
-            .rt_cbs
-            .lock_save_irq()
-            .as_ref()
-            .map_or((0, false), |c| (c.replenishments, c.throttled));
         writeln!(
             w,
             "  part[{}] name={} tgid={} state={} policy={:?} caps=0x{:x} clos={} rmid={} cbm=0x{:x} mba={} recoveries={} escalations={} warm_restarts={} cold_restarts={} heap={}/{} reclaimed={} rt_quarantined={} rt_faults={} rt_budget={} cbs_repl={} cbs_throttled={}",

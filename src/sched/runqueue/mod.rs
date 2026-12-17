@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{
     arch::{Arch, ArchImpl},
-    drivers::timer::Instant,
+    drivers::timer::{Instant, schedule_preempt},
+    process::partition::{CbsDispatch, charge_cbs_runtime},
 };
 use alloc::{boxed::Box, collections::binary_heap::BinaryHeap, sync::Arc, vec::Vec};
 use core::{cmp, ptr, sync::atomic::Ordering};
@@ -70,6 +71,9 @@ pub struct RunQueue {
     yield_requested: bool,
     ineligible: BinaryHeap<ByEligible>,
     eligible: BinaryHeap<ByDeadline>,
+    // Retain runnable ownership, but exclude throttled work from EEVDF weight.
+    throttled: Vec<(Instant, RunnableTask)>,
+    next_refill: Option<Instant>,
     pub(super) running_task: Option<RunnableTask>,
     v_clock: VClock,
     idle: RunnableTask,
@@ -84,6 +88,8 @@ impl RunQueue {
             yield_requested: false,
             ineligible: BinaryHeap::new(),
             eligible: BinaryHeap::new(),
+            throttled: Vec::new(),
+            next_refill: None,
             running_task: None,
             v_clock: VClock::new(),
             idle,
@@ -103,8 +109,33 @@ impl RunQueue {
         let mut next_task = None;
         let mut deferred_drops: Vec<RunnableTask> = Vec::new();
 
+        if self.next_refill.is_some_and(|when| when <= now) {
+            self.next_refill = None;
+            for i in (0..self.throttled.len()).rev() {
+                let when = self.throttled[i].0;
+                if when > now {
+                    self.next_refill = Some(self.next_refill.map_or(when, |d| d.min(when)));
+                    continue;
+                }
+                let (_, mut task) = self.throttled.swap_remove(i);
+                if task.work.state.is_finished() {
+                    deferred_drops.push(task);
+                } else {
+                    task.inserting_into_runqueue(self.v_clock.now());
+                    self.total_weight += task.weight() as u64;
+                    self.enqueue(task);
+                }
+            }
+        }
+
         if let Some(mut cur_task) = self.running_task.take() {
             prev_task = Arc::as_ptr(&cur_task.work);
+            // Account once per dispatch, including the final interval before
+            // sleep or exit. USER_HZ accounting loses sub-tick slices.
+            let elapsed = cur_task
+                .exec_start
+                .map_or(0, |start| (now - start).as_nanos() as u64);
+            let cbs = charge_cbs_runtime(&cur_task.work.task, elapsed);
             let state = cur_task.work.state.load(Ordering::Acquire);
             match state {
                 TaskState::Running | TaskState::Woken => {
@@ -129,12 +160,11 @@ impl RunQueue {
                                 && cur_task.rt_priority == 100
                                 && top.0.dl_abs_deadline < cur_task.dl_abs_deadline)
                     });
-                    if cur_task.tick(now) || higher_rt_waiting {
-                        // Deadline exceeded or higher-priority RT task ready — requeue.
-                        self.enqueue(cur_task);
-                    } else {
-                        // Still has budget — keep running.
-                        next_task = Some(cur_task);
+                    let requeue = cur_task.tick(now) || higher_rt_waiting;
+                    match cbs {
+                        CbsDispatch::Throttled(delay) => self.throttle(cur_task, now + delay),
+                        CbsDispatch::Ready(_) if requeue => self.enqueue(cur_task),
+                        CbsDispatch::Ready(limit) => next_task = Some((cur_task, limit)),
                     }
                 }
                 TaskState::PendingSleep | TaskState::PendingStop => {
@@ -158,9 +188,23 @@ impl RunQueue {
             }
         }
 
-        if let Some(mut next_task) = next_task.or_else(|| self.find_next_task(&mut deferred_drops))
-        {
-            next_task.about_to_execute(now);
+        while next_task.is_none() {
+            let Some(task) = self.find_next_task(&mut deferred_drops) else {
+                break;
+            };
+            match charge_cbs_runtime(&task.work.task, 0) {
+                CbsDispatch::Throttled(delay) => self.throttle(task, now + delay),
+                CbsDispatch::Ready(limit) => next_task = Some((task, limit)),
+            }
+        }
+
+        if let Some((mut next_task, limit)) = next_task {
+            let preempt = next_task.about_to_execute(now);
+            let slice_end = limit.map_or(preempt, |budget| preempt.min(now + budget));
+            schedule_preempt(
+                self.next_refill
+                    .map_or(slice_end, |when| when.min(slice_end)),
+            );
 
             if Arc::as_ptr(&next_task.work) != prev_task {
                 // If we scheduled a different task than before, context switch.
@@ -174,10 +218,20 @@ impl RunQueue {
             self.running_task = Some(next_task);
         } else {
             // No next task.  Go idle.
+            if let Some(when) = self.next_refill {
+                schedule_preempt(when);
+            }
             self.idle.switch_context();
         }
 
         deferred_drops
+    }
+
+    fn throttle(&mut self, task: RunnableTask, when: Instant) {
+        task.work.state.mark_runnable();
+        self.total_weight = self.total_weight.saturating_sub(task.weight() as u64);
+        self.next_refill = Some(self.next_refill.map_or(when, |d| d.min(when)));
+        self.throttled.push((when, task));
     }
 
     /// Pops any tasks that were ineligible which have become eligible from the

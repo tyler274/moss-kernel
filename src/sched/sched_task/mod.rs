@@ -7,7 +7,7 @@ use core::{
 use super::{DEFAULT_TIME_SLICE, SCHED_WEIGHT_BASE, VT_FIXED_SHIFT};
 use crate::{
     arch::{Arch, ArchImpl},
-    drivers::timer::{Instant, schedule_preempt},
+    drivers::timer::Instant,
     process::{Task, owned::OwnedTask},
     sync::SpinLock,
 };
@@ -273,7 +273,7 @@ impl RunnableTask {
     }
 
     /// Setup task accounting info such that it is about to be executed.
-    pub fn about_to_execute(&mut self, now: Instant) {
+    pub fn about_to_execute(&mut self, now: Instant) -> Instant {
         self.exec_start = Some(now);
         self.work.state.activate();
 
@@ -288,9 +288,7 @@ impl RunnableTask {
             self.deadline = Some(now + slice);
         }
 
-        if let Some(d) = self.deadline {
-            schedule_preempt(d);
-        }
+        self.deadline.unwrap_or(now + slice)
     }
 
     pub fn switch_context(&self) {
