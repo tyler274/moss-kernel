@@ -9,6 +9,7 @@ use libkernel::memory::address::{TUA, UA};
 use libkernel::proc::caps::CapabilitiesFlags;
 
 fn check_mount_capable(task: &crate::process::Task) -> Result<()> {
+    crate::process::landlock::deny_topology_change(task)?;
     let ns_allowed = task.in_user_ns.load(core::sync::atomic::Ordering::Acquire)
         && task.mount_ns.lock_save_irq().is_some();
     if ns_allowed {

@@ -40,6 +40,7 @@ pub async fn sys_renameat2(
     new_path: TUA<c_char>,
     flags: u32,
 ) -> Result<usize> {
+    crate::process::landlock::deny_topology_change(ctx.shared())?;
     let no_replace = flags & AT_RENAME_NOREPLACE != 0;
     let exchange = flags & AT_RENAME_EXCHANGE != 0;
     let whiteout = flags & AT_RENAME_WHITEOUT != 0; // TODO: implement whiteout, at some point

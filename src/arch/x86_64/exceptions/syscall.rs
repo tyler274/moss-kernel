@@ -1314,6 +1314,21 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        444 => {
+            crate::process::landlock::create(&ctx, UA::from_value(arg1 as _), arg2 as _, arg3 as _)
+                .await
+        }
+        445 => {
+            crate::process::landlock::add(
+                &ctx,
+                arg1.into(),
+                arg2 as _,
+                UA::from_value(arg3 as _),
+                arg4 as _,
+            )
+            .await
+        }
+        446 => crate::process::landlock::restrict(&ctx, arg1.into(), arg2 as _).await,
         449 => {
             sys_futex_waitv(
                 &ctx,

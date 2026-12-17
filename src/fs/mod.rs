@@ -689,6 +689,7 @@ impl VFS {
                     return Err(FsError::NotADirectory.into());
                 }
 
+                crate::process::landlock::mkdir(task, &parent_inode)?;
                 // Delegate the creation to the filesystem-specific inode.
                 parent_inode
                     .create(dir_name, FileType::Directory, mode, Some(date()))

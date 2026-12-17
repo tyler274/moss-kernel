@@ -28,6 +28,7 @@ pub async fn sys_linkat(
     let mut buf = [0; 1024];
     let mut buf2 = [0; 1024];
 
+    crate::process::landlock::deny_topology_change(ctx.shared())?;
     let task = ctx.shared().clone();
     let mut flags = AtFlags::from_bits_retain(flags);
 

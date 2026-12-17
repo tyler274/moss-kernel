@@ -40,6 +40,10 @@ macro_rules! process_iovec {
 
 #[async_trait]
 pub trait FileOps: Send + Sync {
+    fn as_landlock(&mut self) -> Option<&mut crate::process::landlock::RulesFile> {
+        None
+    }
+
     /// Display name for `/proc/<pid>/fd` links to anonymous files. This is not
     /// a pathname: following the link uses the open file's inode instead.
     fn anonymous_name(&self) -> Option<&'static str> {

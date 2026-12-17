@@ -204,6 +204,7 @@ pub async fn sys_clone(
                 pending_signals: initial_signals,
                 signal_notifier: SpinLock::new(WakerSet::new()),
                 last_fault_info: SpinLock::new(None),
+                landlock: SpinLock::new(current_task.landlock.lock_save_irq().clone()),
                 no_new_privs: core::sync::atomic::AtomicBool::new(
                     current_task
                         .no_new_privs
