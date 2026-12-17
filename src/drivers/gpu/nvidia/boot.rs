@@ -47,9 +47,9 @@ pub struct AdaStage<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StageError {
-    InvalidElf,
-    InvalidSection,
-    InvalidWpr,
+    Elf,
+    Section,
+    Wpr,
 }
 
 use StageError::*;
@@ -58,15 +58,15 @@ fn field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], StageErr
     data.get(offset..)
         .and_then(|s| s.first_chunk())
         .copied()
-        .ok_or(InvalidElf)
+        .ok_or(Elf)
 }
 
 fn extent(header: &[u8], file_len: usize) -> Result<core::ops::Range<usize>, StageError> {
     let start = u64::from_le_bytes(field(header, 24)?);
     let len = u64::from_le_bytes(field(header, 32)?);
-    let end = start.checked_add(len).ok_or(InvalidSection)?;
+    let end = start.checked_add(len).ok_or(Section)?;
     if start < 64 || len == 0 || end > file_len as u64 {
-        return Err(InvalidSection);
+        return Err(Section);
     }
     Ok(start as usize..end as usize)
 }
@@ -80,27 +80,30 @@ pub fn plan_ada(file: &[u8], wpr: Wpr2Bounds, boot_addr: u64) -> Result<AdaStage
         || u16::from_le_bytes(field(file, 52)?) != 64
         || u16::from_le_bytes(field(file, 58)?) != 64
     {
-        return Err(InvalidElf);
+        return Err(Elf);
     }
-    let offset = usize::try_from(u64::from_le_bytes(field(file, 40)?)).map_err(|_| InvalidElf)?;
+    let offset = usize::try_from(u64::from_le_bytes(field(file, 40)?)).map_err(|_| Elf)?;
     let count = usize::from(u16::from_le_bytes(field(file, 60)?));
     let names_idx = usize::from(u16::from_le_bytes(field(file, 62)?));
     if offset < 64 || count > 4096 || names_idx == 0 || names_idx >= count {
-        return Err(InvalidElf);
+        return Err(Elf);
     }
-    let table = offset..offset.checked_add(count * 64).ok_or(InvalidElf)?;
-    let headers = file.get(table.clone()).ok_or(InvalidElf)?;
-    let names_hdr = &headers[names_idx * 64..][..64];
+    let table = offset..offset.checked_add(count * 64).ok_or(Elf)?;
+    let (headers, remainder) = file.get(table.clone()).ok_or(Elf)?.as_chunks::<64>();
+    if !remainder.is_empty() {
+        return Err(Elf);
+    }
+    let names_hdr = &headers[names_idx];
     if u32::from_le_bytes(field(names_hdr, 4)?) != 3 {
-        return Err(InvalidElf);
+        return Err(Elf);
     }
     let names = extent(names_hdr, file.len())?;
     let strings = &file[names.clone()];
     let mut image = None;
     let mut signature = None;
-    for hdr in headers.chunks_exact(64).skip(1) {
+    for hdr in headers.iter().skip(1) {
         let index = u32::from_le_bytes(field(hdr, 0)?) as usize;
-        let name = strings.get(index..).ok_or(InvalidSection)?;
+        let name = strings.get(index..).ok_or(Section)?;
         let slot = if name.starts_with(b".fwimage\0") {
             &mut image
         } else if name.starts_with(b".fwsignature_ad10x\0") {
@@ -109,26 +112,23 @@ pub fn plan_ada(file: &[u8], wpr: Wpr2Bounds, boot_addr: u64) -> Result<AdaStage
             continue;
         };
         if slot.is_some() || u32::from_le_bytes(field(hdr, 4)?) != 1 {
-            return Err(InvalidSection);
+            return Err(Section);
         }
         *slot = Some(extent(hdr, file.len())?);
     }
-    let image = image.ok_or(InvalidSection)?;
-    let signature = signature.ok_or(InvalidSection)?;
+    let image = image.ok_or(Section)?;
+    let signature = signature.ok_or(Section)?;
     let ranges = [&table, &names, &image, &signature];
     for (i, a) in ranges.iter().enumerate() {
         if ranges[..i]
             .iter()
             .any(|b| a.start < b.end && b.start < a.end)
         {
-            return Err(InvalidSection);
+            return Err(Section);
         }
     }
     let image = &file[image];
-    let image_addr = boot_addr
-        .checked_sub(image.len() as u64)
-        .ok_or(InvalidWpr)?
-        & !0xffff;
+    let image_addr = boot_addr.checked_sub(image.len() as u64).ok_or(Wpr)? & !0xffff;
     if wpr.start == 0
         || wpr.start & 0x1ffff != 0
         || wpr.end >= 1 << 40
@@ -136,7 +136,7 @@ pub fn plan_ada(file: &[u8], wpr: Wpr2Bounds, boot_addr: u64) -> Result<AdaStage
         || boot_addr > wpr.end
         || image_addr < wpr.start
     {
-        return Err(InvalidWpr);
+        return Err(Wpr);
     }
     Ok(AdaStage {
         image,
@@ -226,12 +226,12 @@ mod tests {
     #[test]
     fn rejects_missing_space_or_disabled_wpr() {
         for ceiling in [1, WPR.start + 31, WPR.end + 1, u64::MAX] {
-            assert_eq!(plan_ada(&fixture(), WPR, ceiling).unwrap_err(), InvalidWpr);
+            assert_eq!(plan_ada(&fixture(), WPR, ceiling).unwrap_err(), Wpr);
         }
         for start in [0, 1, 0x80000] {
             assert_eq!(
                 plan_ada(&fixture(), Wpr2Bounds { start, ..WPR }, 0x30000).unwrap_err(),
-                InvalidWpr
+                Wpr
             );
         }
     }
