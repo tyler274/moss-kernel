@@ -146,14 +146,10 @@ impl Arch for Aarch64 {
     }
 
     fn power_off() -> ! {
-        // Try PSCI `SYSTEM_OFF` first (works on QEMU `-machine virt` and most
-        // real hardware that implements the PSCI interface).
-        const PSCI_SYSTEM_OFF: u32 = 0x8400_0008;
-        unsafe {
-            psci::do_psci_hyp_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+        // The panic handler also calls this before the FDT may be available.
+        if let Some(entry) = psci::entry() {
+            entry.system_off();
         }
-
-        // Fallback: halt the CPU indefinitely.
         Self::halt()
     }
 

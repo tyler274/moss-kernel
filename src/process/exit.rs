@@ -24,7 +24,12 @@ pub fn do_exit_group(task: &Arc<Task>, exit_code: ChildState) {
             crate::arch::x86_64::serial::write_fmt(format_args!("CURIE_FC_EXIT={code}\n"));
             <crate::arch::ArchImpl as crate::arch::Arch>::power_off();
         }
-        panic!("Attempted to kill init");
+        #[cfg(target_arch = "aarch64")]
+        if let ChildState::NormalExit { code: 0 } = exit_code {
+            log::info!("Init process (PID 1) exited cleanly with status 0");
+            <crate::arch::ArchImpl as crate::arch::Arch>::power_off();
+        }
+        panic!("Attempted to kill init: {exit_code:?}");
     }
 
     let parent = process

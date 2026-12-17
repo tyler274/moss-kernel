@@ -8,7 +8,7 @@ use crate::{
             },
             exceptions::ExceptionState,
             memory::flush_to_ram,
-            psci::{PSCIEntry, PSCIMethod, boot_secondary_psci},
+            psci::{PSCIEntry, boot_secondary_psci},
         },
     },
     drivers::{fdt_prober::get_fdt, timer::now},
@@ -78,7 +78,7 @@ extern "C" fn do_secondary_start(boot_info: *const SecondaryBootInfo) {
 }
 
 enum EntryMethod {
-    Psci(PSCIEntry),
+    Psci(&'static PSCIEntry),
 }
 
 fn find_enable_method(node: &fdt_parser::Node<'static>) -> Result<EntryMethod> {
@@ -88,20 +88,9 @@ fn find_enable_method(node: &fdt_parser::Node<'static>) -> Result<EntryMethod> {
         .str();
 
     if method == "psci" {
-        let fdt = get_fdt();
-        let psci_node = fdt
-            .get_node_by_name("psci")
-            .ok_or(KernelError::Other("psci node missing"))?;
-
-        let method = match psci_node.find_property("method").map(|x| x.str()) {
-            Some("hvc") => PSCIMethod::Hvc,
-            Some("smc") => PSCIMethod::Smc,
-            _ => return Err(KernelError::Other("Unknown method in psci node")),
-        };
-
-        let cpu_on_id = psci_node.find_property("cpu_on").map(|x| x.u32());
-
-        Ok(EntryMethod::Psci(PSCIEntry { method, cpu_on_id }))
+        super::super::psci::entry()
+            .map(EntryMethod::Psci)
+            .ok_or(KernelError::Other("PSCI unavailable"))
     } else {
         Err(KernelError::Other("Unknown enable method"))
     }

@@ -112,6 +112,7 @@ fn arch_init_stage2(frame: *mut ExceptionState) -> *mut ExceptionState {
     }
 
     kernel_heap::init_bsp();
+    super::psci::init();
 
     // Don't trap wfi/wfe in el0.
     SCTLR_EL1.modify(SCTLR_EL1::NTWE::DontTrap + SCTLR_EL1::NTWI::DontTrap);
