@@ -305,6 +305,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "mounted",
         "compression",
         "encryption",
+        "encryptionroot",
         "keystatus",
         "mountpoint",
         "readonly",
@@ -366,6 +367,14 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "off"
         };
         let keystatus_val = if ds.is_encrypted { "unavailable" } else { "-" };
+        let encryptionroot =
+            if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == "encryptionroot") {
+                pool.encryption_root(ds, &datasets)
+                    .map_err(|e| format!("resolve encryptionroot for `{}`: {e}", ds.name))?
+                    .map_or("-", |root| root.name.as_str())
+            } else {
+                "-"
+            };
         let props: Vec<(&str, String, &str)> = vec![
             ("type", String::from("filesystem"), "-"),
             ("creation", format!("{}", ds.creation_time), "-"),
@@ -380,6 +389,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             ("mounted", String::from("no"), "-"),
             ("compression", String::from("on"), "default"),
             ("encryption", String::from(enc_val), "default"),
+            ("encryptionroot", String::from(encryptionroot), "-"),
             ("keystatus", String::from(keystatus_val), "-"),
             ("mountpoint", format!("/{}", ds.name), "default"),
             ("readonly", String::from("off"), "default"),

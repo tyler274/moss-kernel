@@ -977,6 +977,58 @@ fn import_directory_selects_root_pool_by_name_or_guid() {
 }
 
 #[test]
+fn locked_encryptionroot_follows_directory_not_head() {
+    use moss_zfs::{DatasetKey, FileDeviceMut, ZfsDatasetWriter};
+    let img = std::env::temp_dir().join(format!("moss-root-{}.img", std::process::id()));
+    std::fs::File::create_new(&img)
+        .unwrap()
+        .set_len(128 * 1024 * 1024)
+        .unwrap();
+    let path = img.to_str().unwrap();
+    run_cli(&["zpool", "create", "-f", "plain", path]).unwrap();
+    let get = |name| {
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value",
+            "encryptionroot",
+            path,
+            name,
+        ])
+    };
+    assert_eq!(get("plain").unwrap(), "-\n");
+    let key = DatasetKey::Raw(&[0x42; 32]);
+    moss_zfs_cli::format::format_encrypted_pool("tank", 12, 0, &[path.into()], true, &key).unwrap();
+    for (parent, child) in [("tank", "ROOT"), ("tank/ROOT", "curie")] {
+        let dev = FileDeviceMut::open(&img).unwrap();
+        let mut writer =
+            ZfsDatasetWriter::open_with_key(dev, parent, DatasetKey::Raw(&[0x42; 32])).unwrap();
+        writer.create_snapshot("base").unwrap();
+        writer.create_clone("base", child).unwrap();
+    }
+    assert_eq!(get("tank").unwrap(), "tank\n");
+    assert_eq!(get("tank/ROOT/curie").unwrap(), "tank\n");
+    {
+        let pool = moss_zfs::ZfsPool::open(moss_zfs::FileDevice::open(&img).unwrap()).unwrap();
+        let datasets = pool.list_datasets().unwrap();
+        // An unresolved directory must not silently select the child as its own root.
+        assert!(matches!(
+            pool.encryption_root(&datasets[2], &datasets[1..]),
+            Err(moss_zfs::ZfsError::DatasetNotFound)
+        ));
+    }
+    {
+        let dev = FileDeviceMut::open(&img).unwrap();
+        let mut writer = ZfsDatasetWriter::open_with_key(dev, "tank/ROOT/curie", key).unwrap();
+        writer.change_key(DatasetKey::Raw(&[0x43; 32])).unwrap();
+    }
+    assert_eq!(get("tank/ROOT/curie").unwrap(), "tank/ROOT/curie\n");
+    std::fs::remove_file(img).unwrap();
+}
+
+#[test]
 fn scrub_wait_and_recursive_descending_sort() {
     let img = std::env::temp_dir().join(format!("moss-zfs-m6m-{}.img", std::process::id()));
     std::fs::File::create_new(&img)

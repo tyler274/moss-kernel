@@ -208,6 +208,46 @@ impl<D: BlockDevice> ZfsPool<D> {
         Ok(out)
     }
 
+    /// Resolve a locked dataset's wrapping-key owner using the full `list_datasets` result.
+    /// Only plaintext datasets return `None`; a dangling root is an error.
+    pub fn encryption_root<'a>(
+        &self,
+        dataset: &DatasetInfo,
+        datasets: &'a [DatasetInfo],
+    ) -> Result<Option<&'a DatasetInfo>, ZfsError> {
+        let Some(root_obj) = self.encryption_root_obj(dataset.dsl_dir_obj)? else {
+            return Ok(None);
+        };
+        // DSL_CRYPTO_ROOT_DDOBJ identifies a directory, not a head dataset like bootfs.
+        let root = datasets
+            .iter()
+            .find(|d| d.dsl_dir_obj == root_obj)
+            .ok_or(ZfsError::DatasetNotFound)?;
+        if root_obj != dataset.dsl_dir_obj && self.encryption_root_obj(root_obj)? != Some(root_obj)
+        {
+            return Err(ZfsError::InvalidDmuObject("invalid encryption root"));
+        }
+        Ok(Some(root))
+    }
+
+    fn encryption_root_obj(&self, dir: u64) -> Result<Option<u64>, ZfsError> {
+        let ctx = self.mos_context();
+        let dd = read_dnode(&self.dev, &self.mos.meta_dnode, dir, &ctx)?;
+        // Legacy DSL directories have no ZAP to search.
+        const DMU_OT_DSL_DIR: u8 = 12;
+        if dd.dn_type == DMU_OT_DSL_DIR {
+            return Ok(None);
+        }
+        let key_obj = match zap_lookup(&self.dev, &dd, "com.datto:crypto_key_obj", &ctx) {
+            Ok(entry) => entry.as_u64()?,
+            Err(ZfsError::ZapKeyNotFound) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let key = read_dnode(&self.dev, &self.mos.meta_dnode, key_obj, &ctx)?;
+        let root = zap_lookup(&self.dev, &key, "DSL_CRYPTO_ROOT_DDOBJ", &ctx)?;
+        Ok(Some(root.as_u64()?))
+    }
+
     fn walk_datasets(
         &self,
         dsl_dir_obj: u64,
