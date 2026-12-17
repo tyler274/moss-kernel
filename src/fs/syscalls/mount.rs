@@ -116,17 +116,6 @@ pub async fn sys_mount(
         )
     };
 
-    let mut data_buf = [0u8; 2048];
-    let mount_options = if data.is_null() {
-        None
-    } else {
-        Some(
-            UserCStr::from_ptr(TUA::<c_char>::from_value(data.value()))
-                .copy_from_user(&mut data_buf)
-                .await?,
-        )
-    };
-
     let fs_name = fs_type.or(dev_name).ok_or(KernelError::NotSupported)?;
     let fs_name = match fs_name {
         "proc" => "procfs",
@@ -139,9 +128,19 @@ pub async fn sys_mount(
         s => s,
     };
 
-    // Only an explicit, privileged read-only ZFS source may name multiple raw devices.
-    // Do not interpret an arbitrary mount data string as a device list.
+    let mut data_buf = [0u8; 2048];
     let mount_options = if fs_name == "zfs" {
+        // No ZFS mount data is supported yet. Never discard a selection and
+        // mount the default dataset instead, even for a RAIDZ source.
+        if !data.is_null() {
+            let first =
+                crate::memory::uaccess::copy_from_user(TUA::<u8>::from_value(data.value())).await?;
+            if first != 0 {
+                return Err(KernelError::OpNotSupported);
+            }
+        }
+
+        // Only an explicit, privileged read-only source may name multiple raw devices.
         if let Some(source) = dev_name.filter(|s| s.starts_with("raidz:")) {
             if ctx
                 .shared()
@@ -157,8 +156,14 @@ pub async fn sys_mount(
         } else {
             None
         }
+    } else if data.is_null() {
+        None
     } else {
-        mount_options
+        Some(
+            UserCStr::from_ptr(TUA::<c_char>::from_value(data.value()))
+                .copy_from_user(&mut data_buf)
+                .await?,
+        )
     };
 
     #[cfg(target_arch = "x86_64")]
