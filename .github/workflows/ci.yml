@@ -131,7 +131,7 @@ jobs:
           cargo test -p libkernel --all-features --target x86_64-unknown-linux-gnu
 
   tier1-x86_64-firecracker:
-    name: Tier 1 — x86_64 usertest ext4 rootfs & Firecracker SMP boot
+    name: Tier 1 — x86_64 kernel and usertest image (live boot requires KVM + Firecracker)
     needs: tier0-lint-and-unit
     runs-on: ubuntu-latest
 
@@ -150,18 +150,27 @@ jobs:
           cargo build --release --target x86_64-unknown-none
           ./scripts/create-image-x86_64.sh
 
-      - name: Run live 4-vCPU Firecracker x86_64 smoke and usertest (when KVM + Firecracker are available)
+      - name: Check live guest prerequisites
+        id: guest
         run: |
-          if [ ! -w /dev/kvm ]; then
-            echo "::notice::Skipping live Firecracker execution: /dev/kvm is unavailable on this runner."
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            reason='/dev/kvm is not readable and writable'
+          elif ! command -v curie-firecracker >/dev/null && ! command -v firecracker >/dev/null; then
+            reason='neither curie-firecracker nor firecracker is on PATH'
+          else
+            echo 'available=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! command -v curie-firecracker >/dev/null 2>&1 && ! command -v firecracker >/dev/null 2>&1; then
-            echo "::notice::Skipping live Firecracker execution: neither curie-firecracker nor firecracker is installed on PATH."
-            exit 0
-          fi
+          echo "::warning::Live Firecracker tests skipped: $reason"
+          echo "**Image build only.** Live Firecracker smoke and usertests skipped: $reason." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run live 4-vCPU Firecracker smoke and usertests
+        if: steps.guest.outputs.available == 'true'
+        shell: bash
+        run: |
           ./scripts/run_firecracker_x86_64.sh --no-rootfs --timeout 15
           ./scripts/run_firecracker_x86_64.sh --timeout 45
+          echo '**Live Firecracker passed:** 4-vCPU smoke and rootfs usertests.' >> "$GITHUB_STEP_SUMMARY"
 
   tier2-kani-verification:
     name: Tier 2 — Kani formal verification (libkernel invariants)
