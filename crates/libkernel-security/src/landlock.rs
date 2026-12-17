@@ -148,12 +148,17 @@ impl<T: Eq, const N: usize> Domain<T, N> {
     /// Check one nonempty v1 request. Rights may accumulate along a path
     /// within a layer, but each layer must independently grant its handled bits.
     pub fn allows(&self, target: &Object<T>, ancestors: &[T], request: u64) -> bool {
-        validate(request, FS_V1).is_ok()
-            && self
-                .layers
-                .iter()
-                .flatten()
-                .all(|layer| layer.allows(target, ancestors, request))
+        if validate(request, FS_V1).is_err() {
+            return false;
+        }
+        // restrict_self only appends. No layer can follow the first empty slot.
+        for slot in &self.layers {
+            let Some(layer) = slot else { break };
+            if !layer.allows(target, ancestors, request) {
+                return false;
+            }
+        }
+        true
     }
 }
 
