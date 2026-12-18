@@ -5,6 +5,8 @@ use std::{
     thread,
 };
 
+#[cfg(target_arch = "x86_64")]
+mod bhyve;
 mod capsicum;
 mod drm_prime;
 mod epoll;

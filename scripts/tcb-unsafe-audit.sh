@@ -36,6 +36,7 @@ AUDITED_CRATES=(
     "crates/libkernel-fs-tmpfs"
     "crates/moss-zfs-simd"
     "crates/moss-ostd"
+    "crates/moss-bhyve"
     "crates/moss-riscv64-virt"
 )
 

@@ -1028,6 +1028,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moss-bhyve"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libkernel-security",
+ "libkernel-vmm",
+]
+
+[[package]]
 name = "moss-macros"
 version = "0.1.0"
 dependencies = [

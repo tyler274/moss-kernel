@@ -1,0 +1,18 @@
+[package]
+name = "moss-bhyve"
+version = "0.1.0"
+edition = "2024"
+description = "One-process-per-VM userspace VMM for Moss /dev/kvm, sandboxed with Capsicum capability mode"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+libkernel-security = { path = "../libkernel-security" }
+libkernel-vmm = { path = "../libkernel-vmm" }
+
+[[bin]]
+name = "moss-bhyve"
+path = "src/main.rs"
+
+[lints]
+workspace = true
