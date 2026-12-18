@@ -189,6 +189,7 @@ impl FileOps for ZfsCharFileOps {
             ReplyStatus::InvalidArg => Err(KernelError::InvalidValue),
             ReplyStatus::ReadOnly => Err(FsError::PermissionDenied.into()),
             ReplyStatus::IoChecksum => Err(FsError::InvalidInput.into()),
+            ReplyStatus::Busy => Err(FsError::Busy.into()),
         }
     }
 }

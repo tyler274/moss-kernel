@@ -442,6 +442,39 @@ impl<D: BlockDevice> ZfsPool<D> {
         Ok(dataset)
     }
 
+    /// Derive the wrapping key `key` stands for on dataset `spec`, running PBKDF2 at most once,
+    /// so callers can open the dataset repeatedly with [`DatasetKey::Wrapping`].
+    ///
+    /// Returns `None` when `key` is [`DatasetKey::None`] or the dataset is unencrypted.
+    pub fn wrapping_key_for(
+        &self,
+        spec: &str,
+        key: DatasetKey<'_>,
+    ) -> Result<Option<WrappingKey>, ZfsError> {
+        let ds_path = spec.split_once('@').map_or(spec, |(d, _)| d);
+        let (dsl_dir_obj, inherited_pbkdf2) = self.resolve_dsl_dir(ds_path)?;
+        let ctx = self.mos_context();
+        let on_disk =
+            match OnDiskCryptoKey::load_for_dsl_dir(&self.dev, &self.mos, dsl_dir_obj, &ctx) {
+                Ok(on_disk) => on_disk,
+                Err(ZfsError::ZapKeyNotFound) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+        let wkey = match key {
+            DatasetKey::None => return Ok(None),
+            DatasetKey::Raw(raw) => WrappingKey::from_raw_slice(raw)?,
+            DatasetKey::Wrapping(wkey) => wkey.clone(),
+            DatasetKey::Passphrase(pass) => {
+                let (salt, iters) = match (on_disk.pbkdf2_salt, on_disk.pbkdf2_iters) {
+                    (Some(s), Some(i)) => (s, i),
+                    _ => inherited_pbkdf2.ok_or(ZfsError::MissingConfigField("pbkdf2salt"))?,
+                };
+                WrappingKey::from_passphrase(pass, salt, iters)?
+            }
+        };
+        Ok(Some(wkey))
+    }
+
     /// Open a dataset or snapshot by spec (`"pool"`, `"pool/child"`, `"pool/nested@snap1"`, etc.).
     ///
     /// For encrypted datasets/snapshots, unwraps `com.datto:crypto_key_obj` using `key`

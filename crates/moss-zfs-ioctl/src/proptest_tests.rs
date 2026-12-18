@@ -258,3 +258,18 @@ fn key_load_and_snapshot_validation_rules() {
     assert_eq!(rec_summaries[1].toname, "tank/fs@s2");
     assert_eq!(rec_summaries[1].fromguid, 0x1111);
 }
+
+#[test]
+fn reply_status_busy_roundtrips_as_ebusy() {
+    assert_eq!(ReplyStatus::Busy as u32, 16);
+    assert_eq!(ReplyStatus::from_raw(16), Ok(ReplyStatus::Busy));
+    let reply = ZfsIoctlReply {
+        cmd: ZfsIoctlCmd::UnloadKey,
+        seq: 7,
+        status: ReplyStatus::Busy,
+        txg: 0,
+        checksum_errors: 0,
+        bytes: 0,
+    };
+    assert_eq!(ZfsIoctlReply::decode(&reply.encode()), Ok(reply));
+}
