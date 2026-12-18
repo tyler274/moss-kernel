@@ -2,20 +2,21 @@
   "$comment": "Proof-hygiene ratchet. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Counts only go up; every approved escape needs a justification.",
   "counts": {
     "verus_proof_fns": 153,
-    "kani_harnesses": 177,
-    "loom_tests": 37,
-    "miri_tests": 643
+    "kani_harnesses": 181,
+    "loom_tests": 39,
+    "miri_tests": 664
   },
   "forbid_unsafe": {
-    "crates": 21,
-    "total_crates": 30,
-    "crate_pct": 70,
+    "crates": 22,
+    "total_crates": 31,
+    "crate_pct": 70.9,
     "forbid_crates": [
       "crates/libkernel-cpu",
       "crates/libkernel-fs-ext4",
       "crates/libkernel-fs-fat32",
       "crates/libkernel-fs-squashfs",
       "crates/libkernel-ftmr",
+      "crates/libkernel-ntsync",
       "crates/libkernel-pci",
       "crates/libkernel-perf",
       "crates/libkernel-proc",
@@ -237,6 +238,48 @@
       "code": "kani::assume(res_off <= 0x3000 && (res_off & 0xFF) == 0);",
       "count": 1,
       "justification": "Tractability bound: Places the reservation inside the modelled 16 KiB arena at the allocator's 256-byte granularity."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ntsync/src/kani_proofs.rs",
+      "code": "kani::assume(m.is_valid());",
+      "count": 1,
+      "justification": "Precondition: ObjState::new_mutex rejects (owner == 0) != (count == 0), so only is_valid mutex states exist; the harness proves every operation preserves that invariant from any such state."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ntsync/src/kani_proofs.rs",
+      "code": "kani::assume(matches!(s, ObjState::Sem { .. }));",
+      "count": 1,
+      "justification": "Input domain: Narrows the shared arbitrary-state generator to semaphores, the only kind the count <= max range property is about; mutexes and events are covered by the other harnesses."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ntsync/src/kani_proofs.rs",
+      "code": "kani::assume(next != 0);",
+      "count": 1,
+      "justification": "Precondition: Owner 0 means unowned in the ntsync ABI and NtsyncDevice::begin_wait rejects it with EINVAL before any acquisition, so the next waiter is always a nonzero TID."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ntsync/src/kani_proofs.rs",
+      "code": "kani::assume(owner != 0 && count != 0);",
+      "count": 1,
+      "justification": "Precondition: States the case being proved, a mutex held by a live owner; a valid owned mutex has owner != 0 and count >= 1, and MUTEX_KILL on an unowned mutex fails with EPERM and abandons nothing."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ntsync/src/kani_proofs.rs",
+      "code": "kani::assume(owner != 0);",
+      "count": 1,
+      "justification": "Precondition: NtsyncDevice::begin_wait rejects owner 0 with EINVAL before calling acquire_all, so WAIT_ALL only ever runs for a nonzero owner TID."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ntsync/src/kani_proofs.rs",
+      "code": "kani::assume(state.is_valid());",
+      "count": 1,
+      "justification": "Precondition: The object constructors reject sem count > max and mutex owner/count mismatch, so every live object satisfies is_valid; the harnesses prove operations preserve it from any such state."
     },
     {
       "kind": "kani::assume",
