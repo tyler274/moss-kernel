@@ -1005,16 +1005,17 @@ fn oracle_m3a_full_pool_datasets_snapshots_and_zpl_posix() {
             .open_dataset("encpass/child", DatasetKey::Wrapping(&wkey))
             .unwrap();
         assert!(child.crypt_key.is_some());
-        let wrong = pool
-            .wrapping_key_for(
+        // A wrong passphrase fails at the DSL crypto key unwrap, before any object set is read.
+        assert!(matches!(
+            pool.wrapping_key_for(
                 "encpass/child",
                 DatasetKey::Passphrase(b"not-the-passphrase"),
-            )
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            pool.open_dataset("encpass/child", DatasetKey::Wrapping(&wrong)),
+            ),
             Err(moss_zfs::ZfsError::MacVerificationFailed)
+        ));
+        assert!(matches!(
+            pool.wrapping_key_for("encpass/child", DatasetKey::None),
+            Ok(None)
         ));
     }
 }
