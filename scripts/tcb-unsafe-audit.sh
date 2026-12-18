@@ -10,6 +10,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-fs-ext4"
     "crates/libkernel-fs-fat32"
     "crates/libkernel-fs-squashfs"
+    "crates/libkernel-ntsync"
     "crates/libkernel-pci"
     "crates/libkernel-proc"
     "crates/libkernel-proc-vm"
