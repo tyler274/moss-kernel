@@ -6,6 +6,10 @@
 //! - [`inexact`]: Mid-Value Select with sliding tolerance and persistence
 //!   counters, plus the `COM/MON` comparator.
 //! - [`consensus`]: Byzantine `OM(1)` for `N = 4` and signed `SM(1)` for `N = 3`.
+//! - [`clock_sync`]: AS6802-style Fault-Tolerant Midpoint and clique detection
+//!   (`RT-M8.3`).
+//! - [`bus_guardian`]: per-channel arrival-window and byte-budget ingress
+//!   policing that records faults for the voter (`RT-M8.3`).
 //!
 //! Every transition and vote is a pure function of its inputs, so replicas
 //! that see the same inputs reach the same decision. Nothing here talks to
@@ -15,7 +19,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod bus_guardian;
 pub mod channel;
+pub mod clock_sync;
 pub mod consensus;
 pub mod exact;
 pub mod inexact;

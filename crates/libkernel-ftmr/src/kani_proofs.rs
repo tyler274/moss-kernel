@@ -1,6 +1,8 @@
 //! Bounded Kani formal verification proofs for `libkernel-ftmr` (`RT-M8.2`).
 
+use crate::bus_guardian::{Admission, BusGuardian, ChannelSlot, GuardianSchedule};
 use crate::channel::{ChannelId, ChannelSet};
+use crate::clock_sync::{CliqueVerdict, detect_clique, fault_tolerant_midpoint, tolerates};
 use crate::consensus::{Sm1View, om1_vector};
 use crate::exact::{ExactVote, majority, vote};
 use crate::inexact::{
@@ -268,4 +270,168 @@ fn kani_sm1_lieutenants_agree_after_relay() {
     if x == y {
         assert_eq!(l1.decide(0), x);
     }
+}
+
+/// Up to `f` readings (chosen by `faulty`) take arbitrary values; the rest are
+/// correct clocks. The midpoint must lie within the range of the correct ones.
+fn check_ftm_within_correct_clocks<const N: usize>() {
+    let f: usize = kani::any();
+    kani::assume(tolerates(N, f));
+    let readings: [i64; N] = kani::any();
+    let faulty: u16 = kani::any();
+    kani::assume(faulty.count_ones() as usize <= f && faulty < (1 << N));
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    for (i, &r) in readings.iter().enumerate() {
+        if faulty & (1 << i) == 0 {
+            lo = lo.min(r);
+            hi = hi.max(r);
+        }
+    }
+    let m = fault_tolerant_midpoint(&readings, f).unwrap();
+    assert!(lo <= m && m <= hi);
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn kani_ftm_within_correct_clocks_n4() {
+    check_ftm_within_correct_clocks::<4>();
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_ftm_within_correct_clocks_n7() {
+    check_ftm_within_correct_clocks::<7>();
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn kani_ftm_rejects_unmaskable_configs() {
+    let n: usize = kani::any();
+    let f: usize = kani::any();
+    kani::assume(n <= 4 && !tolerates(n, f));
+    let readings: [i64; 4] = kani::any();
+    assert_eq!(
+        fault_tolerant_midpoint(&readings[..n], f),
+        Err(crate::FtmrError::InvalidConfig)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn kani_clique_verdict_matches_synchronized_set() {
+    let readings: [i64; 4] = kani::any();
+    let local: usize = kani::any();
+    kani::assume(local < 4);
+    let r = detect_clique(&readings, local, 1, kani::any()).unwrap();
+    let in_set = r.synchronized & (1 << local) != 0;
+    assert!(r.synchronized < 1 << 4);
+    match r.verdict {
+        CliqueVerdict::Synchronized => assert!(in_set && r.synchronized_count() >= 3),
+        CliqueVerdict::LocalOutOfSync => assert!(!in_set && r.synchronized_count() >= 3),
+        CliqueVerdict::NoQuorum => assert!(r.synchronized_count() < 3),
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn kani_clique_correct_cluster_is_synchronized() {
+    // When the three correct clocks lie within `precision` of each other, every
+    // correct node is synchronised whatever the one faulty clock reads. The
+    // midpoint does not depend on reading order, so the correct clocks are
+    // taken sorted with the faulty clock last.
+    let a: i64 = kani::any();
+    let b: i64 = kani::any();
+    let c: i64 = kani::any();
+    kani::assume(a <= b && b <= c);
+    let precision: u64 = kani::any();
+    kani::assume(c.abs_diff(a) <= precision);
+    let readings = [a, b, c, kani::any()];
+    let r = detect_clique(&readings, 0, 1, precision).unwrap();
+    assert_eq!(r.verdict, CliqueVerdict::Synchronized);
+    assert_eq!(r.synchronized & 0b0111, 0b0111);
+}
+
+fn any_slot() -> ChannelSlot {
+    ChannelSlot {
+        start: kani::any(),
+        end: kani::any(),
+        budget: kani::any(),
+    }
+}
+
+fn any_schedule() -> GuardianSchedule<3> {
+    let schedule = GuardianSchedule::new(kani::any(), [any_slot(), any_slot(), any_slot()]);
+    kani::assume(schedule.is_ok());
+    schedule.unwrap()
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_babbler_frame_never_touches_other_channels() {
+    // From any reachable state, any frame from `babbler` leaves every other
+    // channel's window, budget usage, fault counters and latch unchanged.
+    let schedule = any_schedule();
+    let mut g = BusGuardian::any_reachable(schedule);
+    let before = g;
+    let babbler: usize = kani::any();
+    kani::assume(babbler < 3);
+    let _ = g.admit_at(babbler, kani::any(), kani::any(), kani::any());
+    assert_eq!(g.schedule(), before.schedule());
+    for ch in 0..3 {
+        if ch != babbler {
+            assert_eq!(g.channel(ch), before.channel(ch));
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_channel_outcome_depends_only_on_own_state() {
+    // Two guardians that agree on `victim`'s state but differ arbitrarily on
+    // every other channel (whatever babblers did to them) give `victim` the
+    // same admission and the same next state. With the previous harness, by
+    // induction no sequence of babbler frames changes what `victim` sees.
+    let schedule = any_schedule();
+    let mut g = BusGuardian::any_reachable(schedule);
+    let mut h = BusGuardian::any_reachable(schedule);
+    let victim: usize = kani::any();
+    kani::assume(victim < 3);
+    kani::assume(g.channel(victim) == h.channel(victim));
+    let cycle: u64 = kani::any();
+    let offset: u64 = kani::any();
+    let len: u32 = kani::any();
+    assert_eq!(
+        g.admit_at(victim, cycle, offset, len),
+        h.admit_at(victim, cycle, offset, len)
+    );
+    assert_eq!(g.channel(victim), h.channel(victim));
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_admitted_frames_respect_window_and_budget() {
+    let schedule = any_schedule();
+    let mut g = BusGuardian::any_reachable(schedule);
+    let ch: usize = kani::any();
+    kani::assume(ch < 3);
+    let slot = schedule.slot(ch).unwrap();
+    let before = *g.channel(ch).unwrap();
+    let cycle: u64 = kani::any();
+    let offset: u64 = kani::any();
+    match g.admit_at(ch, cycle, offset, kani::any()).unwrap() {
+        Admission::Admitted => {
+            assert!(slot.start <= offset && offset < slot.end);
+            assert!(cycle >= before.cycle());
+        }
+        Admission::Dropped(_) => {
+            let after = g.channel(ch).unwrap();
+            assert_eq!(
+                (after.used(), after.cycle()),
+                (before.used(), before.cycle())
+            );
+            assert!(after.is_faulted());
+        }
+    }
+    assert!(g.channel(ch).unwrap().used() <= slot.budget);
 }

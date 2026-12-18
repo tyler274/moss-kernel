@@ -1,6 +1,8 @@
 //! Property-based tests for `libkernel-ftmr` (`RT-M8.2`).
 
+use crate::bus_guardian::{BusGuardian, ChannelSlot, GuardianSchedule};
 use crate::channel::{ChannelId, ChannelSet};
+use crate::clock_sync::{CliqueVerdict, detect_clique, fault_tolerant_midpoint};
 use crate::consensus::{Sm1View, om1_vector};
 use crate::exact::{ExactVote, vote};
 use crate::inexact::{InexactConfig, InexactVote, MidValueSelectVoter, Tolerance, median3};
@@ -184,5 +186,141 @@ proptest! {
             }
         }
         prop_assert_eq!(l1.decide(0), l2.decide(0));
+    }
+}
+
+/// Spread between the slowest and fastest correct clock.
+fn precision(clocks: &[i64]) -> u64 {
+    let lo = clocks.iter().copied().min().unwrap();
+    let hi = clocks.iter().copied().max().unwrap();
+    hi.abs_diff(lo)
+}
+
+/// One resynchronisation round on `n = 3f + 1` nodes whose last `f` are
+/// Byzantine. Each correct node reads every correct clock with error at most
+/// `eps`, reads arbitrary per-receiver values from the faulty nodes, and
+/// adopts the Fault-Tolerant Midpoint.
+fn ftm_round(clocks: &[i64], f: usize, errors: &[i64], lies: &[i64]) -> Vec<i64> {
+    let correct = clocks.len();
+    let n = correct + f;
+    (0..correct)
+        .map(|me| {
+            let mut readings = Vec::with_capacity(n);
+            for (j, &c) in clocks.iter().enumerate() {
+                readings.push(if j == me { c } else { c + errors[me * n + j] });
+            }
+            for k in 0..f {
+                readings.push(lies[me * f + k]);
+            }
+            fault_tolerant_midpoint(&readings, f).unwrap()
+        })
+        .collect()
+}
+
+/// `(f, correct clocks, eps, rho, reading errors, Byzantine values, drift)`.
+type ConvergenceCase = (usize, Vec<i64>, i64, i64, Vec<i64>, Vec<i64>, Vec<i64>);
+
+fn convergence_case() -> impl Strategy<Value = ConvergenceCase> {
+    (1usize..=3, 0i64..=1_000, 0i64..=1_000).prop_flat_map(|(f, eps, rho)| {
+        let n = 3 * f + 1;
+        let correct = n - f;
+        (
+            Just(f),
+            proptest::collection::vec(-1_000_000_000i64..=1_000_000_000, correct),
+            Just(eps),
+            Just(rho),
+            proptest::collection::vec(-eps..=eps, correct * n * ROUNDS),
+            proptest::collection::vec(any::<i64>(), correct * f * ROUNDS),
+            proptest::collection::vec(-rho..=rho, correct * ROUNDS),
+        )
+    })
+}
+
+const ROUNDS: usize = 24;
+
+proptest! {
+    #[test]
+    fn ftm_lies_within_correct_clocks(
+        correct in proptest::collection::vec(any::<i64>(), 3..=10),
+        lies in proptest::collection::vec(any::<i64>(), 0..=3),
+    ) {
+        let f = lies.len().min((correct.len() - 1) / 2);
+        let mut readings = correct.clone();
+        readings.extend_from_slice(&lies[..f]);
+        let m = fault_tolerant_midpoint(&readings, f).unwrap();
+        prop_assert!(*correct.iter().min().unwrap() <= m && m <= *correct.iter().max().unwrap());
+    }
+
+    /// Precision at least halves per round up to reading error, drift and
+    /// rounding (`pi' <= pi / 2 + 2 eps + 2 rho + 1`), so it shrinks every
+    /// round until it reaches the `4 eps + 4 rho + 2` fixed point and stays
+    /// there, whatever the Byzantine clocks send.
+    #[test]
+    fn ftm_precision_shrinks_under_bounded_drift(
+        (f, mut clocks, eps, rho, errors, lies, drift) in convergence_case(),
+    ) {
+        let correct = clocks.len();
+        let n = correct + f;
+        let floor = (4 * eps + 4 * rho + 2) as u64;
+        for r in 0..ROUNDS {
+            let before = precision(&clocks);
+            clocks = ftm_round(
+                &clocks,
+                f,
+                &errors[r * correct * n..(r + 1) * correct * n],
+                &lies[r * correct * f..(r + 1) * correct * f],
+            );
+            for (c, d) in clocks.iter_mut().zip(&drift[r * correct..(r + 1) * correct]) {
+                *c += d;
+            }
+            let after = precision(&clocks);
+            prop_assert!(after <= before / 2 + (2 * eps + 2 * rho + 1) as u64);
+            if before > floor {
+                prop_assert!(after < before);
+            } else {
+                prop_assert!(after <= floor);
+            }
+        }
+        prop_assert!(precision(&clocks) <= floor);
+    }
+
+    #[test]
+    fn clique_detection_flags_split_clusters(
+        base in -1_000_000i64..1_000_000,
+        gap in 1_000u64..1_000_000,
+        jitter in proptest::collection::vec(0i64..10, 4),
+    ) {
+        // Two pairs `gap` apart: no `n - f = 3` clocks agree within 10 ticks.
+        let readings = [
+            base + jitter[0],
+            base + jitter[1],
+            base + gap as i64 + jitter[2],
+            base + gap as i64 + jitter[3],
+        ];
+        for local in 0..4 {
+            let r = detect_clique(&readings, local, 1, 10).unwrap();
+            prop_assert_eq!(r.verdict, CliqueVerdict::NoQuorum);
+        }
+    }
+
+    #[test]
+    fn babbler_never_changes_other_channel_outcomes(
+        babbler in 0usize..3,
+        offset in 1usize..3,
+        frames in proptest::collection::vec((any::<bool>(), 0u64..400, 0u32..80), 0..64),
+    ) {
+        let victim = (babbler + offset) % 3;
+        let s = |start, end| ChannelSlot { start, end, budget: 100 };
+        let schedule = GuardianSchedule::new(30, [s(0, 10), s(10, 20), s(20, 30)]).unwrap();
+        let mut shared = BusGuardian::new(schedule);
+        let mut alone = BusGuardian::new(schedule);
+        for (from_babbler, now, len) in frames {
+            if from_babbler {
+                let _ = shared.admit(babbler, now, len);
+            } else {
+                prop_assert_eq!(shared.admit(victim, now, len), alone.admit(victim, now, len));
+            }
+            prop_assert_eq!(shared.channel(victim), alone.channel(victim));
+        }
     }
 }
