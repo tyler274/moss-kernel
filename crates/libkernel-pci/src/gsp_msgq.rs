@@ -895,6 +895,17 @@ impl<'a> QueueView<'a> {
         Ok(())
     }
 
+    /// Overwrites one already-published entry. Host tests use this to patch
+    /// `rpc_result` after [`send_rpc`]; production code does not.
+    #[cfg(test)]
+    fn overwrite_entry(&mut self, slot: u32, entry: &[u8]) -> Result<(), MsgqError> {
+        self.buf
+            .get_mut(self.hdr.entry_range(slot))
+            .ok_or(MsgqError::Truncated)?
+            .copy_from_slice(entry);
+        Ok(())
+    }
+
     /// Copies whole entries starting at `start` into `out`, whose length
     /// selects the entry count (one snapshot the caller then validates).
     fn read_element(
@@ -918,14 +929,26 @@ impl<'a> QueueView<'a> {
 /// Enqueues one RPC through `cursor` into `queue`, using `scratch` (at least
 /// [`GSP_MSG_ELEMENT_MAX`] bytes) to build the element. The producer pointer
 /// is published only after the element bytes are in place.
+///
+/// `peer_rx` is the other direction's backing store. With
+/// [`MSGQ_FLAGS_SWAP_RX`] the consumer pointer this producer last observed
+/// lives there, not in `queue`'s own RX header: the command-queue producer
+/// reads GSP's `readPtr` from the status queue, and a status-queue producer
+/// reads the CPU's `readPtr` from the command queue. Pass `None` only when
+/// the peer has not published a pointer yet (the ring is treated as empty
+/// on the consumer side, so the first elements can still be queued).
 pub fn send_rpc(
     queue: &mut QueueView<'_>,
     cursor: &mut MsgqCursor,
+    peer_rx: Option<&QueueView<'_>>,
     scratch: &mut [u8],
     function: u32,
     payload: &[u8],
 ) -> Result<u32, MsgqError> {
     queue.check_cursor(cursor)?;
+    if let Some(peer) = peer_rx {
+        cursor.observe_read_ptr(peer.rx_read_ptr()?)?;
+    }
     let entries = element_entries(RPC_HEADER_SIZE + payload.len()) as u32;
     let (start, seq) = cursor.reserve_tx(entries)?;
     let n = encode_element(scratch, seq, function, payload)?;
@@ -934,6 +957,188 @@ pub fn send_rpc(
     cursor.commit_tx(n);
     queue.set_write_ptr(cursor.write_ptr)?;
     Ok(seq)
+}
+
+/// `NV_OK`. Any other `rpc_result` is a failed command, including on events.
+pub const NV_STATUS_OK: u32 = 0;
+
+/// Why one command/reply exchange stopped. The channel stays usable after
+/// [`RpcError::Status`] and [`RpcError::Timeout`]; a [`RpcError::Queue`]
+/// error means the element was not consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcError {
+    /// The element or a queue pointer failed validation.
+    Queue(MsgqError),
+    /// A reply arrived for `function` with a non-zero `NV_STATUS`.
+    Status {
+        /// Function the reply names.
+        function: u32,
+        /// Reported `NV_STATUS` (`rpc_result`).
+        status: u32,
+    },
+    /// No matching reply was among the `polled` elements drained.
+    Timeout {
+        /// Function the caller was waiting on.
+        function: u32,
+        /// Elements drained before giving up.
+        polled: u32,
+    },
+    /// The handshake is not in a phase that accepts another command.
+    Phase(BootPhase),
+}
+
+/// One command and the reply that matched it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RpcReply<'a> {
+    /// Sequence stamped on the command element.
+    pub seq: u32,
+    /// Function the reply carries (the command's function for a direct reply).
+    pub function: u32,
+    /// `NV_STATUS`; [`NV_STATUS_OK`] on success.
+    pub status: u32,
+    /// Reply payload after the RPC header.
+    pub payload: &'a [u8],
+}
+
+/// Copyable half of one [`await_reply`] wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RpcExpect {
+    /// Sequence stamped on the command this reply belongs to.
+    pub seq: u32,
+    /// Function that satisfies the wait.
+    pub function: u32,
+    /// Elements drained before the wait gives up.
+    pub max_messages: u32,
+}
+
+/// Drains `statq` until a reply with `expect.function` arrives, or
+/// `expect.max_messages` elements have been consumed.
+///
+/// The command itself was already queued with [`send_rpc`]; `expect.seq` is
+/// that element's sequence and is copied onto the [`RpcReply`]. Events
+/// (`function >= 0x1000`) are reported through `on_event` and do not satisfy
+/// the wait. A non-zero `rpc_result` fails the exchange the same way
+/// [`BootHandshake::on_message`] fails the boot, whether or not the function
+/// matches. `ack` receives the status consumer pointer after every consumed
+/// element so the caller can publish it in the command queue's RX header
+/// (swapped-RX).
+pub fn await_reply<'s, F>(
+    statq: &QueueView<'_>,
+    stat: &mut MsgqCursor,
+    reply_buf: &'s mut [u8],
+    expect: RpcExpect,
+    mut ack: impl FnMut(u32) -> Result<(), MsgqError>,
+    mut on_event: F,
+) -> Result<RpcReply<'s>, RpcError>
+where
+    F: FnMut(InboundRpc<'_>) -> Result<(), RpcError>,
+{
+    let mut polled = 0;
+    loop {
+        if polled >= expect.max_messages {
+            return Err(RpcError::Timeout {
+                function: expect.function,
+                polled,
+            });
+        }
+        let wp = statq.write_ptr().map_err(RpcError::Queue)?;
+        match recv_rpc(statq, stat, wp, reply_buf).map_err(RpcError::Queue)? {
+            None => {
+                return Err(RpcError::Timeout {
+                    function: expect.function,
+                    polled,
+                });
+            }
+            Some(msg) => {
+                polled += 1;
+                ack(stat.read_ptr()).map_err(RpcError::Queue)?;
+                if msg.rpc_result != NV_STATUS_OK {
+                    return Err(RpcError::Status {
+                        function: msg.function,
+                        status: msg.rpc_result,
+                    });
+                }
+                if msg.function == expect.function {
+                    return Ok(RpcReply {
+                        seq: expect.seq,
+                        function: msg.function,
+                        status: msg.rpc_result,
+                        payload: msg.payload,
+                    });
+                }
+                on_event(msg)?;
+            }
+        }
+    }
+}
+
+/// Where a checked Ada GSP image would sit, without copying it.
+///
+/// `image_len` is the `.fwimage` payload length and `signature_len` is the
+/// `.fwsignature_ad10x` length, both already extracted from one immutable
+/// snapshot (see `drivers::gpu::nvidia::boot::plan_ada`). This only checks
+/// that both payloads are non-empty and that the image, aligned down to
+/// 64 KiB below `boot_addr`, lies inside `wpr`. It does not load, write, or
+/// authenticate firmware, and it is not a `GSP_INIT_DONE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareHandoff {
+    /// VRAM address of the image slot.
+    pub image_addr: u64,
+    /// Image payload length in bytes.
+    pub image_len: u64,
+    /// Signature payload length in bytes.
+    pub signature_len: u64,
+}
+
+/// Why [`plan_ada_handoff`] refused a placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffError {
+    /// A payload length was zero or did not fit in `u64`.
+    Empty,
+    /// The image does not fit under `boot_addr` inside the WPR2 window.
+    Wpr,
+    /// Queues are past the point where a handoff may still be planned.
+    Phase(BootPhase),
+}
+
+/// Plans an Ada image slot inside `wpr` while the handshake is still
+/// [`BootPhase::QueuesReady`].
+///
+/// `boot_addr` is the exclusive image ceiling after the caller reserves the
+/// bootloader. The image is aligned down to 64 KiB, matching Nouveau's Ada
+/// placement. `wpr.start` must be 128 KiB aligned and non-zero, and
+/// `wpr.end` must be page-aligned at its top (`…fff`) and below 1 TiB, the
+/// same window `boot::plan_ada` accepts. No bytes are copied.
+pub fn plan_ada_handoff(
+    phase: BootPhase,
+    wpr: crate::nvidia::Wpr2Bounds,
+    boot_addr: u64,
+    image_len: usize,
+    signature_len: usize,
+) -> Result<FirmwareHandoff, HandoffError> {
+    if phase != BootPhase::QueuesReady {
+        return Err(HandoffError::Phase(phase));
+    }
+    if image_len == 0 || signature_len == 0 {
+        return Err(HandoffError::Empty);
+    }
+    let image_len = u64::try_from(image_len).map_err(|_| HandoffError::Empty)?;
+    let signature_len = u64::try_from(signature_len).map_err(|_| HandoffError::Empty)?;
+    let image_addr = boot_addr.checked_sub(image_len).ok_or(HandoffError::Wpr)? & !0xffff;
+    if wpr.start == 0
+        || wpr.start & 0x1ffff != 0
+        || wpr.end >= 1 << 40
+        || wpr.end & 0xfff != 0xfff
+        || boot_addr > wpr.end
+        || image_addr < wpr.start
+    {
+        return Err(HandoffError::Wpr);
+    }
+    Ok(FirmwareHandoff {
+        image_addr,
+        image_len,
+        signature_len,
+    })
 }
 
 /// Copies the next element out of `queue` into `scratch` and validates it.
@@ -1152,7 +1357,7 @@ mod tests {
         let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
         let big = vec![0x5a; 2 * GSP_MSG_ENTRY_SIZE];
         for round in 0u32..6 {
-            let seq = send_rpc(&mut q, &mut tx, &mut scratch, 0x1000 + round, &big).unwrap();
+            let seq = send_rpc(&mut q, &mut tx, None, &mut scratch, 0x1000 + round, &big).unwrap();
             assert_eq!(seq, round);
             let wp = q.write_ptr().unwrap();
             let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
@@ -1176,11 +1381,11 @@ mod tests {
         let mut tx = MsgqCursor::new(q.hdr.msg_count).unwrap();
         let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
         for _ in 0..6 {
-            send_rpc(&mut q, &mut tx, &mut scratch, 0, &[]).unwrap();
+            send_rpc(&mut q, &mut tx, None, &mut scratch, 0, &[]).unwrap();
         }
         let before = tx;
         assert_eq!(
-            send_rpc(&mut q, &mut tx, &mut scratch, 0, &[]),
+            send_rpc(&mut q, &mut tx, None, &mut scratch, 0, &[]),
             Err(MsgqError::QueueFull)
         );
         assert_eq!(tx, before);
@@ -1201,7 +1406,7 @@ mod tests {
         let mut q = QueueView::init_tx(&mut store).unwrap();
         let mut tx = MsgqCursor::new(q.hdr.msg_count).unwrap();
         let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
-        send_rpc(&mut q, &mut tx, &mut scratch, 0x1001, &[]).unwrap();
+        send_rpc(&mut q, &mut tx, None, &mut scratch, 0x1001, &[]).unwrap();
         let wp = q.write_ptr().unwrap();
         let slot0 = q.hdr.entry_range(0);
 
@@ -1227,7 +1432,7 @@ mod tests {
         assert_eq!((rx.read_ptr, rx.seq), (1, 1));
 
         let mut small = vec![0; 16];
-        send_rpc(&mut q, &mut tx, &mut scratch, 0x1001, &[]).unwrap();
+        send_rpc(&mut q, &mut tx, None, &mut scratch, 0x1001, &[]).unwrap();
         let wp = q.write_ptr().unwrap();
         assert_eq!(
             recv_rpc(&q, &mut rx, wp, &mut small),
@@ -1246,7 +1451,7 @@ mod tests {
         wrong.write_ptr = q.hdr().msg_count + 4;
         let before = wrong;
         assert_eq!(
-            send_rpc(&mut q, &mut wrong, &mut scratch, 0, &[]),
+            send_rpc(&mut q, &mut wrong, None, &mut scratch, 0, &[]),
             Err(MsgqError::CursorMismatch)
         );
         assert_eq!(
@@ -1264,7 +1469,7 @@ mod tests {
         let mut tx = q.cursor().unwrap();
         let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
         let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
-        send_rpc(&mut q, &mut tx, &mut scratch, 0x1001, &[]).unwrap();
+        send_rpc(&mut q, &mut tx, None, &mut scratch, 0x1001, &[]).unwrap();
         // Replay seq 0 (already consumed below) ahead of seq 1.
         let replay = scratch[..GSP_MSG_ENTRY_SIZE].to_vec();
         let mut rx = q.cursor().unwrap();
@@ -1272,10 +1477,10 @@ mod tests {
         assert_eq!(recv_rpc(&q, &mut rx, wp, &mut out).unwrap().unwrap().seq, 0);
         let mut replay_tx = tx;
         replay_tx.seq = 0;
-        send_rpc(&mut q, &mut replay_tx, &mut scratch, 0x1001, &[]).unwrap();
+        send_rpc(&mut q, &mut replay_tx, None, &mut scratch, 0x1001, &[]).unwrap();
         assert_eq!(&q.buf[q.hdr.entry_range(1)], &replay[..]);
         tx.write_ptr = replay_tx.write_ptr;
-        send_rpc(&mut q, &mut tx, &mut scratch, 0x1006, b"x").unwrap();
+        send_rpc(&mut q, &mut tx, None, &mut scratch, 0x1006, b"x").unwrap();
         let wp = q.write_ptr().unwrap();
         let rpc = recv_rpc(&q, &mut rx, wp, &mut out).unwrap().unwrap();
         assert_eq!((rpc.seq, rpc.function, rpc.payload), (1, 0x1006, &b"x"[..]));
@@ -1284,7 +1489,7 @@ mod tests {
         // Only a stale element published: skipped, ring reads as empty.
         let mut replay_tx = tx;
         replay_tx.seq = 1;
-        send_rpc(&mut q, &mut replay_tx, &mut scratch, 0x1001, &[]).unwrap();
+        send_rpc(&mut q, &mut replay_tx, None, &mut scratch, 0x1001, &[]).unwrap();
         let wp = q.write_ptr().unwrap();
         assert_eq!(recv_rpc(&q, &mut rx, wp, &mut out), Ok(None));
         assert_eq!((rx.read_ptr, rx.seq), (4, 2));
@@ -1292,7 +1497,7 @@ mod tests {
         // A sequence from the future is corruption, not a replay.
         let mut ahead = replay_tx;
         ahead.seq = 9;
-        send_rpc(&mut q, &mut ahead, &mut scratch, 0x1001, &[]).unwrap();
+        send_rpc(&mut q, &mut ahead, None, &mut scratch, 0x1001, &[]).unwrap();
         let wp = q.write_ptr().unwrap();
         assert_eq!(
             recv_rpc(&q, &mut rx, wp, &mut out),
@@ -1315,6 +1520,312 @@ mod tests {
         }
     }
 
+    /// Writes `rpc_result` on an encoded element and reseals the checksum.
+    fn with_status(elem: &mut [u8], status: u32) {
+        elem[0x40..0x44].copy_from_slice(&status.to_le_bytes());
+        reseal(elem);
+    }
+
+    #[test]
+    fn swapped_rx_pointers_cross_both_directions() {
+        let mut cmd_store = queue();
+        let mut stat_store = queue();
+        let mut cmdq = QueueView::init_tx(&mut cmd_store).unwrap();
+        let mut statq = QueueView::init_tx(&mut stat_store).unwrap();
+        assert_eq!(cmdq.hdr().flags & MSGQ_FLAGS_SWAP_RX, MSGQ_FLAGS_SWAP_RX);
+        assert_eq!(statq.hdr().flags & MSGQ_FLAGS_SWAP_RX, MSGQ_FLAGS_SWAP_RX);
+        let mut cpu_tx = cmdq.cursor().unwrap();
+        let mut gsp_rx = cmdq.cursor().unwrap();
+        let mut gsp_tx = statq.cursor().unwrap();
+        let mut cpu_rx = statq.cursor().unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
+
+        // Command direction: GSP's read pointer is published in the status
+        // queue's RX header, which is what the CPU producer observes.
+        // Fill every free slot so the next command needs that pointer.
+        for n in 0..cpu_tx.free() {
+            let body: &[u8] = if n == 0 { b"sys" } else { b"pad" };
+            send_rpc(&mut cmdq, &mut cpu_tx, Some(&statq), &mut scratch, 72, body).unwrap();
+        }
+        assert_eq!(cmdq.rx_read_ptr().unwrap(), 0, "own RX header stays unused");
+        assert_eq!(
+            send_rpc(
+                &mut cmdq,
+                &mut cpu_tx,
+                Some(&statq),
+                &mut scratch,
+                73,
+                b"more"
+            ),
+            Err(MsgqError::QueueFull)
+        );
+        let mut saw_sys = false;
+        while let Some(rpc) =
+            recv_rpc(&cmdq, &mut gsp_rx, cmdq.write_ptr().unwrap(), &mut out).unwrap()
+        {
+            saw_sys |= rpc.payload == b"sys";
+            assert!(rpc.payload == b"sys" || rpc.payload == b"pad");
+        }
+        assert!(saw_sys);
+        statq.set_rx_read_ptr(gsp_rx.read_ptr()).unwrap();
+        assert_eq!(statq.rx_read_ptr().unwrap(), gsp_rx.read_ptr());
+        assert_eq!(cmdq.rx_read_ptr().unwrap(), 0);
+        send_rpc(
+            &mut cmdq,
+            &mut cpu_tx,
+            Some(&statq),
+            &mut scratch,
+            73,
+            b"reg",
+        )
+        .unwrap();
+        assert_eq!(cpu_tx.read_ptr(), gsp_rx.read_ptr());
+
+        // Status direction: the CPU's read pointer is published in the
+        // command queue's RX header, which is what the GSP producer observes.
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            Some(&cmdq),
+            &mut scratch,
+            0x1006,
+            b"log",
+        )
+        .unwrap();
+        let rpc = recv_rpc(&statq, &mut cpu_rx, statq.write_ptr().unwrap(), &mut out)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rpc.payload, b"log");
+        cmdq.set_rx_read_ptr(cpu_rx.read_ptr()).unwrap();
+        assert_eq!(cmdq.rx_read_ptr().unwrap(), cpu_rx.read_ptr());
+        assert_eq!(statq.rx_read_ptr().unwrap(), gsp_rx.read_ptr());
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            Some(&cmdq),
+            &mut scratch,
+            0x1001,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(gsp_tx.read_ptr(), cpu_rx.read_ptr());
+
+        // A pointer parked in the producer's own RX header is not the one
+        // the peer published, so reading it does not see the slot the
+        // consumer already released.
+        assert_ne!(cmdq.rx_read_ptr().unwrap(), gsp_rx.read_ptr());
+        let mut stale = cpu_tx;
+        stale.observe_read_ptr(cmdq.rx_read_ptr().unwrap()).unwrap();
+        assert_ne!(stale.read_ptr(), gsp_rx.read_ptr());
+    }
+
+    #[test]
+    fn transact_matches_reply_and_reports_status_and_timeout() {
+        let mut cmd_store = queue();
+        let mut stat_store = queue();
+        let mut cmdq = QueueView::init_tx(&mut cmd_store).unwrap();
+        let mut statq = QueueView::init_tx(&mut stat_store).unwrap();
+        let mut cpu_tx = cmdq.cursor().unwrap();
+        let mut cpu_rx = statq.cursor().unwrap();
+        let mut gsp_tx = statq.cursor().unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        let mut reply = vec![0; GSP_MSG_ELEMENT_MAX];
+
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            Some(&cmdq),
+            &mut scratch,
+            0x1006,
+            b"log",
+        )
+        .unwrap();
+        with_status(&mut scratch[..GSP_MSG_ENTRY_SIZE], NV_STATUS_OK);
+        statq
+            .overwrite_entry(
+                gsp_tx.write_ptr().wrapping_sub(1),
+                &scratch[..GSP_MSG_ENTRY_SIZE],
+            )
+            .unwrap();
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            Some(&cmdq),
+            &mut scratch,
+            NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
+            b"ok",
+        )
+        .unwrap();
+        with_status(&mut scratch[..GSP_MSG_ENTRY_SIZE], NV_STATUS_OK);
+        statq
+            .overwrite_entry(
+                gsp_tx.write_ptr().wrapping_sub(1),
+                &scratch[..GSP_MSG_ENTRY_SIZE],
+            )
+            .unwrap();
+
+        let seq = send_rpc(
+            &mut cmdq,
+            &mut cpu_tx,
+            Some(&statq),
+            &mut scratch,
+            NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
+            b"reg",
+        )
+        .unwrap();
+        let mut saw_log = false;
+        let mut ack = 0;
+        let got = await_reply(
+            &statq,
+            &mut cpu_rx,
+            &mut reply,
+            RpcExpect {
+                seq,
+                function: NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
+                max_messages: 4,
+            },
+            |read_ptr| {
+                ack = read_ptr;
+                Ok(())
+            },
+            |ev| {
+                saw_log = ev.function == 0x1006 && ev.payload == b"log";
+                Ok(())
+            },
+        )
+        .unwrap();
+        cmdq.set_rx_read_ptr(ack).unwrap();
+        assert!(saw_log);
+        assert_eq!(got.function, NV_VGPU_MSG_FUNCTION_SET_REGISTRY);
+        assert_eq!(got.status, NV_STATUS_OK);
+        let payload = got.payload.to_vec();
+        assert_eq!(payload, b"ok");
+        assert_eq!(cmdq.rx_read_ptr().unwrap(), cpu_rx.read_ptr());
+        assert_ne!(cmdq.rx_read_ptr().unwrap(), 0);
+
+        // A non-zero status on the matching function fails without looking
+        // like a timeout, and the pointer still advances past the element.
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            Some(&cmdq),
+            &mut scratch,
+            NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
+            b"no",
+        )
+        .unwrap();
+        with_status(&mut scratch[..GSP_MSG_ENTRY_SIZE], 0x55);
+        statq
+            .overwrite_entry(
+                gsp_tx.write_ptr().wrapping_sub(1),
+                &scratch[..GSP_MSG_ENTRY_SIZE],
+            )
+            .unwrap();
+        let before = cpu_rx.read_ptr();
+        let seq = send_rpc(
+            &mut cmdq,
+            &mut cpu_tx,
+            Some(&statq),
+            &mut scratch,
+            NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
+            &[],
+        )
+        .unwrap();
+        let mut ack = 0;
+        let err = await_reply(
+            &statq,
+            &mut cpu_rx,
+            &mut reply,
+            RpcExpect {
+                seq,
+                function: NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
+                max_messages: 2,
+            },
+            |read_ptr| {
+                ack = read_ptr;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        cmdq.set_rx_read_ptr(ack).unwrap();
+        assert_eq!(
+            err,
+            RpcError::Status {
+                function: NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
+                status: 0x55,
+            }
+        );
+        assert!(cpu_rx.read_ptr() > before);
+        assert_eq!(cmdq.rx_read_ptr().unwrap(), cpu_rx.read_ptr());
+
+        // Nothing queued: the wait stops without consuming a sequence.
+        let seq_before = cpu_rx.seq();
+        assert_eq!(
+            await_reply(
+                &statq,
+                &mut cpu_rx,
+                &mut reply,
+                RpcExpect {
+                    seq: cpu_tx.seq(),
+                    function: NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
+                    max_messages: 1,
+                },
+                |_| Ok(()),
+                |_| Ok(()),
+            ),
+            Err(RpcError::Timeout {
+                function: NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
+                polled: 0,
+            })
+        );
+        assert_eq!(cpu_rx.seq(), seq_before);
+    }
+
+    #[test]
+    fn ada_handoff_checks_wpr_and_refuses_later_phases() {
+        use crate::nvidia::Wpr2Bounds;
+        let wpr = Wpr2Bounds {
+            start: 0x20000,
+            end: 0x5ffff,
+        };
+        let plan = plan_ada_handoff(BootPhase::QueuesReady, wpr, 0x30000, 32, 16).unwrap();
+        assert_eq!(plan.image_addr, wpr.start);
+        assert_eq!((plan.image_len, plan.signature_len), (32, 16));
+        assert_eq!(
+            plan_ada_handoff(BootPhase::QueuesReady, wpr, 0x30000, 0, 16),
+            Err(HandoffError::Empty)
+        );
+        assert_eq!(
+            plan_ada_handoff(BootPhase::QueuesReady, wpr, 0x30000, 32, 0),
+            Err(HandoffError::Empty)
+        );
+        assert_eq!(
+            plan_ada_handoff(BootPhase::WaitingInitDone, wpr, 0x30000, 32, 16),
+            Err(HandoffError::Phase(BootPhase::WaitingInitDone))
+        );
+        for ceiling in [1, wpr.start + 31, wpr.end + 1, u64::MAX] {
+            assert_eq!(
+                plan_ada_handoff(BootPhase::QueuesReady, wpr, ceiling, 32, 16),
+                Err(HandoffError::Wpr),
+                "ceiling {ceiling:#x}"
+            );
+        }
+        for start in [0, 1, 0x80000] {
+            assert_eq!(
+                plan_ada_handoff(
+                    BootPhase::QueuesReady,
+                    Wpr2Bounds { start, ..wpr },
+                    0x30000,
+                    32,
+                    16
+                ),
+                Err(HandoffError::Wpr)
+            );
+        }
+    }
+
     #[test]
     fn handshake_happy_path_through_synthetic_queue() {
         let mut cmd_store = queue();
@@ -1326,6 +1837,7 @@ mod tests {
         send_rpc(
             &mut cmdq,
             &mut cmd,
+            None,
             &mut scratch,
             NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
             &[0; 64],
@@ -1334,6 +1846,7 @@ mod tests {
         send_rpc(
             &mut cmdq,
             &mut cmd,
+            None,
             &mut scratch,
             NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
             &[0; 16],
@@ -1355,6 +1868,7 @@ mod tests {
         send_rpc(
             &mut statq,
             &mut gsp_tx,
+            None,
             &mut scratch,
             NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT,
             b"hi",
@@ -1363,6 +1877,7 @@ mod tests {
         send_rpc(
             &mut statq,
             &mut gsp_tx,
+            None,
             &mut scratch,
             NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
             &seq_payload,
@@ -1371,6 +1886,7 @@ mod tests {
         send_rpc(
             &mut statq,
             &mut gsp_tx,
+            None,
             &mut scratch,
             NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
             &[],

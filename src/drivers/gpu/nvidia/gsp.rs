@@ -2,7 +2,11 @@
 //! queue transport.
 //!
 //! Framing and validation live in `libkernel::pci::gsp_msgq` so they are host
-//! tested and Kani checked; this module only owns the DMA buffers.
+//! tested and Kani checked; this module only owns the DMA buffers. Firmware
+//! is never stored here. A caller that already holds a user-supplied image
+//! checks it with [`gsp_msgq::plan_ada_handoff`] before any WPR2 write. That
+//! check does not load, start, or authenticate the image, and it is not a
+//! `GSP_INIT_DONE`.
 
 use alloc::vec;
 use core::{
@@ -131,6 +135,7 @@ impl GspRpcChannel {
         let seq = gsp_msgq::send_rpc(
             &mut statq,
             &mut producer,
+            None,
             &mut scratch,
             NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
             &[],
