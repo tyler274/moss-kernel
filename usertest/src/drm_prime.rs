@@ -7,6 +7,7 @@ const DRM_IOCTL_PRIME_FD_TO_HANDLE: libc::Ioctl = 0xC00C_642Eu32 as libc::Ioctl;
 const DRM_IOCTL_MODE_CREATE_DUMB: libc::Ioctl = 0xC020_64B2u32 as libc::Ioctl;
 const DRM_IOCTL_MODE_MAP_DUMB: libc::Ioctl = 0xC010_64B3u32 as libc::Ioctl;
 const DRM_IOCTL_MODE_DESTROY_DUMB: libc::Ioctl = 0xC004_64B4u32 as libc::Ioctl;
+const DRM_IOCTL_GEM_CLOSE: libc::Ioctl = 0x4008_6409u32 as libc::Ioctl;
 
 const DRM_CAP_PRIME: u64 = 5;
 const DRM_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
@@ -37,6 +38,12 @@ struct DrmModeCreateDumb {
     handle: u32,
     pitch: u32,
     size: u64,
+}
+
+#[repr(C)]
+struct DrmGemClose {
+    handle: u32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -244,6 +251,64 @@ fn test_drm_prime_dma_buf_export_import() {
         libc::close(dmabuf);
     }
 }
+
+fn test_drm_prime_close_fd_before_handle() {
+    if !std::path::Path::new("/dev/dri/card0").exists() {
+        unsafe { libc::_exit(77) };
+    }
+    unsafe {
+        let card = open_card();
+        let mut dumb = DrmModeCreateDumb {
+            height: 16,
+            width: 16,
+            bpp: 32,
+            ..Default::default()
+        };
+        assert_eq!(
+            libc::ioctl(card, DRM_IOCTL_MODE_CREATE_DUMB, &raw mut dumb),
+            0
+        );
+        let len = dumb.size as usize;
+        let gem = map_handle(card, dumb.handle, len);
+        *gem.add(3) = 0xA5A5_0003;
+
+        // Closing the dma-buf first leaves the GEM handle usable.
+        let dmabuf = export(card, dumb.handle, DRM_CLOEXEC | DRM_RDWR);
+        assert_eq!(libc::close(dmabuf), 0);
+        assert_eq!(import(card, dmabuf), Err(libc::EBADF));
+        assert_eq!(*gem.add(3), 0xA5A5_0003);
+        let again = map_handle(card, dumb.handle, len);
+        assert_eq!(*again.add(3), 0xA5A5_0003);
+        libc::munmap(again.cast(), len);
+
+        // A closed handle cannot be exported or closed again.
+        libc::munmap(gem.cast(), len);
+        let mut close = DrmGemClose {
+            handle: dumb.handle,
+            pad: 0,
+        };
+        assert_eq!(libc::ioctl(card, DRM_IOCTL_GEM_CLOSE, &raw mut close), 0);
+        let mut stale = DrmPrimeHandle {
+            handle: dumb.handle,
+            flags: DRM_CLOEXEC,
+            fd: -1,
+        };
+        assert_eq!(
+            libc::ioctl(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &raw mut stale),
+            -1
+        );
+        assert_eq!(errno(), libc::ENOENT);
+        assert_eq!(libc::ioctl(card, DRM_IOCTL_GEM_CLOSE, &raw mut close), -1);
+        assert_eq!(errno(), libc::EINVAL);
+
+        libc::close(card);
+    }
+}
+
+register_test!(
+    test_drm_prime_close_fd_before_handle,
+    skip_if_unavailable: "no /dev/dri/card0 display backend"
+);
 
 register_test!(
     test_drm_prime_dma_buf_export_import,
