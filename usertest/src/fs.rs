@@ -50,6 +50,9 @@ fn test_zfs_mount_rejects_unsupported_data() {
             c"head=pool/child,keyfd=3",
             c"head=,keyfd=-1",
             c"head=pool/child,head=pool/other",
+            c"dataset=pool/child,dataset=pool/other",
+            c"dataset=",
+            c"dataset=pool/child,ro",
             c"\xff",
             c"",
         ] {

@@ -12,6 +12,20 @@ impl UserCStr {
     }
 
     pub async fn copy_from_user(self, buf: &mut [u8]) -> Result<&str> {
+        let bytes = self.copy_bytes_from_user(buf).await?;
+        let cstr = CStr::from_bytes_with_nul(&buf[..bytes + 1]).unwrap();
+
+        Ok(cstr.to_str().unwrap())
+    }
+
+    /// Copies the string without requiring UTF-8, returning its bytes
+    /// excluding the terminating NUL.
+    pub async fn copy_raw_from_user(self, buf: &mut [u8]) -> Result<&[u8]> {
+        let len = self.copy_bytes_from_user(buf).await?;
+        Ok(&buf[..len])
+    }
+
+    async fn copy_bytes_from_user(self, buf: &mut [u8]) -> Result<usize> {
         // Ensure null-filled buffer.
         buf.fill(0);
 
@@ -25,8 +39,6 @@ impl UserCStr {
             return Err(KernelError::BufferFull);
         }
 
-        let cstr = CStr::from_bytes_with_nul(&buf[..len + 1]).unwrap();
-
-        Ok(cstr.to_str().unwrap())
+        Ok(len)
     }
 }

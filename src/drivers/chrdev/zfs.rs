@@ -54,6 +54,14 @@ fn check_zfs_cmd_privilege(cmd: ZfsIoctlCmd) -> Result<()> {
         return Ok(());
     }
     let caller = current_work();
+    // Key material may only be handed over from the initial user namespace.
+    if matches!(cmd, ZfsIoctlCmd::LoadKey | ZfsIoctlCmd::UnloadKey)
+        && caller
+            .in_user_ns
+            .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return Err(KernelError::NotPermitted);
+    }
     let creds = caller.creds.lock_save_irq();
     let euid: u32 = creds.euid().into();
     if euid == 0 || creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN) {

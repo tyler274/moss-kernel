@@ -137,9 +137,10 @@ pub async fn sys_mount(
         let data = if data.is_null() {
             ""
         } else {
-            UserCStr::from_ptr(TUA::<c_char>::from_value(data.value()))
-                .copy_from_user(&mut data_buf)
-                .await?
+            let raw = UserCStr::from_ptr(TUA::<c_char>::from_value(data.value()))
+                .copy_raw_from_user(&mut data_buf)
+                .await?;
+            core::str::from_utf8(raw).map_err(|_| KernelError::OpNotSupported)?
         };
 
         // Only an explicit, privileged read-only source may name multiple raw devices.
