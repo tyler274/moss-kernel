@@ -3,6 +3,7 @@ exclude = [
     "crates/moss-zfs",
     "crates/moss-zfs-ioctl",
     "crates/moss-zfs-simd",
+    "crates/moss-riscv64-virt",
 ]
 members = [
     "crates/libkernel-core",

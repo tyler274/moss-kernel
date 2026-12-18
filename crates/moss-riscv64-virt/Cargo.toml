@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "moss-riscv64-virt"
+version = "0.1.0"
+edition = "2024"
+description = "S-mode riscv64gc bring-up for QEMU virt on OpenSBI: SBI console, HSM SMP and an Sv39 W^X identity map"
+license = "MIT"
+
+[[bin]]
+name = "moss-riscv64-virt"
+test = false
+bench = false
+
+[dependencies]
+libkernel-riscv64 = { path = "../libkernel-riscv64" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

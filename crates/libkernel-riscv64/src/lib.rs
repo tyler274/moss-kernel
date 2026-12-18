@@ -189,4 +189,30 @@ mod tests {
             Err(RiscvMmuError::InvalidSbiParam)
         );
     }
+
+    #[test]
+    fn sbi_spec_version_decode() {
+        use crate::sbi::SbiSpecVersion;
+
+        // OpenSBI reporting SBI v3.0 and v0.2.
+        let v3 = SbiSpecVersion::from_raw(0x0300_0000).unwrap();
+        assert_eq!((v3.major, v3.minor), (3, 0));
+        assert!(v3.at_least(2, 0));
+        assert!(v3.at_least(3, 0));
+        assert!(!v3.at_least(3, 1));
+        let v02 = SbiSpecVersion::from_raw(0x0000_0002).unwrap();
+        assert_eq!((v02.major, v02.minor), (0, 2));
+        assert!(!v02.at_least(1, 0));
+        // Bit 31 is reserved and must be zero.
+        assert_eq!(
+            SbiSpecVersion::from_raw(0x8000_0000),
+            Err(RiscvMmuError::InvalidSbiParam)
+        );
+        assert_eq!(
+            SbiSpecVersion::from_raw(1 << 40),
+            Err(RiscvMmuError::InvalidSbiParam)
+        );
+        assert_eq!(SbiExtensionId::DebugConsole.raw(), 0x4442_434E);
+        assert_eq!(SbiExtensionId::Srst.raw(), 0x5352_5354);
+    }
 }
