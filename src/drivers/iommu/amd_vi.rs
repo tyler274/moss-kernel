@@ -721,11 +721,13 @@ pub fn attach_domain(bdf: PciBdf, domain: &AmdViDomain, read: bool, write: bool)
         .map_err(domain_err_to_kernel)?;
     if let Err(e) = write_dte_all(devid, dte) {
         // A partial DTE update may have reached some units, so block the device
-        // rather than leaving it half-bound.
-        if let Some(blocked) = Dte::blocked(PASSTHROUGH_DOMAIN_ID) {
-            let _ = write_dte_all(devid, blocked);
+        // rather than leaving it half-bound. If blocking fails too, a unit may
+        // still translate through this domain: keep the binding so that
+        // dropping the domain revokes it again or leaks its page tables.
+        let blocked = Dte::blocked(PASSTHROUGH_DOMAIN_ID).ok_or(KernelError::InvalidValue)?;
+        if write_dte_all(devid, blocked).is_ok() {
+            let _ = domains.unbind(devid, domain.domain_id);
         }
-        let _ = domains.unbind(devid, domain.domain_id);
         return Err(e);
     }
     Ok(())
