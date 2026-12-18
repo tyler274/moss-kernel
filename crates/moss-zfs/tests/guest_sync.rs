@@ -31,8 +31,11 @@ fn guest_sync_survives_restart() {
 
 /// Loads the fixture key over `/dev/zfs`, writes and fsyncs a file on an encrypted
 /// child dataset, kills the VM, verifies after a fresh boot, then checks the image
-/// with OpenZFS `zdb -e -bbcc` and `zdb -e -d`. Also requires gcc and OpenZFS
-/// `zdb`, plus `MOSS_ZFS_ORACLE_DIR` (default `/tmp/curie-zfs-oracle-fixtures-v2`).
+/// with OpenZFS `zdb -e -bbcc` and `zdb -e -d` and reads the file back through
+/// OpenZFS. The keys are the test-only ones `curie-zfs-oracle generate` writes
+/// next to the images. Also requires gcc, OpenZFS `zdb`, `curie-zfs-oracle`
+/// (or `CURIE_ZFS_ORACLE`) and `MOSS_ZFS_ORACLE_DIR` (default
+/// `/tmp/curie-zfs-oracle-fixtures-v2`).
 #[test]
 #[ignore = "requires Firecracker, OpenZFS fixtures and a built x86_64 Moss kernel"]
 fn guest_encrypted_child_survives_restart() {
@@ -74,6 +77,72 @@ fn guest_encrypted_child_survives_restart() {
                 );
             }
         }
+        openzfs_reads_sentinel(&out, pool, format, &fixtures.join(key));
         std::fs::remove_dir_all(&out).unwrap();
     }
+}
+
+/// What `enc_init.c` writes to `/pool/moss-sentinel` on the encrypted child.
+const SENTINEL: &[u8] = b"moss-encrypted-zfs-restart";
+
+/// Reads the guest-written sentinel back through OpenZFS on the host, once with
+/// `zdb -K ... -r` and once with `zfs load-key` and `zfs mount -a` inside the
+/// unprivileged `curie-zfs-oracle` VM, which also scrubs the pool.
+fn openzfs_reads_sentinel(out: &std::path::Path, pool: &str, format: &str, key: &std::path::Path) {
+    // zdb takes a raw key as a file path and a passphrase as the argument itself.
+    let key_arg = if format == "raw" {
+        key.as_os_str().to_owned()
+    } else {
+        std::fs::read_to_string(key).unwrap().trim_end().into()
+    };
+    let copy = out.join("sentinel");
+    let zdb = Command::new("zdb")
+        .args(["-e", "-p"])
+        .arg(out)
+        .arg("-K")
+        .arg(key_arg)
+        .args(["-r", &format!("{pool}/child"), "moss-sentinel"])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(
+        zdb.status.success(),
+        "{pool}: zdb -r failed:\n{}",
+        String::from_utf8_lossy(&zdb.stderr)
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), SENTINEL, "{pool}: zdb -r");
+
+    let oracle = std::env::var("CURIE_ZFS_ORACLE").unwrap_or_else(|_| "curie-zfs-oracle".into());
+    let report = out.join("verify-report.json");
+    let mut cmd = Command::new(oracle);
+    cmd.arg("verify")
+        .arg(out.join(format!("{pool}.img")))
+        .args(["--pool-name", pool])
+        .arg("--out")
+        .arg(&report);
+    if format == "raw" {
+        cmd.arg("--key").arg(key);
+    } else {
+        cmd.arg("--passphrase")
+            .arg(std::fs::read_to_string(key).unwrap().trim_end());
+    }
+    let status = cmd.stdout(Stdio::null()).status().unwrap();
+    let report = std::fs::read_to_string(&report).unwrap_or_default();
+    assert!(
+        status.success(),
+        "{pool}: curie-zfs-oracle verify failed:\n{report}"
+    );
+    let digest: String = moss_zfs::checksum::sha256_digest(SENTINEL)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let entry = report
+        .split("\"path\": ")
+        .find(|e| e.starts_with("\"child/moss-sentinel\""))
+        .unwrap_or_else(|| panic!("{pool}: OpenZFS mount lacks child/moss-sentinel"));
+    assert!(
+        entry.contains(&format!("\"sha256\": \"{digest}\"")),
+        "{pool}: OpenZFS read different sentinel bytes:\n{entry}"
+    );
+    println!("{pool}: OpenZFS zdb -r and zfs load-key read back sha256 {digest}");
 }
