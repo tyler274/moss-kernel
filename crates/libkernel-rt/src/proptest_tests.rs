@@ -117,3 +117,139 @@ proptest! {
         prop_assert_eq!(st.record_fault(100 + win * 10), FaultOutcome::Quarantined);
     }
 }
+
+mod rt_m8_1 {
+    use crate::cache_partition::{ColourPlan, ColourRequest, Criticality, LlcGeometry};
+    use crate::memguard::{CoreBudget, CoreRegulator, MemGuardConfig, Regulation};
+    use crate::multicore::{
+        BarrierArrival, CoreBinding, CoreMask, CoreWindow, MifBarrier, MultiCoreSchedule,
+    };
+    use crate::partition::PartitionId;
+    use proptest::prelude::*;
+
+    fn window() -> impl Strategy<Value = CoreWindow> {
+        (0u16..4, 0u8..3, 1u32..16, 0u64..1000, 1u64..400).prop_map(|(p, b, c, s, len)| {
+            CoreWindow {
+                partition: PartitionId(p),
+                binding: match b {
+                    0 => CoreBinding::Amp,
+                    1 => CoreBinding::Bmp,
+                    _ => CoreBinding::Smp,
+                },
+                cores: CoreMask(c),
+                start_ns: s,
+                end_ns: s + len,
+            }
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn accepted_schedule_has_one_partition_per_core_instant(
+            windows in proptest::collection::vec(window(), 1..8),
+            mif in 1u64..1000,
+            core in 0usize..4,
+            t in 0u64..1000,
+        ) {
+            if let Ok(s) = MultiCoreSchedule::new(1000, 4, &[0, mif], &windows) {
+                let owners = windows
+                    .iter()
+                    .filter(|w| w.cores.contains(core) && w.start_ns <= t && t < w.end_ns)
+                    .count();
+                prop_assert!(owners <= 1);
+                prop_assert_eq!(s.active_on(core, t).is_some(), owners == 1);
+                for w in &windows {
+                    prop_assert!(w.end_ns <= mif || w.start_ns >= mif);
+                }
+                prop_assert!(s.next_barrier_ns(t) == mif || s.next_barrier_ns(t) == 1000);
+            }
+        }
+
+        #[test]
+        fn barrier_releases_exactly_when_last_participant_arrives(
+            participants in 1u32..256,
+            order in Just((0usize..8).collect::<Vec<_>>()).prop_shuffle(),
+        ) {
+            let b = MifBarrier::new(CoreMask(participants)).unwrap();
+            let mut releases = 0;
+            let mut seen = 0u32;
+            for core in order {
+                let r = b.arrive(core, 0);
+                if participants & (1 << core) == 0 {
+                    prop_assert_eq!(r, BarrierArrival::NotParticipant);
+                    continue;
+                }
+                seen |= 1 << core;
+                if seen == participants {
+                    prop_assert_eq!(r, BarrierArrival::Released);
+                    releases += 1;
+                } else {
+                    prop_assert_eq!(r, BarrierArrival::Waiting);
+                }
+            }
+            prop_assert_eq!(releases, 1);
+            prop_assert_eq!(b.generation(), 1);
+        }
+
+        #[test]
+        fn colour_plan_never_shares_safety_frames(
+            a in 1u64..=u64::from(u32::MAX),
+            b in 1u64..=u64::from(u32::MAX),
+            safety_a: bool,
+            paddr: u64,
+        ) {
+            let geo = LlcGeometry { size_bytes: 2 << 20, ways: 16, page_bytes: 4096 };
+            let crit = |s| if s { Criticality::Safety } else { Criticality::BestEffort };
+            let reqs = [
+                ColourRequest { partition: PartitionId(0), criticality: crit(safety_a), colours: a },
+                ColourRequest { partition: PartitionId(1), criticality: Criticality::BestEffort, colours: b },
+            ];
+            match ColourPlan::new(geo, &reqs) {
+                Ok(plan) => {
+                    if safety_a {
+                        prop_assert!(
+                            !(plan.frame_allowed(PartitionId(0), paddr)
+                                && plan.frame_allowed(PartitionId(1), paddr))
+                        );
+                    }
+                }
+                Err(_) => prop_assert!(safety_a && a & b != 0),
+            }
+        }
+
+        #[test]
+        fn memguard_throttle_matches_cumulative_usage(
+            budget in 1u64..10_000,
+            deltas in proptest::collection::vec(0u64..2_000, 0..16),
+        ) {
+            let cfg = MemGuardConfig::new(1000, budget, &[CoreBudget { budget, regulated: true }]).unwrap();
+            let mut r = cfg.regulator(0).unwrap();
+            let mut total = 0u64;
+            for d in deltas {
+                total += d;
+                let res = r.account(d);
+                prop_assert_eq!(res == Regulation::Throttled, total >= budget);
+            }
+        }
+
+        #[test]
+        fn monitor_only_core_counts_at_most_one_overrun_per_period(
+            budget in 0u64..1000,
+            periods in proptest::collection::vec(proptest::collection::vec(0u64..500, 0..8), 1..6),
+        ) {
+            let mut r = CoreRegulator::new(CoreBudget { budget, regulated: false });
+            let mut expected = 0u64;
+            for period in periods {
+                let total: u64 = period.iter().sum();
+                for d in period {
+                    prop_assert_ne!(r.account(d), Regulation::Throttled);
+                }
+                if total > budget {
+                    expected += 1;
+                }
+                r.replenish();
+            }
+            prop_assert_eq!(r.overruns(), expected);
+        }
+    }
+}

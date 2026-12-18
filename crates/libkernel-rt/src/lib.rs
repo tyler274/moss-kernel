@@ -3,13 +3,19 @@
 //! - [`partition`]: major-frame time-partition schedule validation & IPC ACL matrix.
 //! - [`cbs`]: overflow-safe integer EDF/CBS admission control & budget enforcement.
 //! - [`fault_policy`]: `RT-M6.4` bounded fault-recovery & quarantine state machine.
+//! - [`multicore`]: `RT-M8.1` AMP/BMP/SMP major/minor-frame schedule and MIF barrier.
+//! - [`cache_partition`]: `RT-M8.1` L3 CAT/CDP and page-colouring isolation plans.
+//! - [`memguard`]: `RT-M8.1` PMU-driven MemGuard bandwidth admission and regulation.
 
 #![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cache_partition;
 pub mod cbs;
 pub mod fault_policy;
+pub mod memguard;
+pub mod multicore;
 pub mod partition;
 
 #[cfg(kani)]
@@ -46,6 +52,14 @@ pub enum RtError {
     Quarantined,
     /// Invalid fault policy configuration (`window_ns == 0`).
     InvalidFaultPolicy,
+    /// A core set is empty, out of range, or inconsistent with the partition's AMP/BMP/SMP binding.
+    InvalidCoreBinding,
+    /// A multi-core window straddles a minor-frame boundary.
+    WindowCrossesMinorFrame,
+    /// A cache allocation mask, colour set or LLC geometry is malformed.
+    InvalidCachePlan,
+    /// A safety partition's cache share overlaps another partition's.
+    CacheIsolationViolated,
 }
 
 #[cfg(test)]

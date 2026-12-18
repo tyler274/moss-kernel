@@ -28,6 +28,7 @@ const PR_MOSS_SET_CHECKPOINT: i32 = 0x4d4f_5355;
 const PR_MOSS_SET_PARTITION_QOS: i32 = 0x4d4f_5356;
 const PR_MOSS_PARTITION_ACL: i32 = 0x4d4f_5357;
 const PR_MOSS_SET_CBS_BUDGET: i32 = 0x4d4f_5358;
+const PR_MOSS_SET_CACHE_EXCLUSIVE: i32 = 0x4d4f_5359;
 
 #[derive(Debug)]
 enum AmbientCapOp {
@@ -229,6 +230,12 @@ pub async fn sys_prctl(
         PR_MOSS_SET_CBS_BUDGET => {
             crate::process::partition::configure_partition_cbs(ctx.task(), arg1, arg2)
         }
+        PR_MOSS_SET_CACHE_EXCLUSIVE => match (arg1, arg2 | arg3 | arg4) {
+            (0 | 1, 0) => {
+                crate::process::partition::configure_cache_exclusive(ctx.task(), arg1 == 1)
+            }
+            _ => Err(KernelError::InvalidValue),
+        },
         _ => {
             log::debug!("Unsupported prctl op: {op}");
             Err(KernelError::InvalidValue)

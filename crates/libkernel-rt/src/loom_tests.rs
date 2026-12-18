@@ -49,3 +49,27 @@ fn loom_concurrent_consume_and_replenish_preserves_non_negative_budget() {
         assert!(rem == 50 || rem == 80);
     });
 }
+
+#[test]
+fn loom_mif_barrier_releases_exactly_once() {
+    use crate::multicore::{BarrierArrival, CoreMask, MifBarrier};
+
+    loom::model(|| {
+        let barrier = Arc::new(MifBarrier::new(CoreMask(0b11)).unwrap());
+        let b0 = Arc::clone(&barrier);
+        let b1 = Arc::clone(&barrier);
+
+        let t0 = thread::spawn(move || b0.arrive(0, 0));
+        let t1 = thread::spawn(move || b1.arrive(1, 0));
+
+        let r0 = t0.join().unwrap();
+        let r1 = t1.join().unwrap();
+        let released = [r0, r1]
+            .iter()
+            .filter(|r| **r == BarrierArrival::Released)
+            .count();
+        assert_eq!(released, 1);
+        assert!(r0 == BarrierArrival::Waiting || r1 == BarrierArrival::Waiting);
+        assert_eq!(barrier.generation(), 1);
+    });
+}

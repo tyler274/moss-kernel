@@ -6,7 +6,7 @@ use alloc::{
     vec::Vec,
 };
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use elymalloc_core::{ArenaConfig, ArenaQuota};
 #[cfg(target_arch = "x86_64")]
 use libkernel::cpu_features::CpuFeatureFlags;
@@ -26,6 +26,9 @@ use crate::sync::{OnceLock, SpinLock};
 use libkernel::proc::caps::CapabilitiesFlags;
 use libkernel_rt::{
     RtError,
+    cache_partition::{
+        CatCapabilities, CatPlan, CatRequest, Criticality, MAX_CACHE_PARTITIONS, WayMask,
+    },
     cbs::{CBS_BANDWIDTH_SCALE, CbsParams, CbsServerState, admission_check},
     fault_policy::{
         AtomicPartitionBudget, FaultAction, FaultOutcome, FaultPolicyConfig, PartitionFaultState,
@@ -84,6 +87,8 @@ pub struct PartitionRecord {
     pub qos: SpinLock<PartitionQosPolicy>,
     /// Packed `(clos_id << 16) | rmid` for lock-free `context_switch` reads.
     pub qos_packed: AtomicU32,
+    /// `RT-M8.1` safety partition: its L3 ways may not overlap any other partition's.
+    pub cache_exclusive: AtomicBool,
     quota: Arc<ArenaQuota>,
     pub health: SpinLock<HealthStatus>,
     pub rt_id: Option<RtPartitionId>,
@@ -119,6 +124,7 @@ impl PartitionRecord {
             policy: SpinLock::new(FaultPolicy::FailClosed),
             qos: SpinLock::new(PartitionQosPolicy::default()),
             qos_packed: AtomicU32::new(0),
+            cache_exclusive: AtomicBool::new(false),
             quota: Arc::new(ArenaQuota::new(quota)),
             health: SpinLock::new(HealthStatus::default()),
             rt_id,
@@ -133,11 +139,13 @@ static ROOT_PARTITION: OnceLock<Arc<PartitionRecord>> = OnceLock::new();
 static PARTITIONS: OnceLock<SpinLock<BTreeMap<u32, Weak<PartitionRecord>>>> = OnceLock::new();
 static PARTITION_ACL: OnceLock<SpinLock<PartitionAclMatrix>> = OnceLock::new();
 static NEXT_PARTITION_ID: AtomicU32 = AtomicU32::new(1);
+static CAT_ADMISSION: SpinLock<()> = SpinLock::new(());
 
 fn map_rt_err(err: RtError) -> KernelError {
     match err {
         RtError::CrossPartitionDenied | RtError::Quarantined => KernelError::NotPermitted,
         RtError::BandwidthExceeded => KernelError::InUse,
+        RtError::CacheIsolationViolated => KernelError::InUse,
         _ => KernelError::InvalidValue,
     }
 }
@@ -560,8 +568,168 @@ pub fn arm_checkpoint(
     Ok(0)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn cat_capabilities(f: &libkernel::cpu_features::CpuFeatures) -> CatCapabilities {
+    CatCapabilities {
+        cbm_len: f.cat_l3_cbm_bits,
+        num_clos: u8::try_from(f.cat_l3_cos_max.saturating_add(1)).unwrap_or(u8::MAX),
+        contiguous_cbm: !f.cat_l3_noncontiguous_cbm,
+        cdp: false,
+    }
+}
+
+/// Validates an L3 assignment of `part` to `clos` against every other live
+/// partition, using the `RT-M8.1` [`CatPlan`] model: a safety (exclusive)
+/// partition's ways must not overlap anyone else's.
+///
+/// The plan is built per CLOS, because partitions on one CLOS share its
+/// hardware mask:
+/// - joining a CLOS that has another member is sharing ways, so it is refused
+///   when either side is exclusive;
+/// - a CLOS carries one mask, so a member may not program a different one;
+/// - `cbm == 0` joins with the CLOS's current mask, and a CLOS nobody
+///   programmed is assumed to hold its reset value (all ways).
+///
+/// `CLOS 0` is the default every untagged task runs in, so an exclusive
+/// partition may not use it. Callers hold `CAT_ADMISSION`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn admit_cat_plan(
+    part: &Arc<PartitionRecord>,
+    clos: u16,
+    cbm: u32,
+    exclusive: bool,
+    caps: CatCapabilities,
+) -> Result<()> {
+    if clos == 0 {
+        return if exclusive {
+            Err(KernelError::InUse)
+        } else {
+            Ok(())
+        };
+    }
+    let all_ways = if caps.cbm_len >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << caps.cbm_len) - 1
+    };
+    let others: Vec<Arc<PartitionRecord>> = {
+        let reg = registry().lock_save_irq();
+        reg.values()
+            .filter_map(Weak::upgrade)
+            .filter(|p| p.id != part.id)
+            .collect()
+    };
+    // (clos, programmed mask or 0, has an exclusive member)
+    let mut members: Vec<(u16, u32, bool)> = Vec::new();
+    for p in others {
+        let qos = *p.qos.lock_save_irq();
+        if qos.clos_id == 0 {
+            continue;
+        }
+        let p_exclusive = p.cache_exclusive.load(Ordering::Acquire);
+        match members.iter_mut().find(|m| m.0 == qos.clos_id) {
+            Some(m) => {
+                if m.1 == 0 {
+                    m.1 = qos.l3_cbm_mask;
+                }
+                m.2 |= p_exclusive;
+            }
+            None => members.push((qos.clos_id, qos.l3_cbm_mask, p_exclusive)),
+        }
+    }
+    let mut mine = cbm;
+    if let Some(i) = members.iter().position(|m| m.0 == clos) {
+        let (_, mask, shared_exclusive) = members.swap_remove(i);
+        if exclusive || shared_exclusive || (mask != 0 && cbm != 0 && mask != cbm) {
+            return Err(KernelError::InUse);
+        }
+        if mine == 0 {
+            mine = mask;
+        }
+    }
+    if members.len() >= MAX_CACHE_PARTITIONS {
+        return Err(KernelError::InUse);
+    }
+    let crit = |e: bool| {
+        if e {
+            Criticality::Safety
+        } else {
+            Criticality::BestEffort
+        }
+    };
+    let ways = |m: u32| WayMask::Unified(if m == 0 { all_ways } else { m });
+    let mut requests: Vec<CatRequest> = Vec::with_capacity(members.len() + 1);
+    requests.push(CatRequest {
+        partition: RtPartitionId(0),
+        criticality: crit(exclusive),
+        ways: ways(mine),
+    });
+    for (i, &(_, mask, ex)) in members.iter().enumerate() {
+        requests.push(CatRequest {
+            partition: RtPartitionId(u16::try_from(i + 1).unwrap_or(u16::MAX)),
+            criticality: crit(ex),
+            ways: ways(mask),
+        });
+    }
+    CatPlan::new(caps, &requests)
+        .map(|_| ())
+        .map_err(|e| match e {
+            // Out of free CLOS: the hardware is busy, not the request invalid.
+            RtError::CapacityExceeded => KernelError::InUse,
+            e => map_rt_err(e),
+        })
+}
+
+/// Marks `task`'s partition as a cache-safety partition (`RT-M8.1`): from now on
+/// no other partition may be given L3 ways overlapping its CBM, and it may not be
+/// given ways another partition already holds
+/// (`prctl(PR_MOSS_SET_CACHE_EXCLUSIVE, 0|1)`).
+///
+/// Enabling re-validates the partition's current CLOS, so the flag is never
+/// set on a configuration that already violates it. An exclusive partition may
+/// not use `CLOS 0`. Without L3 CAT (or off x86_64) the flag is recorded but
+/// there is nothing to enforce.
+pub fn configure_cache_exclusive(task: &Task, exclusive: bool) -> Result<usize> {
+    {
+        let creds = task.creds.lock_save_irq();
+        creds
+            .caps()
+            .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)?;
+    }
+    let part = ensure_user_partition(task)?;
+    if !part
+        .caps
+        .lock_save_irq()
+        .contains(PartitionCaps::QOS_CONTROL)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    let _cat_guard = CAT_ADMISSION.lock_save_irq();
+    #[cfg(target_arch = "x86_64")]
+    if exclusive {
+        let features = crate::arch::x86_64::cpu_ops::cpu_features();
+        let qos = *part.qos.lock_save_irq();
+        // On `CLOS 0` the partition holds no ways yet; admission then runs when
+        // it is given a CLOS.
+        if qos.clos_id != 0 && features.flags.contains(CpuFeatureFlags::CAT_L3) {
+            admit_cat_plan(
+                &part,
+                qos.clos_id,
+                qos.l3_cbm_mask,
+                true,
+                cat_capabilities(&features),
+            )?;
+        }
+    }
+    part.cache_exclusive.store(exclusive, Ordering::Release);
+    Ok(0)
+}
+
 /// Configures `M6.5d` hardware QoS (`CLOSID`, `RMID`, `CAT_L3` CBM, `MBA` throttle)
 /// on `task`'s partition (`prctl(PR_MOSS_SET_PARTITION_QOS, clos, rmid, cbm_mask, mba_pct)`).
+///
+/// With L3 CAT, a partition's CLOS is fixed once it leaves `CLOS 0` (moving
+/// returns `EBUSY`), and every assignment passes `RT-M8.1` CAT admission.
 pub fn configure_partition_qos(
     task: &Task,
     clos_id: u16,
@@ -585,6 +753,8 @@ pub fn configure_partition_qos(
         return Err(KernelError::NotPermitted);
     }
 
+    // Serialises CAT admission with publishing the policy it admitted.
+    let _cat_guard = CAT_ADMISSION.lock_save_irq();
     #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut policy = PartitionQosPolicy {
         clos_id,
@@ -601,6 +771,26 @@ pub fn configure_partition_qos(
                 .sanitize_cat_l3_mask(raw_cbm_mask)
                 .ok_or(KernelError::InvalidValue)?;
             policy.l3_cbm_mask = mask;
+        }
+        // Any CLOS change is admitted, including a zero mask, which joins the
+        // CLOS with whatever ways it already has.
+        if features.flags.contains(CpuFeatureFlags::CAT_L3)
+            && let Some(eff_clos) = features.effective_clos_id(clos_id)
+        {
+            // Only the calling task is retagged; siblings and earlier children
+            // keep the old CLOS in `qos_packed`. Keeping the CLOS fixed while
+            // the record (held by all of them) lives keeps it visible here.
+            let current = part.qos.lock_save_irq().clos_id;
+            if current != 0 && current != eff_clos {
+                return Err(KernelError::InUse);
+            }
+            admit_cat_plan(
+                &part,
+                eff_clos,
+                policy.l3_cbm_mask,
+                part.cache_exclusive.load(Ordering::Acquire),
+                cat_capabilities(&features),
+            )?;
         }
         if let Some(eff_clos) = features.effective_clos_id(clos_id) {
             let eff_rmid = features.clamp_rmid(rmid);
@@ -804,7 +994,7 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
             .map_or(0, |s| s.total_faults());
         writeln!(
             w,
-            "  part[{}] name={} tgid={} state={} policy={:?} caps=0x{:x} clos={} rmid={} cbm=0x{:x} mba={} recoveries={} escalations={} warm_restarts={} cold_restarts={} heap={}/{} reclaimed=0 checkpoint_rejections={} rt_quarantined={} rt_faults={} rt_budget={} cbs_repl={} cbs_throttled={}",
+            "  part[{}] name={} tgid={} state={} policy={:?} caps=0x{:x} clos={} rmid={} cbm=0x{:x} mba={} recoveries={} escalations={} warm_restarts={} cold_restarts={} cache_excl={} heap={}/{} reclaimed=0 checkpoint_rejections={} rt_quarantined={} rt_faults={} rt_budget={} cbs_repl={} cbs_throttled={}",
             part.id.raw(),
             part.name,
             part.owner_tgid.load(Ordering::Relaxed),
@@ -819,6 +1009,7 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
             health.escalations,
             health.warm_restarts,
             health.cold_restarts,
+            part.cache_exclusive.load(Ordering::Relaxed),
             quota.live_bytes,
             part.quota.max_bytes(),
             quota.quota_rejections,

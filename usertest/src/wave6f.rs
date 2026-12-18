@@ -5,6 +5,7 @@ use std::io::Read;
 
 const PR_MOSS_SET_FAULT_POLICY: u64 = 0x4d4f_5353;
 const PR_MOSS_PARTITION_ACL: u64 = 0x4d4f_5357;
+const PR_MOSS_SET_CACHE_EXCLUSIVE: u64 = 0x4d4f_5359;
 const PR_MOSS_SET_CBS_BUDGET: u64 = 0x4d4f_5358;
 
 #[cfg(target_arch = "x86_64")]
@@ -763,5 +764,67 @@ fn test_fd_table_nofile_and_large_fd_dos_bounds() {
 register_test!(test_seccomp_abi_confusion_and_stacking);
 register_test!(test_nvidia_rm_control_and_drm_gem_single_fetch);
 register_test!(test_libkernel_rt_acl_cbs_and_quarantine);
+register_test!(test_cache_exclusive_partition_flag);
 register_test!(test_moss_wire_frame_decode);
 register_test!(test_fd_table_nofile_and_large_fd_dos_bounds);
+
+fn test_cache_exclusive_partition_flag() {
+    unsafe {
+        // Only 0 and 1 are accepted, with the other arguments zero.
+        assert_eq!(
+            libc::syscall(
+                libc::SYS_prctl,
+                PR_MOSS_SET_CACHE_EXCLUSIVE,
+                2u64,
+                0u64,
+                0u64,
+                0u64
+            ),
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            libc::syscall(
+                libc::SYS_prctl,
+                PR_MOSS_SET_CACHE_EXCLUSIVE,
+                1u64,
+                1u64,
+                0u64,
+                0u64
+            ),
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        // With no L3 CBM assigned there is nothing to conflict with.
+        assert_eq!(
+            libc::syscall(
+                libc::SYS_prctl,
+                PR_MOSS_SET_CACHE_EXCLUSIVE,
+                1u64,
+                0u64,
+                0u64,
+                0u64
+            ),
+            0
+        );
+        let report = std::fs::read_to_string("/proc/kdebug").expect("read /proc/kdebug");
+        assert!(report.contains("cache_excl=true"), "{report}");
+        assert_eq!(
+            libc::syscall(
+                libc::SYS_prctl,
+                PR_MOSS_SET_CACHE_EXCLUSIVE,
+                0u64,
+                0u64,
+                0u64,
+                0u64
+            ),
+            0
+        );
+    }
+}

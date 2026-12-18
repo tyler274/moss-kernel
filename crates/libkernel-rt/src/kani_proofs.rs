@@ -163,3 +163,215 @@ fn kani_fault_policy_quarantine_is_monotone() {
         assert!(st.is_quarantined());
     }
 }
+
+mod rt_m8_1 {
+    use crate::cache_partition::{
+        CatCapabilities, CatPlan, CatRequest, ColourPlan, ColourRequest, Criticality, LlcGeometry,
+        WayMask,
+    };
+    use crate::memguard::{CoreBudget, CoreRegulator, MemGuardConfig, Regulation};
+    use crate::multicore::{CoreBinding, CoreMask, CoreWindow, MultiCoreSchedule};
+    use crate::partition::PartitionId;
+
+    fn any_window(p: u16) -> CoreWindow {
+        let binding = match kani::any::<u8>() % 3 {
+            0 => CoreBinding::Amp,
+            1 => CoreBinding::Bmp,
+            _ => CoreBinding::Smp,
+        };
+        CoreWindow {
+            partition: PartitionId(p),
+            binding,
+            cores: CoreMask(kani::any::<u32>() & 0b111),
+            start_ns: kani::any::<u64>() & 0xff,
+            end_ns: kani::any::<u64>() & 0xff,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_multicore_schedule_isolates_cores_and_minor_frames() {
+        let p0: u16 = kani::any();
+        let p1: u16 = kani::any();
+        kani::assume(p0 < 2 && p1 < 2);
+        let windows = [any_window(p0), any_window(p1)];
+        let mif: u64 = kani::any();
+        kani::assume(mif > 0 && mif < 0x100);
+        if let Ok(s) = MultiCoreSchedule::new(0x100, 3, &[0, mif], &windows) {
+            let [a, b] = windows;
+            // Core-sharing windows never overlap in time.
+            if a.cores.intersects(b.cores) {
+                assert!(a.end_ns <= b.start_ns || b.end_ns <= a.start_ns);
+            }
+            // No window straddles the MIF barrier.
+            for w in windows {
+                assert!(w.end_ns <= mif || w.start_ns >= mif);
+                if w.binding == CoreBinding::Amp {
+                    assert_eq!(w.cores.len(), 1);
+                }
+            }
+            if a.partition == b.partition && a.binding != CoreBinding::Smp {
+                assert_eq!(a.cores, b.cores);
+            }
+            if a.partition != b.partition
+                && (a.binding == CoreBinding::Amp || b.binding == CoreBinding::Amp)
+            {
+                assert!(!a.cores.intersects(b.cores));
+            }
+            let core: usize = kani::any();
+            let t: u64 = kani::any();
+            kani::assume(core < 3 && t < 0x100);
+            if let Some(p) = s.active_on(core, t) {
+                assert!(windows.iter().any(|w| w.partition == p
+                    && w.cores.contains(core)
+                    && w.start_ns <= t
+                    && t < w.end_ns));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_cat_plan_safety_ways_exclusive() {
+        let caps = CatCapabilities {
+            cbm_len: if kani::any() { 8 } else { 32 },
+            num_clos: 4,
+            contiguous_cbm: kani::any(),
+            cdp: kani::any(),
+        };
+        let mk = |p: u16| CatRequest {
+            partition: PartitionId(p),
+            criticality: if kani::any() {
+                Criticality::Safety
+            } else {
+                Criticality::BestEffort
+            },
+            ways: if kani::any() {
+                WayMask::Unified(kani::any::<u32>())
+            } else {
+                WayMask::Split {
+                    code: kani::any::<u32>() & 0x1ff,
+                    data: kani::any::<u32>() & 0x1ff,
+                }
+            },
+        };
+        let reqs = [mk(0), mk(1)];
+        if let Ok(plan) = CatPlan::new(caps, &reqs) {
+            let [a, b] = reqs;
+            let full = if caps.cbm_len >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << caps.cbm_len) - 1
+            };
+            assert!(a.ways.footprint() != 0 && a.ways.footprint() & !full == 0);
+            if a.criticality == Criticality::Safety || b.criticality == Criticality::Safety {
+                assert_eq!(a.ways.footprint() & b.ways.footprint(), 0);
+            }
+            if let WayMask::Split { .. } = a.ways {
+                assert!(caps.cdp);
+            }
+            assert_eq!(plan.clos_for(PartitionId(1)).map(|c| c.0), Some(2));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_colour_plan_safety_frames_exclusive() {
+        let geo = LlcGeometry {
+            size_bytes: 1 << 20,
+            ways: 16,
+            page_bytes: 4096,
+        };
+        let mk = |p: u16| ColourRequest {
+            partition: PartitionId(p),
+            criticality: if kani::any() {
+                Criticality::Safety
+            } else {
+                Criticality::BestEffort
+            },
+            colours: kani::any(),
+        };
+        let reqs = [mk(0), mk(1)];
+        if let Ok(plan) = ColourPlan::new(geo, &reqs) {
+            let paddr: u64 = kani::any();
+            let a = plan.frame_allowed(PartitionId(0), paddr);
+            let b = plan.frame_allowed(PartitionId(1), paddr);
+            if reqs[0].criticality == Criticality::Safety
+                || reqs[1].criticality == Criticality::Safety
+            {
+                assert!(!(a && b));
+            }
+            assert!(!plan.frame_allowed(PartitionId(2), paddr));
+            assert!(plan.colour_of(paddr) < 16);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_memguard_admission_conserves_bandwidth() {
+        let budgets = [
+            CoreBudget {
+                budget: kani::any(),
+                regulated: kani::any(),
+            },
+            CoreBudget {
+                budget: kani::any(),
+                regulated: kani::any(),
+            },
+            CoreBudget {
+                budget: kani::any(),
+                regulated: kani::any(),
+            },
+        ];
+        let guaranteed: u64 = kani::any();
+        if let Ok(cfg) = MemGuardConfig::new(1, guaranteed, &budgets) {
+            let total = budgets.iter().map(|b| u128::from(b.budget)).sum::<u128>();
+            assert!(total <= u128::from(guaranteed));
+            assert_eq!(cfg.budgets().len(), 3);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_memguard_regulated_core_stops_at_budget() {
+        let budget: u64 = kani::any();
+        kani::assume(budget > 0);
+        let mut r = CoreRegulator::new(CoreBudget {
+            budget,
+            regulated: true,
+        });
+        for _ in 0..3 {
+            let d: u64 = kani::any();
+            let before = r.used();
+            let throttled_before = r.is_throttled();
+            let res = r.account(d);
+            assert_eq!(
+                res == Regulation::Throttled,
+                r.used() >= budget || throttled_before
+            );
+            assert!(r.used() >= before);
+            assert!(res != Regulation::Overrun);
+        }
+        r.replenish();
+        assert!(!r.is_throttled());
+        assert_eq!(r.used(), 0);
+    }
+
+    #[kani::proof]
+    fn kani_memguard_preload_overflows_after_remaining() {
+        let budget: u64 = kani::any();
+        let used: u64 = kani::any();
+        let bits: u32 = kani::any();
+        let mut r = CoreRegulator::new(CoreBudget {
+            budget,
+            regulated: true,
+        });
+        r.account(used);
+        if let Some(pre) = r.overflow_preload(bits) {
+            assert!(bits >= 1 && bits <= 64);
+            let span = 1u128 << bits;
+            assert!(u128::from(pre) < span);
+            assert_eq!(span - u128::from(pre), u128::from(r.remaining().max(1)));
+        }
+    }
+}
