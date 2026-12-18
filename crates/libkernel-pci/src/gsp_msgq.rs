@@ -98,6 +98,12 @@ pub enum MsgqError {
     BadRpcLength,
     /// Payload too large to fit a single element.
     TooLarge,
+    /// A cursor's ring size does not match the queue it is used with.
+    CursorMismatch,
+    /// A CPU sequencer command has an unknown opcode.
+    SeqOpcode(u32),
+    /// A sequencer `REG_STORE` names a save slot `>= SEQ_SAVE_SLOTS`.
+    SeqSaveSlot(u32),
 }
 
 /// Producer-owned `msgqTxHeader` (little-endian, 32 bytes).
@@ -371,14 +377,10 @@ pub fn decode_element(elem: &[u8], expected_seq: u32) -> Result<InboundRpc<'_>, 
 /// they influence any index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsgqCursor {
-    /// Entries in the ring.
-    pub msg_count: u32,
-    /// Local producer pointer (TX) or last-seen peer producer pointer (RX).
-    pub write_ptr: u32,
-    /// Consumer pointer.
-    pub read_ptr: u32,
-    /// Next element sequence number to send or expect.
-    pub seq: u32,
+    msg_count: u32,
+    write_ptr: u32,
+    read_ptr: u32,
+    seq: u32,
 }
 
 impl MsgqCursor {
@@ -394,6 +396,26 @@ impl MsgqCursor {
             read_ptr: 0,
             seq: 0,
         })
+    }
+
+    /// Entries in the ring.
+    pub const fn msg_count(&self) -> u32 {
+        self.msg_count
+    }
+
+    /// Local producer pointer (TX) or last-seen peer producer pointer (RX).
+    pub const fn write_ptr(&self) -> u32 {
+        self.write_ptr
+    }
+
+    /// Consumer pointer.
+    pub const fn read_ptr(&self) -> u32 {
+        self.read_ptr
+    }
+
+    /// Next element sequence number to send or expect.
+    pub const fn seq(&self) -> u32 {
+        self.seq
     }
 
     fn check(&self, ptr: u32) -> Result<u32, MsgqError> {
@@ -428,7 +450,7 @@ impl MsgqCursor {
 
     /// Slots, in ring order, for an element of `entries` entries starting at
     /// `start`. Elements may wrap; each slot is still a whole entry.
-    pub fn slots(&self, start: u32, entries: u32) -> impl Iterator<Item = u32> + '_ {
+    fn slots(&self, start: u32, entries: u32) -> impl Iterator<Item = u32> + '_ {
         (0..entries).map(move |i| (start % self.msg_count + i % self.msg_count) % self.msg_count)
     }
 
@@ -449,8 +471,14 @@ impl MsgqCursor {
 
     /// Advances the read pointer and expected sequence after a valid element.
     pub fn commit_rx(&mut self, entries: u32) {
-        self.read_ptr = (self.read_ptr + entries % self.msg_count) % self.msg_count;
+        self.skip_rx(entries);
         self.seq = self.seq.wrapping_add(1);
+    }
+
+    /// Advances the read pointer past a stale element without consuming a
+    /// sequence number.
+    fn skip_rx(&mut self, entries: u32) {
+        self.read_ptr = (self.read_ptr + entries % self.msg_count) % self.msg_count;
     }
 }
 
@@ -574,6 +602,9 @@ impl BootHandshake {
         if self.phase != BootPhase::WaitingInitDone {
             return Err(self.fail(HandshakeFailure::UnexpectedEvent(msg.function)));
         }
+        // Like nouveau's `r535_gsp_msg_recv`, a non-zero `rpc_result` fails
+        // any message, events included: GSP-RM reports `NV_OK` on healthy
+        // events, so a non-zero value is never a benign log record.
         if msg.rpc_result != 0 {
             return Err(self.fail(HandshakeFailure::RpcStatus {
                 function: msg.function,
@@ -738,7 +769,7 @@ impl Iterator for SeqIter<'_> {
                 4 => {
                     let index = w(2)?;
                     if index >= SEQ_SAVE_SLOTS {
-                        return Err(MsgqError::BadRpcLength);
+                        return Err(MsgqError::SeqSaveSlot(index));
                     }
                     (SeqOp::RegStore { addr: w(1)?, index }, 2)
                 }
@@ -746,7 +777,7 @@ impl Iterator for SeqIter<'_> {
                 6 => (SeqOp::CoreStart, 0),
                 7 => (SeqOp::CoreWaitForHalt, 0),
                 8 => (SeqOp::CoreResume, 0),
-                _ => return Err(MsgqError::BadRpcHeader),
+                other => return Err(MsgqError::SeqOpcode(other)),
             };
             if self.pos + 1 + len > self.end {
                 return Err(MsgqError::Truncated);
@@ -768,11 +799,17 @@ impl Iterator for SeqIter<'_> {
 
 /// In-memory model of one shared queue backing store, used by both the
 /// kernel (over a DMA buffer) and host tests (over a `Vec`).
+///
+/// With [`MSGQ_FLAGS_SWAP_RX`] (the only layout the CPU creates), each
+/// store's `msgqRxHeader` holds the consumer pointer of the *other*
+/// direction: the command queue's store carries the CPU's status-queue
+/// `readPtr`, and the status queue's store carries GSP's command-queue
+/// `readPtr` (nouveau `r535_gsp_shared_init`). So the command-queue producer
+/// observes `statq.rx_read_ptr()`, and the CPU acknowledges status elements
+/// with `cmdq.set_rx_read_ptr(..)`.
 pub struct QueueView<'a> {
-    /// Entire backing store.
-    pub buf: &'a mut [u8],
-    /// Validated header.
-    pub hdr: MsgqTxHeader,
+    buf: &'a mut [u8],
+    hdr: MsgqTxHeader,
 }
 
 impl<'a> QueueView<'a> {
@@ -791,6 +828,24 @@ impl<'a> QueueView<'a> {
         Ok(Self { buf, hdr })
     }
 
+    /// Header validated at `init_tx`/`attach` time.
+    pub const fn hdr(&self) -> &MsgqTxHeader {
+        &self.hdr
+    }
+
+    /// Fresh cursor sized for this queue.
+    pub fn cursor(&self) -> Result<MsgqCursor, MsgqError> {
+        MsgqCursor::new(self.hdr.msg_count).ok_or(MsgqError::BadQueueHeader)
+    }
+
+    fn check_cursor(&self, cursor: &MsgqCursor) -> Result<(), MsgqError> {
+        if cursor.msg_count == self.hdr.msg_count {
+            Ok(())
+        } else {
+            Err(MsgqError::CursorMismatch)
+        }
+    }
+
     /// Current producer pointer stored in the header.
     pub fn write_ptr(&self) -> Result<u32, MsgqError> {
         rd32(self.buf, 16)
@@ -801,7 +856,8 @@ impl<'a> QueueView<'a> {
         wr32(self.buf, 16, ptr)
     }
 
-    /// Consumer pointer stored in this store's RX header.
+    /// Consumer pointer stored in this store's RX header (see the type docs
+    /// for which direction it belongs to).
     pub fn rx_read_ptr(&self) -> Result<u32, MsgqError> {
         rd32(self.buf, self.hdr.rx_hdr_off as usize)
     }
@@ -811,25 +867,51 @@ impl<'a> QueueView<'a> {
         wr32(self.buf, self.hdr.rx_hdr_off as usize, ptr)
     }
 
-    /// Copies an encoded element into ring slots starting at `start`.
-    pub fn write_element(&mut self, cursor: &MsgqCursor, start: u32, elem: &[u8]) {
-        for (i, slot) in cursor
-            .slots(start, (elem.len() / GSP_MSG_ENTRY_SIZE) as u32)
-            .enumerate()
-        {
-            let r = self.hdr.entry_range(slot);
-            self.buf[r]
-                .copy_from_slice(&elem[i * GSP_MSG_ENTRY_SIZE..(i + 1) * GSP_MSG_ENTRY_SIZE]);
-        }
+    fn entry(&self, slot: u32) -> Result<&[u8], MsgqError> {
+        self.buf
+            .get(self.hdr.entry_range(slot))
+            .ok_or(MsgqError::Truncated)
     }
 
-    /// Copies `entries` slots starting at `start` into `out` (a single
-    /// snapshot that the caller then validates).
-    pub fn read_element(&self, cursor: &MsgqCursor, start: u32, entries: u32, out: &mut [u8]) {
-        for (i, slot) in cursor.slots(start, entries).enumerate() {
-            let r = self.hdr.entry_range(slot);
-            out[i * GSP_MSG_ENTRY_SIZE..(i + 1) * GSP_MSG_ENTRY_SIZE].copy_from_slice(&self.buf[r]);
+    /// Copies an encoded element (whole entries) into ring slots starting at
+    /// `start`.
+    fn write_element(
+        &mut self,
+        cursor: &MsgqCursor,
+        start: u32,
+        elem: &[u8],
+    ) -> Result<(), MsgqError> {
+        let (entries, rest) = elem.as_chunks::<GSP_MSG_ENTRY_SIZE>();
+        if !rest.is_empty() {
+            return Err(MsgqError::Truncated);
         }
+        let n = u32::try_from(entries.len()).map_err(|_| MsgqError::TooLarge)?;
+        for (src, slot) in entries.iter().zip(cursor.slots(start, n)) {
+            self.buf
+                .get_mut(self.hdr.entry_range(slot))
+                .ok_or(MsgqError::Truncated)?
+                .copy_from_slice(src);
+        }
+        Ok(())
+    }
+
+    /// Copies whole entries starting at `start` into `out`, whose length
+    /// selects the entry count (one snapshot the caller then validates).
+    fn read_element(
+        &self,
+        cursor: &MsgqCursor,
+        start: u32,
+        out: &mut [u8],
+    ) -> Result<(), MsgqError> {
+        let (entries, rest) = out.as_chunks_mut::<GSP_MSG_ENTRY_SIZE>();
+        if !rest.is_empty() {
+            return Err(MsgqError::Truncated);
+        }
+        let n = u32::try_from(entries.len()).map_err(|_| MsgqError::TooLarge)?;
+        for (dst, slot) in entries.iter_mut().zip(cursor.slots(start, n)) {
+            dst.copy_from_slice(self.entry(slot)?);
+        }
+        Ok(())
     }
 }
 
@@ -843,11 +925,12 @@ pub fn send_rpc(
     function: u32,
     payload: &[u8],
 ) -> Result<u32, MsgqError> {
+    queue.check_cursor(cursor)?;
     let entries = element_entries(RPC_HEADER_SIZE + payload.len()) as u32;
     let (start, seq) = cursor.reserve_tx(entries)?;
     let n = encode_element(scratch, seq, function, payload)?;
     let len = n as usize * GSP_MSG_ENTRY_SIZE;
-    queue.write_element(cursor, start, &scratch[..len]);
+    queue.write_element(cursor, start, &scratch[..len])?;
     cursor.commit_tx(n);
     queue.set_write_ptr(cursor.write_ptr)?;
     Ok(seq)
@@ -856,25 +939,42 @@ pub fn send_rpc(
 /// Copies the next element out of `queue` into `scratch` and validates it.
 /// Returns `Ok(None)` when the ring is empty. On any validation error the
 /// cursor is left unchanged so a corrupt element is never acknowledged.
+///
+/// An intact element whose `seqNum` is behind the expected one (a replay of
+/// one already consumed) is skipped without consuming a sequence number, as
+/// r535 `GspMsgQueueReceiveStatus` does; a `seqNum` ahead is an error.
 pub fn recv_rpc<'s>(
     queue: &QueueView<'_>,
     cursor: &mut MsgqCursor,
     peer_write_ptr: u32,
     scratch: &'s mut [u8],
 ) -> Result<Option<InboundRpc<'s>>, MsgqError> {
+    queue.check_cursor(cursor)?;
     let mut next = *cursor;
     next.observe_write_ptr(peer_write_ptr)?;
-    let available = next.used();
-    if available == 0 {
-        return Ok(None);
-    }
-    let first = queue.hdr.entry_range(next.read_ptr);
-    let entries = peek_element_entries(&queue.buf[first], available)?;
-    let len = entries as usize * GSP_MSG_ENTRY_SIZE;
-    let elem = scratch.get_mut(..len).ok_or(MsgqError::Truncated)?;
-    queue.read_element(&next, next.read_ptr, entries, elem);
-    let rpc = decode_element(elem, next.seq)?;
-    next.commit_rx(entries);
+    // Each skip consumes at least one published entry, so this terminates.
+    let len = loop {
+        let available = next.used();
+        if available == 0 {
+            *cursor = next;
+            return Ok(None);
+        }
+        let entries = peek_element_entries(queue.entry(next.read_ptr)?, available)?;
+        let len = entries as usize * GSP_MSG_ENTRY_SIZE;
+        let elem = scratch.get_mut(..len).ok_or(MsgqError::Truncated)?;
+        queue.read_element(&next, next.read_ptr, elem)?;
+        match decode_element(elem, next.seq) {
+            Err(MsgqError::Sequence { expected, found })
+                if (1..=MAX_RING_ENTRIES).contains(&expected.wrapping_sub(found)) =>
+            {
+                next.skip_rx(entries);
+            }
+            Err(e) => return Err(e),
+            Ok(_) => break len,
+        }
+    };
+    let rpc = decode_element(&scratch[..len], next.seq)?;
+    next.commit_rx(rpc.entries);
     *cursor = next;
     Ok(Some(rpc))
 }
@@ -1136,6 +1236,74 @@ mod tests {
         assert_eq!(rx.read_ptr, 1);
     }
 
+    #[test]
+    fn cursor_for_a_different_ring_is_rejected() {
+        let mut store = queue();
+        let mut q = QueueView::init_tx(&mut store).unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        // A cursor sized for a larger ring would index past the store.
+        let mut wrong = MsgqCursor::new(q.hdr().msg_count + 8).unwrap();
+        wrong.write_ptr = q.hdr().msg_count + 4;
+        let before = wrong;
+        assert_eq!(
+            send_rpc(&mut q, &mut wrong, &mut scratch, 0, &[]),
+            Err(MsgqError::CursorMismatch)
+        );
+        assert_eq!(
+            recv_rpc(&q, &mut wrong, 0, &mut scratch),
+            Err(MsgqError::CursorMismatch)
+        );
+        assert_eq!(wrong, before);
+        assert_eq!(q.write_ptr(), Ok(0));
+    }
+
+    #[test]
+    fn stale_sequence_is_skipped_and_future_sequence_is_rejected() {
+        let mut store = queue();
+        let mut q = QueueView::init_tx(&mut store).unwrap();
+        let mut tx = q.cursor().unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
+        send_rpc(&mut q, &mut tx, &mut scratch, 0x1001, &[]).unwrap();
+        // Replay seq 0 (already consumed below) ahead of seq 1.
+        let replay = scratch[..GSP_MSG_ENTRY_SIZE].to_vec();
+        let mut rx = q.cursor().unwrap();
+        let wp = q.write_ptr().unwrap();
+        assert_eq!(recv_rpc(&q, &mut rx, wp, &mut out).unwrap().unwrap().seq, 0);
+        let mut replay_tx = tx;
+        replay_tx.seq = 0;
+        send_rpc(&mut q, &mut replay_tx, &mut scratch, 0x1001, &[]).unwrap();
+        assert_eq!(&q.buf[q.hdr.entry_range(1)], &replay[..]);
+        tx.write_ptr = replay_tx.write_ptr;
+        send_rpc(&mut q, &mut tx, &mut scratch, 0x1006, b"x").unwrap();
+        let wp = q.write_ptr().unwrap();
+        let rpc = recv_rpc(&q, &mut rx, wp, &mut out).unwrap().unwrap();
+        assert_eq!((rpc.seq, rpc.function, rpc.payload), (1, 0x1006, &b"x"[..]));
+        assert_eq!((rx.read_ptr, rx.seq), (3, 2));
+
+        // Only a stale element published: skipped, ring reads as empty.
+        let mut replay_tx = tx;
+        replay_tx.seq = 1;
+        send_rpc(&mut q, &mut replay_tx, &mut scratch, 0x1001, &[]).unwrap();
+        let wp = q.write_ptr().unwrap();
+        assert_eq!(recv_rpc(&q, &mut rx, wp, &mut out), Ok(None));
+        assert_eq!((rx.read_ptr, rx.seq), (4, 2));
+
+        // A sequence from the future is corruption, not a replay.
+        let mut ahead = replay_tx;
+        ahead.seq = 9;
+        send_rpc(&mut q, &mut ahead, &mut scratch, 0x1001, &[]).unwrap();
+        let wp = q.write_ptr().unwrap();
+        assert_eq!(
+            recv_rpc(&q, &mut rx, wp, &mut out),
+            Err(MsgqError::Sequence {
+                expected: 2,
+                found: 9
+            })
+        );
+        assert_eq!((rx.read_ptr, rx.seq), (4, 2));
+    }
+
     fn event(function: u32, rpc_result: u32) -> InboundRpc<'static> {
         InboundRpc {
             seq: 0,
@@ -1366,10 +1534,10 @@ mod tests {
         assert_eq!(ops, [Err(MsgqError::Truncated)]);
         let p = seq(2, &[99, 0]);
         let ops: Vec<_> = Sequencer::parse(&p).unwrap().ops().collect();
-        assert_eq!(ops, [Err(MsgqError::BadRpcHeader)]);
+        assert_eq!(ops, [Err(MsgqError::SeqOpcode(99))]);
         let p = seq(3, &[4, 0, 8]);
         let ops: Vec<_> = Sequencer::parse(&p).unwrap().ops().collect();
-        assert_eq!(ops, [Err(MsgqError::BadRpcLength)]);
+        assert_eq!(ops, [Err(MsgqError::SeqSaveSlot(8))]);
         // Iteration stops after the first error.
         let p = seq(4, &[99, 5, 5, 5]);
         assert_eq!(Sequencer::parse(&p).unwrap().ops().count(), 1);

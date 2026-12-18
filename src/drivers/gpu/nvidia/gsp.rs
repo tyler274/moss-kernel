@@ -77,12 +77,10 @@ impl GspRpcChannel {
             );
         }
 
-        let msg_count = QueueView::init_tx(cmdq_buf.as_mut_slice())
-            .map_err(|_| KernelError::InvalidValue)?
-            .hdr
-            .msg_count;
+        let cmdq = QueueView::init_tx(cmdq_buf.as_mut_slice())
+            .and_then(|q| q.cursor())
+            .map_err(|_| KernelError::InvalidValue)?;
         fence(Ordering::SeqCst);
-        let cmdq = MsgqCursor::new(msg_count).ok_or(KernelError::InvalidValue)?;
 
         Ok(Self {
             cmdq_buf,
@@ -128,7 +126,7 @@ impl GspRpcChannel {
         let mut out = vec![0u8; GSP_MSG_ELEMENT_MAX];
         let mut statq = QueueView::init_tx(self.statq_buf.as_mut_slice())
             .map_err(|_| KernelError::InvalidValue)?;
-        let mut producer = MsgqCursor::new(statq.hdr.msg_count).ok_or(KernelError::InvalidValue)?;
+        let mut producer = statq.cursor().map_err(|_| KernelError::InvalidValue)?;
         let mut consumer = producer;
         let seq = gsp_msgq::send_rpc(
             &mut statq,
@@ -150,12 +148,10 @@ impl GspRpcChannel {
             return Err(KernelError::InvalidValue);
         }
         self.statq_buf.as_mut_slice().fill(0);
-        let msg_count = QueueView::init_tx(self.cmdq_buf.as_mut_slice())
-            .map_err(|_| KernelError::InvalidValue)?
-            .hdr
-            .msg_count;
+        self.cmdq = QueueView::init_tx(self.cmdq_buf.as_mut_slice())
+            .and_then(|q| q.cursor())
+            .map_err(|_| KernelError::InvalidValue)?;
         fence(Ordering::SeqCst);
-        self.cmdq = MsgqCursor::new(msg_count).ok_or(KernelError::InvalidValue)?;
         self.statq = self.cmdq;
         Ok(())
     }
