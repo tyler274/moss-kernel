@@ -221,7 +221,7 @@ fn test_landlock_file_rights() {
         assert!(pid >= 0);
         if pid == 0 {
             let handled = READ_FILE | WRITE_FILE | READ_DIR | EXECUTE | MAKE_REG;
-            restrict(handled, &[(&ok, READ_FILE | READ_DIR)]);
+            restrict(handled, &[(&ok, READ_FILE | READ_DIR | MAKE_REG)]);
             let checks = [
                 open_errno(c"/tmp/llf-ok/sub/a", libc::O_RDONLY) == 0,
                 open_errno(c"/tmp/llf-ok/sub", libc::O_RDONLY | libc::O_DIRECTORY) == 0,
@@ -234,7 +234,13 @@ fn test_landlock_file_rights() {
                     open_errno(c"/tmp/llf-ok/../llf-deny/b", libc::O_RDONLY),
                     libc::EACCES | libc::ENOENT
                 ),
-                open_errno(c"/tmp/llf-ok/new", libc::O_RDONLY | libc::O_CREAT) == libc::EACCES,
+                // MAKE_REG without WRITE_FILE: denied before anything is created.
+                open_errno(c"/tmp/llf-ok/new", libc::O_WRONLY | libc::O_CREAT) == libc::EACCES,
+                open_errno(c"/tmp/llf-deny/new", libc::O_RDONLY | libc::O_CREAT) == libc::EACCES,
+                // Access mode 3 needs both read and write.
+                open_errno(c"/tmp/llf-deny/b", libc::O_ACCMODE) == libc::EACCES,
+                open_errno(c"/tmp/llf-ok/sub/a", libc::O_ACCMODE) == libc::EACCES,
+                open_errno(c"/tmp/llf-ok/sub", libc::O_RDWR) == libc::EISDIR,
                 libc::execve(
                     c"/bin/usertest".as_ptr(),
                     [c"/bin/usertest".as_ptr(), core::ptr::null()].as_ptr(),
@@ -254,6 +260,7 @@ fn test_landlock_file_rights() {
         assert_eq!(libc::WEXITSTATUS(status), 0, "failed check (100: drop)");
     }
     assert!(!std::path::Path::new("/tmp/llf-ok/new").exists());
+    assert!(!std::path::Path::new("/tmp/llf-deny/new").exists());
     fs::remove_file("/tmp/llf-ok/sub/a").unwrap();
     fs::remove_file("/tmp/llf-deny/b").unwrap();
     for path in ["/tmp/llf-ok/sub", "/tmp/llf-ok", "/tmp/llf-deny"] {

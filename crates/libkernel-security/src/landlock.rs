@@ -30,15 +30,16 @@ pub const FS_V1: u64 = (1 << 13) - 1;
 const FILE_RIGHTS: u64 = EXECUTE | WRITE_FILE | READ_FILE;
 
 /// Rights an open(2) access mode needs: `O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2.
-/// Directories may only be opened for reading. Returns 0 for no check.
+/// Access mode 3 needs both file rights. A directory opened for writing needs
+/// `WRITE_FILE` as well as `READ_DIR`, so the check never depends on the VFS
+/// rejecting it afterwards.
 pub fn open_access(access_mode: u32, directory: bool) -> u64 {
     match (access_mode & 3, directory) {
         (0, true) => READ_DIR,
+        (_, true) => READ_DIR | WRITE_FILE,
         (0, false) => READ_FILE,
         (1, false) => WRITE_FILE,
-        (2, false) => READ_FILE | WRITE_FILE,
-        // The VFS rejects these before any grant could matter.
-        _ => 0,
+        _ => READ_FILE | WRITE_FILE,
     }
 }
 /// Linux limit on stacked restriction layers.
@@ -274,8 +275,13 @@ mod tests {
         assert_eq!(open_access(1, false), WRITE_FILE);
         assert_eq!(open_access(2, false), READ_FILE | WRITE_FILE);
         assert_eq!(open_access(0, true), READ_DIR);
-        assert_eq!(open_access(1, true), 0);
-        assert_eq!(open_access(3, false), 0);
+        assert_eq!(open_access(1, true), READ_DIR | WRITE_FILE);
+        assert_eq!(open_access(3, false), READ_FILE | WRITE_FILE);
+        for mode in 0..8 {
+            for directory in [false, true] {
+                assert_ne!(open_access(mode, directory), 0);
+            }
+        }
     }
 
     #[test]

@@ -154,7 +154,8 @@ pub(crate) async fn check(domain: &Sandbox, chain: &[Arc<dyn Inode>], request: u
         Object::File(Pinned(target.clone()))
     };
     let ancestors: Vec<_> = ancestors.iter().cloned().map(Pinned).collect();
-    if request != 0 && !domain.allows(&target, &ancestors, request) {
+    // An empty request is a caller bug; `allows` denies it.
+    if !domain.allows(&target, &ancestors, request) {
         return Err(FsError::PermissionDenied.into());
     }
     Ok(())

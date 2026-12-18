@@ -731,6 +731,10 @@ impl VFS {
                 if let Some(domain) = &landlock {
                     let directory =
                         chain.last().unwrap().getattr().await?.file_type == FileType::Directory;
+                    // Linux reports EISDIR before consulting Landlock.
+                    if directory && flags.bits() & 3 != 0 {
+                        return Err(FsError::IsADirectory.into());
+                    }
                     let request = open_access(flags.bits(), directory);
                     landlock::check(domain, &chain, request).await?;
                 }
@@ -758,20 +762,18 @@ impl VFS {
                         return Err(FsError::NotADirectory.into());
                     }
 
-                    let mut chain = Vec::new();
                     if let Some(domain) = &landlock {
-                        chain = self
+                        // A new file has no rules of its own, so its open rights are
+                        // its parent's. Checking them here denies before creating.
+                        let chain = self
                             .parent_chain(path, &parent_inode, root.clone(), task)
                             .await?;
-                        landlock::check(domain, &chain, MAKE_REG).await?;
+                        let request = MAKE_REG | open_access(flags.bits(), false);
+                        landlock::check(domain, &chain, request).await?;
                     }
                     let target_inode = parent_inode
                         .create(file_name, FileType::File, mode, Some(date()))
                         .await?;
-                    if let Some(domain) = &landlock {
-                        chain.push(target_inode.clone());
-                        landlock::check(domain, &chain, open_access(flags.bits(), false)).await?;
-                    }
                     notify_create(parent_inode.id(), file_name, false).await;
                     target_inode
                 } else {
