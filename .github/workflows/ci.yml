@@ -172,6 +172,42 @@ jobs:
           ./scripts/run_firecracker_x86_64.sh --timeout 45
           echo '**Live Firecracker passed:** 4-vCPU smoke and rootfs usertests.' >> "$GITHUB_STEP_SUMMARY"
 
+  tier1-arm64-qemu-el2:
+    name: Tier 1 — arm64 QEMU virt EL2→EL1 boot, 4-CPU SMP, PID 1 userspace
+    needs: tier0-lint-and-unit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      - name: Install QEMU and e2fsprogs
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm e2fsprogs
+
+      - name: Build arm64 release kernel
+        run: cargo build --release
+
+      - name: Boot under QEMU (virtualization=on and off) and assert EL2→EL1, SMP, init exit
+        shell: bash
+        run: |
+          # llvm-objcopy and rust-lld come from the pinned toolchain's llvm-tools.
+          export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
+          qemu-system-aarch64 --version | head -1
+          python3 scripts/test_arm64_init.py | tee arm64-qemu.log
+          echo '**arm64 QEMU passed:** EL2→EL1 eret observed, 4/4 CPUs online, PID 1 userspace ran, clean PSCI power-off, and a non-zero init exit panicked.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload arm64 QEMU log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: arm64-qemu-el2-log
+          path: arm64-qemu.log
+
   tier2-kani-verification:
     name: Tier 2 — Kani formal verification (libkernel invariants)
     needs: tier0-lint-and-unit
