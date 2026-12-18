@@ -92,6 +92,7 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
         KernelError::Deadlock => EDEADLK,
         KernelError::CapMode => ECAPMODE,
         KernelError::NotCapable => ENOTCAPABLE,
+        KernelError::NoSpace => ENOSPC,
         e => todo!("{e}"),
     }
 }

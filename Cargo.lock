@@ -1006,6 +1006,7 @@ dependencies = [
  "getargs",
  "libkernel",
  "libkernel-perf",
+ "libkernel-rdma",
  "libkernel-rt",
  "libkernel-security",
  "libkernel-ttd",

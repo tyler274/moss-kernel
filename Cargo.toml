@@ -88,6 +88,7 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-perf = { path = "crates/libkernel-perf" }
+libkernel-rdma = { path = "crates/libkernel-rdma" }
 libkernel-rt = { path = "crates/libkernel-rt" }
 libkernel-security = { path = "crates/libkernel-security" }
 libkernel-ttd = { path = "crates/libkernel-ttd" }

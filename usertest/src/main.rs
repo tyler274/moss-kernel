@@ -28,6 +28,7 @@ mod signalfd;
 mod signals;
 mod socket;
 mod uinput;
+mod uverbs;
 mod wave6e;
 mod wave6f;
 mod wave6g;

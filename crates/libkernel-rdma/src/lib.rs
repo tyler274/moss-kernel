@@ -7,6 +7,7 @@
 //! - [`sge`]: single-fetch `ib_uverbs_sge` decoding and overflow-checked SGE/IOVA bounds.
 //! - [`quota`]: `RLIMIT_MEMLOCK` plus per-partition `ArenaQuota` pin accounting.
 //! - [`uapi`]: Linux `ib_user_verbs.h` layouts and the legacy write-ABI command decoder.
+//! - [`uverbs`]: per-file uverbs objects and command execution for a software device.
 
 #![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
@@ -19,6 +20,7 @@ pub mod quota;
 pub mod sge;
 pub mod table;
 pub mod uapi;
+pub mod uverbs;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -34,6 +36,9 @@ mod tests;
 
 #[cfg(all(test, not(loom)))]
 mod uapi_tests;
+
+#[cfg(all(test, not(loom)))]
+mod uverbs_tests;
 
 /// Error returned by `libkernel-rdma` validators and state machines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -310,6 +310,10 @@ pub enum KernelError {
     #[error("Capability rights insufficient")]
     NotCapable,
 
+    /// Caller-supplied buffer too small (`ENOSPC`).
+    #[error("No space left in buffer")]
+    NoSpace,
+
     /// Other error with a static description.
     #[error("{0}")]
     Other(&'static str),

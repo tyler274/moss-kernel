@@ -42,6 +42,12 @@ pub enum UverbsError {
     OpNotSupp,
     /// `EFAULT`: response pointer is not a valid user range.
     Fault,
+    /// `ENOENT`: object handle names no live object of this file.
+    NoEnt,
+    /// `ENOMEM`: device or file object limit reached.
+    NoMem,
+    /// `EBUSY`: object still has dependents.
+    Busy,
 }
 
 impl UverbsError {
@@ -52,6 +58,19 @@ impl UverbsError {
             Self::NoSpc => 28,
             Self::OpNotSupp => 95,
             Self::Fault => 14,
+            Self::NoEnt => 2,
+            Self::NoMem => 12,
+            Self::Busy => 16,
+        }
+    }
+}
+
+impl From<crate::RdmaError> for UverbsError {
+    fn from(err: crate::RdmaError) -> Self {
+        match err {
+            crate::RdmaError::TableFull | crate::RdmaError::QuotaExceeded => Self::NoMem,
+            crate::RdmaError::Busy => Self::Busy,
+            _ => Self::Inval,
         }
     }
 }
