@@ -2,9 +2,9 @@
   "$comment": "Proof-hygiene ratchet. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Counts only go up; every approved escape needs a justification.",
   "counts": {
     "verus_proof_fns": 153,
-    "kani_harnesses": 181,
+    "kani_harnesses": 182,
     "loom_tests": 39,
-    "miri_tests": 664
+    "miri_tests": 669
   },
   "forbid_unsafe": {
     "crates": 22,
@@ -525,6 +525,13 @@
       "code": "kani::assume(now < now.saturating_add(period));",
       "count": 1,
       "justification": "Precondition: The clock is not within one period of u64::MAX (monotonic nanoseconds since boot)."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(other_clos < 4);",
+      "count": 1,
+      "justification": "Domain bound: the harness fixes caps.num_clos = 4, so a live peer's CLOS id is always below num_clos."
     },
     {
       "kind": "kani::assume",
