@@ -183,3 +183,62 @@ fn kani_dag_edges_strictly_increase_rank() {
         assert!(parent.rank() < child.rank());
     }
 }
+
+/// The write decoder never reads past the snapshot: any input either fails with a
+/// Linux errno or yields provider data that is a suffix of the supplied bytes. Inputs
+/// up to 20 bytes reach every header check, DEALLOC_PD, and udata on GET_CONTEXT and
+/// ALLOC_PD; the proptests cover the longer QUERY_PORT and QUERY_DEVICE requests.
+#[kani::proof]
+#[kani::unwind(21)]
+fn kani_uverbs_decode_stays_in_bounds() {
+    let bytes: [u8; 20] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    let buf = &bytes[..len];
+    match crate::uapi::decode_write(buf) {
+        Ok(cmd) => {
+            assert_eq!(usize::from(u16::from_le_bytes([buf[4], buf[5]])) * 4, len);
+            if let crate::uapi::Command::GetContext { udata, .. }
+            | crate::uapi::Command::AllocPd { udata, .. } = cmd.command
+            {
+                assert_eq!(udata.inbuf.len(), len - 16);
+            }
+        }
+        Err(err) => assert!(matches!(err.errno(), 14 | 22 | 28 | 95)),
+    }
+}
+
+/// Accepted extended headers account for exactly the bytes written, and a response
+/// area exists only with a valid user response pointer.
+#[kani::proof]
+fn kani_uverbs_ex_header_lengths_are_exact() {
+    use crate::uapi::{CmdHdr, ExCmdHdr, method, verify_ex};
+    let hdr = CmdHdr {
+        command: crate::uapi::CMD_FLAG_EXTENDED,
+        in_words: kani::any(),
+        out_words: kani::any(),
+    };
+    let ex = ExCmdHdr {
+        response: kani::any(),
+        provider_in_words: kani::any(),
+        provider_out_words: kani::any(),
+        cmd_hdr_reserved: kani::any(),
+    };
+    let count: usize = kani::any();
+    let m = method(crate::uapi::CMD_ALLOC_PD).unwrap();
+    if let Ok(len) = verify_ex(hdr, ex, count, m) {
+        assert_eq!(24 + len.core_in + len.driver_in, count);
+        assert!(len.core_in >= m.req_size);
+        assert_eq!(ex.cmd_hdr_reserved, 0);
+        if len.core_out + len.driver_out != 0 {
+            assert!(len.core_out >= m.resp_size);
+            assert!(
+                libkernel_security::uaccess::validate_user_slice(
+                    ex.response,
+                    len.core_out + len.driver_out
+                )
+                .is_ok()
+            );
+        }
+    }
+}

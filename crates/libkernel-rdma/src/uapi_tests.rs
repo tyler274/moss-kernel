@@ -1,0 +1,309 @@
+//! Unit tests and proptests for the uverbs write-ABI decoder.
+
+extern crate alloc;
+
+use crate::uapi::{
+    AllocPdResp, CMD_ALLOC_PD, CMD_DEALLOC_PD, CMD_FLAG_EXTENDED, CMD_GET_CONTEXT,
+    CMD_QUERY_DEVICE, CMD_QUERY_PORT, CmdHdr, Command, ExCmdHdr, GetContextResp, Lengths,
+    QueryDeviceResp, QueryPortResp, ResponseCopy, Udata, UverbsError, decode_write, method,
+    response_copy, verify_ex,
+};
+use alloc::vec::Vec;
+
+const RESP: u64 = 0x7000_0000;
+
+fn write(command: u32, out_words: u16, body: &[u8]) -> Vec<u8> {
+    let in_words = u16::try_from((8 + body.len()) / 4).unwrap();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&command.to_le_bytes());
+    buf.extend_from_slice(&in_words.to_le_bytes());
+    buf.extend_from_slice(&out_words.to_le_bytes());
+    buf.extend_from_slice(body);
+    buf
+}
+
+fn errno(buf: &[u8]) -> i32 {
+    decode_write(buf).unwrap_err().errno()
+}
+
+#[test]
+fn decodes_each_command() {
+    let mut body = RESP.to_le_bytes().to_vec();
+    body.extend_from_slice(&[1, 2, 3, 4]);
+    let buf = write(CMD_GET_CONTEXT, 4, &body);
+    let cmd = decode_write(&buf).unwrap();
+    assert_eq!(
+        cmd.command,
+        Command::GetContext {
+            response: RESP,
+            udata: Udata {
+                inbuf: &[1, 2, 3, 4],
+                outlen: 8,
+            },
+        }
+    );
+    assert_eq!(cmd.core_out, 8);
+
+    let buf = write(CMD_QUERY_DEVICE, 44, &RESP.to_le_bytes());
+    let cmd = decode_write(&buf).unwrap();
+    assert_eq!(cmd.command, Command::QueryDevice { response: RESP });
+    assert_eq!(cmd.core_out, 176);
+
+    let mut body = RESP.to_le_bytes().to_vec();
+    body.extend_from_slice(&[1, 0xaa, 0xbb, 0, 0, 0, 0, 0]);
+    let buf = write(CMD_QUERY_PORT, 10, &body);
+    assert_eq!(
+        decode_write(&buf).unwrap().command,
+        Command::QueryPort {
+            response: RESP,
+            port_num: 1,
+        }
+    );
+
+    let buf = write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes());
+    let cmd = decode_write(&buf).unwrap();
+    assert_eq!(
+        cmd.command,
+        Command::AllocPd {
+            response: RESP,
+            udata: Udata {
+                inbuf: &[],
+                outlen: 0,
+            },
+        }
+    );
+    assert_eq!(cmd.core_out, 4);
+
+    let buf = write(CMD_DEALLOC_PD, 0, &7u32.to_le_bytes());
+    let cmd = decode_write(&buf).unwrap();
+    assert_eq!(cmd.command, Command::DeallocPd { pd_handle: 7 });
+    assert_eq!(cmd.core_out, 0);
+}
+
+#[test]
+fn header_errors_match_linux() {
+    assert_eq!(errno(&[0; 7]), 22);
+    // Bits outside the index and extended flag.
+    assert_eq!(errno(&write(0x100, 0, &[0; 4])), 22);
+    // Extended and unknown commands.
+    assert_eq!(errno(&write(CMD_FLAG_EXTENDED, 0, &[0; 8])), 95);
+    assert_eq!(errno(&write(5, 0, &[0; 8])), 95);
+    // in_words disagreeing with the write length.
+    let mut buf = write(CMD_DEALLOC_PD, 0, &[0; 4]);
+    buf.push(0);
+    assert_eq!(errno(&buf), 22);
+    // Truncated request and short response buffer.
+    assert_eq!(errno(&write(CMD_QUERY_PORT, 10, &[0; 12])), 28);
+    assert_eq!(errno(&write(CMD_QUERY_DEVICE, 43, &[0; 8])), 28);
+    assert_eq!(errno(&write(CMD_DEALLOC_PD, 0, &[])), 28);
+}
+
+#[test]
+fn oversized_request_must_be_zero_padded() {
+    let mut body = 9u32.to_le_bytes().to_vec();
+    body.extend_from_slice(&[0; 8]);
+    let buf = write(CMD_DEALLOC_PD, 0, &body);
+    assert_eq!(
+        decode_write(&buf).unwrap().command,
+        Command::DeallocPd { pd_handle: 9 }
+    );
+    *body.last_mut().unwrap() = 1;
+    assert_eq!(errno(&write(CMD_DEALLOC_PD, 0, &body)), 95);
+    // QUERY_PORT's own reserved bytes are ignored, as in Linux.
+    let mut body = RESP.to_le_bytes().to_vec();
+    body.extend_from_slice(&[2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    assert!(decode_write(&write(CMD_QUERY_PORT, 10, &body)).is_ok());
+}
+
+#[test]
+fn extended_header_errors_match_linux() {
+    let m = method(CMD_GET_CONTEXT).unwrap();
+    let hdr = CmdHdr {
+        command: CMD_FLAG_EXTENDED,
+        in_words: 1,
+        out_words: 1,
+    };
+    let ex = ExCmdHdr {
+        response: RESP,
+        provider_in_words: 1,
+        provider_out_words: 2,
+        cmd_hdr_reserved: 0,
+    };
+    assert_eq!(
+        verify_ex(hdr, ex, 40, m),
+        Ok(Lengths {
+            core_in: 8,
+            core_out: 8,
+            driver_in: 8,
+            driver_out: 16,
+        })
+    );
+    assert_eq!(verify_ex(hdr, ex, 23, m), Err(UverbsError::Inval));
+    assert_eq!(verify_ex(hdr, ex, 48, m), Err(UverbsError::Inval));
+    let reserved = ExCmdHdr {
+        cmd_hdr_reserved: 1,
+        ..ex
+    };
+    assert_eq!(verify_ex(hdr, reserved, 40, m), Err(UverbsError::Inval));
+    let no_core = CmdHdr { in_words: 0, ..hdr };
+    let ex_in = ExCmdHdr {
+        provider_in_words: 2,
+        ..ex
+    };
+    assert_eq!(verify_ex(no_core, ex_in, 40, m), Err(UverbsError::NoSpc));
+    let no_out = CmdHdr {
+        out_words: 0,
+        ..hdr
+    };
+    let ex_none = ExCmdHdr {
+        provider_out_words: 0,
+        ..ex
+    };
+    assert_eq!(verify_ex(no_out, ex_none, 40, m), Err(UverbsError::Inval));
+    assert_eq!(verify_ex(no_out, ex, 40, m), Err(UverbsError::NoSpc));
+    let kernel = ExCmdHdr {
+        response: 0xffff_8000_0000_0000,
+        ..ex
+    };
+    assert_eq!(verify_ex(hdr, kernel, 40, m), Err(UverbsError::Fault));
+    let no_resp = ExCmdHdr { response: 0, ..ex };
+    assert_eq!(verify_ex(hdr, no_resp, 40, m), Err(UverbsError::Inval));
+}
+
+#[test]
+fn responses_encode_at_linux_offsets() {
+    let ctx = GetContextResp {
+        async_fd: 3,
+        num_comp_vectors: 1,
+    }
+    .encode();
+    assert_eq!(ctx, [3, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(AllocPdResp { pd_handle: 5 }.encode(), [5, 0, 0, 0]);
+
+    let dev = QueryDeviceResp {
+        fw_ver: 1,
+        node_guid: 0x0102_0304_0506_0708,
+        vendor_id: 0x15b3,
+        atomic_cap: 2,
+        max_srq_sge: 9,
+        max_pkeys: 0x80,
+        local_ca_ack_delay: 16,
+        phys_port_cnt: 1,
+        ..QueryDeviceResp::default()
+    }
+    .encode();
+    assert_eq!(dev[0], 1);
+    assert_eq!(dev[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(dev[40..44], 0x15b3u32.to_le_bytes());
+    assert_eq!(dev[108], 2);
+    assert_eq!(dev[164], 9);
+    assert_eq!(dev[168..170], [0x80, 0]);
+    assert_eq!(dev[170..172], [16, 1]);
+
+    let port = QueryPortResp {
+        gid_tbl_len: 16,
+        pkey_tbl_len: 1,
+        state: 4,
+        link_layer: 2,
+        reserved: 0,
+        ..QueryPortResp::default()
+    }
+    .encode();
+    assert_eq!(port[16], 16);
+    assert_eq!(port[20], 1);
+    assert_eq!(port[26], 4);
+    assert_eq!(port[37], 2);
+}
+
+#[test]
+fn response_copy_truncates_or_zero_fills() {
+    assert_eq!(response_copy(8, 4), ResponseCopy { copy: 4, zero: 0 });
+    assert_eq!(response_copy(8, 8), ResponseCopy { copy: 8, zero: 0 });
+    assert_eq!(response_copy(8, 20), ResponseCopy { copy: 8, zero: 12 });
+}
+
+#[cfg(not(any(target_os = "none", miri)))]
+mod prop {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn decoder_errors_are_linux_errnos(buf in proptest::collection::vec(any::<u8>(), 0..96)) {
+            match decode_write(&buf) {
+                Ok(cmd) => {
+                    let in_words = u16::from_le_bytes([buf[4], buf[5]]);
+                    prop_assert_eq!(usize::from(in_words) * 4, buf.len());
+                    let out_words = u16::from_le_bytes([buf[6], buf[7]]);
+                    prop_assert!(cmd.core_out <= usize::from(out_words) * 4);
+                    if let Command::GetContext { udata, .. } | Command::AllocPd { udata, .. } = cmd.command {
+                        prop_assert_eq!(udata.inbuf, &buf[16..]);
+                        prop_assert_eq!(cmd.core_out + udata.outlen, usize::from(out_words) * 4);
+                    }
+                }
+                Err(err) => prop_assert!([14, 22, 28, 95].contains(&err.errno())),
+            }
+        }
+
+        #[test]
+        fn well_formed_requests_roundtrip(
+            response in any::<u64>(),
+            pd in any::<u32>(),
+            port in any::<u8>(),
+            udata in proptest::collection::vec(any::<u32>(), 0..5),
+            extra_out in 0u16..8,
+            pad in 0usize..3,
+        ) {
+            let mut body = response.to_le_bytes().to_vec();
+            body.extend(udata.iter().flat_map(|w| w.to_le_bytes()));
+            let buf = write(CMD_ALLOC_PD, 1 + extra_out, &body);
+            prop_assert_eq!(decode_write(&buf).unwrap().command, Command::AllocPd {
+                response,
+                udata: Udata { inbuf: &body[8..], outlen: usize::from(extra_out) * 4 },
+            });
+
+            let mut body = response.to_le_bytes().to_vec();
+            body.push(port);
+            body.extend(core::iter::repeat_n(0, 7 + pad * 4));
+            let buf = write(CMD_QUERY_PORT, 10 + extra_out, &body);
+            prop_assert_eq!(
+                decode_write(&buf).unwrap().command,
+                Command::QueryPort { response, port_num: port }
+            );
+
+            let mut body = pd.to_le_bytes().to_vec();
+            body.extend(core::iter::repeat_n(0, pad * 4));
+            let buf = write(CMD_DEALLOC_PD, extra_out, &body);
+            prop_assert_eq!(
+                decode_write(&buf).unwrap().command,
+                Command::DeallocPd { pd_handle: pd }
+            );
+        }
+
+        #[test]
+        fn nonzero_trailing_request_is_eopnotsupp(pd in any::<u32>(), junk in 1u32..) {
+            let mut body = pd.to_le_bytes().to_vec();
+            body.extend_from_slice(&junk.to_le_bytes());
+            prop_assert_eq!(errno(&write(CMD_DEALLOC_PD, 0, &body)), 95);
+        }
+
+        #[test]
+        fn extended_lengths_fit_the_write(
+            in_words in any::<u16>(),
+            out_words in any::<u16>(),
+            pin in any::<u16>(),
+            pout in any::<u16>(),
+            response in prop_oneof![Just(0u64), Just(RESP), any::<u64>()],
+            count in 0usize..0x10_0000,
+        ) {
+            let m = method(CMD_ALLOC_PD).unwrap();
+            let hdr = CmdHdr { command: CMD_FLAG_EXTENDED, in_words, out_words };
+            let ex = ExCmdHdr { response, provider_in_words: pin, provider_out_words: pout, cmd_hdr_reserved: 0 };
+            if let Ok(len) = verify_ex(hdr, ex, count, m) {
+                prop_assert_eq!(24 + len.core_in + len.driver_in, count);
+                prop_assert!(len.core_in >= m.req_size);
+                prop_assert_eq!(response == 0, len.core_out + len.driver_out == 0);
+            }
+        }
+    }
+}

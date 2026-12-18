@@ -6,6 +6,7 @@
 //!   user pages and imported `dma-buf` attachments, gated by a lock-free [`pin::DmaGate`].
 //! - [`sge`]: single-fetch `ib_uverbs_sge` decoding and overflow-checked SGE/IOVA bounds.
 //! - [`quota`]: `RLIMIT_MEMLOCK` plus per-partition `ArenaQuota` pin accounting.
+//! - [`uapi`]: Linux `ib_user_verbs.h` layouts and the legacy write-ABI command decoder.
 
 #![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
@@ -17,6 +18,7 @@ pub mod pin;
 pub mod quota;
 pub mod sge;
 pub mod table;
+pub mod uapi;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -29,6 +31,9 @@ mod proptest_tests;
 
 #[cfg(all(test, not(loom)))]
 mod tests;
+
+#[cfg(all(test, not(loom)))]
+mod uapi_tests;
 
 /// Error returned by `libkernel-rdma` validators and state machines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
