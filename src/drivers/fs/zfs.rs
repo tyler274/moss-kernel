@@ -1167,12 +1167,14 @@ impl ZfsDriver {
         Ok(MossZfsFilesystem::mount_vdev(adapter, fs_id, dataset)?)
     }
 
+    /// RAIDZ sources name block devices that only the x86_64 build can look up,
+    /// so on other architectures the source never resolves to a device.
     #[cfg(not(target_arch = "x86_64"))]
     fn construct_raidz(
         _fs_id: u64,
         _source: &str,
         _dataset: Option<&str>,
     ) -> Result<Arc<dyn Filesystem>> {
-        Err(KernelError::NotSupported)
+        Err(KernelError::InvalidValue)
     }
 }
