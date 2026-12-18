@@ -713,8 +713,12 @@ fn segment0_devid(bdf: PciBdf) -> Result<u16> {
 /// Binds PCIe function `bdf` to translated domain `domain`. Fails with
 /// `InUse` if the device is already bound to any isolated domain.
 pub fn attach_domain(bdf: PciBdf, domain: &AmdViDomain, read: bool, write: bool) -> Result<()> {
+    if !AMD_VI_READY.load(Ordering::Acquire) {
+        return Err(KernelError::NotSupported);
+    }
     let devid = segment0_devid(bdf)?;
     let dte = domain.dte(read, write)?;
+    let blocked = Dte::blocked(PASSTHROUGH_DOMAIN_ID).ok_or(KernelError::InvalidValue)?;
     let mut domains = DOMAINS.lock_save_irq();
     domains
         .bind(devid, domain.domain_id)
@@ -724,7 +728,6 @@ pub fn attach_domain(bdf: PciBdf, domain: &AmdViDomain, read: bool, write: bool)
         // rather than leaving it half-bound. If blocking fails too, a unit may
         // still translate through this domain: keep the binding so that
         // dropping the domain revokes it again or leaks its page tables.
-        let blocked = Dte::blocked(PASSTHROUGH_DOMAIN_ID).ok_or(KernelError::InvalidValue)?;
         if write_dte_all(devid, blocked).is_ok() {
             let _ = domains.unbind(devid, domain.domain_id);
         }
