@@ -60,6 +60,7 @@ pub async fn sys_llistxattr(
     list: UA,
     size: usize,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let mut buf = [0; 1024];
 
     let path = Path::new(UserCStr::from_ptr(path).copy_from_user(&mut buf).await?);

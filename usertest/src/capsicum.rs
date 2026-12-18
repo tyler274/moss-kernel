@@ -141,7 +141,7 @@ fn test_capsicum_cap_enter() {
     let rofd = ro.as_raw_fd();
 
     in_child(|| unsafe {
-        let steps: [&dyn Fn() -> bool; 17] = [
+        let steps: [&dyn Fn() -> bool; 23] = [
             &|| prctl(PR_MOSS_CAP_GETMODE, 0, 0, 0) == 0,
             &|| prctl(PR_MOSS_CAP_RIGHTS_LIMIT, rofd as u64, CAP_READ, 0) == 0,
             &|| prctl(PR_MOSS_CAP_ENTER, 0, 0, 0) == 0,
@@ -158,6 +158,44 @@ fn test_capsicum_cap_enter() {
             &|| libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) == -1 && errno() == ECAPMODE,
             &|| libc::chdir(c"/".as_ptr()) == -1 && errno() == ECAPMODE,
             &|| libc::kill(1, 0) == -1 && errno() == ECAPMODE,
+            &|| {
+                let mut st: libc::stat = core::mem::zeroed();
+                libc::stat(c"/tmp/cap-outside".as_ptr(), &mut st) == -1 && errno() == ECAPMODE
+            },
+            &|| {
+                let mut st: libc::stat = core::mem::zeroed();
+                libc::fstatat(libc::AT_FDCWD, c"cap-outside".as_ptr(), &mut st, 0) == -1
+                    && errno() == ECAPMODE
+            },
+            &|| {
+                let mut v = [0u8; 8];
+                libc::lgetxattr(
+                    c"/tmp/cap-outside".as_ptr(),
+                    c"user.x".as_ptr(),
+                    v.as_mut_ptr().cast(),
+                    v.len(),
+                ) == -1
+                    && errno() == ECAPMODE
+            },
+            &|| {
+                libc::lsetxattr(
+                    c"/tmp/cap-outside".as_ptr(),
+                    c"user.x".as_ptr(),
+                    b"y".as_ptr().cast(),
+                    1,
+                    0,
+                ) == -1
+                    && errno() == ECAPMODE
+            },
+            &|| {
+                let mut v = [0u8; 64];
+                libc::llistxattr(c"/tmp/cap-outside".as_ptr(), v.as_mut_ptr().cast(), v.len()) == -1
+                    && errno() == ECAPMODE
+            },
+            &|| {
+                libc::lremovexattr(c"/tmp/cap-outside".as_ptr(), c"user.x".as_ptr()) == -1
+                    && errno() == ECAPMODE
+            },
             // Lookups beneath a held directory still work, but cannot climb out.
             &|| libc::openat(dirfd, c"sub/f".as_ptr(), libc::O_RDONLY) >= 0,
             &|| {

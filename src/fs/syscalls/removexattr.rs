@@ -49,6 +49,7 @@ pub async fn sys_lremovexattr(
     path: TUA<c_char>,
     name: TUA<c_char>,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let mut buf = [0; 1024];
 
     let path = Path::new(UserCStr::from_ptr(path).copy_from_user(&mut buf).await?);
