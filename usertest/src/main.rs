@@ -19,6 +19,7 @@ mod futex2;
 mod inotify;
 mod kvm;
 mod landlock;
+mod mseal;
 mod ntsync;
 mod nvidia;
 mod pidfd;

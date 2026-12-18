@@ -190,3 +190,189 @@ proptest! {
         }
     }
 }
+
+/// Operations for the `mseal` monotone-immutability property.
+#[derive(Clone, Debug)]
+enum SealOp {
+    Mseal {
+        page: usize,
+        pages: usize,
+    },
+    MmapFixed {
+        page: usize,
+        pages: usize,
+        perm: Perm,
+    },
+    Munmap {
+        page: usize,
+        pages: usize,
+    },
+    Mprotect {
+        page: usize,
+        pages: usize,
+        perm: Perm,
+    },
+    Mremap {
+        page: usize,
+        old: usize,
+        new: usize,
+        to: Option<usize>,
+    },
+    Dontneed {
+        page: usize,
+        pages: usize,
+    },
+}
+
+fn seal_op() -> impl Strategy<Value = SealOp> {
+    prop_oneof![
+        2 => span().prop_map(|(page, pages)| SealOp::Mseal { page, pages }),
+        3 => (span(), perm()).prop_map(|((page, pages), perm)| SealOp::MmapFixed { page, pages, perm }),
+        3 => span().prop_map(|(page, pages)| SealOp::Munmap { page, pages }),
+        3 => (span(), perm()).prop_map(|((page, pages), perm)| SealOp::Mprotect { page, pages, perm }),
+        2 => (span(), 1usize..8, proptest::option::of(0..WINDOW))
+            .prop_map(|((page, old), new, to)| SealOp::Mremap { page, old, new, to }),
+        2 => span().prop_map(|(page, pages)| SealOp::Dontneed { page, pages }),
+    ]
+}
+
+/// Page -> (permissions, discard blocked) for every sealed page.
+type SealedPages = BTreeMap<usize, ((bool, bool, bool), bool)>;
+
+fn sealed_pages(map: &MemoryMap<MockAddressSpace>) -> SealedPages {
+    let mut out = SealedPages::new();
+    for vma in map.iter_vmas().filter(|v| v.is_sealed()) {
+        let first = vma.region.start_address().value() / PAGE_SIZE;
+        for p in first..first + vma.region.size() / PAGE_SIZE {
+            out.insert(p, (key(vma.permissions), vma.blocks_discard()));
+        }
+    }
+    out
+}
+
+fn touched_pages(map: &MemoryMap<MockAddressSpace>) -> Vec<(usize, bool)> {
+    use super::tests::MockPageTableOp;
+
+    let mut log = map.address_space.ops_log.lock().unwrap();
+    let pages = log
+        .iter()
+        .flat_map(|op| {
+            let (region, unmap) = match op {
+                MockPageTableOp::UnmapRange { region } => (*region, true),
+                MockPageTableOp::ProtectRange { region, .. } => (*region, false),
+            };
+            let first = region.start_address().value() / PAGE_SIZE;
+            (first..first + region.size().div_ceil(PAGE_SIZE)).map(move |p| (p, unmap))
+        })
+        .collect();
+    log.clear();
+    pages
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Once a page is sealed it stays mapped, sealed and with the same
+    /// permissions, whatever operations follow; an operation touching it fails
+    /// with `EPERM` and never reaches its page tables.
+    #[test]
+    fn sealed_pages_are_immutable(
+        setup in proptest::collection::vec((span(), perm()), 1..6),
+        ops in proptest::collection::vec(seal_op(), 0..60),
+    ) {
+        use super::RemapDestination;
+        use libkernel_core::error::KernelError;
+
+        let mut map = MemoryMap::<MockAddressSpace>::new().unwrap();
+        for ((page, pages), perm) in setup {
+            map.mmap(
+                AddressRequest::Fixed { address: page_va(page), permit_overlap: true },
+                pages * PAGE_SIZE,
+                perm.vma(),
+                VMAreaKind::Anon,
+                String::new(),
+            )
+            .unwrap();
+        }
+        touched_pages(&map);
+
+        for op in ops {
+            let before = sealed_pages(&map);
+            let hits = |page: usize, pages: usize| {
+                (BASE_PAGE + page..BASE_PAGE + page + pages).any(|p| before.contains_key(&p))
+            };
+            let (result, expect_eperm, discard) = match op {
+                SealOp::Mseal { page, pages } => {
+                    (map.mseal(page_va(page), pages * PAGE_SIZE), false, false)
+                }
+                SealOp::MmapFixed { page, pages, perm } => (
+                    map.mmap(
+                        AddressRequest::Fixed { address: page_va(page), permit_overlap: true },
+                        pages * PAGE_SIZE,
+                        perm.vma(),
+                        VMAreaKind::Anon,
+                        String::new(),
+                    )
+                    .map(drop),
+                    hits(page, pages),
+                    false,
+                ),
+                SealOp::Munmap { page, pages } => (
+                    map.munmap(VirtMemoryRegion::new(page_va(page), pages * PAGE_SIZE)).map(drop),
+                    hits(page, pages),
+                    false,
+                ),
+                SealOp::Mprotect { page, pages, perm } => (
+                    map.mprotect(VirtMemoryRegion::new(page_va(page), pages * PAGE_SIZE), perm.vma()),
+                    hits(page, pages),
+                    false,
+                ),
+                SealOp::Mremap { page, old, new, to } => {
+                    let old = old.min(WINDOW - page);
+                    let dest = match to {
+                        Some(to) => RemapDestination::Fixed(page_va(to)),
+                        None => RemapDestination::MayMove,
+                    };
+                    let target_hit = to.is_some_and(|to| hits(to, new.min(WINDOW - to)));
+                    (
+                        map.mremap(page_va(page), old * PAGE_SIZE, new * PAGE_SIZE, dest).map(drop),
+                        hits(page, old) || target_hit,
+                        false,
+                    )
+                }
+                SealOp::Dontneed { page, pages } => {
+                    let blocked = (BASE_PAGE + page..BASE_PAGE + page + pages)
+                        .any(|p| before.get(&p).is_some_and(|&(_, b)| b));
+                    (
+                        map.madvise_dontneed(VirtMemoryRegion::new(page_va(page), pages * PAGE_SIZE))
+                            .map(drop),
+                        blocked,
+                        true,
+                    )
+                }
+            };
+
+            if expect_eperm {
+                prop_assert!(matches!(result, Err(KernelError::NotPermitted)), "{:?}", result.err());
+            }
+
+            // Monotone: every page sealed before is still sealed, unchanged.
+            let after = sealed_pages(&map);
+            for (page, state) in &before {
+                prop_assert_eq!(after.get(page), Some(state), "sealed page {:#x} changed", page);
+            }
+
+            // Page tables of sealed pages are never touched, except that
+            // writable sealed memory may still be discarded.
+            for (page, unmap) in touched_pages(&map) {
+                if let Some(&(_, blocks_discard)) = before.get(&page) {
+                    prop_assert!(
+                        discard && unmap && !blocks_discard,
+                        "page table op on sealed page {:#x}",
+                        page
+                    );
+                }
+            }
+        }
+    }
+}

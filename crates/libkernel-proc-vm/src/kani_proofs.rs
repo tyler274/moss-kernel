@@ -1,5 +1,6 @@
 //! Bounded Kani formal verification proofs for `libkernel-proc-vm` (`M9`).
 
+use crate::memory_map::seal_split;
 use crate::vmarea::{FaultValidation, VMAPermissions, VMArea, VMAreaKind};
 use libkernel_memory::{
     PAGE_SIZE, address::VA, address_space::AccessKind, paging::permissions::PtePermissions,
@@ -114,4 +115,81 @@ fn kani_cow_refcount_conservation_zero_leak() {
     } else {
         assert_eq!(old_rem, 1);
     }
+}
+
+/// `seal_split` partitions an overlapping VMA exactly: the sealed middle is the
+/// intersection with the seal range, and the unsealed remainders lie wholly
+/// outside it, so splitting never seals too much or too little.
+#[kani::proof]
+fn kani_seal_split_partitions_exactly() {
+    let vma_start: usize = kani::any();
+    let vma_pages: usize = kani::any();
+    let seal_start: usize = kani::any();
+    let seal_pages: usize = kani::any();
+    kani::assume(vma_start <= 64 && seal_start <= 64);
+    kani::assume(vma_pages >= 1 && vma_pages <= 16 && seal_pages >= 1 && seal_pages <= 16);
+
+    let vma = VirtMemoryRegion::new(VA::from_value(vma_start * PAGE_SIZE), vma_pages * PAGE_SIZE);
+    let seal = VirtMemoryRegion::new(
+        VA::from_value(seal_start * PAGE_SIZE),
+        seal_pages * PAGE_SIZE,
+    );
+    kani::assume(vma.overlaps(seal));
+
+    let (left, mid, right) = seal_split(vma, seal);
+
+    assert_eq!(Some(mid), vma.intersection(seal));
+    assert!(seal.contains(mid) && vma.contains(mid));
+
+    let mut covered = mid.size();
+    if let Some(left) = left {
+        assert!(!left.overlaps(seal));
+        assert_eq!(left.start_address(), vma.start_address());
+        assert_eq!(left.end_address(), mid.start_address());
+        covered += left.size();
+    } else {
+        assert_eq!(mid.start_address(), vma.start_address());
+    }
+    if let Some(right) = right {
+        assert!(!right.overlaps(seal));
+        assert_eq!(right.start_address(), mid.end_address());
+        assert_eq!(right.end_address(), vma.end_address());
+        covered += right.size();
+    } else {
+        assert_eq!(mid.end_address(), vma.end_address());
+    }
+    assert_eq!(covered, vma.size());
+}
+
+/// Splitting a sealed VMA keeps the seal on both halves, and a sealed VMA
+/// never merges with an unsealed neighbour.
+#[kani::proof]
+fn kani_seal_survives_split_and_blocks_merge() {
+    let pages: usize = kani::any();
+    let cut: usize = kani::any();
+    kani::assume(pages >= 2 && pages <= 16 && cut >= 1 && cut < pages);
+
+    let start = 16 * PAGE_SIZE;
+    let mut sealed = VMArea::new(
+        VirtMemoryRegion::new(VA::from_value(start), pages * PAGE_SIZE),
+        VMAreaKind::Anon,
+        VMAPermissions::ro(),
+    );
+    sealed.sealed = true;
+
+    let left = sealed.shrink_to(VirtMemoryRegion::new(
+        VA::from_value(start),
+        cut * PAGE_SIZE,
+    ));
+    let right = sealed.shrink_to(VirtMemoryRegion::new(
+        VA::from_value(start + cut * PAGE_SIZE),
+        (pages - cut) * PAGE_SIZE,
+    ));
+    assert!(left.is_sealed() && right.is_sealed());
+    assert!(left.can_merge_with(&right));
+
+    let mut unsealed = right.clone();
+    unsealed.sealed = false;
+    assert!(!left.can_merge_with(&unsealed));
+    assert!(!unsealed.can_merge_with(&left));
 }

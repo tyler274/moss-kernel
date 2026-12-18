@@ -60,7 +60,7 @@ use crate::{
     memory::{
         brk::sys_brk,
         mincore::sys_mincore,
-        mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munmap},
+        mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_mseal, sys_msync, sys_munmap},
         process_vm::{sys_process_vm_readv, sys_process_vm_writev},
         userfaultfd::sys_userfaultfd,
     },
@@ -1079,6 +1079,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        0x1ce => sys_mseal(&ctx, VA::from_value(arg1 as _), arg2 as _, arg3 as _),
         _ => panic!(
             "Unhandled syscall 0x{nr:x}, PC: 0x{:x}",
             ctx.task().ctx.user().elr_el1

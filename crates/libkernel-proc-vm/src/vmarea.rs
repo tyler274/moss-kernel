@@ -270,6 +270,9 @@ pub struct VMArea {
     pub(super) name: String,
     pub(super) kind: VMAreaKind,
     pub(super) permissions: VMAPermissions,
+    /// Set by `mseal(2)`. A sealed VMA cannot be unmapped, moved, resized,
+    /// reprotected or replaced; the seal is never cleared.
+    pub(super) sealed: bool,
 }
 
 impl VMArea {
@@ -285,7 +288,20 @@ impl VMArea {
             kind,
             permissions,
             name: String::new(),
+            sealed: false,
         }
+    }
+
+    /// Returns whether this VMA has been sealed by `mseal(2)`.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// Returns whether `mseal(2)` forbids discarding this VMA's pages with
+    /// `madvise`. Like Linux 6.10, this covers sealed private anonymous
+    /// read-only mappings, whose contents a discard would zero.
+    pub fn blocks_discard(&self) -> bool {
+        self.sealed && matches!(self.kind, VMAreaKind::Anon) && !self.permissions.write
     }
 
     /// Sets a human-readable name for this VMA (e.g. `[stack]`, `[heap]`).
@@ -348,6 +364,7 @@ impl VMArea {
             }),
             permissions,
             name: String::new(),
+            sealed: false,
         }
     }
 
@@ -481,7 +498,7 @@ impl VMArea {
     /// Merging is possible if permissions are identical and the backing storage
     /// is of a compatible and contiguous nature.
     pub(super) fn can_merge_with(&self, other: &VMArea) -> bool {
-        if self.permissions != other.permissions {
+        if self.permissions != other.permissions || self.sealed != other.sealed {
             return false;
         }
 

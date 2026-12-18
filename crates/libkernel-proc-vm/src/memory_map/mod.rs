@@ -43,6 +43,26 @@ pub enum RemapDestination {
     Fixed(VA),
 }
 
+/// Splits `vma` around the part of it that `seal` covers, returning the
+/// unsealed left remainder, the sealed middle and the unsealed right remainder.
+/// `vma` must overlap `seal`.
+pub(crate) fn seal_split(
+    vma: VirtMemoryRegion,
+    seal: VirtMemoryRegion,
+) -> (
+    Option<VirtMemoryRegion>,
+    VirtMemoryRegion,
+    Option<VirtMemoryRegion>,
+) {
+    let (left, right) = vma.punch_hole(seal);
+    let mid = VirtMemoryRegion::from_start_end_address(
+        vma.start_address().max(seal.start_address()),
+        vma.end_address().min(seal.end_address()),
+    );
+
+    (left, mid, right)
+}
+
 impl<AS: UserAddressSpace> MemoryMap<AS> {
     /// Creates a new, empty address space.
     pub fn new() -> Result<Self> {
@@ -170,6 +190,8 @@ impl<AS: UserAddressSpace> MemoryMap<AS> {
                     return Err(KernelError::InvalidValue);
                 }
 
+                self.ensure_unsealed(region)?;
+
                 region
             }
         };
@@ -213,7 +235,104 @@ impl<AS: UserAddressSpace> MemoryMap<AS> {
         }
 
         // Ensure len is page-sized.
-        self.unmap_region(range.align_to_page_boundary(), None)
+        let range = range.align_to_page_boundary();
+        self.ensure_unsealed(range)?;
+        self.unmap_region(range, None)
+    }
+
+    /// Returns the VMAs that overlap `region`, in address order.
+    fn overlapping(&self, region: VirtMemoryRegion) -> impl Iterator<Item = &VMArea> {
+        let first = self
+            .vmas
+            .range(..region.start_address())
+            .next_back()
+            .map(|(_, vma)| vma);
+        let rest = self
+            .vmas
+            .range(region.start_address()..region.end_address())
+            .map(|(_, vma)| vma);
+
+        first
+            .into_iter()
+            .chain(rest)
+            .filter(move |vma| vma.region.overlaps(region))
+    }
+
+    /// Fails with `EPERM` if any VMA overlapping `region` is sealed, as Linux
+    /// does before changing a mapping.
+    pub fn ensure_unsealed(&self, region: VirtMemoryRegion) -> Result<()> {
+        if self.overlapping(region).any(VMArea::is_sealed) {
+            return Err(KernelError::NotPermitted);
+        }
+
+        Ok(())
+    }
+
+    /// Fails with `EPERM` if discarding the pages of `region` (`MADV_DONTNEED`
+    /// and similar advice) would change sealed memory.
+    pub fn ensure_discardable(&self, region: VirtMemoryRegion) -> Result<()> {
+        if self.overlapping(region).any(VMArea::blocks_discard) {
+            return Err(KernelError::NotPermitted);
+        }
+
+        Ok(())
+    }
+
+    /// Seals every VMA in `[start, start + len)`, as `mseal(2)`.
+    ///
+    /// The whole range must be mapped, or this fails with `ENOMEM` and
+    /// changes nothing. VMAs that straddle the range are split so that only
+    /// the pages inside it are sealed.
+    pub fn mseal(&mut self, start: VA, len: usize) -> Result<()> {
+        if !start.is_page_aligned() {
+            return Err(KernelError::InvalidValue);
+        }
+
+        let len = len
+            .checked_add(PAGE_MASK)
+            .ok_or(KernelError::InvalidValue)?
+            & !PAGE_MASK;
+        start
+            .value()
+            .checked_add(len)
+            .ok_or(KernelError::InvalidValue)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let region = VirtMemoryRegion::new(start, len);
+
+        let affected: Vec<VMArea> = self.overlapping(region).cloned().collect();
+        let mut cursor = region.start_address();
+        for vma in &affected {
+            if vma.region.start_address() > cursor {
+                return Err(KernelError::NoMemory);
+            }
+            cursor = vma.region.end_address();
+        }
+        if cursor < region.end_address() {
+            return Err(KernelError::NoMemory);
+        }
+
+        let mut sealed = Vec::with_capacity(affected.len());
+        for vma in affected {
+            self.vmas.remove(&vma.region.start_address());
+
+            let (left, mid, right) = seal_split(vma.region, region);
+            for part in [left, right].into_iter().flatten() {
+                let part = vma.shrink_to(part);
+                self.vmas.insert(part.region.start_address(), part);
+            }
+
+            let mut mid = vma.shrink_to(mid);
+            mid.sealed = true;
+            sealed.push(mid);
+        }
+
+        for vma in sealed {
+            self.merge_vma(vma);
+        }
+
+        Ok(())
     }
 
     /// Changes the memory protection flags for a page-aligned region.
@@ -229,6 +348,8 @@ impl<AS: UserAddressSpace> MemoryMap<AS> {
         if protect_region.size() == 0 {
             return Err(KernelError::InvalidValue);
         }
+
+        self.ensure_unsealed(protect_region)?;
 
         let affected_vma_addr = self
             .find_vma(protect_region.start_address())
@@ -293,6 +414,13 @@ impl<AS: UserAddressSpace> MemoryMap<AS> {
         let old_len = Self::align_len(old_len);
         let new_len = Self::align_len(new_len);
         let old_region = VirtMemoryRegion::new(old_addr, old_len);
+
+        // Like Linux, refuse before any other check so a sealed mapping
+        // cannot be shrunk, grown, moved or used as a fixed target.
+        self.ensure_unsealed(old_region)?;
+        if let RemapDestination::Fixed(new_addr) = destination {
+            self.ensure_unsealed(VirtMemoryRegion::new(new_addr, new_len))?;
+        }
 
         let source_vma = self.find_vma(old_addr).cloned().ok_or(KernelError::Fault)?;
 
@@ -820,6 +948,8 @@ impl<AS: UserAddressSpace> MemoryMap<AS> {
             region.start_address(),
             VA::from_value(req_end),
         );
+
+        self.ensure_discardable(req_region)?;
 
         let mut cursor = req_region.start_address();
         let mut zap_ranges = Vec::new();

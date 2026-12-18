@@ -290,6 +290,14 @@ fn free_unmapped_pages(pages: Vec<PageFrame>) -> Result<()> {
 pub async fn sys_munmap(ctx: &ProcessCtx, addr: VA, len: usize) -> Result<usize> {
     let region = VirtMemoryRegion::new(addr, len);
     let proc_vm = ctx.shared().vm.shared_vm();
+    // Refuse before unregistering userfaultfd ranges or writing back, so a
+    // sealed range is left exactly as it was.
+    if addr.is_page_aligned() && len > 0 && addr.value().checked_add(len).is_some() {
+        proc_vm
+            .lock_save_irq()
+            .mm()
+            .ensure_unsealed(region.align_to_page_boundary())?;
+    }
     if len > 0
         && let Some(end) = addr.value().checked_add(len)
     {
@@ -427,8 +435,27 @@ const MADV_DONTFORK: i32 = 10;
 const MADV_DOFORK: i32 = 11;
 const MADV_HUGEPAGE: i32 = 14;
 const MADV_NOHUGEPAGE: i32 = 15;
+const MADV_REMOVE: i32 = 9;
 const MADV_DONTDUMP: i32 = 16;
 const MADV_DODUMP: i32 = 17;
+const MADV_WIPEONFORK: i32 = 18;
+const MADV_DONTNEED_LOCKED: i32 = 24;
+
+/// Handles `mseal(2)`, which permanently seals the mappings in a range.
+pub fn sys_mseal(ctx: &ProcessCtx, addr: VA, len: usize, flags: u64) -> Result<usize> {
+    if flags != 0 {
+        return Err(KernelError::InvalidValue);
+    }
+
+    ctx.shared()
+        .vm
+        .shared_vm()
+        .lock_save_irq()
+        .mm_mut()
+        .mseal(addr, len)?;
+
+    Ok(0)
+}
 
 pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result<usize> {
     let perms = prot_to_perms(prot);
@@ -436,6 +463,12 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
 
     let proc_vm = ctx.shared().vm.shared_vm();
     let mut vm_guard = proc_vm.lock_save_irq();
+    // Like Linux, a sealed range gives `EPERM` before any other check.
+    if addr.is_page_aligned() && len > 0 && addr.value().checked_add(len).is_some() {
+        vm_guard
+            .mm()
+            .ensure_unsealed(region.align_to_page_boundary())?;
+    }
     // Like Linux, a shared mapping whose backing was not opened for writing
     // cannot be upgraded to writable.
     if perms.write
@@ -474,6 +507,28 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
 pub async fn sys_madvise(ctx: &ProcessCtx, addr: VA, len: usize, advice: i32) -> Result<usize> {
     if !addr.is_page_aligned() {
         return Err(KernelError::InvalidValue);
+    }
+
+    // Advice that can discard page contents is refused on sealed private
+    // anonymous read-only memory, as Linux `mseal(2)` does.
+    if matches!(
+        advice,
+        MADV_DONTNEED
+            | MADV_FREE
+            | MADV_REMOVE
+            | MADV_DONTFORK
+            | MADV_WIPEONFORK
+            | MADV_DONTNEED_LOCKED
+    ) && len > 0
+    {
+        addr.value().checked_add(len).ok_or(KernelError::NoMemory)?;
+        let region = VirtMemoryRegion::new(addr, len).align_to_page_boundary();
+        ctx.shared()
+            .vm
+            .shared_vm()
+            .lock_save_irq()
+            .mm()
+            .ensure_discardable(region)?;
     }
 
     match advice {

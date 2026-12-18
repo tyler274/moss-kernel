@@ -929,3 +929,187 @@ fn test_madvise_dontneed_rejects_unmapped_gap() {
         Err(KernelError::NoMemory)
     ));
 }
+
+fn sealed_map() -> (MemoryMap<MockAddressSpace>, usize) {
+    let mut pvm: MemoryMap<MockAddressSpace> = MemoryMap::new().unwrap();
+    let start = 0x80000;
+    pvm.insert_and_merge(create_anon_vma(start, 4 * PAGE_SIZE, VMAPermissions::ro()));
+    pvm.mseal(VA::from_value(start + PAGE_SIZE), 2 * PAGE_SIZE)
+        .unwrap();
+    pvm.address_space.ops_log.lock().unwrap().clear();
+    (pvm, start)
+}
+
+fn region(start: usize, pages: usize) -> VirtMemoryRegion {
+    VirtMemoryRegion::new(VA::from_value(start), pages * PAGE_SIZE)
+}
+
+#[test]
+fn test_mseal_splits_and_marks_only_the_range() {
+    let (pvm, start) = sealed_map();
+    let layout: Vec<_> = pvm
+        .iter_vmas()
+        .map(|v| {
+            (
+                v.region.start_address().value(),
+                v.region.size(),
+                v.is_sealed(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        layout,
+        vec![
+            (start, PAGE_SIZE, false),
+            (start + PAGE_SIZE, 2 * PAGE_SIZE, true),
+            (start + 3 * PAGE_SIZE, PAGE_SIZE, false),
+        ]
+    );
+    assert!(pvm.address_space.ops_log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_mseal_rejects_holes_and_bad_args_without_change() {
+    let mut pvm: MemoryMap<MockAddressSpace> = MemoryMap::new().unwrap();
+    let start = 0x90000;
+    pvm.insert_and_merge(create_anon_vma(start, PAGE_SIZE, VMAPermissions::rw()));
+    pvm.insert_and_merge(create_anon_vma(
+        start + 2 * PAGE_SIZE,
+        PAGE_SIZE,
+        VMAPermissions::rw(),
+    ));
+
+    assert!(matches!(
+        pvm.mseal(VA::from_value(start), 3 * PAGE_SIZE),
+        Err(KernelError::NoMemory)
+    ));
+    assert!(matches!(
+        pvm.mseal(VA::from_value(start + 1), PAGE_SIZE),
+        Err(KernelError::InvalidValue)
+    ));
+    assert!(matches!(
+        pvm.mseal(VA::from_value(start), usize::MAX),
+        Err(KernelError::InvalidValue)
+    ));
+    assert!(pvm.iter_vmas().all(|v| !v.is_sealed()));
+    assert_eq!(pvm.vma_count(), 2);
+
+    // A zero length is a successful no-op.
+    pvm.mseal(VA::from_value(start), 0).unwrap();
+    assert!(pvm.iter_vmas().all(|v| !v.is_sealed()));
+}
+
+#[test]
+fn test_mseal_is_idempotent_and_merges_sealed_neighbours() {
+    let (mut pvm, start) = sealed_map();
+    pvm.mseal(VA::from_value(start + PAGE_SIZE), 2 * PAGE_SIZE)
+        .unwrap();
+    pvm.mseal(VA::from_value(start), 4 * PAGE_SIZE).unwrap();
+    let layout: Vec<_> = pvm
+        .iter_vmas()
+        .map(|v| {
+            (
+                v.region.start_address().value(),
+                v.region.size(),
+                v.is_sealed(),
+            )
+        })
+        .collect();
+    assert_eq!(layout, vec![(start, 4 * PAGE_SIZE, true)]);
+}
+
+#[test]
+fn test_sealed_range_refuses_every_mutation_atomically() {
+    use super::RemapDestination;
+
+    let (mut pvm, start) = sealed_map();
+    let before: Vec<_> = pvm
+        .iter_vmas()
+        .map(|v| (v.region, v.permissions, v.is_sealed()))
+        .collect();
+    let eperm = |r: Result<()>| assert!(matches!(r, Err(KernelError::NotPermitted)));
+
+    // Each range also covers an unsealed page, which must stay untouched too.
+    eperm(pvm.munmap(region(start, 2)).map(drop));
+    eperm(pvm.mprotect(region(start + 2 * PAGE_SIZE, 2), VMAPermissions::rw()));
+    eperm(
+        pvm.mmap(
+            AddressRequest::Fixed {
+                address: VA::from_value(start),
+                permit_overlap: true,
+            },
+            4 * PAGE_SIZE,
+            VMAPermissions::rw(),
+            VMAreaKind::Anon,
+            String::new(),
+        )
+        .map(drop),
+    );
+    let sealed = VA::from_value(start + PAGE_SIZE);
+    eperm(
+        pvm.mremap(sealed, PAGE_SIZE, PAGE_SIZE / 2, RemapDestination::MayMove)
+            .map(drop),
+    );
+    eperm(
+        pvm.mremap(
+            sealed,
+            2 * PAGE_SIZE,
+            8 * PAGE_SIZE,
+            RemapDestination::MayMove,
+        )
+        .map(drop),
+    );
+    eperm(
+        pvm.mremap(
+            sealed,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            RemapDestination::Fixed(VA::from_value(0x200000)),
+        )
+        .map(drop),
+    );
+    // A sealed range cannot be the target of a fixed move either.
+    pvm.insert_and_merge(create_anon_vma(0x300000, PAGE_SIZE, VMAPermissions::rw()));
+    eperm(
+        pvm.mremap(
+            VA::from_value(0x300000),
+            PAGE_SIZE,
+            PAGE_SIZE,
+            RemapDestination::Fixed(sealed),
+        )
+        .map(drop),
+    );
+    // Sealed private anonymous read-only memory cannot be discarded.
+    eperm(pvm.madvise_dontneed(region(start, 4)).map(drop));
+
+    let after: Vec<_> = pvm
+        .iter_vmas()
+        .filter(|v| v.region.start_address().value() < 0x300000)
+        .map(|v| (v.region, v.permissions, v.is_sealed()))
+        .collect();
+    assert_eq!(before, after);
+    assert!(pvm.address_space.ops_log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_sealed_writable_memory_may_still_be_discarded() {
+    let mut pvm: MemoryMap<MockAddressSpace> = MemoryMap::new().unwrap();
+    let start = 0xa0000;
+    pvm.insert_and_merge(create_anon_vma(start, PAGE_SIZE, VMAPermissions::rw()));
+    pvm.mseal(VA::from_value(start), PAGE_SIZE).unwrap();
+    pvm.madvise_dontneed(region(start, 1)).unwrap();
+    assert!(pvm.find_vma(VA::from_value(start)).unwrap().is_sealed());
+}
+
+#[test]
+fn test_unsealed_neighbour_stays_mutable() {
+    let (mut pvm, start) = sealed_map();
+    pvm.mprotect(region(start, 1), VMAPermissions::rw())
+        .unwrap();
+    pvm.munmap(region(start + 3 * PAGE_SIZE, 1)).unwrap();
+    let layout: Vec<_> = pvm
+        .iter_vmas()
+        .map(|v| (v.region.start_address().value(), v.is_sealed()))
+        .collect();
+    assert_eq!(layout, vec![(start, false), (start + PAGE_SIZE, true)]);
+}
