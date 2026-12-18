@@ -1,7 +1,10 @@
-//! GSP-RM (`GspMsgQueue` / `LibosMemoryRegionInitArgument`) DMA command and
-//! status ring transport.
+//! GSP-RM (`msgq` / `LibosMemoryRegionInitArgument`) DMA command and status
+//! queue transport.
+//!
+//! Framing and validation live in `libkernel::pci::gsp_msgq` so they are host
+//! tested and Kani checked; this module only owns the DMA buffers.
 
-use alloc::vec::Vec;
+use alloc::vec;
 use core::{
     mem::size_of,
     ptr,
@@ -11,12 +14,18 @@ use core::{
 use libkernel::{
     error::{KernelError, Result},
     memory::PAGE_SIZE,
-    pci::nvidia::{GspEventCode, GspMsgQueueState, GspRpcError, GspRpcHeader, LibosMemoryRegion},
+    pci::{
+        gsp_msgq::{
+            self, BootHandshake, GSP_MSG_ELEMENT_MAX, MsgqCursor, NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+            QueueView,
+        },
+        nvidia::LibosMemoryRegion,
+    },
 };
 
 use crate::drivers::dma::DmaBuffer;
 
-const QUEUE_SLOT_COUNT: u32 = 16;
+const QUEUE_PAGES: usize = 16;
 const CMDQ_ID8: u64 = u64::from_le_bytes(*b"GSP_CMDQ");
 const MSGQ_ID8: u64 = u64::from_le_bytes(*b"GSP_MSGQ");
 
@@ -25,17 +34,18 @@ pub struct GspRpcChannel {
     cmdq_buf: DmaBuffer,
     statq_buf: DmaBuffer,
     libos_args_buf: DmaBuffer,
-    cmdq_state: GspMsgQueueState,
-    statq_state: GspMsgQueueState,
+    cmdq: MsgqCursor,
+    statq: MsgqCursor,
+    handshake: BootHandshake,
 }
 
 impl GspRpcChannel {
     /// Allocates zeroed page-aligned `SYSMEM` DMA buffers for the GSP-RM
     /// command queue (`64 KiB`), status queue (`64 KiB`), and `LIBOS` region
-    /// descriptor page (`4 KiB`).
+    /// descriptor page (`4 KiB`), and writes the CPU-owned `msgqTxHeader`.
     pub fn allocate() -> Result<Self> {
-        let queue_bytes = (QUEUE_SLOT_COUNT as usize) * PAGE_SIZE;
-        let cmdq_buf = DmaBuffer::alloc_zeroed(queue_bytes)?;
+        let queue_bytes = QUEUE_PAGES * PAGE_SIZE;
+        let mut cmdq_buf = DmaBuffer::alloc_zeroed(queue_bytes)?;
         let statq_buf = DmaBuffer::alloc_zeroed(queue_bytes)?;
         let mut libos_args_buf = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
 
@@ -66,19 +76,22 @@ impl GspRpcChannel {
                 size_of::<[LibosMemoryRegion; 2]>(),
             );
         }
-        fence(Ordering::SeqCst);
 
-        let cmdq_state = GspMsgQueueState::new(QUEUE_SLOT_COUNT, PAGE_SIZE as u32)
-            .ok_or(KernelError::InvalidValue)?;
-        let statq_state = GspMsgQueueState::new(QUEUE_SLOT_COUNT, PAGE_SIZE as u32)
-            .ok_or(KernelError::InvalidValue)?;
+        let msg_count = QueueView::init_tx(cmdq_buf.as_mut_slice())
+            .map_err(|_| KernelError::InvalidValue)?
+            .hdr
+            .msg_count;
+        fence(Ordering::SeqCst);
+        let cmdq = MsgqCursor::new(msg_count).ok_or(KernelError::InvalidValue)?;
 
         Ok(Self {
             cmdq_buf,
             statq_buf,
             libos_args_buf,
-            cmdq_state,
-            statq_state,
+            cmdq,
+            // Re-derived from GSP's header once it initializes the status queue.
+            statq: cmdq,
+            handshake: BootHandshake::new(),
         })
     }
 
@@ -97,64 +110,53 @@ impl GspRpcChannel {
         self.statq_buf.phys_addr()
     }
 
-    /// Writes a CRC-protected RPC frame into the next free `CMDQ` slot and
-    /// returns `(seq, new_write_ptr)` to be committed to `NV_PGSP_QUEUE_TAIL0`.
-    pub fn enqueue_command(
-        &mut self,
-        function: GspEventCode,
-        payload: &[u8],
-    ) -> Result<(u32, u32)> {
-        if GspRpcHeader::WIRE_SIZE + payload.len() > PAGE_SIZE {
-            return Err(KernelError::TooLarge);
-        }
-        let (slot, seq) = self.cmdq_state.try_push().map_err(|_| KernelError::InUse)?;
-        let hdr = GspRpcHeader::build(function, seq, payload).ok_or(KernelError::InvalidValue)?;
-        let off = self.cmdq_state.slot_byte_offset(slot);
-        let dst = &mut self.cmdq_buf.as_mut_slice()[off..off + PAGE_SIZE];
-        dst[..GspRpcHeader::WIRE_SIZE].copy_from_slice(&hdr.to_le_bytes());
-        dst[GspRpcHeader::WIRE_SIZE..GspRpcHeader::WIRE_SIZE + payload.len()]
-            .copy_from_slice(payload);
-        fence(Ordering::SeqCst);
-        Ok((seq, self.cmdq_state.write_ptr))
+    /// Boot handshake state; still `QueuesReady` until firmware launch is wired.
+    #[inline]
+    pub fn handshake(&self) -> &BootHandshake {
+        &self.handshake
     }
 
-    /// Validate host-side DMA framing before publishing the channel. No firmware
-    /// has been started, so the host still owns both ends of the command ring.
+    /// Validates host-side `msgq` framing before publishing the channel.
+    ///
+    /// No firmware has been started, so the CPU temporarily plays the GSP
+    /// producer on the status queue: it encodes an `GSP_INIT_DONE` element and
+    /// reads it back through the same bounds-checked consumer the handshake
+    /// uses. This is not a firmware acknowledgement. Both queues are reset to
+    /// their initial layout afterwards.
     pub fn check_boot_queue(&mut self) -> Result<()> {
-        let (seq, _) = self.enqueue_command(GspEventCode::Nop, &[])?;
-        let slot = self
-            .cmdq_state
-            .try_pop()
+        let mut scratch = vec![0u8; GSP_MSG_ELEMENT_MAX];
+        let mut out = vec![0u8; GSP_MSG_ELEMENT_MAX];
+        let mut statq = QueueView::init_tx(self.statq_buf.as_mut_slice())
             .map_err(|_| KernelError::InvalidValue)?;
-        let off = self.cmdq_state.slot_byte_offset(slot);
-        let frame = &mut self.cmdq_buf.as_mut_slice()[off..off + PAGE_SIZE];
-        // Loop the frame back through the normal MSGQ consumer while both
-        // queues are host-owned. This is not a firmware acknowledgement.
-        self.statq_buf.as_mut_slice()[..PAGE_SIZE].copy_from_slice(frame);
-        frame.fill(0);
-        let (header, payload) = self
-            .poll_status(1)
+        let mut producer = MsgqCursor::new(statq.hdr.msg_count).ok_or(KernelError::InvalidValue)?;
+        let mut consumer = producer;
+        let seq = gsp_msgq::send_rpc(
+            &mut statq,
+            &mut producer,
+            &mut scratch,
+            NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+            &[],
+        )
+        .map_err(|_| KernelError::InvalidValue)?;
+        fence(Ordering::SeqCst);
+        let wp = statq.write_ptr().map_err(|_| KernelError::InvalidValue)?;
+        let rpc = gsp_msgq::recv_rpc(&statq, &mut consumer, wp, &mut out)
             .map_err(|_| KernelError::InvalidValue)?
             .ok_or(KernelError::InvalidValue)?;
-        if !super::boot::matches_loopback(&header, seq, &payload) {
+        if rpc.seq != seq
+            || rpc.function != NV_VGPU_MSG_EVENT_GSP_INIT_DONE
+            || !rpc.payload.is_empty()
+        {
             return Err(KernelError::InvalidValue);
         }
-        self.statq_buf.as_mut_slice()[..PAGE_SIZE].fill(0);
-        self.statq_state = GspMsgQueueState::new(QUEUE_SLOT_COUNT, PAGE_SIZE as u32)
-            .ok_or(KernelError::InvalidValue)?;
-        self.cmdq_state = GspMsgQueueState::new(QUEUE_SLOT_COUNT, PAGE_SIZE as u32)
-            .ok_or(KernelError::InvalidValue)?;
+        self.statq_buf.as_mut_slice().fill(0);
+        let msg_count = QueueView::init_tx(self.cmdq_buf.as_mut_slice())
+            .map_err(|_| KernelError::InvalidValue)?
+            .hdr
+            .msg_count;
+        fence(Ordering::SeqCst);
+        self.cmdq = MsgqCursor::new(msg_count).ok_or(KernelError::InvalidValue)?;
+        self.statq = self.cmdq;
         Ok(())
-    }
-
-    /// Consumes one status RPC packet from `MSGQ` once GSP updates `hw_write_ptr`.
-    pub fn poll_status(
-        &mut self,
-        hw_write_ptr: u32,
-    ) -> core::result::Result<Option<(GspRpcHeader, Vec<u8>)>, GspRpcError> {
-        super::boot::consume_status(&mut self.statq_state, hw_write_ptr, |off| {
-            fence(Ordering::SeqCst);
-            self.statq_buf.as_slice()[off..off + PAGE_SIZE].to_vec()
-        })
     }
 }

@@ -7,34 +7,7 @@ use libkernel::pci::nvidia;
 #[allow(dead_code)]
 #[path = "../../../../crates/libkernel-pci/src/nvidia.rs"]
 mod nvidia;
-extern crate alloc;
-use alloc::vec::Vec;
-use nvidia::{GspEventCode, GspMsgQueueState, GspRpcError, GspRpcHeader, Wpr2Bounds};
-
-/// Fetch once, validate the owned snapshot, then commit the consumer cursor.
-pub(crate) fn consume_status(
-    state: &mut GspMsgQueueState,
-    producer: u32,
-    fetch: impl FnOnce(usize) -> Vec<u8>,
-) -> Result<Option<(GspRpcHeader, Vec<u8>)>, GspRpcError> {
-    let mut next = *state;
-    if producer >= next.capacity {
-        return Err(GspRpcError::SequenceMismatch);
-    }
-    next.write_ptr = producer;
-    let slot = match next.try_pop() {
-        Ok(s) => s,
-        Err(GspRpcError::RingEmpty) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut frame = fetch(next.slot_byte_offset(slot));
-    let (hdr, payload) = GspRpcHeader::parse_and_verify(&frame)?;
-    let len = payload.len();
-    frame.copy_within(GspRpcHeader::WIRE_SIZE..GspRpcHeader::WIRE_SIZE + len, 0);
-    frame.truncate(len);
-    *state = next;
-    Ok(Some((hdr, frame)))
-}
+use nvidia::Wpr2Bounds;
 
 /// Borrow both payloads from the same immutable file snapshot. `image_addr` is
 /// a VRAM address, not a BAR1 offset or permission to write protected memory.
@@ -145,15 +118,6 @@ pub fn plan_ada(file: &[u8], wpr: Wpr2Bounds, boot_addr: u64) -> Result<AdaStage
     })
 }
 
-/// Match a host loopback only. A NOP is never an authenticated INIT_DONE.
-pub(crate) fn matches_loopback(header: &GspRpcHeader, seq: u32, payload: &[u8]) -> bool {
-    header.sequence == seq
-        && header.function == GspEventCode::Nop.to_raw()
-        && header.rpc_result == 0
-        && header.rpc_result_private == 0
-        && payload.is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,54 +197,6 @@ mod tests {
                 plan_ada(&fixture(), Wpr2Bounds { start, ..WPR }, 0x30000).unwrap_err(),
                 Wpr
             );
-        }
-    }
-
-    #[test]
-    fn status_fetch_is_transactional() {
-        let initial = GspMsgQueueState::new(4, 4096).unwrap();
-        let mut state = initial;
-        assert_eq!(consume_status(&mut state, 0, |_| unreachable!()), Ok(None));
-        assert_eq!(
-            consume_status(&mut state, 4, |_| unreachable!()),
-            Err(GspRpcError::SequenceMismatch)
-        );
-        let hdr = GspRpcHeader::build(GspEventCode::Nop, 7, &[42]).unwrap();
-        let mut frame = hdr.to_le_bytes().to_vec();
-        frame.push(0);
-        assert_eq!(
-            consume_status(&mut state, 1, |_| frame.clone()),
-            Err(GspRpcError::ChecksumMismatch)
-        );
-        assert_eq!(state, initial);
-        frame[32] = 42;
-        frame.resize(4096, 0xff);
-        let reply = consume_status(&mut state, 1, |off| {
-            assert_eq!(off, 0);
-            frame
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(reply.0, hdr);
-        assert_eq!(reply.1, [42]);
-        assert_eq!(state.read_ptr, 1);
-    }
-
-    #[test]
-    fn loopback_requires_exact_success() {
-        let h = GspRpcHeader::build(GspEventCode::Nop, 7, &[]).unwrap();
-        assert!(matches_loopback(&h, 7, &[]));
-        assert!(!matches_loopback(&h, 8, &[]));
-        assert!(!matches_loopback(&h, 7, &[1]));
-        for bad in [
-            GspRpcHeader { rpc_result: 1, ..h },
-            GspRpcHeader {
-                rpc_result_private: 1,
-                ..h
-            },
-            GspRpcHeader::build(GspEventCode::GspInitDone, 7, &[]).unwrap(),
-        ] {
-            assert!(!matches_loopback(&bad, 7, &[]));
         }
     }
 }

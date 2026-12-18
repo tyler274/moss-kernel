@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 pub mod amd_vi;
+pub mod gsp_msgq;
 pub mod nvidia;
 
 use libkernel_core::PAGE_SIZE;

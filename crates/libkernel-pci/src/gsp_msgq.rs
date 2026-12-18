@@ -1,0 +1,1440 @@
+//! GSP-RM shared message queue (`msgq` v0) layout, element framing, and the
+//! host side of the boot handshake.
+//!
+//! Pure, allocation-free, `#![forbid(unsafe_code)]` logic over byte slices so
+//! that every parser here can be exercised on the host with synthetic queues
+//! and bounded with Kani. Nothing in this module touches MMIO, starts
+//! firmware, or proves that a real GSP answered.
+//!
+//! Layout follows the MIT-licensed `open-gpu-kernel-modules` r535 sources
+//! (`msgq_priv.h`, `message_queue_priv.h`, `message_queue_cpu.c`) as also
+//! consumed by Nouveau (`nvkm/subdev/gsp/r535.c`):
+//!
+//! ```text
+//! queue backing store (one per direction, page aligned)
+//!   0x0000  msgqTxHeader  (32 bytes, written by the producer)
+//!   0x0020  msgqRxHeader  (4 bytes,  readPtr written by the consumer)
+//!   entryOff (0x1000) .. size: msgCount entries of msgSize (0x1000) bytes
+//!
+//! element (one or more consecutive entries)
+//!   0x00  authTagBuffer[16]
+//!   0x10  aadBuffer[16]
+//!   0x20  checkSum   (xor-fold of all u64 words in the element == 0)
+//!   0x24  seqNum
+//!   0x28  elemCount  (number of 4 KiB entries this element spans)
+//!   0x2C  pad
+//!   0x30  rpc_message_header_v + payload
+//! ```
+
+use crate::nvidia::{
+    GspEventCode, GspRpcHeader, NV_VGPU_MSG_HEADER_VERSION, NV_VGPU_MSG_SIGNATURE_VALID,
+};
+
+/// `msgq` protocol version understood by r535 firmware.
+pub const MSGQ_VERSION: u32 = 0;
+/// Serialized `msgqTxHeader` size.
+pub const MSGQ_TX_HEADER_SIZE: usize = 32;
+/// Byte offset of `msgqRxHeader::readPtr` inside a queue backing store.
+pub const MSGQ_RX_HEADER_OFFSET: u32 = MSGQ_TX_HEADER_SIZE as u32;
+/// Queue entry size and alignment (`GSP_MSG_QUEUE_ELEMENT_SIZE_MIN`).
+pub const GSP_MSG_ENTRY_SIZE: usize = 0x1000;
+/// Largest element (`GSP_MSG_QUEUE_ELEMENT_SIZE_MAX`, 16 entries).
+pub const GSP_MSG_ELEMENT_MAX: usize = GSP_MSG_ENTRY_SIZE * 16;
+/// Size of the element header preceding the RPC header.
+pub const GSP_MSG_ELEMENT_HDR_SIZE: usize = 0x30;
+/// Largest RPC (`rpc_message_header_v` + payload) that fits in one element.
+pub const GSP_MSG_RPC_MAX: usize = GSP_MSG_ELEMENT_MAX - GSP_MSG_ELEMENT_HDR_SIZE;
+/// Largest ring accepted (a 4 GiB backing store of 4 KiB entries).
+pub const MAX_RING_ENTRIES: u32 = 1 << 20;
+/// `msgqTxHeader::flags` bit asking the peer to swap RX headers.
+pub const MSGQ_FLAGS_SWAP_RX: u32 = 1;
+
+/// `NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD`.
+pub const NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD: u32 = 71;
+/// `NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO`.
+pub const NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO: u32 = 72;
+/// `NV_VGPU_MSG_FUNCTION_SET_REGISTRY`.
+pub const NV_VGPU_MSG_FUNCTION_SET_REGISTRY: u32 = 73;
+/// `NV_VGPU_MSG_EVENT_GSP_INIT_DONE`.
+pub const NV_VGPU_MSG_EVENT_GSP_INIT_DONE: u32 = 0x1001;
+/// `NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER`.
+pub const NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
+/// `NV_VGPU_MSG_EVENT_OS_ERROR_LOG`.
+pub const NV_VGPU_MSG_EVENT_OS_ERROR_LOG: u32 = 0x1006;
+/// `NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT`.
+pub const NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT: u32 = 0x100c;
+/// `NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE`.
+pub const NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE: u32 = 0x101d;
+
+/// Size of `rpc_message_header_v` on the wire (the last word is the
+/// `spare`/`cpuRmGfid` union in r535, not a CRC).
+pub const RPC_HEADER_SIZE: usize = GspRpcHeader::WIRE_SIZE;
+
+/// Errors from validating queue headers, elements, and handshake progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsgqError {
+    /// Backing store or element is shorter than a declared length.
+    Truncated,
+    /// `msgqTxHeader` fields are inconsistent with the backing store.
+    BadQueueHeader,
+    /// A ring pointer is outside `0..msgCount`.
+    PointerOutOfRange,
+    /// Not enough free entries to enqueue the element.
+    QueueFull,
+    /// Element `elemCount` is zero, too large, or exceeds available entries.
+    BadElementCount,
+    /// Element xor-fold checksum is not zero.
+    Checksum,
+    /// Element `seqNum` does not match the expected receive sequence.
+    Sequence {
+        /// Sequence the consumer expected next.
+        expected: u32,
+        /// Sequence carried by the element.
+        found: u32,
+    },
+    /// RPC header has the wrong version or signature.
+    BadRpcHeader,
+    /// RPC `length` is smaller than the header or larger than the element.
+    BadRpcLength,
+    /// Payload too large to fit a single element.
+    TooLarge,
+}
+
+/// Producer-owned `msgqTxHeader` (little-endian, 32 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsgqTxHeader {
+    /// Protocol version ([`MSGQ_VERSION`]).
+    pub version: u32,
+    /// Backing store size in bytes (page aligned).
+    pub size: u32,
+    /// Entry size in bytes.
+    pub msg_size: u32,
+    /// Number of entries in the ring.
+    pub msg_count: u32,
+    /// Producer write pointer (`0..msg_count`).
+    pub write_ptr: u32,
+    /// [`MSGQ_FLAGS_SWAP_RX`] when the peer owns our RX header.
+    pub flags: u32,
+    /// Offset of `msgqRxHeader` from the start of the backing store.
+    pub rx_hdr_off: u32,
+    /// Offset of the first entry from the start of the backing store.
+    pub entry_off: u32,
+}
+
+fn rd32(buf: &[u8], off: usize) -> Result<u32, MsgqError> {
+    buf.get(off..off.checked_add(4).ok_or(MsgqError::Truncated)?)
+        .and_then(|s| s.first_chunk::<4>())
+        .map(|b| u32::from_le_bytes(*b))
+        .ok_or(MsgqError::Truncated)
+}
+
+fn wr32(buf: &mut [u8], off: usize, v: u32) -> Result<(), MsgqError> {
+    buf.get_mut(off..off.checked_add(4).ok_or(MsgqError::Truncated)?)
+        .ok_or(MsgqError::Truncated)?
+        .copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+impl MsgqTxHeader {
+    /// Layout used by the CPU for a `size`-byte queue: one header page, then
+    /// 4 KiB entries. Returns `None` unless `size` is page aligned and holds at
+    /// least two entries.
+    pub const fn for_queue(size: u32) -> Option<Self> {
+        let entry = GSP_MSG_ENTRY_SIZE as u32;
+        if !size.is_multiple_of(entry) || size < 3 * entry {
+            return None;
+        }
+        Some(Self {
+            version: MSGQ_VERSION,
+            size,
+            msg_size: entry,
+            msg_count: (size - entry) / entry,
+            write_ptr: 0,
+            flags: MSGQ_FLAGS_SWAP_RX,
+            rx_hdr_off: MSGQ_RX_HEADER_OFFSET,
+            entry_off: entry,
+        })
+    }
+
+    /// Serializes to the 32-byte wire layout.
+    pub fn to_le_bytes(&self) -> [u8; MSGQ_TX_HEADER_SIZE] {
+        let mut out = [0u8; MSGQ_TX_HEADER_SIZE];
+        let fields = [
+            self.version,
+            self.size,
+            self.msg_size,
+            self.msg_count,
+            self.write_ptr,
+            self.flags,
+            self.rx_hdr_off,
+            self.entry_off,
+        ];
+        for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Parses and validates a peer-written header against the `backing_len`
+    /// bytes actually shared with it. Every entry must lie inside the store.
+    pub fn parse(buf: &[u8], backing_len: usize) -> Result<Self, MsgqError> {
+        let h = Self {
+            version: rd32(buf, 0)?,
+            size: rd32(buf, 4)?,
+            msg_size: rd32(buf, 8)?,
+            msg_count: rd32(buf, 12)?,
+            write_ptr: rd32(buf, 16)?,
+            flags: rd32(buf, 20)?,
+            rx_hdr_off: rd32(buf, 24)?,
+            entry_off: rd32(buf, 28)?,
+        };
+        h.validate(backing_len)?;
+        Ok(h)
+    }
+
+    fn validate(&self, backing_len: usize) -> Result<(), MsgqError> {
+        let entries_end = (self.msg_count as u64) * (self.msg_size as u64) + self.entry_off as u64;
+        if self.version != MSGQ_VERSION
+            || self.msg_size as usize != GSP_MSG_ENTRY_SIZE
+            || self.msg_count < 2
+            || !(self.entry_off as usize).is_multiple_of(GSP_MSG_ENTRY_SIZE)
+            || (self.entry_off as usize) < MSGQ_TX_HEADER_SIZE + 4
+            || self.size as usize > backing_len
+            || entries_end > self.size as u64
+            || (self.rx_hdr_off as u64) + 4 > self.entry_off as u64
+            || (self.rx_hdr_off as usize) < MSGQ_TX_HEADER_SIZE
+        {
+            return Err(MsgqError::BadQueueHeader);
+        }
+        if self.write_ptr >= self.msg_count {
+            return Err(MsgqError::PointerOutOfRange);
+        }
+        Ok(())
+    }
+
+    /// Byte range of `slot` in the backing store.
+    pub fn entry_range(&self, slot: u32) -> core::ops::Range<usize> {
+        let start = self.entry_off as usize + slot as usize * GSP_MSG_ENTRY_SIZE;
+        start..start + GSP_MSG_ENTRY_SIZE
+    }
+}
+
+/// xor-fold of every little-endian `u64` word in `data`, folded to 32 bits.
+/// A trailing partial word is zero-padded, matching `_checkSum32`.
+pub fn xor_fold_checksum(data: &[u8]) -> u32 {
+    let (words, tail) = data.as_chunks::<8>();
+    let mut acc = words
+        .iter()
+        .fold(0u64, |acc, w| acc ^ u64::from_le_bytes(*w));
+    if !tail.is_empty() {
+        let mut last = [0u8; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        acc ^= u64::from_le_bytes(last);
+    }
+    ((acc >> 32) as u32) ^ (acc as u32)
+}
+
+/// RPC header for r535 queues. Unlike [`GspRpcHeader::build`], the last word
+/// is the `spare` union (zero), not a CRC; integrity comes from the element
+/// checksum. `rpc_result` fields start at `0xffffffff` like the reference
+/// driver so an unanswered command never reads as `NV_OK`.
+pub fn rpc_header(function: u32, payload_len: usize) -> Result<[u8; RPC_HEADER_SIZE], MsgqError> {
+    if payload_len > GSP_MSG_RPC_MAX - RPC_HEADER_SIZE {
+        return Err(MsgqError::TooLarge);
+    }
+    let fields = [
+        NV_VGPU_MSG_HEADER_VERSION,
+        NV_VGPU_MSG_SIGNATURE_VALID,
+        (RPC_HEADER_SIZE + payload_len) as u32,
+        function,
+        u32::MAX,
+        u32::MAX,
+        0,
+        0,
+    ];
+    let mut out = [0u8; RPC_HEADER_SIZE];
+    for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Number of 4 KiB entries an RPC of `rpc_len` bytes occupies.
+pub const fn element_entries(rpc_len: usize) -> usize {
+    (GSP_MSG_ELEMENT_HDR_SIZE + rpc_len).div_ceil(GSP_MSG_ENTRY_SIZE)
+}
+
+/// Encodes one complete element (`header + rpc + payload`, zero padded to a
+/// whole number of entries) into `out`, returning the entry count.
+///
+/// `out` must be at least `element_entries(..) * 4 KiB`; trailing bytes up to
+/// that length are zeroed so stale data never leaks into the checksum.
+pub fn encode_element(
+    out: &mut [u8],
+    seq: u32,
+    function: u32,
+    payload: &[u8],
+) -> Result<u32, MsgqError> {
+    let rpc = rpc_header(function, payload.len())?;
+    let rpc_len = RPC_HEADER_SIZE + payload.len();
+    let entries = element_entries(rpc_len);
+    let len = entries * GSP_MSG_ENTRY_SIZE;
+    let elem = out.get_mut(..len).ok_or(MsgqError::Truncated)?;
+    elem.fill(0);
+    wr32(elem, 0x24, seq)?;
+    wr32(elem, 0x28, entries as u32)?;
+    let body = GSP_MSG_ELEMENT_HDR_SIZE;
+    elem[body..body + RPC_HEADER_SIZE].copy_from_slice(&rpc);
+    elem[body + RPC_HEADER_SIZE..body + rpc_len].copy_from_slice(payload);
+    let csum = xor_fold_checksum(elem);
+    wr32(elem, 0x20, csum)?;
+    Ok(entries as u32)
+}
+
+/// A validated, decoded inbound RPC borrowed from an owned element copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboundRpc<'a> {
+    /// Element sequence number.
+    pub seq: u32,
+    /// Entries consumed by this element.
+    pub entries: u32,
+    /// `rpc_message_header_v::function`.
+    pub function: u32,
+    /// `NV_STATUS` reported by GSP-RM.
+    pub rpc_result: u32,
+    /// Extended status.
+    pub rpc_result_private: u32,
+    /// Payload bytes after the RPC header, bounded by `length`.
+    pub payload: &'a [u8],
+}
+
+impl InboundRpc<'_> {
+    /// Function interpreted as a [`GspEventCode`].
+    pub const fn event(&self) -> GspEventCode {
+        GspEventCode::from_raw(self.function)
+    }
+}
+
+/// Reads `elemCount` from the first entry of an element so the caller knows
+/// how many entries to copy before calling [`decode_element`]. The value is
+/// bounded by `available` (entries the producer has published) and the
+/// 16-entry element maximum.
+pub fn peek_element_entries(first_entry: &[u8], available: u32) -> Result<u32, MsgqError> {
+    let n = rd32(first_entry, 0x28)?;
+    if n == 0 || n as usize > GSP_MSG_ELEMENT_MAX / GSP_MSG_ENTRY_SIZE || n > available {
+        return Err(MsgqError::BadElementCount);
+    }
+    Ok(n)
+}
+
+/// Validates a fully copied element: entry count, checksum, sequence, RPC
+/// header, and that `length` stays inside the element.
+pub fn decode_element(elem: &[u8], expected_seq: u32) -> Result<InboundRpc<'_>, MsgqError> {
+    let entries = rd32(elem, 0x28)?;
+    if entries == 0 || entries as usize > GSP_MSG_ELEMENT_MAX / GSP_MSG_ENTRY_SIZE {
+        return Err(MsgqError::BadElementCount);
+    }
+    let len = entries as usize * GSP_MSG_ENTRY_SIZE;
+    if elem.len() != len {
+        return Err(MsgqError::Truncated);
+    }
+    if xor_fold_checksum(elem) != 0 {
+        return Err(MsgqError::Checksum);
+    }
+    let found = rd32(elem, 0x24)?;
+    if found != expected_seq {
+        return Err(MsgqError::Sequence {
+            expected: expected_seq,
+            found,
+        });
+    }
+    let rpc = &elem[GSP_MSG_ELEMENT_HDR_SIZE..];
+    if rd32(rpc, 0)? != NV_VGPU_MSG_HEADER_VERSION || rd32(rpc, 4)? != NV_VGPU_MSG_SIGNATURE_VALID {
+        return Err(MsgqError::BadRpcHeader);
+    }
+    let length = rd32(rpc, 8)? as usize;
+    if length < RPC_HEADER_SIZE || length > rpc.len() {
+        return Err(MsgqError::BadRpcLength);
+    }
+    Ok(InboundRpc {
+        seq: found,
+        entries,
+        function: rd32(rpc, 12)?,
+        rpc_result: rd32(rpc, 16)?,
+        rpc_result_private: rd32(rpc, 20)?,
+        payload: &rpc[RPC_HEADER_SIZE..length],
+    })
+}
+
+/// CPU-side cursor for one unidirectional queue. Pointers are always
+/// `< msg_count`; values read from shared memory are range-checked before
+/// they influence any index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsgqCursor {
+    /// Entries in the ring.
+    pub msg_count: u32,
+    /// Local producer pointer (TX) or last-seen peer producer pointer (RX).
+    pub write_ptr: u32,
+    /// Consumer pointer.
+    pub read_ptr: u32,
+    /// Next element sequence number to send or expect.
+    pub seq: u32,
+}
+
+impl MsgqCursor {
+    /// Fresh cursor for a ring of `2..=MAX_RING_ENTRIES` entries, so pointer
+    /// sums (`ptr + entries + msg_count`) cannot overflow `u32`.
+    pub const fn new(msg_count: u32) -> Option<Self> {
+        if msg_count < 2 || msg_count > MAX_RING_ENTRIES {
+            return None;
+        }
+        Some(Self {
+            msg_count,
+            write_ptr: 0,
+            read_ptr: 0,
+            seq: 0,
+        })
+    }
+
+    fn check(&self, ptr: u32) -> Result<u32, MsgqError> {
+        if ptr < self.msg_count {
+            Ok(ptr)
+        } else {
+            Err(MsgqError::PointerOutOfRange)
+        }
+    }
+
+    /// Entries published but not yet consumed.
+    pub const fn used(&self) -> u32 {
+        (self.write_ptr + self.msg_count - self.read_ptr) % self.msg_count
+    }
+
+    /// Entries the producer may still fill (one slot stays empty).
+    pub const fn free(&self) -> u32 {
+        self.msg_count - 1 - self.used()
+    }
+
+    /// Records a peer-written consumer pointer (TX side).
+    pub fn observe_read_ptr(&mut self, ptr: u32) -> Result<(), MsgqError> {
+        self.read_ptr = self.check(ptr)?;
+        Ok(())
+    }
+
+    /// Records a peer-written producer pointer (RX side).
+    pub fn observe_write_ptr(&mut self, ptr: u32) -> Result<(), MsgqError> {
+        self.write_ptr = self.check(ptr)?;
+        Ok(())
+    }
+
+    /// Slots, in ring order, for an element of `entries` entries starting at
+    /// `start`. Elements may wrap; each slot is still a whole entry.
+    pub fn slots(&self, start: u32, entries: u32) -> impl Iterator<Item = u32> + '_ {
+        (0..entries).map(move |i| (start % self.msg_count + i % self.msg_count) % self.msg_count)
+    }
+
+    /// Reserves `entries` slots at the write pointer. Returns the starting
+    /// slot and sequence; the caller publishes with [`Self::commit_tx`].
+    pub fn reserve_tx(&self, entries: u32) -> Result<(u32, u32), MsgqError> {
+        if entries == 0 || entries > self.free() {
+            return Err(MsgqError::QueueFull);
+        }
+        Ok((self.write_ptr, self.seq))
+    }
+
+    /// Advances the write pointer and sequence after an element is written.
+    pub fn commit_tx(&mut self, entries: u32) {
+        self.write_ptr = (self.write_ptr + entries % self.msg_count) % self.msg_count;
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    /// Advances the read pointer and expected sequence after a valid element.
+    pub fn commit_rx(&mut self, entries: u32) {
+        self.read_ptr = (self.read_ptr + entries % self.msg_count) % self.msg_count;
+        self.seq = self.seq.wrapping_add(1);
+    }
+}
+
+/// Phases of bringing up GSP-RM from the CPU's point of view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootPhase {
+    /// Shared queues are laid out; no RPCs staged.
+    QueuesReady,
+    /// `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` are queued for the firmware
+    /// to read once it starts.
+    PreBootRpcsQueued,
+    /// The booter has been launched; waiting for events from GSP.
+    WaitingInitDone,
+    /// GSP sent `GSP_INIT_DONE` with `NV_OK`.
+    Running,
+    /// The handshake failed; no further RPCs are accepted.
+    Failed(HandshakeFailure),
+}
+
+/// Why the boot handshake stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeFailure {
+    /// An event arrived in a phase that does not accept it.
+    UnexpectedEvent(u32),
+    /// GSP reported a non-zero `rpc_result` for `function`.
+    RpcStatus {
+        /// Function or event code.
+        function: u32,
+        /// Reported `NV_STATUS`.
+        status: u32,
+    },
+    /// GSP sent a lockdown notice before init completed.
+    Lockdown,
+    /// The caller's poll budget ran out.
+    Timeout,
+    /// An inbound element failed validation.
+    Malformed(MsgqError),
+}
+
+/// What the driver must do in response to an inbound event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeAction {
+    /// Nothing to do; keep polling.
+    Continue,
+    /// Run the CPU sequencer payload (validated separately) and keep polling.
+    RunSequencer,
+    /// Firmware log or error record; record it and keep polling.
+    Log,
+    /// Handshake finished.
+    Done,
+}
+
+/// Host-side GSP-RM boot handshake. It only orders transitions and checks
+/// replies; the caller performs MMIO and firmware launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootHandshake {
+    phase: BootPhase,
+}
+
+impl Default for BootHandshake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BootHandshake {
+    /// Starts in [`BootPhase::QueuesReady`].
+    pub const fn new() -> Self {
+        Self {
+            phase: BootPhase::QueuesReady,
+        }
+    }
+
+    /// Current phase.
+    pub const fn phase(&self) -> BootPhase {
+        self.phase
+    }
+
+    fn fail(&mut self, why: HandshakeFailure) -> HandshakeFailure {
+        self.phase = BootPhase::Failed(why);
+        why
+    }
+
+    /// Records that both pre-boot RPCs were placed in the command queue.
+    pub fn pre_boot_rpcs_queued(&mut self) -> Result<(), BootPhase> {
+        match self.phase {
+            BootPhase::QueuesReady => {
+                self.phase = BootPhase::PreBootRpcsQueued;
+                Ok(())
+            }
+            other => Err(other),
+        }
+    }
+
+    /// Records that the booter was started and GSP may now write the status
+    /// queue.
+    pub fn booter_started(&mut self) -> Result<(), BootPhase> {
+        match self.phase {
+            BootPhase::PreBootRpcsQueued => {
+                self.phase = BootPhase::WaitingInitDone;
+                Ok(())
+            }
+            other => Err(other),
+        }
+    }
+
+    /// Records that polling gave up without `GSP_INIT_DONE`.
+    pub fn timed_out(&mut self) -> HandshakeFailure {
+        self.fail(HandshakeFailure::Timeout)
+    }
+
+    /// Feeds one decoded status-queue element (or its decode error).
+    pub fn on_message(
+        &mut self,
+        msg: Result<InboundRpc<'_>, MsgqError>,
+    ) -> Result<HandshakeAction, HandshakeFailure> {
+        if let BootPhase::Failed(why) = self.phase {
+            return Err(why);
+        }
+        let msg = msg.map_err(|e| self.fail(HandshakeFailure::Malformed(e)))?;
+        if self.phase != BootPhase::WaitingInitDone {
+            return Err(self.fail(HandshakeFailure::UnexpectedEvent(msg.function)));
+        }
+        if msg.rpc_result != 0 {
+            return Err(self.fail(HandshakeFailure::RpcStatus {
+                function: msg.function,
+                status: msg.rpc_result,
+            }));
+        }
+        match msg.function {
+            NV_VGPU_MSG_EVENT_GSP_INIT_DONE => {
+                self.phase = BootPhase::Running;
+                Ok(HandshakeAction::Done)
+            }
+            NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER => Ok(HandshakeAction::RunSequencer),
+            NV_VGPU_MSG_EVENT_OS_ERROR_LOG | NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT => {
+                Ok(HandshakeAction::Log)
+            }
+            NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE => Err(self.fail(HandshakeFailure::Lockdown)),
+            // Replies to the pre-boot RPCs and unrelated events are drained.
+            NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO | NV_VGPU_MSG_FUNCTION_SET_REGISTRY => {
+                Ok(HandshakeAction::Continue)
+            }
+            f if f >= 0x1000 => Ok(HandshakeAction::Continue),
+            f => Err(self.fail(HandshakeFailure::UnexpectedEvent(f))),
+        }
+    }
+}
+
+/// `GSP_SEQ_BUF_OPCODE` values from `rmgspseq.h`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqOp {
+    /// `REG_WRITE { addr, val }`.
+    RegWrite {
+        /// Register offset.
+        addr: u32,
+        /// Value.
+        val: u32,
+    },
+    /// `REG_MODIFY { addr, mask, val }`.
+    RegModify {
+        /// Register offset.
+        addr: u32,
+        /// Bits to replace.
+        mask: u32,
+        /// New bits.
+        val: u32,
+    },
+    /// `REG_POLL { addr, mask, val, timeout, error }`.
+    RegPoll {
+        /// Register offset.
+        addr: u32,
+        /// Mask applied before compare.
+        mask: u32,
+        /// Expected masked value.
+        val: u32,
+        /// Timeout in microseconds (`0` selects the driver default).
+        timeout_us: u32,
+    },
+    /// `DELAY_US { val }`.
+    DelayUs(u32),
+    /// `REG_STORE { addr, index }` with `index < 8`.
+    RegStore {
+        /// Register offset.
+        addr: u32,
+        /// Save-area slot.
+        index: u32,
+    },
+    /// `CORE_RESET`.
+    CoreReset,
+    /// `CORE_START`.
+    CoreStart,
+    /// `CORE_WAIT_FOR_HALT`.
+    CoreWaitForHalt,
+    /// `CORE_RESUME`.
+    CoreResume,
+}
+
+/// Size of the fixed `rpc_run_cpu_sequencer_v17_00` prefix.
+pub const SEQ_PREFIX_SIZE: usize = 8 + 8 * 4;
+/// Number of `regSaveArea` slots.
+pub const SEQ_SAVE_SLOTS: u32 = 8;
+
+/// Validated view of a `GSP_RUN_CPU_SEQUENCER` payload. Iterating yields
+/// decoded ops; an op that would read past `cmdIndex` or the payload, an
+/// unknown opcode, or an out-of-range save slot yields `Err` and stops.
+#[derive(Clone, Copy, Debug)]
+pub struct Sequencer<'a> {
+    words: &'a [u8],
+    cmd_dwords: usize,
+}
+
+impl<'a> Sequencer<'a> {
+    /// Checks the prefix and that `cmdIndex <= bufferSizeDWord` and both fit
+    /// in `payload`.
+    pub fn parse(payload: &'a [u8]) -> Result<Self, MsgqError> {
+        let buffer_dwords = rd32(payload, 0)? as usize;
+        let cmd_dwords = rd32(payload, 4)? as usize;
+        let words = payload.get(SEQ_PREFIX_SIZE..).ok_or(MsgqError::Truncated)?;
+        if cmd_dwords > buffer_dwords || cmd_dwords > words.len() / 4 {
+            return Err(MsgqError::Truncated);
+        }
+        Ok(Self {
+            words: &words[..cmd_dwords * 4],
+            cmd_dwords,
+        })
+    }
+
+    /// Iterates commands in order.
+    pub fn ops(&self) -> SeqIter<'a> {
+        SeqIter {
+            words: self.words,
+            pos: 0,
+            end: self.cmd_dwords,
+            done: false,
+        }
+    }
+}
+
+/// Iterator returned by [`Sequencer::ops`].
+#[derive(Clone, Debug)]
+pub struct SeqIter<'a> {
+    words: &'a [u8],
+    pos: usize,
+    end: usize,
+    done: bool,
+}
+
+impl Iterator for SeqIter<'_> {
+    type Item = Result<SeqOp, MsgqError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.pos >= self.end {
+            return None;
+        }
+        let w = |i: usize| rd32(self.words, (self.pos + i) * 4);
+        let res = (|| {
+            let opcode = w(0)?;
+            let (op, len) = match opcode {
+                0 => (
+                    SeqOp::RegWrite {
+                        addr: w(1)?,
+                        val: w(2)?,
+                    },
+                    2,
+                ),
+                1 => (
+                    SeqOp::RegModify {
+                        addr: w(1)?,
+                        mask: w(2)?,
+                        val: w(3)?,
+                    },
+                    3,
+                ),
+                2 => (
+                    SeqOp::RegPoll {
+                        addr: w(1)?,
+                        mask: w(2)?,
+                        val: w(3)?,
+                        timeout_us: w(4)?,
+                    },
+                    5,
+                ),
+                3 => (SeqOp::DelayUs(w(1)?), 1),
+                4 => {
+                    let index = w(2)?;
+                    if index >= SEQ_SAVE_SLOTS {
+                        return Err(MsgqError::BadRpcLength);
+                    }
+                    (SeqOp::RegStore { addr: w(1)?, index }, 2)
+                }
+                5 => (SeqOp::CoreReset, 0),
+                6 => (SeqOp::CoreStart, 0),
+                7 => (SeqOp::CoreWaitForHalt, 0),
+                8 => (SeqOp::CoreResume, 0),
+                _ => return Err(MsgqError::BadRpcHeader),
+            };
+            if self.pos + 1 + len > self.end {
+                return Err(MsgqError::Truncated);
+            }
+            Ok((op, len))
+        })();
+        match res {
+            Ok((op, len)) => {
+                self.pos += 1 + len;
+                Some(Ok(op))
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+/// In-memory model of one shared queue backing store, used by both the
+/// kernel (over a DMA buffer) and host tests (over a `Vec`).
+pub struct QueueView<'a> {
+    /// Entire backing store.
+    pub buf: &'a mut [u8],
+    /// Validated header.
+    pub hdr: MsgqTxHeader,
+}
+
+impl<'a> QueueView<'a> {
+    /// Initializes a TX queue: writes the header and zeroes the RX pointer.
+    pub fn init_tx(buf: &'a mut [u8]) -> Result<Self, MsgqError> {
+        let size = u32::try_from(buf.len()).map_err(|_| MsgqError::BadQueueHeader)?;
+        let hdr = MsgqTxHeader::for_queue(size).ok_or(MsgqError::BadQueueHeader)?;
+        buf.fill(0);
+        buf[..MSGQ_TX_HEADER_SIZE].copy_from_slice(&hdr.to_le_bytes());
+        Ok(Self { buf, hdr })
+    }
+
+    /// Reads and validates a peer-initialized queue.
+    pub fn attach(buf: &'a mut [u8]) -> Result<Self, MsgqError> {
+        let hdr = MsgqTxHeader::parse(buf, buf.len())?;
+        Ok(Self { buf, hdr })
+    }
+
+    /// Current producer pointer stored in the header.
+    pub fn write_ptr(&self) -> Result<u32, MsgqError> {
+        rd32(self.buf, 16)
+    }
+
+    /// Publishes a new producer pointer.
+    pub fn set_write_ptr(&mut self, ptr: u32) -> Result<(), MsgqError> {
+        wr32(self.buf, 16, ptr)
+    }
+
+    /// Consumer pointer stored in this store's RX header.
+    pub fn rx_read_ptr(&self) -> Result<u32, MsgqError> {
+        rd32(self.buf, self.hdr.rx_hdr_off as usize)
+    }
+
+    /// Publishes a consumer pointer into this store's RX header.
+    pub fn set_rx_read_ptr(&mut self, ptr: u32) -> Result<(), MsgqError> {
+        wr32(self.buf, self.hdr.rx_hdr_off as usize, ptr)
+    }
+
+    /// Copies an encoded element into ring slots starting at `start`.
+    pub fn write_element(&mut self, cursor: &MsgqCursor, start: u32, elem: &[u8]) {
+        for (i, slot) in cursor
+            .slots(start, (elem.len() / GSP_MSG_ENTRY_SIZE) as u32)
+            .enumerate()
+        {
+            let r = self.hdr.entry_range(slot);
+            self.buf[r]
+                .copy_from_slice(&elem[i * GSP_MSG_ENTRY_SIZE..(i + 1) * GSP_MSG_ENTRY_SIZE]);
+        }
+    }
+
+    /// Copies `entries` slots starting at `start` into `out` (a single
+    /// snapshot that the caller then validates).
+    pub fn read_element(&self, cursor: &MsgqCursor, start: u32, entries: u32, out: &mut [u8]) {
+        for (i, slot) in cursor.slots(start, entries).enumerate() {
+            let r = self.hdr.entry_range(slot);
+            out[i * GSP_MSG_ENTRY_SIZE..(i + 1) * GSP_MSG_ENTRY_SIZE].copy_from_slice(&self.buf[r]);
+        }
+    }
+}
+
+/// Enqueues one RPC through `cursor` into `queue`, using `scratch` (at least
+/// [`GSP_MSG_ELEMENT_MAX`] bytes) to build the element. The producer pointer
+/// is published only after the element bytes are in place.
+pub fn send_rpc(
+    queue: &mut QueueView<'_>,
+    cursor: &mut MsgqCursor,
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+) -> Result<u32, MsgqError> {
+    let entries = element_entries(RPC_HEADER_SIZE + payload.len()) as u32;
+    let (start, seq) = cursor.reserve_tx(entries)?;
+    let n = encode_element(scratch, seq, function, payload)?;
+    let len = n as usize * GSP_MSG_ENTRY_SIZE;
+    queue.write_element(cursor, start, &scratch[..len]);
+    cursor.commit_tx(n);
+    queue.set_write_ptr(cursor.write_ptr)?;
+    Ok(seq)
+}
+
+/// Copies the next element out of `queue` into `scratch` and validates it.
+/// Returns `Ok(None)` when the ring is empty. On any validation error the
+/// cursor is left unchanged so a corrupt element is never acknowledged.
+pub fn recv_rpc<'s>(
+    queue: &QueueView<'_>,
+    cursor: &mut MsgqCursor,
+    peer_write_ptr: u32,
+    scratch: &'s mut [u8],
+) -> Result<Option<InboundRpc<'s>>, MsgqError> {
+    let mut next = *cursor;
+    next.observe_write_ptr(peer_write_ptr)?;
+    let available = next.used();
+    if available == 0 {
+        return Ok(None);
+    }
+    let first = queue.hdr.entry_range(next.read_ptr);
+    let entries = peek_element_entries(&queue.buf[first], available)?;
+    let len = entries as usize * GSP_MSG_ENTRY_SIZE;
+    let elem = scratch.get_mut(..len).ok_or(MsgqError::Truncated)?;
+    queue.read_element(&next, next.read_ptr, entries, elem);
+    let rpc = decode_element(elem, next.seq)?;
+    next.commit_rx(entries);
+    *cursor = next;
+    Ok(Some(rpc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::{vec, vec::Vec};
+
+    const QSIZE: usize = 8 * GSP_MSG_ENTRY_SIZE;
+
+    fn queue() -> Vec<u8> {
+        vec![0xAA; QSIZE]
+    }
+
+    #[test]
+    fn tx_header_layout_matches_reference() {
+        let h = MsgqTxHeader::for_queue(0x40000).unwrap();
+        assert_eq!(h.msg_count, 63);
+        assert_eq!(h.entry_off, 0x1000);
+        assert_eq!(h.rx_hdr_off, 32);
+        let b = h.to_le_bytes();
+        assert_eq!(&b[8..12], &0x1000u32.to_le_bytes());
+        assert_eq!(&b[20..24], &1u32.to_le_bytes());
+        assert_eq!(MsgqTxHeader::parse(&b, 0x40000), Ok(h));
+        assert!(MsgqTxHeader::for_queue(0x1fff).is_none());
+        assert!(MsgqTxHeader::for_queue(0x2000).is_none());
+    }
+
+    #[test]
+    fn tx_header_rejects_inconsistent_fields() {
+        let good = MsgqTxHeader::for_queue(QSIZE as u32).unwrap();
+        let bad = [
+            MsgqTxHeader { version: 1, ..good },
+            MsgqTxHeader {
+                msg_size: 0x800,
+                ..good
+            },
+            MsgqTxHeader {
+                msg_count: 1,
+                ..good
+            },
+            MsgqTxHeader {
+                msg_count: 8,
+                ..good
+            },
+            MsgqTxHeader {
+                size: QSIZE as u32 * 2,
+                ..good
+            },
+            MsgqTxHeader {
+                entry_off: 0x800,
+                ..good
+            },
+            MsgqTxHeader {
+                entry_off: 0,
+                ..good
+            },
+            MsgqTxHeader {
+                rx_hdr_off: 0xffe,
+                ..good
+            },
+            MsgqTxHeader {
+                rx_hdr_off: 0,
+                ..good
+            },
+            MsgqTxHeader {
+                msg_count: u32::MAX,
+                ..good
+            },
+        ];
+        for h in bad {
+            assert_eq!(
+                MsgqTxHeader::parse(&h.to_le_bytes(), QSIZE),
+                Err(MsgqError::BadQueueHeader),
+                "{h:?}"
+            );
+        }
+        let wp = MsgqTxHeader {
+            write_ptr: good.msg_count,
+            ..good
+        };
+        assert_eq!(
+            MsgqTxHeader::parse(&wp.to_le_bytes(), QSIZE),
+            Err(MsgqError::PointerOutOfRange)
+        );
+        for n in 0..MSGQ_TX_HEADER_SIZE {
+            assert_eq!(
+                MsgqTxHeader::parse(&good.to_le_bytes()[..n], QSIZE),
+                Err(MsgqError::Truncated)
+            );
+        }
+    }
+
+    #[test]
+    fn element_checksum_folds_to_zero_and_detects_flips() {
+        let mut out = vec![0x55; GSP_MSG_ELEMENT_MAX];
+        let n = encode_element(&mut out, 3, NV_VGPU_MSG_FUNCTION_SET_REGISTRY, b"reg").unwrap();
+        assert_eq!(n, 1);
+        let elem = &mut out[..GSP_MSG_ENTRY_SIZE];
+        assert_eq!(xor_fold_checksum(elem), 0);
+        assert!(
+            elem[GSP_MSG_ELEMENT_HDR_SIZE + RPC_HEADER_SIZE + 3..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        let rpc = decode_element(elem, 3).unwrap();
+        assert_eq!(rpc.function, NV_VGPU_MSG_FUNCTION_SET_REGISTRY);
+        assert_eq!(rpc.payload, b"reg");
+        assert_eq!(rpc.rpc_result, u32::MAX);
+        for byte in [0x20, 0x24, 0x31, 0x50, 0xfff] {
+            let mut bad = elem.to_vec();
+            bad[byte] ^= 0x10;
+            assert_eq!(
+                decode_element(&bad, 3),
+                Err(MsgqError::Checksum),
+                "byte {byte}"
+            );
+        }
+        assert_eq!(
+            decode_element(elem, 4),
+            Err(MsgqError::Sequence {
+                expected: 4,
+                found: 3
+            })
+        );
+    }
+
+    fn reseal(elem: &mut [u8]) {
+        elem[0x20..0x24].fill(0);
+        let c = xor_fold_checksum(elem);
+        elem[0x20..0x24].copy_from_slice(&c.to_le_bytes());
+    }
+
+    #[test]
+    fn decode_rejects_bad_counts_headers_and_lengths() {
+        let mut elem = vec![0; GSP_MSG_ENTRY_SIZE];
+        encode_element(&mut elem, 0, 0x1001, &[]).unwrap();
+        for (off, v, err) in [
+            (0x28, 0u32, MsgqError::BadElementCount),
+            (0x28, 17, MsgqError::BadElementCount),
+            (0x28, 2, MsgqError::Truncated),
+            (0x30, 0, MsgqError::BadRpcHeader),
+            (0x34, 0, MsgqError::BadRpcHeader),
+            (0x38, 31, MsgqError::BadRpcLength),
+            (
+                0x38,
+                (GSP_MSG_ENTRY_SIZE - GSP_MSG_ELEMENT_HDR_SIZE + 1) as u32,
+                MsgqError::BadRpcLength,
+            ),
+        ] {
+            let mut bad = elem.clone();
+            bad[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            reseal(&mut bad);
+            assert_eq!(decode_element(&bad, 0), Err(err), "off {off:#x} = {v}");
+        }
+        assert_eq!(
+            encode_element(&mut elem, 0, 1, &vec![0; GSP_MSG_RPC_MAX]),
+            Err(MsgqError::TooLarge)
+        );
+        assert_eq!(
+            encode_element(&mut elem, 0, 1, &[0; GSP_MSG_ENTRY_SIZE]),
+            Err(MsgqError::Truncated)
+        );
+    }
+
+    #[test]
+    fn send_and_receive_wrap_across_the_ring() {
+        let mut store = queue();
+        let mut q = QueueView::init_tx(&mut store).unwrap();
+        assert_eq!(q.hdr.msg_count, 7);
+        let mut tx = MsgqCursor::new(q.hdr.msg_count).unwrap();
+        let mut rx = MsgqCursor::new(q.hdr.msg_count).unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        let big = vec![0x5a; 2 * GSP_MSG_ENTRY_SIZE];
+        for round in 0u32..6 {
+            let seq = send_rpc(&mut q, &mut tx, &mut scratch, 0x1000 + round, &big).unwrap();
+            assert_eq!(seq, round);
+            let wp = q.write_ptr().unwrap();
+            let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
+            let rpc = recv_rpc(&q, &mut rx, wp, &mut out).unwrap().unwrap();
+            assert_eq!(
+                (rpc.seq, rpc.entries, rpc.function),
+                (round, 3, 0x1000 + round)
+            );
+            assert_eq!(rpc.payload, &big[..]);
+            tx.observe_read_ptr(rx.read_ptr).unwrap();
+            let mut empty = vec![0; GSP_MSG_ELEMENT_MAX];
+            assert_eq!(recv_rpc(&q, &mut rx, wp, &mut empty), Ok(None));
+        }
+        assert!(tx.read_ptr != 0 || tx.write_ptr != 0);
+    }
+
+    #[test]
+    fn queue_full_and_bad_pointers_are_rejected_without_side_effects() {
+        let mut store = queue();
+        let mut q = QueueView::init_tx(&mut store).unwrap();
+        let mut tx = MsgqCursor::new(q.hdr.msg_count).unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        for _ in 0..6 {
+            send_rpc(&mut q, &mut tx, &mut scratch, 0, &[]).unwrap();
+        }
+        let before = tx;
+        assert_eq!(
+            send_rpc(&mut q, &mut tx, &mut scratch, 0, &[]),
+            Err(MsgqError::QueueFull)
+        );
+        assert_eq!(tx, before);
+        assert_eq!(tx.observe_read_ptr(7), Err(MsgqError::PointerOutOfRange));
+        let mut rx = MsgqCursor::new(q.hdr.msg_count).unwrap();
+        let rx0 = rx;
+        let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
+        assert_eq!(
+            recv_rpc(&q, &mut rx, 99, &mut out),
+            Err(MsgqError::PointerOutOfRange)
+        );
+        assert_eq!(rx, rx0);
+    }
+
+    #[test]
+    fn corrupt_or_overlong_inbound_elements_are_not_consumed() {
+        let mut store = queue();
+        let mut q = QueueView::init_tx(&mut store).unwrap();
+        let mut tx = MsgqCursor::new(q.hdr.msg_count).unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        send_rpc(&mut q, &mut tx, &mut scratch, 0x1001, &[]).unwrap();
+        let wp = q.write_ptr().unwrap();
+        let slot0 = q.hdr.entry_range(0);
+
+        // elemCount claims more entries than the producer published.
+        q.buf[slot0.start + 0x28..slot0.start + 0x2c].copy_from_slice(&3u32.to_le_bytes());
+        let mut rx = MsgqCursor::new(q.hdr.msg_count).unwrap();
+        let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
+        assert_eq!(
+            recv_rpc(&q, &mut rx, wp, &mut out),
+            Err(MsgqError::BadElementCount)
+        );
+        assert_eq!(rx.read_ptr, 0);
+
+        q.buf[slot0.start + 0x28..slot0.start + 0x2c].copy_from_slice(&1u32.to_le_bytes());
+        q.buf[slot0.start + 0x100] ^= 1;
+        assert_eq!(
+            recv_rpc(&q, &mut rx, wp, &mut out),
+            Err(MsgqError::Checksum)
+        );
+        assert_eq!((rx.read_ptr, rx.seq), (0, 0));
+        q.buf[slot0.start + 0x100] ^= 1;
+        assert!(recv_rpc(&q, &mut rx, wp, &mut out).unwrap().is_some());
+        assert_eq!((rx.read_ptr, rx.seq), (1, 1));
+
+        let mut small = vec![0; 16];
+        send_rpc(&mut q, &mut tx, &mut scratch, 0x1001, &[]).unwrap();
+        let wp = q.write_ptr().unwrap();
+        assert_eq!(
+            recv_rpc(&q, &mut rx, wp, &mut small),
+            Err(MsgqError::Truncated)
+        );
+        assert_eq!(rx.read_ptr, 1);
+    }
+
+    fn event(function: u32, rpc_result: u32) -> InboundRpc<'static> {
+        InboundRpc {
+            seq: 0,
+            entries: 1,
+            function,
+            rpc_result,
+            rpc_result_private: 0,
+            payload: &[],
+        }
+    }
+
+    #[test]
+    fn handshake_happy_path_through_synthetic_queue() {
+        let mut cmd_store = queue();
+        let mut cmdq = QueueView::init_tx(&mut cmd_store).unwrap();
+        let mut cmd = MsgqCursor::new(cmdq.hdr.msg_count).unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        let mut hs = BootHandshake::new();
+        assert_eq!(hs.booter_started(), Err(BootPhase::QueuesReady));
+        send_rpc(
+            &mut cmdq,
+            &mut cmd,
+            &mut scratch,
+            NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
+            &[0; 64],
+        )
+        .unwrap();
+        send_rpc(
+            &mut cmdq,
+            &mut cmd,
+            &mut scratch,
+            NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
+            &[0; 16],
+        )
+        .unwrap();
+        hs.pre_boot_rpcs_queued().unwrap();
+        hs.booter_started().unwrap();
+
+        // A synthetic "GSP" producer fills the status queue.
+        let mut stat_store = queue();
+        let mut statq = QueueView::init_tx(&mut stat_store).unwrap();
+        let mut gsp_tx = MsgqCursor::new(statq.hdr.msg_count).unwrap();
+        let mut seq_payload = vec![0u8; SEQ_PREFIX_SIZE];
+        seq_payload[0..4].copy_from_slice(&3u32.to_le_bytes());
+        seq_payload[4..8].copy_from_slice(&3u32.to_le_bytes());
+        for w in [0u32, 0x110040, 7] {
+            seq_payload.extend_from_slice(&w.to_le_bytes());
+        }
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            &mut scratch,
+            NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT,
+            b"hi",
+        )
+        .unwrap();
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            &mut scratch,
+            NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+            &seq_payload,
+        )
+        .unwrap();
+        send_rpc(
+            &mut statq,
+            &mut gsp_tx,
+            &mut scratch,
+            NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+            &[],
+        )
+        .unwrap();
+        // The synthetic producer reports NV_OK.
+        for slot in 0..3 {
+            let r = statq.hdr.entry_range(slot);
+            let e = &mut statq.buf[r];
+            e[0x40..0x48].fill(0);
+            reseal(e);
+        }
+
+        let mut rx = MsgqCursor::new(statq.hdr.msg_count).unwrap();
+        let wp = statq.write_ptr().unwrap();
+        let mut actions = Vec::new();
+        loop {
+            let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
+            let Some(msg) = recv_rpc(&statq, &mut rx, wp, &mut out).transpose() else {
+                break;
+            };
+            if let Ok(m) = msg
+                && m.function == NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER
+            {
+                let ops: Vec<_> = Sequencer::parse(m.payload).unwrap().ops().collect();
+                assert_eq!(
+                    ops,
+                    [Ok(SeqOp::RegWrite {
+                        addr: 0x110040,
+                        val: 7
+                    })]
+                );
+            }
+            actions.push(hs.on_message(msg).unwrap());
+        }
+        assert_eq!(
+            actions,
+            [
+                HandshakeAction::Log,
+                HandshakeAction::RunSequencer,
+                HandshakeAction::Done
+            ]
+        );
+        assert_eq!(hs.phase(), BootPhase::Running);
+        assert_eq!(
+            hs.on_message(Ok(event(NV_VGPU_MSG_EVENT_GSP_INIT_DONE, 0))),
+            Err(HandshakeFailure::UnexpectedEvent(
+                NV_VGPU_MSG_EVENT_GSP_INIT_DONE
+            ))
+        );
+    }
+
+    #[test]
+    fn handshake_failures_are_sticky() {
+        let cases = [
+            (
+                event(NV_VGPU_MSG_EVENT_GSP_INIT_DONE, 0x55),
+                HandshakeFailure::RpcStatus {
+                    function: 0x1001,
+                    status: 0x55,
+                },
+            ),
+            (
+                event(NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE, 0),
+                HandshakeFailure::Lockdown,
+            ),
+            (event(5, 0), HandshakeFailure::UnexpectedEvent(5)),
+        ];
+        for (msg, why) in cases {
+            let mut hs = BootHandshake::new();
+            hs.pre_boot_rpcs_queued().unwrap();
+            hs.booter_started().unwrap();
+            assert_eq!(hs.on_message(Ok(msg)), Err(why));
+            assert_eq!(hs.phase(), BootPhase::Failed(why));
+            assert_eq!(
+                hs.on_message(Ok(event(NV_VGPU_MSG_EVENT_GSP_INIT_DONE, 0))),
+                Err(why)
+            );
+        }
+        let mut hs = BootHandshake::new();
+        assert_eq!(
+            hs.on_message(Ok(event(NV_VGPU_MSG_EVENT_GSP_INIT_DONE, 0))),
+            Err(HandshakeFailure::UnexpectedEvent(0x1001))
+        );
+        let mut hs = BootHandshake::new();
+        hs.pre_boot_rpcs_queued().unwrap();
+        hs.booter_started().unwrap();
+        assert_eq!(
+            hs.on_message(Err(MsgqError::Checksum)),
+            Err(HandshakeFailure::Malformed(MsgqError::Checksum))
+        );
+        let mut hs = BootHandshake::new();
+        assert_eq!(hs.timed_out(), HandshakeFailure::Timeout);
+        assert_eq!(
+            hs.pre_boot_rpcs_queued(),
+            Err(BootPhase::Failed(HandshakeFailure::Timeout))
+        );
+    }
+
+    fn seq(prefix_cmd: u32, words: &[u32]) -> Vec<u8> {
+        let mut p = vec![0u8; SEQ_PREFIX_SIZE];
+        p[0..4].copy_from_slice(&(words.len() as u32).to_le_bytes());
+        p[4..8].copy_from_slice(&prefix_cmd.to_le_bytes());
+        for w in words {
+            p.extend_from_slice(&w.to_le_bytes());
+        }
+        p
+    }
+
+    #[test]
+    fn sequencer_decodes_all_opcodes() {
+        let words = [
+            0, 1, 2, 1, 3, 4, 5, 2, 6, 7, 8, 9, 10, 3, 11, 4, 12, 7, 5, 6, 7, 8,
+        ];
+        let p = seq(words.len() as u32, &words);
+        let ops: Vec<_> = Sequencer::parse(&p)
+            .unwrap()
+            .ops()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                SeqOp::RegWrite { addr: 1, val: 2 },
+                SeqOp::RegModify {
+                    addr: 3,
+                    mask: 4,
+                    val: 5
+                },
+                SeqOp::RegPoll {
+                    addr: 6,
+                    mask: 7,
+                    val: 8,
+                    timeout_us: 9
+                },
+                SeqOp::DelayUs(11),
+                SeqOp::RegStore { addr: 12, index: 7 },
+                SeqOp::CoreReset,
+                SeqOp::CoreStart,
+                SeqOp::CoreWaitForHalt,
+                SeqOp::CoreResume,
+            ]
+        );
+    }
+
+    #[test]
+    fn sequencer_rejects_overruns_unknown_ops_and_bad_slots() {
+        // cmdIndex beyond bufferSizeDWord.
+        let mut p = seq(1, &[5]);
+        p[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(Sequencer::parse(&p).is_err());
+        // cmdIndex beyond the payload even if bufferSizeDWord claims room.
+        let mut p = seq(1, &[5]);
+        p[0..4].copy_from_slice(&100u32.to_le_bytes());
+        p[4..8].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(Sequencer::parse(&p).unwrap_err(), MsgqError::Truncated);
+        assert!(Sequencer::parse(&p[..SEQ_PREFIX_SIZE - 1]).is_err());
+        // Op payload runs past cmdIndex even though the buffer has more words.
+        let p = seq(2, &[2, 1, 2, 3, 4]);
+        let ops: Vec<_> = Sequencer::parse(&p).unwrap().ops().collect();
+        assert_eq!(ops, [Err(MsgqError::Truncated)]);
+        let p = seq(2, &[99, 0]);
+        let ops: Vec<_> = Sequencer::parse(&p).unwrap().ops().collect();
+        assert_eq!(ops, [Err(MsgqError::BadRpcHeader)]);
+        let p = seq(3, &[4, 0, 8]);
+        let ops: Vec<_> = Sequencer::parse(&p).unwrap().ops().collect();
+        assert_eq!(ops, [Err(MsgqError::BadRpcLength)]);
+        // Iteration stops after the first error.
+        let p = seq(4, &[99, 5, 5, 5]);
+        assert_eq!(Sequencer::parse(&p).unwrap().ops().count(), 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn tx_header_parse_bounds_every_entry() {
+        let bytes: [u8; MSGQ_TX_HEADER_SIZE] = kani::any();
+        let backing: usize = kani::any();
+        kani::assume(backing <= 1 << 24);
+        if let Ok(h) = MsgqTxHeader::parse(&bytes, backing) {
+            let last = h.entry_range(h.msg_count - 1);
+            assert!(last.end <= h.size as usize);
+            assert!(h.size as usize <= backing);
+            assert!(h.write_ptr < h.msg_count);
+            assert!(h.rx_hdr_off as usize + 4 <= h.entry_off as usize);
+        }
+    }
+
+    #[kani::proof]
+    fn cursor_pointers_stay_in_range() {
+        let count: u32 = kani::any();
+        kani::assume((2..=64).contains(&count));
+        let mut c = MsgqCursor::new(count).unwrap();
+        for _ in 0..4 {
+            let n: u32 = kani::any();
+            if kani::any() {
+                if c.reserve_tx(n).is_ok() {
+                    c.commit_tx(n);
+                }
+            } else {
+                let p: u32 = kani::any();
+                let _ = c.observe_read_ptr(p);
+            }
+            assert!(c.write_ptr < count && c.read_ptr < count);
+            assert!(c.used() + c.free() == count - 1);
+        }
+    }
+
+    #[kani::proof]
+    fn peek_entries_never_exceeds_published() {
+        let first: [u8; 0x2c] = kani::any();
+        let available: u32 = kani::any();
+        if let Ok(n) = peek_element_entries(&first, available) {
+            assert!(n >= 1 && n <= 16 && n <= available);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn sequencer_iteration_stays_inside_cmd_index() {
+        let payload: [u8; SEQ_PREFIX_SIZE + 24] = kani::any();
+        if let Ok(s) = Sequencer::parse(&payload) {
+            let mut it = s.ops();
+            for _ in 0..7 {
+                if it.next().is_none() {
+                    break;
+                }
+                assert!(it.pos <= it.end);
+            }
+        }
+    }
+}
