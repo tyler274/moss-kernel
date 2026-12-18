@@ -4,8 +4,9 @@ use crate::{
     process::{
         Task,
         inotify::{notify_create, notify_delete, notify_delete_self, notify_modify, notify_move},
+        landlock,
     },
-    sync::SpinLock,
+    sync::{AsyncMutexGuard, Mutex, SpinLock},
 };
 use alloc::{
     borrow::ToOwned,
@@ -25,6 +26,9 @@ use libkernel::{
         attr::FilePermissions, path::Path,
     },
     proc::caps::CapabilitiesFlags,
+};
+use libkernel_security::landlock::{
+    EXECUTE, MAKE_DIR, MAKE_REG, MAKE_SYM, READ_FILE, REMOVE_DIR, REMOVE_FILE, open_access,
 };
 use open_file::OpenFile;
 use reg::RegFile;
@@ -153,6 +157,22 @@ pub struct VFS {
     next_fs_id: AtomicU64,
     state: SpinLock<VfsState>,
     root_inode: SpinLock<Option<Arc<dyn Inode>>>,
+    /// Held across each rename or exchange.
+    moves: Mutex<()>,
+    /// Odd while a move is in progress; bumped twice per move.
+    move_seq: AtomicU64,
+}
+
+/// Ends a move begun by [`VFS::begin_move`], including on error.
+struct MoveGuard<'a> {
+    vfs: &'a VFS,
+    _lock: AsyncMutexGuard<'a, ()>,
+}
+
+impl Drop for MoveGuard<'_> {
+    fn drop(&mut self) {
+        self.vfs.move_seq.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl VFS {
@@ -161,6 +181,8 @@ impl VFS {
             next_fs_id: AtomicU64::new(FS_ID_START),
             state: SpinLock::new(VfsState::new()),
             root_inode: SpinLock::new(None),
+            moves: Mutex::new(()),
+            move_seq: AtomicU64::new(0),
         }
     }
 
@@ -453,6 +475,21 @@ impl VFS {
         follow_last_sym: bool,
         task: Option<&Arc<Task>>,
     ) -> Result<Arc<dyn Inode>> {
+        let mut chain = self.walk(path, root, follow_last_sym, task).await?;
+        Ok(chain.pop().unwrap())
+    }
+
+    /// Resolve `path` from `root`, returning the directories entered, ending
+    /// with the target. Each entry contained its successor when looked up;
+    /// a walk that cannot vouch for an earlier entry restarts the chain.
+    async fn walk(
+        &self,
+        path: &Path,
+        root: Arc<dyn Inode>,
+        follow_last_sym: bool,
+        task: Option<&Arc<Task>>,
+    ) -> Result<Vec<Arc<dyn Inode>>> {
+        let mut chain = Vec::new();
         let mut current_inode = root;
         let mut symlink_count = 0;
 
@@ -469,6 +506,9 @@ impl VFS {
             // Before looking up the component, check if the current inode is a
             // mount point. If so, traverse into the mounted filesystem's root.
             if let Some(mount_root) = self.lookup_mount_root(&current_inode.id(), task) {
+                if !Arc::ptr_eq(&mount_root, &current_inode) {
+                    chain.push(current_inode);
+                }
                 current_inode = mount_root;
             }
 
@@ -494,6 +534,8 @@ impl VFS {
                 }
 
                 if let Some(target) = next_inode.follow_link().await? {
+                    // A magic link names an object, not a place beneath us.
+                    chain.clear();
                     current_inode = target;
                     continue;
                 }
@@ -515,18 +557,28 @@ impl VFS {
 
                 if target.is_absolute() {
                     // if absolute, restart from root
+                    chain.clear();
                     current_inode = self.root_inode.lock_save_irq().as_ref().unwrap().clone();
                 }
 
                 continue;
             }
 
+            // `..` leads to an object this walk has not shown to contain it.
+            if component == ".." {
+                chain.clear();
+            } else {
+                chain.push(current_inode);
+            }
             // Delegate the lookup to the underlying filesystem.
             current_inode = next_inode;
         }
 
         // After the final lookup, check if the destination is itself a mount point.
         if let Some(mount_root) = self.lookup_mount_root(&current_inode.id(), task) {
+            if !Arc::ptr_eq(&mount_root, &current_inode) {
+                chain.push(current_inode);
+            }
             current_inode = mount_root;
         }
 
@@ -536,7 +588,113 @@ impl VFS {
             return Err(FsError::NotADirectory.into());
         }
 
-        Ok(current_inode)
+        chain.push(current_inode);
+        Ok(chain)
+    }
+
+    /// Like [`Self::walk`], but the chain held at a single instant: no
+    /// directory moved while it was built. Only Landlock checks need this.
+    pub(crate) async fn walk_stable(
+        &self,
+        path: &Path,
+        root: Arc<dyn Inode>,
+        follow_last_sym: bool,
+        task: &Arc<Task>,
+    ) -> Result<Vec<Arc<dyn Inode>>> {
+        let task_root = task.root.lock_save_irq().0.clone();
+        let (root, cwd) = if path.is_absolute() {
+            (task_root.clone(), None)
+        } else {
+            let (inode, at) = task.cwd.lock_save_irq().clone();
+            let cwd = Arc::ptr_eq(&inode, &root).then_some(at);
+            (root, cwd)
+        };
+        let cwd = cwd.as_deref();
+        for _ in 0..4 {
+            let seq = self.move_seq.load(Ordering::SeqCst);
+            if seq % 2 == 0 {
+                let chain = self
+                    .walk_from(path, &root, cwd, &task_root, follow_last_sym, task)
+                    .await;
+                if self.move_seq.load(Ordering::SeqCst) == seq {
+                    return chain;
+                }
+            }
+        }
+        // Moves keep racing this walk; exclude them so it completes.
+        let _moves = self.moves.lock().await;
+        self.walk_from(path, &root, cwd, &task_root, follow_last_sym, task)
+            .await
+    }
+
+    /// Walk `path` from `root`. If `root` is the cwd, prefix the ancestry
+    /// found by rewalking its recorded path, provided that still reaches it.
+    async fn walk_from(
+        &self,
+        path: &Path,
+        root: &Arc<dyn Inode>,
+        cwd: Option<&Path>,
+        task_root: &Arc<dyn Inode>,
+        follow_last_sym: bool,
+        task: &Arc<Task>,
+    ) -> Result<Vec<Arc<dyn Inode>>> {
+        let mut chain = self
+            .walk(path, root.clone(), follow_last_sym, Some(task))
+            .await?;
+        let start = chain[0].clone();
+        if let Some(at) = cwd
+            && let Ok(mut prefix) = self.walk(at, task_root.clone(), true, Some(task)).await
+            && prefix.last().is_some_and(|dir| Arc::ptr_eq(dir, &start))
+        {
+            prefix.pop();
+            prefix.append(&mut chain);
+            chain = prefix;
+        }
+        Ok(chain)
+    }
+
+    /// Resolve an executable or interpreter. Under Landlock, executing needs
+    /// EXECUTE and, as on Linux, READ_FILE for the open that maps it.
+    pub async fn resolve_exec(
+        &self,
+        path: &Path,
+        root: Arc<dyn Inode>,
+        task: &Arc<Task>,
+    ) -> Result<Arc<dyn Inode>> {
+        let Some(domain) = landlock::active(task) else {
+            return self.resolve_path(path, root, task).await;
+        };
+        let chain = self.walk_stable(path, root, true, task).await?;
+        landlock::check(&domain, &chain, EXECUTE | READ_FILE).await?;
+        Ok(chain.last().unwrap().clone())
+    }
+
+    /// Stable chain to the directory that will hold `path`'s final component.
+    /// A chain ending anywhere but `parent` (it moved since it was resolved)
+    /// is denied rather than checked against the wrong place.
+    async fn parent_chain(
+        &self,
+        path: &Path,
+        parent: &Arc<dyn Inode>,
+        root: Arc<dyn Inode>,
+        task: &Arc<Task>,
+    ) -> Result<Vec<Arc<dyn Inode>>> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let chain = self.walk_stable(dir, root, true, task).await?;
+        if !Arc::ptr_eq(chain.last().unwrap(), parent) {
+            return Err(FsError::PermissionDenied.into());
+        }
+        Ok(chain)
+    }
+
+    /// Serialize a directory move and make it visible to [`Self::walk_stable`].
+    async fn begin_move(&self) -> MoveGuard<'_> {
+        let lock = self.moves.lock().await;
+        self.move_seq.fetch_add(1, Ordering::SeqCst);
+        MoveGuard {
+            vfs: self,
+            _lock: lock,
+        }
     }
 
     /// Returns a clone of the root inode.
@@ -552,19 +710,32 @@ impl VFS {
         mode: FilePermissions,
         task: &Arc<Task>,
     ) -> Result<Arc<OpenFile>> {
+        let landlock = landlock::active(task);
         // Attempt to resolve the full path first.
-        let resolve_result = self.resolve_path(path, root.clone(), task).await;
+        let resolve_result = match &landlock {
+            Some(_) => self.walk_stable(path, root.clone(), true, task).await,
+            None => self
+                .resolve_path(path, root.clone(), task)
+                .await
+                .map(|i| alloc::vec![i]),
+        };
 
         let target_inode = match resolve_result {
             // The file/directory exists.
-            Ok(inode) => {
+            Ok(chain) => {
                 if flags.contains(OpenFlags::O_CREAT | OpenFlags::O_EXCL) {
                     // O_CREAT and O_EXCL were passed and the file exists. This is
                     // an error.
                     return Err(FsError::AlreadyExists.into());
                 }
+                if let Some(domain) = &landlock {
+                    let directory =
+                        chain.last().unwrap().getattr().await?.file_type == FileType::Directory;
+                    let request = open_access(flags.bits(), directory);
+                    landlock::check(domain, &chain, request).await?;
+                }
                 // The file exists, and we're not exclusively creating. Proceed.
-                inode
+                chain.last().unwrap().clone()
             }
 
             // The path was not found.
@@ -587,9 +758,20 @@ impl VFS {
                         return Err(FsError::NotADirectory.into());
                     }
 
+                    let mut chain = Vec::new();
+                    if let Some(domain) = &landlock {
+                        chain = self
+                            .parent_chain(path, &parent_inode, root.clone(), task)
+                            .await?;
+                        landlock::check(domain, &chain, MAKE_REG).await?;
+                    }
                     let target_inode = parent_inode
                         .create(file_name, FileType::File, mode, Some(date()))
                         .await?;
+                    if let Some(domain) = &landlock {
+                        chain.push(target_inode.clone());
+                        landlock::check(domain, &chain, open_access(flags.bits(), false)).await?;
+                    }
                     notify_create(parent_inode.id(), file_name, false).await;
                     target_inode
                 } else {
@@ -694,7 +876,10 @@ impl VFS {
                     return Err(FsError::NotADirectory.into());
                 }
 
-                crate::process::landlock::mkdir(task, &parent_inode)?;
+                if landlock::active(task).is_some() {
+                    let chain = self.parent_chain(path, &parent_inode, root, task).await?;
+                    landlock::check_in(task, &chain, MAKE_DIR).await?;
+                }
                 // Delegate the creation to the filesystem-specific inode.
                 parent_inode
                     .create(dir_name, FileType::Directory, mode, Some(date()))
@@ -761,6 +946,11 @@ impl VFS {
         // Extract the final component (name) and perform the unlink on the parent.
         let name = path.file_name().ok_or(FsError::InvalidInput)?;
 
+        if landlock::active(task).is_some() {
+            let chain = self.parent_chain(path, &parent_inode, root, task).await?;
+            let request = if remove_dir { REMOVE_DIR } else { REMOVE_FILE };
+            landlock::check_in(task, &chain, request).await?;
+        }
         parent_inode.unlink(name).await?;
         let is_dir = attr.file_type == FileType::Directory;
         if attr.nlinks <= 1 {
@@ -807,6 +997,10 @@ impl VFS {
                     return Err(FsError::NotADirectory.into());
                 }
 
+                if landlock::active(task).is_some() {
+                    let chain = self.parent_chain(link, &parent_inode, root, task).await?;
+                    landlock::check_in(task, &chain, MAKE_SYM).await?;
+                }
                 parent_inode.symlink(name, target).await?;
                 notify_create(parent_inode.id(), name, false).await;
                 Ok(())
@@ -826,9 +1020,12 @@ impl VFS {
         let target_inode = old_parent_inode.lookup(old_name).await?;
         let target_attr = target_inode.getattr().await?;
 
-        new_parent_inode
-            .rename_from(old_parent_inode.clone(), old_name, new_name, no_replace)
-            .await?;
+        {
+            let _move = self.begin_move().await;
+            new_parent_inode
+                .rename_from(old_parent_inode.clone(), old_name, new_name, no_replace)
+                .await?;
+        }
 
         notify_move(
             old_parent_inode.id(),
@@ -850,6 +1047,7 @@ impl VFS {
         new_parent_inode: Arc<dyn Inode>,
         new_name: &str,
     ) -> Result<()> {
+        let _move = self.begin_move().await;
         old_parent_inode
             .exchange(old_name, new_parent_inode, new_name)
             .await

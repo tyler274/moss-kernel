@@ -1,6 +1,12 @@
-//! Conservative MAKE_DIR subset. No version query until all v1 hooks exist.
-//! Only a pinned directory itself can grant creation; without a stable ancestry
-//! snapshot, descendants and separately materialized inode wrappers fail closed.
+//! Landlock v1 filesystem rights over stable VFS walks. No version query until
+//! every v1 hook exists: MAKE_CHAR, MAKE_SOCK, MAKE_FIFO and MAKE_BLOCK have no
+//! creating syscall yet, and REFER-free reparenting stays denied.
+//!
+//! Grants follow pinned inode objects. A relative walk vouches only for its
+//! start directory and what lies below it, so grants on ancestors of a dirfd
+//! fail closed; the cwd is revalidated from its recorded path. Filesystems that
+//! materialize a fresh wrapper per lookup never match a rule, also failing
+//! closed.
 use super::{
     Task,
     fd_table::{Fd, FdFlags},
@@ -10,7 +16,7 @@ use crate::{
     memory::uaccess::copy_from_user_slice,
     sched::syscall_ctx::ProcessCtx,
 };
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use async_trait::async_trait;
 use core::sync::atomic::Ordering;
 use libkernel::{
@@ -19,8 +25,6 @@ use libkernel::{
     memory::address::UA,
 };
 use libkernel_security::landlock::{Domain, Error, Object, Ruleset, path_beneath};
-
-const MAKE_DIR: u64 = 1 << 7;
 const RULES: usize = 4;
 
 #[derive(Clone)]
@@ -75,9 +79,6 @@ pub async fn create(ctx: &ProcessCtx, attr: UA, size: usize, flags: u32) -> Resu
     }
     let mut bytes = [0; 8];
     copy_from_user_slice(attr, &mut bytes).await?;
-    if u64::from_ne_bytes(bytes) != MAKE_DIR {
-        return Err(KernelError::InvalidValue);
-    }
     let rules = Ruleset::create(bytes, flags).map_err(errno)?;
     let file = Arc::new(OpenFile::new(Box::new(RulesFile(rules)), OpenFlags::O_RDWR));
     let fd = ctx
@@ -139,14 +140,32 @@ pub async fn restrict(ctx: &ProcessCtx, fd: Fd, flags: u32) -> Result<usize> {
     Ok(0)
 }
 
-pub(crate) fn mkdir(task: &Task, parent: &Arc<dyn Inode>) -> Result<()> {
-    let domain = task.landlock.lock_save_irq().clone();
-    if let Some(domain) = domain
-        && !domain.allows(&Object::Directory(Pinned(parent.clone())), &[], MAKE_DIR)
-    {
+pub(crate) fn active(task: &Task) -> Option<Arc<Sandbox>> {
+    task.landlock.lock_save_irq().clone()
+}
+
+/// Check `request` on the last entry of `chain`, a stable walk ending in the
+/// target. Earlier entries are its ancestors, nearest last.
+pub(crate) async fn check(domain: &Sandbox, chain: &[Arc<dyn Inode>], request: u64) -> Result<()> {
+    let (target, ancestors) = chain.split_last().ok_or(FsError::PermissionDenied)?;
+    let target = if target.getattr().await?.file_type == FileType::Directory {
+        Object::Directory(Pinned(target.clone()))
+    } else {
+        Object::File(Pinned(target.clone()))
+    };
+    let ancestors: Vec<_> = ancestors.iter().cloned().map(Pinned).collect();
+    if request != 0 && !domain.allows(&target, &ancestors, request) {
         return Err(FsError::PermissionDenied.into());
     }
     Ok(())
+}
+
+/// Check a directory-entry change inside the directory ending `parent`.
+pub(crate) async fn check_in(task: &Task, parent: &[Arc<dyn Inode>], request: u64) -> Result<()> {
+    match active(task) {
+        Some(domain) => check(&domain, parent, request).await,
+        None => Ok(()),
+    }
 }
 
 /// Without REFER and race-free reparent checks, deny even same-parent moves.

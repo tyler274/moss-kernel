@@ -296,7 +296,7 @@ async fn exec_script(
     let interp_path = Path::new(interp_path);
     let task = ctx.shared();
     let interp_inode = VFS
-        .resolve_path(interp_path, VFS.root_inode(), task)
+        .resolve_exec(interp_path, VFS.root_inode(), task)
         .await?;
     // Execute interpreter
     exec_elf(ctx, interp_inode, interp_path, new_argv, envp).await?;
@@ -467,7 +467,7 @@ async fn process_interp(
     // Resolve interpreter path from root; this assumes interp_path is absolute.
     let task = ctx.shared();
     let path = Path::new(&interp_path);
-    let interp_inode = VFS.resolve_path(path, VFS.root_inode(), task).await?;
+    let interp_inode = VFS.resolve_exec(path, VFS.root_inode(), task).await?;
 
     // Parse interpreter ELF header
     let mut hdr_buf = [0u8; core::mem::size_of::<elf::FileHeader64<LittleEndian>>()];
@@ -538,7 +538,7 @@ pub async fn sys_execve(
     }
 
     let path = Path::new(UserCStr::from_ptr(path).copy_from_user(&mut buf).await?);
-    let inode = VFS.resolve_path(path, VFS.root_inode(), &task).await?;
+    let inode = VFS.resolve_exec(path, VFS.root_inode(), &task).await?;
 
     kernel_exec(ctx, path, inode, argv, envp).await?;
 

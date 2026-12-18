@@ -2,11 +2,45 @@
 //! The caller must pin object identities (never path strings or reusable inode
 //! numbers) and supply the resolved target and directory ancestors from the
 //! same VFS operation. Cross-directory reparenting is not a v1 grant.
+//!
+//! Supplying fewer ancestors than the true chain can only deny more, so a
+//! caller that cannot revalidate part of a chain may drop that part.
 
+/// Execute a regular file.
+pub const EXECUTE: u64 = 1 << 0;
+/// Open a regular file for writing.
+pub const WRITE_FILE: u64 = 1 << 1;
+/// Open a regular file for reading.
+pub const READ_FILE: u64 = 1 << 2;
+/// Open a directory or list its contents.
+pub const READ_DIR: u64 = 1 << 3;
+/// Remove an empty directory.
+pub const REMOVE_DIR: u64 = 1 << 4;
+/// Unlink a file.
+pub const REMOVE_FILE: u64 = 1 << 5;
+/// Create a directory.
+pub const MAKE_DIR: u64 = 1 << 7;
+/// Create a regular file.
+pub const MAKE_REG: u64 = 1 << 8;
+/// Create a symbolic link.
+pub const MAKE_SYM: u64 = 1 << 12;
 /// EXECUTE through MAKE_SYM, excluding REFER and subsequent ABI extensions.
 pub const FS_V1: u64 = (1 << 13) - 1;
 /// EXECUTE, WRITE_FILE and READ_FILE.
-const FILE_RIGHTS: u64 = 0b111;
+const FILE_RIGHTS: u64 = EXECUTE | WRITE_FILE | READ_FILE;
+
+/// Rights an open(2) access mode needs: `O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2.
+/// Directories may only be opened for reading. Returns 0 for no check.
+pub fn open_access(access_mode: u32, directory: bool) -> u64 {
+    match (access_mode & 3, directory) {
+        (0, true) => READ_DIR,
+        (0, false) => READ_FILE,
+        (1, false) => WRITE_FILE,
+        (2, false) => READ_FILE | WRITE_FILE,
+        // The VFS rejects these before any grant could matter.
+        _ => 0,
+    }
+}
 /// Linux limit on stacked restriction layers.
 pub const MAX_LAYERS: usize = 16;
 
@@ -232,6 +266,44 @@ mod tests {
         assert_eq!(domain.restrict_self(rules, true, 0), Err(Error::TooDeep));
         assert!(!domain.allows(&File(1), &[], 4));
         assert!(!domain.allows(&File(1), &[], FS_V1 + 1));
+    }
+
+    #[test]
+    fn open_modes_map_to_v1_rights() {
+        assert_eq!(open_access(0, false), READ_FILE);
+        assert_eq!(open_access(1, false), WRITE_FILE);
+        assert_eq!(open_access(2, false), READ_FILE | WRITE_FILE);
+        assert_eq!(open_access(0, true), READ_DIR);
+        assert_eq!(open_access(1, true), 0);
+        assert_eq!(open_access(3, false), 0);
+    }
+
+    #[test]
+    fn moved_subtree_loses_the_old_ancestor() {
+        let mut rules = Rules::create((READ_FILE | READ_DIR).to_ne_bytes(), 0).unwrap();
+        rules.add(Directory(1), READ_FILE).unwrap();
+        let mut domain = Domain::UNRESTRICTED;
+        domain.restrict_self(rules, true, 0).unwrap();
+        // 1 -> 2 -> file 3, then 2 moved away from 1: only [2] survives.
+        let chain = [1, 2];
+        assert!(domain.allows(&File(3), &chain, READ_FILE));
+        assert!(!domain.allows(&File(3), &chain[1..], READ_FILE));
+        assert!(!domain.allows(&Directory(2), &chain[..1], READ_DIR));
+    }
+
+    #[cfg(not(miri))]
+    proptest::proptest! {
+        #[test]
+        fn dropping_ancestors_never_grants(handled in 1..=FS_V1, grant in 0..=FS_V1, request in 1..=FS_V1, chain in proptest::collection::vec(0u8..4, 0..4), keep in 0usize..4) {
+            let mut rules = Ruleset::<u8, 2>::create(handled.to_ne_bytes(), 0).unwrap();
+            if grant & handled != 0 {
+                rules.add(Directory(1), grant & handled).unwrap();
+            }
+            let mut domain = Domain::UNRESTRICTED;
+            domain.restrict_self(rules, true, 0).unwrap();
+            let suffix = &chain[keep.min(chain.len())..];
+            proptest::prop_assert!(!domain.allows(&File(9), suffix, request) || domain.allows(&File(9), &chain, request));
+        }
     }
 
     #[cfg(not(miri))]
