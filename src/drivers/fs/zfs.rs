@@ -162,25 +162,23 @@ fn handle_load_key(
             Ok(pool) => pool,
             Err(_) => return ReplyStatus::IoChecksum,
         };
-        match pool.open_encrypted_head(name, key.dataset_key()) {
-            Ok(_) => key.authenticated = true,
+        if !is_filesystem_in_pool(name, pool.name()) {
+            return ReplyStatus::NotFound;
+        }
+        // First check the key alone against the DSL crypto key, so a MAC failure
+        // here means a wrong key rather than a corrupt object set.
+        let wkey = match pool.wrapping_key_for(name, key.dataset_key()) {
+            Ok(Some(wkey)) => wkey,
+            // The dataset has no DSL crypto key: not an encryption target.
+            Ok(None) => return ReplyStatus::InvalidArg,
             Err(ZfsError::DatasetNotFound) => return ReplyStatus::NotFound,
-            // Wrong key or bad key length.
-            Err(
-                ZfsError::MacVerificationFailed
-                | ZfsError::InvalidKeyLength { .. }
-                | ZfsError::MissingEncryptionKey
-                | ZfsError::MissingConfigField(_),
-            ) => return ReplyStatus::InvalidArg,
-            // A dataset that opens without a key is not an encryption target. Any
-            // other failure, including corrupt metadata, is a pool read error.
-            Err(_) => {
-                return if pool.open_dataset(name, DatasetKey::None).is_ok() {
-                    ReplyStatus::InvalidArg
-                } else {
-                    ReplyStatus::IoChecksum
-                };
-            }
+            Err(ZfsError::MacVerificationFailed) => return ReplyStatus::InvalidArg,
+            Err(_) => return ReplyStatus::IoChecksum,
+        };
+        // The key unwrapped, so any failure here is the object set or other metadata.
+        match pool.open_encrypted_head(name, DatasetKey::Wrapping(&wkey)) {
+            Ok(_) => key.authenticated = true,
+            Err(_) => return ReplyStatus::IoChecksum,
         }
     }
     let mut keys = LOADED_KEYS.lock_save_irq();
@@ -662,18 +660,17 @@ impl MossZfsFilesystem {
                     wkey
                 }
                 Err(err) => {
-                    // A raw key of the wrong length can never be valid. A key that fails to
-                    // unwrap the DSL crypto key of the dataset it was loaded for is wrong for
-                    // this pool. Either way drop it, as `zfs load-key` would have refused it.
-                    // A key loaded for an ancestor may belong to a different encryption
-                    // root, so a MAC failure keeps it. Object-set MAC failures below point
-                    // at the data and keep the key too.
-                    let wrong_key = match err {
-                        ZfsError::InvalidKeyLength { .. } => true,
-                        ZfsError::MacVerificationFailed => *root == dataset_name,
-                        _ => false,
-                    };
-                    if wrong_key && !k.authenticated {
+                    // A key that fails to unwrap the DSL crypto key of the dataset it was
+                    // loaded for is wrong for this pool: drop it, as `zfs load-key` would
+                    // have refused it. A key loaded for an ancestor may belong to a
+                    // different encryption root, so it is kept. Other errors, such as
+                    // `InvalidKeyLength` from on-disk crypto metadata (the ioctl already
+                    // rejects raw keys that are not 32 bytes), and object-set MAC failures
+                    // below point at the data and keep the key too.
+                    if matches!(err, ZfsError::MacVerificationFailed)
+                        && *root == dataset_name
+                        && !k.authenticated
+                    {
                         evict_unauthenticated_key(root, k);
                     }
                     return Err(zfs_err_to_kernel(err));
