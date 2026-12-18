@@ -4,8 +4,12 @@
 //! with W^X 4 KiB leaves (every PTE checked by [`Pte64::validate`]), turns on
 //! translation, checks that a store to `.rodata` takes a store page fault, then
 //! starts every other hart through SBI HSM. Each secondary loads the same root
-//! table and reports in. The boot hart prints a single `RISCV64_VIRT_OK` line
-//! and powers off through SBI SRST; any failure panics and powers off with
+//! table and reports in. The boot hart prints a single `RISCV64_VIRT_OK` line,
+//! then loads the embedded `user/init.rs` executable as PID 1 into `PTE_U`
+//! pages and drops to U-mode. PID 1 runs on Linux syscall numbers (`write`,
+//! `getpid`, `exit`); its `exit` prints `RISCV64_PID1_EXIT` and powers off
+//! through SBI SRST, `NoReason` for status 0 and `SystemFailure` otherwise.
+//! Any kernel failure or unexpected user trap also powers off with
 //! `SystemFailure`.
 
 #![no_std]
@@ -14,13 +18,14 @@
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use libkernel_riscv64::elf::parse_exec;
 use libkernel_riscv64::sbi::{
     SbiError, SbiExtensionId, SbiSpecVersion, Sbiret, SrstReason, SrstType, fid,
 };
 use libkernel_riscv64::sv_mmu::{
-    PTE_A, PTE_D, PTE_G, PTE_R, PTE_V, PTE_W, PTE_X, PageLevel, Pte64, Satp, SatpMode,
+    PTE_A, PTE_D, PTE_G, PTE_R, PTE_U, PTE_V, PTE_W, PTE_X, PageLevel, Pte64, Satp, SatpMode,
     is_canonical_va,
 };
 
@@ -218,9 +223,12 @@ unsafe fn write_satp(satp: Satp) {
 
 fn install_trap_vector() {
     // SAFETY: `_trap_entry` is a 4-byte-aligned direct-mode vector that saves
-    // and restores all integer registers around `trap_handler`.
+    // and restores all integer registers around its handlers. `sscratch` is
+    // zero while the hart runs in S-mode, which is how `_trap_entry` tells a
+    // kernel trap from a user one.
     unsafe {
         asm!(
+            "csrw sscratch, zero",
             "la {0}, _trap_entry",
             "csrw stvec, {0}",
             out(reg) _,
@@ -235,6 +243,10 @@ global_asm!(
     .globl _trap_entry
     .balign 4
 _trap_entry:
+    // From U-mode sscratch holds the kernel stack top; from S-mode it is 0.
+    csrrw   sp, sscratch, sp
+    bnez    sp, .Luser_trap
+    csrrw   sp, sscratch, sp
     addi    sp, sp, -256
     sd      ra, 0(sp)
     sd      t0, 8(sp)
@@ -271,8 +283,137 @@ _trap_entry:
     ld      t6, 120(sp)
     addi    sp, sp, 256
     sret
+
+    // sp = kernel stack top, sscratch = user sp. Build a `UserFrame` holding
+    // x1..x31 and sepc, run `user_trap`, then resume the (possibly updated)
+    // user context with sscratch re-armed for the next trap.
+.Luser_trap:
+    addi    sp, sp, -{frame}
+    sd      x1, 8(sp)
+    sd      x3, 24(sp)
+    sd      x4, 32(sp)
+    sd      x5, 40(sp)
+    sd      x6, 48(sp)
+    sd      x7, 56(sp)
+    sd      x8, 64(sp)
+    sd      x9, 72(sp)
+    sd      x10, 80(sp)
+    sd      x11, 88(sp)
+    sd      x12, 96(sp)
+    sd      x13, 104(sp)
+    sd      x14, 112(sp)
+    sd      x15, 120(sp)
+    sd      x16, 128(sp)
+    sd      x17, 136(sp)
+    sd      x18, 144(sp)
+    sd      x19, 152(sp)
+    sd      x20, 160(sp)
+    sd      x21, 168(sp)
+    sd      x22, 176(sp)
+    sd      x23, 184(sp)
+    sd      x24, 192(sp)
+    sd      x25, 200(sp)
+    sd      x26, 208(sp)
+    sd      x27, 216(sp)
+    sd      x28, 224(sp)
+    sd      x29, 232(sp)
+    sd      x30, 240(sp)
+    sd      x31, 248(sp)
+    csrr    t0, sscratch
+    sd      t0, 16(sp)
+    csrw    sscratch, zero
+    csrr    t0, sepc
+    sd      t0, 256(sp)
+    mv      a0, sp
+    call    {user_handler}
+    ld      t0, 256(sp)
+    csrw    sepc, t0
+    addi    t0, sp, {frame}
+    csrw    sscratch, t0
+    ld      x1, 8(sp)
+    ld      x3, 24(sp)
+    ld      x4, 32(sp)
+    ld      x5, 40(sp)
+    ld      x6, 48(sp)
+    ld      x7, 56(sp)
+    ld      x8, 64(sp)
+    ld      x9, 72(sp)
+    ld      x10, 80(sp)
+    ld      x11, 88(sp)
+    ld      x12, 96(sp)
+    ld      x13, 104(sp)
+    ld      x14, 112(sp)
+    ld      x15, 120(sp)
+    ld      x16, 128(sp)
+    ld      x17, 136(sp)
+    ld      x18, 144(sp)
+    ld      x19, 152(sp)
+    ld      x20, 160(sp)
+    ld      x21, 168(sp)
+    ld      x22, 176(sp)
+    ld      x23, 184(sp)
+    ld      x24, 192(sp)
+    ld      x25, 200(sp)
+    ld      x26, 208(sp)
+    ld      x27, 216(sp)
+    ld      x28, 224(sp)
+    ld      x29, 232(sp)
+    ld      x30, 240(sp)
+    ld      x31, 248(sp)
+    ld      sp, 16(sp)
+    sret
+
+    // a0 = entry, a1 = user sp, a2 = kernel stack top. Drops to U-mode with
+    // interrupts off and every other register cleared; never returns.
+    .globl _enter_user
+    .balign 4
+_enter_user:
+    csrw    sscratch, a2
+    csrw    sepc, a0
+    // sstatus: SPP=U, SPIE=0, SUM=0 (the kernel never touches user pages
+    // through user addresses), FS=Initial. No S-mode interrupt sources.
+    li      t0, (1 << 8) | (1 << 5) | (1 << 18)
+    csrc    sstatus, t0
+    li      t0, 1 << 13
+    csrs    sstatus, t0
+    csrw    sie, zero
+    sfence.vma
+    mv      sp, a1
+    li      x1, 0
+    li      x3, 0
+    li      x4, 0
+    li      x5, 0
+    li      x6, 0
+    li      x7, 0
+    li      x8, 0
+    li      x9, 0
+    li      x10, 0
+    li      x11, 0
+    li      x12, 0
+    li      x13, 0
+    li      x14, 0
+    li      x15, 0
+    li      x16, 0
+    li      x17, 0
+    li      x18, 0
+    li      x19, 0
+    li      x20, 0
+    li      x21, 0
+    li      x22, 0
+    li      x23, 0
+    li      x24, 0
+    li      x25, 0
+    li      x26, 0
+    li      x27, 0
+    li      x28, 0
+    li      x29, 0
+    li      x30, 0
+    li      x31, 0
+    sret
 "#,
     handler = sym trap_handler,
+    user_handler = sym user_trap,
+    frame = const core::mem::size_of::<UserFrame>(),
 );
 
 const SCAUSE_STORE_PAGE_FAULT: u64 = 15;
@@ -420,6 +561,238 @@ fn wx_probe() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// PID 1 in U-mode
+// ---------------------------------------------------------------------------
+
+/// Static riscv64 executable built from `user/init.rs` by `build.rs`.
+static INIT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init"));
+
+/// User virtual window for ELF segments: one L0 table covers `0..2 MiB`.
+const USER_LO: u64 = 0x1_0000;
+const USER_STACK_TOP: u64 = 0x20_0000;
+const USER_STACK_PAGES: u64 = 4;
+/// One unmapped guard page sits between the image window and the stack.
+const USER_IMAGE_HI: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE as u64;
+const USER_FRAMES: usize = 32;
+
+/// Physical frames backing user pages. They live in the kernel image, so the
+/// kernel reaches them through its own identity map (without `PTE_U`), and
+/// atomics keep kernel accesses well-defined while U-mode also writes them.
+#[repr(C, align(4096))]
+struct Frame([AtomicU8; PAGE_SIZE]);
+
+static USER_ARENA: [Frame; USER_FRAMES] =
+    [const { Frame([const { AtomicU8::new(0) }; PAGE_SIZE]) }; USER_FRAMES];
+static NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
+static USER_L1: PageTable = PageTable::new();
+static USER_L0: PageTable = PageTable::new();
+
+fn alloc_frame() -> u64 {
+    let i = NEXT_FRAME.fetch_add(1, Ordering::Relaxed);
+    assert!(i < USER_FRAMES, "user frame arena exhausted");
+    &USER_ARENA[i] as *const Frame as u64
+}
+
+/// The byte of the user arena at physical address `pa`, if any.
+fn arena_byte(pa: u64) -> Option<&'static AtomicU8> {
+    let off = pa.checked_sub(USER_ARENA.as_ptr() as u64)? as usize;
+    USER_ARENA
+        .get(off / PAGE_SIZE)
+        .map(|f| &f.0[off % PAGE_SIZE])
+}
+
+fn map_user_page(va: u64, perms: u64) -> u64 {
+    assert!((USER_LO..USER_STACK_TOP).contains(&va) && va.is_multiple_of(PAGE_SIZE as u64));
+    let slot = &USER_L0.0[vpn(va, 0)];
+    assert_eq!(
+        slot.load(Ordering::Relaxed),
+        0,
+        "user page {va:#x} mapped twice"
+    );
+    let pa = alloc_frame();
+    let dirty = if perms & PTE_W != 0 { PTE_D } else { 0 };
+    let leaf = Pte64::from_raw(((pa >> 12) << 10) | PTE_V | PTE_U | PTE_A | dirty | perms);
+    set_pte(&USER_L0, vpn(va, 0), leaf, PageLevel::L0_4K);
+    pa
+}
+
+/// Translates a user address through the live tables, requiring a valid
+/// `PTE_U` leaf with `need` permission bits, exactly as U-mode would see it.
+fn user_translate(va: u64, need: u64) -> Option<u64> {
+    if !is_canonical_va(SatpMode::Sv39, va) {
+        return None;
+    }
+    let mut table = &ROOT;
+    for level in [2, 1, 0] {
+        let pte = Pte64::from_raw(table.0[vpn(va, level)].load(Ordering::Acquire));
+        if !pte.is_valid() {
+            return None;
+        }
+        if pte.is_leaf() {
+            if level != 0 || pte.raw() & (PTE_U | need) != PTE_U | need {
+                return None;
+            }
+            return Some((pte.ppn() << 12) | (va & (PAGE_SIZE as u64 - 1)));
+        }
+        let next = pte.ppn() << 12;
+        table = [&USER_L1, &USER_L0, &L1, &L0]
+            .into_iter()
+            .find(|t| t.addr() == next)?;
+    }
+    None
+}
+
+/// Loads `INIT_ELF` into a fresh user window and returns its entry point.
+fn load_init() -> u64 {
+    let exec = match parse_exec(INIT_ELF, USER_LO, USER_IMAGE_HI) {
+        Ok(exec) => exec,
+        Err(e) => panic!("init ELF rejected: {e:?}"),
+    };
+    set_pte(&ROOT, 0, table_pte(&USER_L1), PageLevel::L2_1G);
+    set_pte(&USER_L1, 0, table_pte(&USER_L0), PageLevel::L1_2M);
+
+    let mut pages = 0;
+    for seg in exec.segments() {
+        let perms = (if seg.perms.read { PTE_R } else { 0 })
+            | (if seg.perms.write { PTE_W } else { 0 })
+            | (if seg.perms.exec { PTE_X } else { 0 });
+        let mut va = seg.page_start();
+        while va < seg.page_end() {
+            map_user_page(va, perms);
+            pages += 1;
+            va += PAGE_SIZE as u64;
+        }
+        let file = &INIT_ELF[seg.file_offset..seg.file_offset + seg.file_len];
+        for (i, &b) in file.iter().enumerate() {
+            let pa = user_translate(seg.vaddr + i as u64, 0).expect("segment just mapped");
+            arena_byte(pa)
+                .expect("user frame")
+                .store(b, Ordering::Relaxed);
+        }
+    }
+    for i in 1..=USER_STACK_PAGES {
+        map_user_page(USER_STACK_TOP - i * PAGE_SIZE as u64, PTE_R | PTE_W);
+        pages += 1;
+    }
+    println!(
+        "moss-riscv64: init ELF loaded, entry={:#x}, {} segments, {pages} user pages",
+        exec.entry,
+        exec.segments().count()
+    );
+    exec.entry
+}
+
+/// Integer registers (`regs[0]` is unused) and `sepc` saved on a user trap.
+/// Built by `.Luser_trap` on the kernel stack; its size keeps `sp` 16-aligned.
+#[repr(C)]
+struct UserFrame {
+    regs: [u64; 32],
+    sepc: u64,
+    _pad: u64,
+}
+
+const SCAUSE_ECALL_U: u64 = 8;
+const SYS_WRITE: u64 = 64;
+const SYS_EXIT: u64 = 93;
+const SYS_EXIT_GROUP: u64 = 94;
+const SYS_GETPID: u64 = 172;
+const EBADF: i64 = 9;
+const EFAULT: i64 = 14;
+const ENOSYS: i64 = 38;
+const WRITE_MAX: u64 = 4096;
+
+static USER_SYSCALLS: AtomicU32 = AtomicU32::new(0);
+static USER_EFAULTS: AtomicU32 = AtomicU32::new(0);
+
+fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
+    if fd != 1 && fd != 2 {
+        return -EBADF;
+    }
+    let len = len.min(WRITE_MAX);
+    // Check the whole buffer before printing any of it.
+    for off in 0..len {
+        if buf
+            .checked_add(off)
+            .and_then(|va| user_translate(va, PTE_R))
+            .is_none()
+        {
+            USER_EFAULTS.fetch_add(1, Ordering::Relaxed);
+            return -EFAULT;
+        }
+    }
+    let mut chunk = [0u8; 128];
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(chunk.len() as u64) as usize;
+        for (i, slot) in chunk[..n].iter_mut().enumerate() {
+            let pa = user_translate(buf + off + i as u64, PTE_R).expect("checked above");
+            *slot = arena_byte(pa).expect("user frame").load(Ordering::Relaxed);
+        }
+        print_bytes(&chunk[..n]);
+        off += n as u64;
+    }
+    len as i64
+}
+
+fn print_bytes(bytes: &[u8]) {
+    for chunk in bytes.utf8_chunks() {
+        print(format_args!("{}", chunk.valid()));
+        if !chunk.invalid().is_empty() {
+            print(format_args!("\u{FFFD}"));
+        }
+    }
+}
+
+/// Handles a trap from U-mode; called by `.Luser_trap` with the saved frame.
+extern "C" fn user_trap(frame: &mut UserFrame) {
+    let (scause, stval): (u64, u64);
+    // SAFETY: reading trap CSRs has no side effects.
+    unsafe {
+        asm!(
+            "csrr {0}, scause",
+            "csrr {1}, stval",
+            out(reg) scause,
+            out(reg) stval,
+            options(nomem, nostack),
+        );
+    }
+    if scause != SCAUSE_ECALL_U {
+        println!(
+            "moss-riscv64: PID 1 killed by trap scause={scause:#x} stval={stval:#x} sepc={:#x}",
+            frame.sepc
+        );
+        sbi_shutdown(SrstReason::SystemFailure);
+    }
+    USER_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    frame.sepc += 4;
+    let [a0, a1, a2] = [frame.regs[10], frame.regs[11], frame.regs[12]];
+    let ret = match frame.regs[17] {
+        SYS_GETPID => 1,
+        SYS_WRITE => sys_write(a0, a1, a2),
+        SYS_EXIT | SYS_EXIT_GROUP => {
+            let status = a0 as i32;
+            println!(
+                "RISCV64_PID1_EXIT status={status} syscalls={} efaults={}",
+                USER_SYSCALLS.load(Ordering::Relaxed),
+                USER_EFAULTS.load(Ordering::Relaxed)
+            );
+            sbi_shutdown(if status == 0 {
+                SrstReason::NoReason
+            } else {
+                SrstReason::SystemFailure
+            });
+        }
+        _ => -ENOSYS,
+    };
+    frame.regs[10] = ret as u64;
+}
+
+unsafe extern "C" {
+    fn _enter_user(entry: u64, user_sp: u64, kernel_sp: u64) -> !;
+    static __stacks: u8;
+}
+
+// ---------------------------------------------------------------------------
 // Boot and SMP
 // ---------------------------------------------------------------------------
 
@@ -521,7 +894,15 @@ extern "C" fn boot_main(hartid: u64, dtb: u64) -> ! {
         ONLINE.load(Ordering::Acquire),
         started + 1
     );
-    sbi_shutdown(SrstReason::NoReason)
+
+    let entry = load_init();
+    let kernel_sp = sym_addr(&raw const __stacks) + (hartid + 1) * STACK_SIZE as u64;
+    // SAFETY: `load_init` mapped init's segments and stack below
+    // `USER_STACK_TOP` as `PTE_U` leaves under the live root, and the kernel
+    // image stays mapped without `PTE_U`. `kernel_sp` is the top of this
+    // hart's own stack; nothing on it is live because `_enter_user` never
+    // returns, so user traps may reuse it from the top.
+    unsafe { _enter_user(entry, USER_STACK_TOP, kernel_sp) }
 }
 
 unsafe extern "C" {

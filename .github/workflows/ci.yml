@@ -209,7 +209,7 @@ jobs:
           path: arm64-qemu.log
 
   tier1-riscv64-qemu-virt:
-    name: Tier 1 — riscv64gc QEMU virt S-mode bring-up (OpenSBI, Sv39 W^X, HSM SMP)
+    name: Tier 1 — riscv64gc QEMU virt (OpenSBI, Sv39 W^X, HSM SMP, U-mode PID 1)
     needs: tier0-lint-and-unit
     runs-on: ubuntu-latest
 
@@ -239,7 +239,7 @@ jobs:
         shell: bash
         run: |
           ./scripts/test_riscv64_virt.sh | tee riscv64-qemu.log
-          echo '**riscv64 QEMU virt passed:** S-mode entry from OpenSBI, Sv39 identity map with W^X-validated PTEs and a faulting .rodata store probe, all harts online via SBI HSM, SBI SRST power-off.' >> "$GITHUB_STEP_SUMMARY"
+          echo '**riscv64 QEMU virt passed:** S-mode entry from OpenSBI, Sv39 identity map with W^X-validated PTEs and a faulting .rodata store probe, all harts online via SBI HSM, then PID 1 loaded from a validated ELF into U-mode pages (getpid=1, .data/.bss checked, kernel-pointer write refused with -EFAULT) and exit(0) powering off through SBI SRST.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload riscv64 QEMU log
         if: always()

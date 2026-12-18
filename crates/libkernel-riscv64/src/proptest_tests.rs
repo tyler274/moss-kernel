@@ -1,5 +1,6 @@
 //! Property-based tests for `libkernel-riscv64` (`M11`).
 
+use crate::elf::parse_exec;
 use crate::pmp::{PmpAccess, PmpAddrMode, PmpCfg, PmpTable, decode_napot};
 use crate::sbi::HartMask;
 use crate::sv_mmu::{
@@ -72,5 +73,40 @@ proptest! {
     ) {
         let mask = HartMask::from_harts(&[base, base + d1, base + d2]).unwrap();
         prop_assert_eq!(mask.contains(probe), probe == base || probe == base + d1 || probe == base + d2);
+    }
+
+    #[test]
+    fn elf_parse_never_panics_and_accepted_segments_are_sound(
+        segs in proptest::collection::vec(
+            (0u32..8, 0u64..0x30_0000, 0u64..0x3000, 0u64..0x3000),
+            0..6,
+        ),
+        entry in 0u64..0x30_0000,
+        corrupt in proptest::collection::vec((0usize..512, any::<u8>()), 0..4),
+    ) {
+        const LO: u64 = 0x1_0000;
+        const HI: u64 = 0x20_0000;
+        let mut img = crate::elf::tests::build(entry, &segs);
+        for (at, b) in corrupt {
+            if let Some(slot) = img.get_mut(at) {
+                *slot = b;
+            }
+        }
+        if let Ok(exec) = parse_exec(&img, LO, HI) {
+            let all: Vec<_> = exec.segments().copied().collect();
+            prop_assert!(!all.is_empty());
+            for (i, s) in all.iter().enumerate() {
+                prop_assert!(s.vaddr >= LO && s.vaddr + s.mem_len <= HI);
+                prop_assert!(!(s.perms.write && s.perms.exec));
+                prop_assert!(s.file_len as u64 <= s.mem_len);
+                prop_assert!(s.file_offset + s.file_len <= img.len());
+                for t in &all[i + 1..] {
+                    prop_assert!(s.page_end() <= t.page_start() || t.page_end() <= s.page_start());
+                }
+            }
+            prop_assert!(all.iter().any(|s| s.perms.exec
+                && exec.entry >= s.vaddr
+                && exec.entry < s.vaddr + s.mem_len));
+        }
     }
 }

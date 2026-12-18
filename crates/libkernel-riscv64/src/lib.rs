@@ -2,11 +2,13 @@
 //! - [`sv_mmu`]: Privileged Spec v1.12 `Sv39`/`Sv48`/`Sv57` `Satp`, `Pte64`, `W^X`, hugepage alignment, and canonical VA checks.
 //! - [`pmp`]: Physical Memory Protection (`pmpcfg`, overflow-safe `NAPOT` decoder, lowest-index-wins `check_pmp_access`).
 //! - [`sbi`]: `SBI v2.0` Extension IDs, `Sbiret` error mapping, and `hart_mask` / `hart_mask_base` builder.
+//! - [`elf`]: overflow-checked static `ELF64` executable validation (user window, `W^X`, disjoint pages).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod elf;
 pub mod pmp;
 pub mod sbi;
 pub mod sv_mmu;
