@@ -165,16 +165,22 @@ fn handle_load_key(
         match pool.open_encrypted_head(name, key.dataset_key()) {
             Ok(_) => key.authenticated = true,
             Err(ZfsError::DatasetNotFound) => return ReplyStatus::NotFound,
-            // Wrong key, bad key length, or a dataset that is not an encryption target.
+            // Wrong key or bad key length.
             Err(
                 ZfsError::MacVerificationFailed
                 | ZfsError::InvalidKeyLength { .. }
                 | ZfsError::MissingEncryptionKey
-                | ZfsError::MissingConfigField(_)
-                | ZfsError::InvalidDmuObject(_),
+                | ZfsError::MissingConfigField(_),
             ) => return ReplyStatus::InvalidArg,
-            // Anything else is a failure to read the pool, not a problem with the key.
-            Err(_) => return ReplyStatus::IoChecksum,
+            // A dataset that opens without a key is not an encryption target. Any
+            // other failure, including corrupt metadata, is a pool read error.
+            Err(_) => {
+                return if pool.open_dataset(name, DatasetKey::None).is_ok() {
+                    ReplyStatus::InvalidArg
+                } else {
+                    ReplyStatus::IoChecksum
+                };
+            }
         }
     }
     let mut keys = LOADED_KEYS.lock_save_irq();
@@ -648,21 +654,26 @@ impl MossZfsFilesystem {
         let wrapping_key = match &loaded_key {
             Some((root, k)) => match pool.wrapping_key_for(&dataset_name, k.dataset_key()) {
                 Ok(wkey) => {
-                    if wkey.is_some() && !k.authenticated {
+                    // Only an unwrap of the key root's own DSL crypto key authenticates
+                    // it; a descendant may be a separate encryption root.
+                    if wkey.is_some() && !k.authenticated && *root == dataset_name {
                         mark_key_authenticated(root, k);
                     }
                     wkey
                 }
                 Err(err) => {
-                    // The key failed to unwrap this dataset's DSL crypto key. When it was
-                    // loaded for this very dataset it is wrong: drop it, as `zfs load-key`
-                    // would have refused it. A key loaded for an ancestor may belong to a
-                    // different encryption root, so it is kept. Object-set MAC failures
-                    // below point at the data and keep the key too.
-                    if matches!(err, ZfsError::MacVerificationFailed)
-                        && !k.authenticated
-                        && *root == dataset_name
-                    {
+                    // A raw key of the wrong length can never be valid. A key that fails to
+                    // unwrap the DSL crypto key of the dataset it was loaded for is wrong for
+                    // this pool. Either way drop it, as `zfs load-key` would have refused it.
+                    // A key loaded for an ancestor may belong to a different encryption
+                    // root, so a MAC failure keeps it. Object-set MAC failures below point
+                    // at the data and keep the key too.
+                    let wrong_key = match err {
+                        ZfsError::InvalidKeyLength { .. } => true,
+                        ZfsError::MacVerificationFailed => *root == dataset_name,
+                        _ => false,
+                    };
+                    if wrong_key && !k.authenticated {
                         evict_unauthenticated_key(root, k);
                     }
                     return Err(zfs_err_to_kernel(err));
