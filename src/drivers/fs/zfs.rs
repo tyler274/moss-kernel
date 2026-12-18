@@ -112,6 +112,27 @@ fn loaded_key_for(dataset: &str) -> Option<(&str, LoadedKey)> {
     }
 }
 
+/// Records that `tried` unwrapped the DSL crypto key of encryption root `root`,
+/// unless the key was reloaded in the meantime.
+fn mark_key_authenticated(root: &str, tried: &LoadedKey) {
+    if let Some(stored) = LOADED_KEYS.lock_save_irq().get_mut(root)
+        && stored.same_material(tried)
+    {
+        stored.authenticated = true;
+    }
+}
+
+/// Drops the never-authenticated key `tried` for `root`, leaving a key reloaded meanwhile.
+fn evict_unauthenticated_key(root: &str, tried: &LoadedKey) {
+    let mut keys = LOADED_KEYS.lock_save_irq();
+    if keys
+        .get(root)
+        .is_some_and(|stored| !stored.authenticated && stored.same_material(tried))
+    {
+        keys.remove(root);
+    }
+}
+
 /// `dataset` is `pool` or a descendant filesystem of it, never a snapshot.
 fn is_filesystem_in_pool(dataset: &str, pool: &str) -> bool {
     let mut components = dataset.split('/');
@@ -144,7 +165,16 @@ fn handle_load_key(
         match pool.open_encrypted_head(name, key.dataset_key()) {
             Ok(_) => key.authenticated = true,
             Err(ZfsError::DatasetNotFound) => return ReplyStatus::NotFound,
-            Err(_) => return ReplyStatus::InvalidArg,
+            // Wrong key, bad key length, or a dataset that is not an encryption target.
+            Err(
+                ZfsError::MacVerificationFailed
+                | ZfsError::InvalidKeyLength { .. }
+                | ZfsError::MissingEncryptionKey
+                | ZfsError::MissingConfigField(_)
+                | ZfsError::InvalidDmuObject(_),
+            ) => return ReplyStatus::InvalidArg,
+            // Anything else is a failure to read the pool, not a problem with the key.
+            Err(_) => return ReplyStatus::IoChecksum,
         }
     }
     let mut keys = LOADED_KEYS.lock_save_irq();
@@ -616,43 +646,31 @@ impl MossZfsFilesystem {
         // Derive the wrapping key once (PBKDF2 for passphrases) and reuse it for
         // both the read-side open and the writer.
         let wrapping_key = match &loaded_key {
-            Some((_, k)) => pool
-                .wrapping_key_for(&dataset_name, k.dataset_key())
-                .map_err(zfs_err_to_kernel)?,
+            Some((root, k)) => match pool.wrapping_key_for(&dataset_name, k.dataset_key()) {
+                Ok(wkey) => {
+                    if wkey.is_some() && !k.authenticated {
+                        mark_key_authenticated(root, k);
+                    }
+                    wkey
+                }
+                Err(err) => {
+                    // The key failed to unwrap the on-disk DSL crypto key, so it is wrong
+                    // for this pool: drop it, as `zfs load-key` would have refused it.
+                    // Object-set MAC failures below point at the data and keep the key.
+                    if matches!(err, ZfsError::MacVerificationFailed) && !k.authenticated {
+                        evict_unauthenticated_key(root, k);
+                    }
+                    return Err(zfs_err_to_kernel(err));
+                }
+            },
             None => None,
         };
         let key = wrapping_key
             .as_ref()
             .map_or(DatasetKey::None, DatasetKey::Wrapping);
-        let dataset = match pool.open_dataset(&dataset_name, key) {
-            Ok(dataset) => dataset,
-            Err(err) => {
-                // A key that never unwrapped the on-disk DSL crypto key is wrong for this
-                // pool: drop it, as `zfs load-key` would have refused it. A key that has
-                // authenticated before is kept, since the failure then points at the data.
-                if let (ZfsError::MacVerificationFailed, Some((root, k))) = (&err, &loaded_key)
-                    && !k.authenticated
-                {
-                    let mut keys = LOADED_KEYS.lock_save_irq();
-                    // Only evict the key this mount tried, not one reloaded meanwhile.
-                    if keys
-                        .get(*root)
-                        .is_some_and(|stored| stored.same_material(k))
-                    {
-                        keys.remove(*root);
-                    }
-                }
-                return Err(zfs_err_to_kernel(err));
-            }
-        };
-        if let Some((root, k)) = &loaded_key
-            && dataset.crypt_key.is_some()
-            && !k.authenticated
-            && let Some(stored) = LOADED_KEYS.lock_save_irq().get_mut(*root)
-            && stored.same_material(k)
-        {
-            stored.authenticated = true;
-        }
+        let dataset = pool
+            .open_dataset(&dataset_name, key)
+            .map_err(zfs_err_to_kernel)?;
         let root_ino = {
             let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
             zpl.root_ino()

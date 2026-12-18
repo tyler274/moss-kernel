@@ -446,6 +446,9 @@ impl<D: BlockDevice> ZfsPool<D> {
     /// so callers can open the dataset repeatedly with [`DatasetKey::Wrapping`].
     ///
     /// Returns `None` when `key` is [`DatasetKey::None`] or the dataset is unencrypted.
+    /// The derived key is authenticated by unwrapping the dataset's DSL crypto key, so
+    /// [`ZfsError::MacVerificationFailed`] here means the key is wrong, never that the
+    /// dataset's own object set is corrupt.
     pub fn wrapping_key_for(
         &self,
         spec: &str,
@@ -469,6 +472,7 @@ impl<D: BlockDevice> ZfsPool<D> {
                 WrappingKey::from_passphrase(pass, salt, iters)?
             }
         };
+        drop(ZioCryptKey::unwrap(&wkey, &on_disk.wrapped)?);
         Ok(Some(wkey))
     }
 
