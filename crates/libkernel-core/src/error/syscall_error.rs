@@ -49,7 +49,9 @@ pub const ENOTEMPTY: isize = -39;
 pub const ELOOP: isize = -40;
 pub const EAFNOSUPPORT: isize = -97;
 pub const EOPNOTSUPP: isize = -95;
+pub const EOVERFLOW: isize = -75;
 pub const ETIMEDOUT: isize = -110;
+pub const EOWNERDEAD: isize = -130;
 pub const ECANCELED: isize = -125;
 /// Capsicum errnos, numbered as in the Linux Capsicum port.
 pub const ECAPMODE: isize = -134;
@@ -93,6 +95,8 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
         KernelError::CapMode => ECAPMODE,
         KernelError::NotCapable => ENOTCAPABLE,
         KernelError::NoSpace => ENOSPC,
+        KernelError::Overflow => EOVERFLOW,
+        KernelError::OwnerDead => EOWNERDEAD,
         e => todo!("{e}"),
     }
 }

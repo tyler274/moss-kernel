@@ -22,6 +22,7 @@ members = [
     "crates/libkernel-riscv64",
     "crates/libkernel-rt",
     "crates/libkernel-ftmr",
+    "crates/libkernel-ntsync",
     "crates/libkernel-security",
     "crates/libkernel-ttd",
     "crates/libkernel-vmm",
@@ -88,6 +89,7 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-perf = { path = "crates/libkernel-perf" }
+libkernel-ntsync = { path = "crates/libkernel-ntsync" }
 libkernel-rdma = { path = "crates/libkernel-rdma" }
 libkernel-rt = { path = "crates/libkernel-rt" }
 libkernel-security = { path = "crates/libkernel-security" }

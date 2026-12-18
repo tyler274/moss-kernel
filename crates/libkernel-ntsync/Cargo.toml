@@ -1,0 +1,14 @@
+[package]
+name = "libkernel-ntsync"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std NT synchronization object semantics (Linux ntsync uAPI): mutex, semaphore, events, wait-any and wait-all"
+license = "MIT"
+
+[dependencies]
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[lints]
+workspace = true

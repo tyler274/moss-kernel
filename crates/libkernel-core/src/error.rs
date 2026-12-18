@@ -314,6 +314,14 @@ pub enum KernelError {
     #[error("No space left in buffer")]
     NoSpace,
 
+    /// Value too large for the defined data type (`EOVERFLOW`).
+    #[error("Value too large for defined data type")]
+    Overflow,
+
+    /// The previous owner died (`EOWNERDEAD`).
+    #[error("Owner died")]
+    OwnerDead,
+
     /// Other error with a static description.
     #[error("{0}")]
     Other(&'static str),

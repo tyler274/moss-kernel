@@ -792,6 +792,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-ntsync"
+version = "0.1.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "libkernel-pci"
 version = "0.2.2"
 dependencies = [
@@ -1005,6 +1012,7 @@ dependencies = [
  "futures",
  "getargs",
  "libkernel",
+ "libkernel-ntsync",
  "libkernel-perf",
  "libkernel-rdma",
  "libkernel-rt",
