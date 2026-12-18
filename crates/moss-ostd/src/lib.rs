@@ -10,6 +10,8 @@
 //!   frame allocator and reached through the kernel direct map.
 //! - [`mmio`] — bounds- and alignment-checked windows of memory-mapped device
 //!   registers.
+//! - [`extable`] — x86_64 Ring-0 loads that report `#PF`/`#GP` as `None`
+//!   through the `.__moss_ex_table` exception-fixup section.
 //!
 //! Every `unsafe` block in this crate carries a `SAFETY:` comment, enforced by
 //! `clippy::undocumented_unsafe_blocks` and `scripts/tcb-unsafe-audit.sh`.
@@ -22,4 +24,6 @@
 extern crate alloc;
 
 pub mod dma;
+#[cfg(target_arch = "x86_64")]
+pub mod extable;
 pub mod mmio;

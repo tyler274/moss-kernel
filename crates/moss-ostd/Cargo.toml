@@ -10,6 +10,9 @@ libkernel-core = { workspace = true }
 libkernel-memory = { workspace = true, features = ["alloc"] }
 libkernel-pci = { workspace = true }
 
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+libkernel-cpu = { workspace = true }
+
 [dev-dependencies]
 libkernel-core = { workspace = true, features = ["test-utils"] }
 libkernel-memory = { workspace = true, features = ["test-utils"] }

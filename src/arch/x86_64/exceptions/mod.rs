@@ -407,7 +407,7 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
     }
 
     // Ring-0 #GP (vector 13) fixup via `.__moss_ex_table` (e.g. non-canonical
-    // address probed by `kdebug_peek_u64` / `probe_mmio_u32`).
+    // address probed by `moss_ostd::extable::peek_u64`).
     if frame.vector == 13 && !from_user && ex_table::fixup_exception(frame) {
         return;
     }

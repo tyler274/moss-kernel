@@ -3,7 +3,8 @@
 # virtio-gpu-pci and qemu-xhci, and runs the in-kernel `--nvme-gpu-smoke`
 # test: ACPI MCFG ECAM config space, MSI-X programming, AMD-Vi enable and
 # command completion, IOAPIC routing, and NVMe 4 KiB and PRP-list
-# write/read-back. Uses KVM when available and TCG otherwise.
+# write/read-back, plus the boot-time `.__moss_ex_table` #GP/#PF fixup
+# self-test. Uses KVM when available and TCG otherwise.
 #
 # Usage: scripts/test_x86_64_pcie_smoke.sh [KERNEL]
 set -euo pipefail
@@ -38,7 +39,7 @@ if [[ ${status} -ne 0 ]]; then
     exit 1
 fi
 for marker in "MOSS_NVME_GPU_SMOKE_PASS" "amd-vi: enabled IOMMU" "pcie: mapped MCFG ECAM" \
-    "irq_mode=MsiX" "CURIE_FC_EXIT=0"; do
+    "irq_mode=MsiX" "CURIE_FC_EXIT=0" "__moss_ex_table self-test PASSED"; do
     grep -aqF "${marker}" "${work}/serial.log" || {
         echo "ERROR: missing serial marker: ${marker}" >&2
         exit 1
