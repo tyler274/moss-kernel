@@ -1,0 +1,872 @@
+{
+  "$comment": "Proof-hygiene ratchet. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Counts only go up; every approved escape needs a justification.",
+  "counts": {
+    "verus_proof_fns": 153,
+    "kani_harnesses": 175,
+    "loom_tests": 37,
+    "miri_tests": 637
+  },
+  "forbid_unsafe": {
+    "crates": 21,
+    "total_crates": 30,
+    "crate_pct": 70,
+    "forbid_crates": [
+      "crates/libkernel-cpu",
+      "crates/libkernel-fs-ext4",
+      "crates/libkernel-fs-fat32",
+      "crates/libkernel-fs-squashfs",
+      "crates/libkernel-ftmr",
+      "crates/libkernel-pci",
+      "crates/libkernel-perf",
+      "crates/libkernel-proc",
+      "crates/libkernel-proc-vm",
+      "crates/libkernel-rdma",
+      "crates/libkernel-riscv64",
+      "crates/libkernel-rt",
+      "crates/libkernel-security",
+      "crates/libkernel-ttd",
+      "crates/libkernel-vmm",
+      "crates/moss-bhyve",
+      "crates/moss-ttd",
+      "crates/moss-zfs",
+      "crates/moss-zfs-cli",
+      "crates/moss-zfs-ioctl",
+      "libkernel"
+    ]
+  },
+  "approved_escapes": [
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-arch/src/x86_64/memory/pg_descriptors.rs",
+      "code": "kani::assume(!(write && cow));",
+      "count": 1,
+      "justification": "Precondition: The PTE encoder's contract: a COW mapping is never also writable, which the fault path establishes before building the descriptor."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-arch/src/x86_64/memory/pg_descriptors.rs",
+      "code": "kani::assume(mt_idx < 4);",
+      "count": 1,
+      "justification": "Input domain: Selects one of the four memory types the PAT roundtrip models; the index addresses a 4-entry array."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-arch/src/x86_64/memory/pg_descriptors.rs",
+      "code": "kani::assume(pfn < (1u64 << 36));",
+      "count": 1,
+      "justification": "Input domain: PFN fits the 36-bit x86_64 PTE address field (52-bit phys, 4 KiB pages); wider PFNs are rejected by PhysAddr construction before encoding."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-arch/src/x86_64/xsave.rs",
+      "code": "kani::assume((hw_xcr0 & hw_xss) == 0);",
+      "count": 1,
+      "justification": "Precondition: XCR0 and IA32_XSS enumerate disjoint state components on real hardware (SDM 13.3), so overlapping masks are unreachable inputs."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fault_recovery.rs",
+      "code": "kani::assume(a < b && b < c && c < d);",
+      "count": 2,
+      "justification": "Precondition: The exception table is sorted and duplicate-free by construction (build-time sort); binary search is only defined on sorted input."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fault_recovery.rs",
+      "code": "kani::assume(idx < 4);",
+      "count": 1,
+      "justification": "Tractability bound: Picks which of the four modelled table entries is queried; covers every position in the bounded table."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fault_recovery.rs",
+      "code": "kani::assume(max_faults <= 5);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the fault budget so CBMC unrolls the recovery loop; the budget check is per-fault and size-independent."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fault_recovery.rs",
+      "code": "kani::assume(query != a && query != b && query != c && query != d);",
+      "count": 1,
+      "justification": "Precondition: States the absent-RIP case being proved: the query matches no table entry."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fault_recovery.rs",
+      "code": "kani::assume(t0 <= u64::MAX - window_ns);",
+      "count": 1,
+      "justification": "Precondition: Monotonic boot-relative timestamps cannot be within one window of u64::MAX (about 584 years of uptime)."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fault_recovery.rs",
+      "code": "kani::assume(window_ns > 0 && window_ns < u64::MAX / 2);",
+      "count": 1,
+      "justification": "Precondition: A zero window is rejected at construction; the upper bound leaves headroom for the saturating window arithmetic being proved."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fpu_state.rs",
+      "code": "kani::assume(cycles <= 4);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the acquire/drop cycle count so CBMC terminates; each cycle is independent so the leak property generalises."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fpu_state.rs",
+      "code": "kani::assume(init_preempt < u32::MAX - 2);",
+      "count": 1,
+      "justification": "Precondition: The preempt counter is far below u32::MAX in any real nesting depth; leaves room for the guard's increment and decrement."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-cpu/src/fpu_state.rs",
+      "code": "kani::assume(init_preempt < u32::MAX - 4);",
+      "count": 1,
+      "justification": "Precondition: The preempt counter is far below u32::MAX in any real nesting depth; leaves room for the bounded increments the harness performs."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-fs-squashfs/src/lib.rs",
+      "code": "kani::assume((12..=20).contains(&block_log));",
+      "count": 1,
+      "justification": "Input domain: SquashFS block_log is validated to 12..=20 (4 KiB to 1 MiB) when the superblock is parsed."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-fs-squashfs/src/lib.rs",
+      "code": "kani::assume(file_size <= (1u64 << 40));",
+      "count": 1,
+      "justification": "Tractability bound: Bounds file sizes to 1 TiB, covering every realistic image while keeping block-index arithmetic tractable."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(faulty < 4);",
+      "count": 1,
+      "justification": "Input domain: OM(1) with four generals; selects which one is the traitor."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(i < 3);",
+      "count": 1,
+      "justification": "Input domain: TMR has exactly three channels; the index addresses a 3-element array."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(persistence >= 2);",
+      "count": 1,
+      "justification": "Precondition: States the property's premise: isolation requires at least two consecutive faulty frames, so a single transient must not isolate."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(rounds >= 1);",
+      "count": 1,
+      "justification": "Precondition: A voting policy with zero rounds is rejected at construction."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(v < 4);",
+      "count": 1,
+      "justification": "Tractability bound: Restricts channel outputs to four symbolic values, enough to express every agree/disagree pattern of three voters."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/phys.rs",
+      "code": "kani::assume((2..=MAX_ORDER).contains(&order));",
+      "count": 1,
+      "justification": "Input domain: A multi-step split needs order >= 2 to split twice; orders above MAX_ORDER do not exist."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/phys.rs",
+      "code": "kani::assume(block_idx < (1usize << 16));",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the PFN space for the multi-step model; the XOR-buddy rule is width-independent."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/phys.rs",
+      "code": "kani::assume(block_idx < (1usize << 20));",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the PFN space to 4 GiB of frames so the split/coalesce arithmetic stays tractable; the XOR-buddy rule is width-independent."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/phys.rs",
+      "code": "kani::assume(order <= MAX_ORDER);",
+      "count": 1,
+      "justification": "Input domain: Buddy orders above MAX_ORDER do not exist; alloc rejects them."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/slab/cache.rs",
+      "code": "kani::assume(base_addr >= 0x1000 && base_addr <= 0x1_0000_0000);",
+      "count": 1,
+      "justification": "Precondition: Slab pointers are never in the null page and the model keeps them in a 4 GiB window so pointer arithmetic cannot wrap."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/slab/mod.rs",
+      "code": "kani::assume(align_shift <= 14);",
+      "count": 1,
+      "justification": "Input domain: Alignments above 16 KiB are not served by the slab allocator and are routed to the page allocator."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/slab/mod.rs",
+      "code": "kani::assume(size <= SLAB_SIZE_BYTES * 2);",
+      "count": 1,
+      "justification": "Tractability bound: Covers every size class plus the overflow into the next order, which is the boundary being proved."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/smalloc.rs",
+      "code": "kani::assume((4..=10).contains(&shift));",
+      "count": 1,
+      "justification": "Input domain: smalloc alignments range from 16 B to 1 KiB; other shifts are rejected by the API."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-memory/src/allocators/smalloc.rs",
+      "code": "kani::assume(res_off <= 0x3000 && (res_off & 0xFF) == 0);",
+      "count": 1,
+      "justification": "Tractability bound: Places the reservation inside the modelled 16 KiB arena at the allocator's 256-byte granularity."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/amd_vi.rs",
+      "code": "kani::assume((RING_MIN_LOG2..=RING_MAX_LOG2).contains(&log2));",
+      "count": 1,
+      "justification": "Input domain: AMD-Vi command/event ring sizes are a power of two in this range per the IOMMU spec, enforced at ring setup."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/amd_vi_domain.rs",
+      "code": "kani::assume(devid < 4);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the device-table model to four devices; the domain attach/detach invariant is per-entry."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/amd_vi_domain.rs",
+      "code": "kani::assume(domain < 6);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the domain id space for the state-machine model; the invariant is per-domain."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/gsp_msgq.rs",
+      "code": "kani::assume((2..=64).contains(&count));",
+      "count": 1,
+      "justification": "Input domain: GSP message-queue entry counts are validated to this range when the queue is created."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/gsp_msgq.rs",
+      "code": "kani::assume(backing <= 1 << 24);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the shared-memory backing to 16 MiB, above any GSP queue size, so the header parse stays tractable."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/lib.rs",
+      "code": "kani::assume((1..=6).contains(&shift));",
+      "count": 1,
+      "justification": "Input domain: NVMe queue depth is a power of two from 2 to 64 entries in the driver's configuration."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/lib.rs",
+      "code": "kani::assume((base_phys & 0xFFF) == 0);",
+      "count": 1,
+      "justification": "Input domain: ECAM regions are page aligned per the PCIe spec and MCFG parsing rejects unaligned bases."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/lib.rs",
+      "code": "kani::assume(base_phys <= 0x0000_FFFF_0000_0000);",
+      "count": 1,
+      "justification": "Input domain: ECAM bases come from the MCFG table and lie inside the 48-bit physical address space."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/lib.rs",
+      "code": "kani::assume(start_bus <= end_bus);",
+      "count": 1,
+      "justification": "Precondition: MCFG parsing rejects segments whose start bus exceeds the end bus."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/lib.rs",
+      "code": "kani::assume(steps <= 8);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the number of symbolic head/tail advances so CBMC unrolls the loop; covers wrap-around at every depth."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/nvidia.rs",
+      "code": "kani::assume(flip_idx < payload.len());",
+      "count": 1,
+      "justification": "Input domain: Selects a byte inside the payload to corrupt."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/nvidia.rs",
+      "code": "kani::assume(trunc_len < GspRpcHeader::WIRE_SIZE);",
+      "count": 1,
+      "justification": "Precondition: States the truncated-header case being proved: any length shorter than the wire header must be rejected."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-pci/src/nvidia.rs",
+      "code": "kani::assume(vflip != 0);",
+      "count": 1,
+      "justification": "Precondition: States the corrupted-version case being proved: a non-zero XOR changes the version field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-perf/src/kani_proofs.rs",
+      "code": "kani::assume(b0 < 8 && b1 < 8);",
+      "count": 1,
+      "justification": "Tractability bound: Restricts recorded samples to the first eight buckets to keep the snapshot model small; buckets are handled uniformly."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-perf/src/kani_proofs.rs",
+      "code": "kani::assume(b_lo <= b_hi && b_hi < NUM_BUCKETS);",
+      "count": 1,
+      "justification": "Input domain: Bucket indices address the fixed histogram array; the monotonicity claim is about ordered pairs."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-perf/src/kani_proofs.rs",
+      "code": "kani::assume(rank_a >= 1 && rank_a <= rank_b && rank_b <= sum);",
+      "count": 1,
+      "justification": "Precondition: Ranks are 1-based and within the sample count, as computed by the percentile entry point."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-perf/src/kani_proofs.rs",
+      "code": "kani::assume(sum > 0);",
+      "count": 1,
+      "justification": "Precondition: Percentiles are undefined for an empty histogram and the API returns None before the scan."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-perf/src/kani_proofs.rs",
+      "code": "kani::assume(total > 0 && total <= 4096);",
+      "count": 1,
+      "justification": "Tractability bound: Non-empty histogram with a sample count bound that keeps the rank arithmetic tractable."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(base_pages <= 1024 && pages1 >= 1 && pages1 <= 64 && pages2 >= 1 && pages2 <= 64);",
+      "count": 1,
+      "justification": "Tractability bound: Non-empty halves inside a bounded window; the split/merge adjacency rule is size-independent."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(old_refcount >= 1);",
+      "count": 1,
+      "justification": "Precondition: A frame being COW-shared already has at least one reference."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(size > 0 && size <= 0x1000_0000);",
+      "count": 1,
+      "justification": "Tractability bound: VMAs are non-empty; the 256 MiB bound keeps the model tractable and the bounds check is size-independent."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(start_raw <= 0x7FFF_FFFF_0000);",
+      "count": 1,
+      "justification": "Input domain: User VMAs live below the canonical user/kernel split."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(start_raw.checked_add(size).is_some());",
+      "count": 1,
+      "justification": "Precondition: VMA construction rejects regions whose end would overflow."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rdma/src/kani_proofs.rs",
+      "code": "kani::assume(len <= bytes.len());",
+      "count": 1,
+      "justification": "Input domain: Selects a prefix of the symbolic buffer to decode."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rdma/src/kani_proofs.rs",
+      "code": "kani::assume(num_sge <= 3 || num_sge > MAX_SGE as u32);",
+      "count": 1,
+      "justification": "Tractability bound: Covers small lists exhaustively and every over-limit count; the per-SGE sum is checked element by element."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(budget > 0);",
+      "count": 1,
+      "justification": "Precondition: A zero MemGuard budget means the core is unregulated and takes a different path."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(core < 3 && t < 0x100);",
+      "count": 1,
+      "justification": "Tractability bound: Three cores and a bounded time window cover every cross-core interleaving of the modelled schedule."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(later >= now && later < u64::MAX - period);",
+      "count": 1,
+      "justification": "Precondition: Time is monotonic and never within one period of u64::MAX."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(max_rec <= 3 && win > 0);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the recovery budget for unrolling and requires a non-empty window, which construction enforces."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(mif > 0 && mif < 0x100);",
+      "count": 1,
+      "justification": "Tractability bound: Non-zero minor frame with a small bound for tractability; schedule tables reject zero-length frames."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(now < now.saturating_add(period));",
+      "count": 1,
+      "justification": "Precondition: The clock is not within one period of u64::MAX (monotonic nanoseconds since boot)."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(p0 < 2 && p1 < 2);",
+      "count": 1,
+      "justification": "Tractability bound: Two partitions per core cover every isolation pair the property is about."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(r1 <= 1000 && r2 <= 1000);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds runtimes so the ppm arithmetic stays tractable; the Verus cbs_admission proof covers the unbounded case."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(r1 > 0 && r1 <= p1 && r2 > 0 && r2 <= p2);",
+      "count": 1,
+      "justification": "Precondition: CBS servers have positive runtime no larger than their period; admission rejects anything else."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-rt/src/kani_proofs.rs",
+      "code": "kani::assume(runtime > 0 && runtime <= period);",
+      "count": 1,
+      "justification": "Precondition: CBS servers have positive runtime no larger than their period; admission rejects anything else."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-security/src/kani_proofs.rs",
+      "code": "kani::assume(bits & !crate::capsicum::Rights::ALL.bits() == 0);",
+      "count": 1,
+      "justification": "Input domain: Only defined Capsicum right bits are representable; cap_rights_limit rejects unknown bits."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-security/src/kani_proofs.rs",
+      "code": "kani::assume(len1 <= 20 && len2 <= 20);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the two copies so CBMC unrolls the copy loops; the no-overread property is per-byte."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-security/src/landlock.rs",
+      "code": "kani::assume(handled != 0);",
+      "count": 1,
+      "justification": "Precondition: Landlock rejects rulesets that handle no access rights."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-sync/src/kani_proofs.rs",
+      "code": "kani::assume(p_owner > 0 && p_w1 > 0 && p_w2 > 0);",
+      "count": 1,
+      "justification": "Input domain: Priority 0 is reserved for idle and never owns or waits on a PI mutex."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-sync/src/kani_proofs.rs",
+      "code": "kani::assume(p_owner > 0 && p_w1a > 0 && p_w1b > 0 && p_w2 > 0);",
+      "count": 1,
+      "justification": "Input domain: Priority 0 is reserved for idle and never owns or waits on a PI mutex."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ttd/src/kani_proofs.rs",
+      "code": "kani::assume(!(a1 == a2 && s1 == s2));",
+      "count": 1,
+      "justification": "Precondition: States the distinct-write case being proved; identical writes are covered by idempotence."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ttd/src/kani_proofs.rs",
+      "code": "kani::assume(len <= 4);",
+      "count": 2,
+      "justification": "Tractability bound: Bounds the COBS frame to four bytes so CBMC enumerates every zero placement; the encoding is local."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-vmm/src/kani_proofs.rs",
+      "code": "kani::assume(l1_perm.is_wx_safe() && l2_perm.is_wx_safe());",
+      "count": 1,
+      "justification": "Precondition: Both NPT levels already satisfy W^X, which the NPT builder enforces; the proof shows intersection preserves it."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=(1u64 << 25)).contains(&emb_lsize));",
+      "count": 1,
+      "justification": "Input domain: Embedded blkptr LSIZE is a 25-bit (bytes - 1) field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=112).contains(&emb_psize));",
+      "count": 1,
+      "justification": "Input domain: Embedded payload is at most 112 bytes, the space inside a blkptr."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=4).contains(&lsize));",
+      "count": 1,
+      "justification": "Tractability bound: Bounds embedded logical size for tractability; the field is checked against its width separately."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=4).contains(&psize));",
+      "count": 1,
+      "justification": "Tractability bound: Bounds embedded physical size for tractability; the field is checked against its width separately."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=65536).contains(&lsize_sectors));",
+      "count": 1,
+      "justification": "Input domain: blkptr LSIZE is a 16-bit (sectors - 1) field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=65536).contains(&psize_sectors));",
+      "count": 1,
+      "justification": "Input domain: blkptr PSIZE is a 16-bit (sectors - 1) field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=8).contains(&s1_pages));",
+      "count": 2,
+      "justification": "Tractability bound: Non-empty extents inside the modelled 8-page window; coalescing is size-independent."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=8).contains(&s2_pages));",
+      "count": 2,
+      "justification": "Tractability bound: Non-empty extents inside the modelled 8-page window; coalescing is size-independent."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((1..=8).contains(&sz_sec));",
+      "count": 1,
+      "justification": "Tractability bound: Non-empty blocks up to eight sectors cover every column-wrap pattern for the modelled widths."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume((3..=6).contains(&dcols) && dcols > parity.nparity());",
+      "count": 1,
+      "justification": "Input domain: RAIDZ vdev widths in the model; a vdev needs more columns than parity."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(action < 4);",
+      "count": 1,
+      "justification": "Input domain: Space map debug action is a 2-bit field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(ashift_off <= 3);",
+      "count": 1,
+      "justification": "Tractability bound: Covers ashift 9 to 12, the sector sizes in use."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(asize_sectors >= 1 && asize_sectors <= 0x00ff_ffff);",
+      "count": 1,
+      "justification": "Input domain: DVA asize is a non-zero 24-bit sector count on disk."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(bad_iv > MAX_GCM_IV_96);",
+      "count": 1,
+      "justification": "Precondition: States the IV-exhaustion case being proved: an IV past the 96-bit space must be refused."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(c0 < dcols && c1 < dcols && c2 < dcols);",
+      "count": 1,
+      "justification": "Input domain: Failed columns index real columns."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(cksum_raw <= ChecksumAlgorithm::Blake3 as u8);",
+      "count": 1,
+      "justification": "Input domain: Only defined checksum enum values roundtrip; others are rejected on decode."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(comp_raw <= CompressionAlgo::Zstd as u8);",
+      "count": 1,
+      "justification": "Input domain: Only defined compression enum values roundtrip; others are rejected on decode."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(d_type <= 15);",
+      "count": 1,
+      "justification": "Input domain: The dirent type is a 4-bit field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(dst_len <= 4);",
+      "count": 2,
+      "justification": "Tractability bound: Bounds the destination buffer so CBMC unrolls the decoder; overrun checks are per-byte."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(f1 < 5 && f2 < 5);",
+      "count": 1,
+      "justification": "Input domain: Selects failed columns out of the five RAIDZ2 columns modelled."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(f1 < f2 && f2 < 4);",
+      "count": 1,
+      "justification": "Input domain: Selects an ordered pair of distinct failed columns out of four."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(fail_col < 4);",
+      "count": 1,
+      "justification": "Input domain: Selects which of the four RAIDZ1 columns fails."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(fill_low > 0);",
+      "count": 1,
+      "justification": "Precondition: Encrypted L0 blkptrs always have a non-zero fill count."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(flip_bit < 8);",
+      "count": 3,
+      "justification": "Input domain: Selects a bit within the corrupted byte."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(flip_byte < 16);",
+      "count": 1,
+      "justification": "Input domain: Selects a byte inside the 16-byte GCM MAC to corrupt."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(flip_byte < 8);",
+      "count": 2,
+      "justification": "Input domain: Selects a byte inside the 8-byte modelled block to corrupt."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(ino < (1u64 << 48));",
+      "count": 1,
+      "justification": "Input domain: ZPL directory entries store the object number in the low 48 bits."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(iv0 < MAX_GCM_IV_96);",
+      "count": 1,
+      "justification": "Input domain: Starting IVs lie inside the 96-bit GCM IV space."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(labels_written <= 4);",
+      "count": 1,
+      "justification": "Input domain: A vdev has four labels; the crash point is any prefix of the label writes."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(len <= buf.len());",
+      "count": 4,
+      "justification": "Input domain: Selects a prefix of the symbolic buffer to parse; every length up to the buffer is explored."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(level <= 31);",
+      "count": 1,
+      "justification": "Input domain: blkptr LEVEL is a 5-bit field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(level <= 7);",
+      "count": 1,
+      "justification": "Input domain: Indirect block levels in use are at most 7 (dnode nlevels bound)."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(lsize1 <= 16 * 1024 * 1024 && psize1 <= 16 * 1024 * 1024);",
+      "count": 1,
+      "justification": "Input domain: ZFS blocks are at most 16 MiB (SPA_MAXBLOCKSIZE)."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(lsize2 <= 16 * 1024 * 1024 && psize2 <= 16 * 1024 * 1024);",
+      "count": 1,
+      "justification": "Input domain: ZFS blocks are at most 16 MiB (SPA_MAXBLOCKSIZE)."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(off1 <= SM1_MAX_OFFSET_UNITS);",
+      "count": 1,
+      "justification": "Input domain: Single-word space map entries have a bounded offset field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(off2 <= SM2_MAX_OFFSET_UNITS);",
+      "count": 1,
+      "justification": "Input domain: Two-word space map entries have a bounded offset field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(off_sec <= 15);",
+      "count": 1,
+      "justification": "Tractability bound: Bounds the block offset for tractability; column mapping is periodic in dcols."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(offset_sectors <= (1u64 << 40));",
+      "count": 1,
+      "justification": "Tractability bound: Bounds DVA offsets to 512 TiB for tractability; the 63-bit field encode is width-checked separately."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(old_txg >= 1 && old_txg < u64::MAX);",
+      "count": 1,
+      "justification": "Precondition: TXG 0 is never committed and the next TXG must be representable."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(oob >= dcols && oob <= 16);",
+      "count": 1,
+      "justification": "Precondition: States the out-of-range case being proved: a column index past dcols must be rejected."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(pass < 1024);",
+      "count": 1,
+      "justification": "Input domain: Space map debug sync pass is a 10-bit field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(perms <= 0o7777);",
+      "count": 1,
+      "justification": "Input domain: Mode permission bits occupy the low 12 bits."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(run1 >= 1 && run1 <= SM1_MAX_RUN_UNITS);",
+      "count": 1,
+      "justification": "Input domain: Single-word space map runs are non-zero and fit their field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(run2 >= 1 && run2 <= SM2_MAX_RUN_UNITS);",
+      "count": 1,
+      "justification": "Input domain: Two-word space map runs are non-zero and fit their field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(src_len <= src.len());",
+      "count": 2,
+      "justification": "Input domain: Selects a prefix of the symbolic source buffer to decompress."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(txg < (1u64 << 50));",
+      "count": 1,
+      "justification": "Input domain: Space map debug txg is a 50-bit field."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/moss-zfs/src/verify.rs",
+      "code": "kani::assume(vdev <= 0x00ff_ffff);",
+      "count": 2,
+      "justification": "Input domain: The ZFS on-disk vdev field is 24 bits wide."
+    }
+  ]
+}

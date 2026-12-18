@@ -1,0 +1,39 @@
+name: Proof ratchet
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+concurrency:
+  group: proof-ratchet-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proof-ratchet:
+    name: Proof hygiene ratchet (escapes, proof counts, forbid(unsafe_code))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Ubuntu runners ship jq and mawk; the scan takes about a second.
+      - name: Check formal/proof-ratchet.json against the tree
+        run: |
+          set -o pipefail
+          ./scripts/proof-ratchet.sh 2>&1 | tee proof-ratchet.log
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo '### Proof ratchet'
+            echo ''
+            echo '```'
+            cat proof-ratchet.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
