@@ -223,7 +223,11 @@ jobs:
           rustflags: ""
 
       - name: Install QEMU (riscv64 with bundled OpenSBI)
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc opensbi
+        run: |
+          sudo apt-get update
+          # qemu-system-riscv64 moved out of qemu-system-misc into its own package.
+          sudo apt-get install -y qemu-system-riscv opensbi || sudo apt-get install -y qemu-system-misc opensbi
+          command -v qemu-system-riscv64
 
       - name: fmt and clippy (moss-riscv64-virt)
         working-directory: crates/moss-riscv64-virt
@@ -232,6 +236,7 @@ jobs:
           cargo clippy --release -- -D warnings
 
       - name: Boot on QEMU virt with 1 and 4 harts
+        shell: bash
         run: |
           ./scripts/test_riscv64_virt.sh | tee riscv64-qemu.log
           echo '**riscv64 QEMU virt passed:** S-mode entry from OpenSBI, Sv39 identity map with W^X-validated PTEs and a faulting .rodata store probe, all harts online via SBI HSM, SBI SRST power-off.' >> "$GITHUB_STEP_SUMMARY"

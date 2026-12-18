@@ -31,17 +31,18 @@ SECTIONS
         *(.sdata .sdata.*)
     }
 
+    /* Before .bss so that .bss.stack is not swallowed by its .bss.* glob. */
+    .stack (NOLOAD) : ALIGN(4K) {
+        __stack_base = .;
+        *(.bss.stack)
+    }
+
     .bss (NOLOAD) : ALIGN(4K) {
         __bss_start = .;
         *(.sbss .sbss.*)
         *(.bss .bss.*)
         . = ALIGN(8);
         __bss_end = .;
-    }
-
-    .stack (NOLOAD) : ALIGN(4K) {
-        __stack_base = .;
-        *(.bss.stack)
     }
     . = ALIGN(4K);
     __kernel_end = .;
