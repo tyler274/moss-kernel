@@ -197,7 +197,14 @@ fn test_drm_prime_dma_buf_export_import() {
             0,
         );
         assert_eq!(w, libc::MAP_FAILED);
-        libc::munmap(map(ro, len, libc::PROT_READ, 0).cast(), len);
+        let ro_map = map(ro, len, libc::PROT_READ, 0);
+        // Nor can mprotect upgrade a read-only mapping of it.
+        assert_eq!(
+            libc::mprotect(ro_map.cast(), len, libc::PROT_READ | libc::PROT_WRITE),
+            -1
+        );
+        assert_eq!(errno(), libc::EACCES);
+        libc::munmap(ro_map.cast(), len);
         libc::close(ro);
 
         // Importing into the exporting file returns the existing handle.

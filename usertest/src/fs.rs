@@ -1059,3 +1059,72 @@ fn test_getcwd_buffer_too_small() {
 }
 
 register_test!(test_getcwd_buffer_too_small);
+
+fn test_mprotect_cannot_upgrade_readonly_shared_mapping() {
+    let path = format!("/tmp/mprotect-ro-{}", std::process::id());
+    fs::write(&path, [0x5au8; 4096]).unwrap();
+    let ro = File::open(&path).unwrap();
+    let rw = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let memfd = unsafe { libc::memfd_create(c"mprotect-sealed".as_ptr(), libc::MFD_ALLOW_SEALING) };
+    assert!(memfd >= 0);
+    unsafe {
+        assert_eq!(libc::ftruncate(memfd, 4096), 0);
+        assert_eq!(
+            libc::fcntl(memfd, libc::F_ADD_SEALS, libc::F_SEAL_FUTURE_WRITE),
+            0
+        );
+    }
+    let rw_prot = libc::PROT_READ | libc::PROT_WRITE;
+    let map = |fd: i32| unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED);
+        p
+    };
+    unsafe {
+        // A shared mapping of a file opened read-only, or of a write-sealed
+        // memfd, cannot be made writable.
+        for fd in [ro.as_raw_fd(), memfd] {
+            let p = map(fd);
+            assert_eq!(libc::mprotect(p, 4096, rw_prot), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EACCES)
+            );
+            assert_eq!(*p.cast::<u8>(), if fd == memfd { 0 } else { 0x5a });
+            assert_eq!(libc::munmap(p, 4096), 0);
+        }
+        // The same file opened read-write can be upgraded.
+        let p = map(rw.as_raw_fd());
+        assert_eq!(libc::mprotect(p, 4096, rw_prot), 0);
+        *p.cast::<u8>() = 0xa5;
+        assert_eq!(libc::munmap(p, 4096), 0);
+        // Private mappings are copy-on-write, so they may always be upgraded.
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            ro.as_raw_fd(),
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED);
+        assert_eq!(libc::mprotect(p, 4096, rw_prot), 0);
+        assert_eq!(libc::munmap(p, 4096), 0);
+        libc::close(memfd);
+    }
+    assert_eq!(fs::read(&path).unwrap()[0], 0xa5);
+    fs::remove_file(&path).unwrap();
+}
+
+register_test!(test_mprotect_cannot_upgrade_readonly_shared_mapping);

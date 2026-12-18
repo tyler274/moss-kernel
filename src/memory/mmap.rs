@@ -14,7 +14,7 @@ use alloc::{
     vec::Vec,
 };
 use libkernel::{
-    error::{KernelError, Result},
+    error::{FsError, KernelError, Result},
     memory::{
         address::VA,
         page::PageFrame,
@@ -130,12 +130,10 @@ pub async fn sys_mmap(
                 let open_flags = guard.1.flags;
                 let memfd_backing = guard.0.as_memfd().map(|memfd| {
                     let seals = memfd.get_seals();
-                    let deny_write = (prot & PROT_WRITE) != 0
-                        && (seals
-                            & (crate::fs::memfd::F_SEAL_WRITE
-                                | crate::fs::memfd::F_SEAL_FUTURE_WRITE))
-                            != 0;
-                    (memfd.backing(), deny_write)
+                    let write_sealed = (seals
+                        & (crate::fs::memfd::F_SEAL_WRITE | crate::fs::memfd::F_SEAL_FUTURE_WRITE))
+                        != 0;
+                    (memfd.backing(), write_sealed)
                 });
                 let dev_backing = if memfd_backing.is_none() {
                     usize::try_from(len)
@@ -153,39 +151,37 @@ pub async fn sys_mmap(
                 )
             };
 
-            if let Some((backing, deny_write)) = memfd_backing {
-                if deny_write {
+            let writable = open_flags
+                .intersects(libkernel::fs::OpenFlags::O_RDWR | libkernel::fs::OpenFlags::O_WRONLY);
+            // `mprotect` must not make a mapping writable that `mmap` would
+            // have refused writable, so record whether writes are allowed.
+            let shared_mapping = |backing, offset, may_write: bool| {
+                let mapping = VMSharedMapping::new_at_offset(backing, offset);
+                VMAreaKind::SharedAnon(if may_write {
+                    mapping
+                } else {
+                    mapping.deny_write()
+                })
+            };
+            if let Some((backing, write_sealed)) = memfd_backing {
+                if write_sealed && (prot & PROT_WRITE) != 0 {
                     return Err(KernelError::NotPermitted);
                 }
                 (
-                    VMAreaKind::SharedAnon(VMSharedMapping::new_at_offset(
-                        backing,
-                        offset as usize,
-                    )),
+                    shared_mapping(backing, offset as usize, !write_sealed),
                     String::from("/memfd:anon"),
                 )
             } else if let Some(dev_res) = dev_backing {
                 let (backing, sub_offset) = dev_res?;
-                if (prot & PROT_WRITE) != 0
-                    && !open_flags.intersects(
-                        libkernel::fs::OpenFlags::O_RDWR | libkernel::fs::OpenFlags::O_WRONLY,
-                    )
-                {
+                if (prot & PROT_WRITE) != 0 && !writable {
                     return Err(KernelError::NotPermitted);
                 }
                 (
-                    VMAreaKind::SharedAnon(VMSharedMapping::new_at_offset(
-                        backing,
-                        sub_offset as usize,
-                    )),
+                    shared_mapping(backing, sub_offset as usize, writable),
                     file_path.unwrap_or_else(|| String::from("/dev/dri/card0")),
                 )
             } else {
-                if (prot & PROT_WRITE) != 0
-                    && !open_flags.intersects(
-                        libkernel::fs::OpenFlags::O_RDWR | libkernel::fs::OpenFlags::O_WRONLY,
-                    )
-                {
+                if (prot & PROT_WRITE) != 0 && !writable {
                     return Err(KernelError::NotPermitted);
                 }
                 let inode = file_inode.ok_or(KernelError::BadFd)?;
@@ -200,10 +196,7 @@ pub async fn sys_mmap(
                 }
                 let backing = get_or_create_shared_file_backing(inode);
                 (
-                    VMAreaKind::SharedAnon(VMSharedMapping::new_at_offset(
-                        backing,
-                        offset as usize,
-                    )),
+                    shared_mapping(backing, offset as usize, writable),
                     file_path.unwrap_or_default(),
                 )
             }
@@ -435,6 +428,17 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
 
     let proc_vm = ctx.shared().vm.shared_vm();
     let mut vm_guard = proc_vm.lock_save_irq();
+    // Like Linux, a shared mapping whose backing was not opened for writing
+    // cannot be upgraded to writable.
+    if perms.write
+        && len > 0
+        && vm_guard.mm().iter_vmas().any(|vma| {
+            vma.region().overlaps(region)
+                && matches!(vma.kind(), VMAreaKind::SharedAnon(shared) if !shared.may_write())
+        })
+    {
+        return Err(FsError::PermissionDenied.into());
+    }
     if perms.execute && len > 0 {
         for vma in vm_guard.mm().iter_vmas() {
             if !vma.region().overlaps(region) {

@@ -159,23 +159,48 @@ pub trait SharedAnonBacking: Send + Sync {
 pub struct VMSharedMapping {
     backing: Arc<dyn SharedAnonBacking>,
     offset: usize,
+    /// Whether `mprotect` may make this mapping writable, as Linux `VM_MAYWRITE`.
+    may_write: bool,
 }
 
 impl PartialEq for VMSharedMapping {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.backing, &other.backing) && self.offset == other.offset
+        Arc::ptr_eq(&self.backing, &other.backing)
+            && self.offset == other.offset
+            && self.may_write == other.may_write
     }
 }
 
 impl VMSharedMapping {
     /// Creates a mapping starting at the beginning of a backing object.
     pub fn new(backing: Arc<dyn SharedAnonBacking>) -> Self {
-        Self { backing, offset: 0 }
+        Self {
+            backing,
+            offset: 0,
+            may_write: true,
+        }
     }
 
     /// Creates a mapping starting at page-aligned byte `offset` in a backing object.
     pub fn new_at_offset(backing: Arc<dyn SharedAnonBacking>, offset: usize) -> Self {
-        Self { backing, offset }
+        Self {
+            backing,
+            offset,
+            may_write: true,
+        }
+    }
+
+    /// Forbids later upgrades of this mapping to writable, for a backing
+    /// opened without write access.
+    #[must_use]
+    pub fn deny_write(mut self) -> Self {
+        self.may_write = false;
+        self
+    }
+
+    /// Returns whether this mapping may be made writable.
+    pub fn may_write(&self) -> bool {
+        self.may_write
     }
 
     /// Claims a frame at a page-aligned byte offset relative to this mapping.
@@ -465,6 +490,7 @@ impl VMArea {
 
             (VMAreaKind::SharedAnon(left), VMAreaKind::SharedAnon(right)) => {
                 Arc::ptr_eq(&left.backing, &right.backing)
+                    && left.may_write == right.may_write
                     && left.offset.checked_add(self.region.size()) == Some(right.offset)
             }
 
