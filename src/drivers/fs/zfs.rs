@@ -56,6 +56,110 @@ const MAX_ZFS_TRUNCATE_KEEP_BYTES: usize = 384 * 1024;
 
 static MOUNTED_ZFS: SpinLock<Vec<Weak<ZfsMountState>>> = SpinLock::new(Vec::new());
 
+/// Wrapping-key material delivered through `ZFS_IOC_LOAD_KEY`, keyed by encryption root.
+static LOADED_KEYS: SpinLock<BTreeMap<String, LoadedKey>> = SpinLock::new(BTreeMap::new());
+
+/// User key material for one encryption root. Zeroized on drop.
+#[derive(Clone)]
+struct LoadedKey {
+    format: moss_zfs_ioctl::KeyFormat,
+    bytes: Vec<u8>,
+}
+
+impl LoadedKey {
+    fn dataset_key(&self) -> DatasetKey<'_> {
+        match self.format {
+            moss_zfs_ioctl::KeyFormat::Raw32 => DatasetKey::Raw(&self.bytes),
+            moss_zfs_ioctl::KeyFormat::Passphrase => DatasetKey::Passphrase(&self.bytes),
+        }
+    }
+}
+
+impl Drop for LoadedKey {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+        core::hint::black_box(self.bytes.as_slice());
+    }
+}
+
+/// Returns the key root and a copy of the key loaded for `dataset` or its nearest
+/// loaded ancestor. The copy is taken so PBKDF2 and unwrapping never run under the spinlock.
+fn loaded_key_for(dataset: &str) -> Option<(&str, LoadedKey)> {
+    let keys = LOADED_KEYS.lock_save_irq();
+    let mut name = dataset;
+    loop {
+        if let Some(key) = keys.get(name) {
+            return Some((name, key.clone()));
+        }
+        name = &name[..name.rfind('/')?];
+    }
+}
+
+/// `dataset` is `pool` or a descendant filesystem of it, never a snapshot.
+fn is_filesystem_in_pool(dataset: &str, pool: &str) -> bool {
+    let mut components = dataset.split('/');
+    components.next() == Some(pool) && !components.any(str::is_empty) && !dataset.contains('@')
+}
+
+fn handle_load_key(
+    mounts: &[Arc<ZfsMountState>],
+    req: &moss_zfs_ioctl::KeyLoadReq,
+) -> moss_zfs_ioctl::ReplyStatus {
+    use moss_zfs_ioctl::ReplyStatus;
+
+    let key = LoadedKey {
+        format: req.format,
+        bytes: req.key_bytes().to_vec(),
+    };
+    let name = req.dataset_name.as_str();
+    if LOADED_KEYS.lock_save_irq().contains_key(name) {
+        return ReplyStatus::InvalidArg;
+    }
+    // Authenticate against the pool when it is already imported: the key must
+    // unwrap the on-disk DSL crypto key (AES-GCM MAC). Otherwise the mount that
+    // first uses the key authenticates it and fails closed.
+    if let Some(m) = find_mount_for_name(mounts, name) {
+        let pool = match m.dev.open_pool() {
+            Ok(pool) => pool,
+            Err(_) => return ReplyStatus::IoChecksum,
+        };
+        match pool.open_encrypted_head(name, key.dataset_key()) {
+            Ok(_) => {}
+            Err(ZfsError::DatasetNotFound) => return ReplyStatus::NotFound,
+            Err(_) => return ReplyStatus::InvalidArg,
+        }
+    }
+    let mut keys = LOADED_KEYS.lock_save_irq();
+    if keys.contains_key(name) {
+        return ReplyStatus::InvalidArg;
+    }
+    keys.insert(String::from(name), key);
+    ReplyStatus::Ok
+}
+
+fn handle_unload_key(mounts: &[Arc<ZfsMountState>], name: &str) -> moss_zfs_ioctl::ReplyStatus {
+    use moss_zfs_ioctl::ReplyStatus;
+
+    // Like OpenZFS `EBUSY`: a mounted dataset under this root still uses the key.
+    let busy = mounts.iter().any(|m| {
+        let rw = m.rw.lock_save_irq();
+        rw.dataset.crypt_key.is_some()
+            && (rw.dataset.name == name
+                || rw
+                    .dataset
+                    .name
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    });
+    if busy {
+        return ReplyStatus::InvalidArg;
+    }
+    match LOADED_KEYS.lock_save_irq().remove(name) {
+        Some(_) => ReplyStatus::Ok,
+        None => ReplyStatus::NotFound,
+    }
+}
+
 /// Flushes any dirty Copy-on-Write TXGs across all live mounted ZFS instances.
 ///
 /// Called on clean init exit and poweroff/restart paths so staged file/directory
@@ -171,6 +275,8 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
                 (ReplyStatus::NotFound, 0, 0, 0)
             }
         }
+        ZfsIoctlRequest::LoadKey(r) => (handle_load_key(&mounts, r), 0, 0, 0),
+        ZfsIoctlRequest::UnloadKey(ds) => (handle_unload_key(&mounts, ds), 0, 0, 0),
         ZfsIoctlRequest::Send(_) => (ReplyStatus::Ok, 0, 0, 0),
         _ => (ReplyStatus::ReadOnly, 0, 0, 0),
     };
@@ -467,30 +573,42 @@ pub struct MossZfsFilesystem {
 }
 
 impl MossZfsFilesystem {
-    /// Mount the default pool root, or an explicitly selected encrypted head read-only.
-    /// Only the unwrapped dataset key is retained, not the supplied wrapping key.
+    /// Mount the pool root, or the filesystem `dataset` within the pool.
+    ///
+    /// An encrypted dataset needs a key loaded with `ZFS_IOC_LOAD_KEY` for it or
+    /// its encryption root, and mounts read-write when the pool is writable.
     pub fn mount(
         dev: Box<dyn VfsBlockDevice>,
         fs_id: u64,
-        encrypted: Option<(&str, DatasetKey<'_>)>,
+        dataset: Option<&str>,
     ) -> Result<Arc<Self>> {
         let adapter = SharedZfsDev::Leaf(Arc::new(MossZfsBlockAdapter::new(dev)?));
-        Self::mount_vdev(adapter, fs_id, encrypted)
+        Self::mount_vdev(adapter, fs_id, dataset)
     }
 
-    fn mount_vdev(
-        adapter: SharedZfsDev,
-        fs_id: u64,
-        encrypted: Option<(&str, DatasetKey<'_>)>,
-    ) -> Result<Arc<Self>> {
+    fn mount_vdev(adapter: SharedZfsDev, fs_id: u64, dataset: Option<&str>) -> Result<Arc<Self>> {
         let pool = adapter.open_pool().map_err(zfs_err_to_kernel)?;
         let pool_name = String::from(pool.name());
         let txg = pool.txg();
-        let dataset = match encrypted {
-            Some((name, key)) => pool.open_encrypted_head(name, key),
-            None => pool.open_dataset(&pool_name, DatasetKey::None),
+        let dataset_name = String::from(dataset.unwrap_or(&pool_name));
+        if !is_filesystem_in_pool(&dataset_name, &pool_name) {
+            return Err(FsError::NotFound.into());
         }
-        .map_err(zfs_err_to_kernel)?;
+        let loaded_key = loaded_key_for(&dataset_name);
+        let key = loaded_key
+            .as_ref()
+            .map_or(DatasetKey::None, |(_, k)| k.dataset_key());
+        let dataset = match pool.open_dataset(&dataset_name, key) {
+            Ok(dataset) => dataset,
+            Err(err) => {
+                // A key that fails AES-GCM unwrapping is wrong for this pool: drop it,
+                // as `zfs load-key` would have refused it.
+                if let (ZfsError::MacVerificationFailed, Some((root, _))) = (&err, &loaded_key) {
+                    LOADED_KEYS.lock_save_irq().remove(*root);
+                }
+                return Err(zfs_err_to_kernel(err));
+            }
+        };
         let root_ino = {
             let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
             zpl.root_ino()
@@ -505,17 +623,26 @@ impl MossZfsFilesystem {
                 );
                 None
             }
-            SharedZfsDev::Leaf(_) if dataset.crypt_key.is_some() => None,
-            SharedZfsDev::Leaf(_) => match ZfsDatasetWriter::open(adapter.clone(), &pool_name) {
-                Ok(w) => Some(w),
-                Err(err) => {
-                    info!("zfs: pool \"{pool_name}\" mounted read-only ({err})");
-                    None
+            SharedZfsDev::Leaf(_) => {
+                match ZfsDatasetWriter::open_with_key(adapter.clone(), &dataset_name, key) {
+                    Ok(w) => Some(w),
+                    Err(err) => {
+                        info!("zfs: dataset \"{dataset_name}\" mounted read-only ({err})");
+                        None
+                    }
                 }
-            },
+            }
         };
+        drop(loaded_key);
         let rw_mode = if writer.is_some() { "rw" } else { "ro" };
-        info!("zfs: mounted pool \"{pool_name}\" (txg={txg}, root_ino={root_ino}, mode={rw_mode})");
+        let crypt = if dataset.crypt_key.is_some() {
+            "aes-gcm"
+        } else {
+            "off"
+        };
+        info!(
+            "zfs: mounted dataset \"{dataset_name}\" (txg={txg}, root_ino={root_ino}, mode={rw_mode}, encryption={crypt})"
+        );
 
         let state = Arc::new(ZfsMountState {
             fs_id,
@@ -969,25 +1096,20 @@ impl Driver for ZfsDriver {
 
 #[async_trait]
 impl FilesystemDriver for ZfsDriver {
-    #[cfg(target_arch = "x86_64")]
+    /// `options` is a comma-separated list: an optional leading `raidz:` source,
+    /// then `dataset=<pool/fs>`. Anything else is rejected rather than ignored.
     async fn construct_with_options(
         &self,
         fs_id: u64,
         device: Option<Box<dyn VfsBlockDevice>>,
         options: Option<&str>,
     ) -> Result<Arc<dyn Filesystem>> {
-        let Some(source) = options.filter(|s| s.starts_with("raidz:")) else {
-            return self.construct(fs_id, device).await;
+        let (source, dataset) = parse_zfs_mount_options(options.unwrap_or(""))?;
+        let Some(source) = source else {
+            let dev = device.ok_or(KernelError::InvalidValue)?;
+            return Ok(MossZfsFilesystem::mount(dev, fs_id, dataset)?);
         };
-        let adapter = SharedZfsDev::open_raidz(source, |name| {
-            let dev = match name.strip_prefix("/dev/").unwrap_or(name) {
-                "nvme0n1" => crate::drivers::nvme::primary_nvme_block_device(),
-                _ => crate::drivers::virtio::block_device_by_name(name),
-            }?;
-            MossZfsBlockAdapter::new(dev).ok()
-        })
-        .map_err(zfs_err_to_kernel)?;
-        Ok(MossZfsFilesystem::mount_vdev(adapter, fs_id, None)?)
+        Self::construct_raidz(fs_id, source, dataset)
     }
 
     async fn construct(
@@ -1002,5 +1124,55 @@ impl FilesystemDriver for ZfsDriver {
                 Err(KernelError::InvalidValue)
             }
         }
+    }
+}
+
+/// Splits ZFS mount options into `(raidz_source, dataset)`.
+fn parse_zfs_mount_options(options: &str) -> Result<(Option<&str>, Option<&str>)> {
+    let mut source = None;
+    let mut dataset = None;
+    for (idx, opt) in options.split(',').enumerate() {
+        if opt.is_empty() && options.is_empty() {
+            break;
+        }
+        if idx == 0 && opt.starts_with("raidz:") {
+            source = Some(opt);
+        } else if let Some(name) = opt.strip_prefix("dataset=")
+            && dataset.is_none()
+            && !name.is_empty()
+        {
+            dataset = Some(name);
+        } else {
+            return Err(KernelError::OpNotSupported);
+        }
+    }
+    Ok((source, dataset))
+}
+
+impl ZfsDriver {
+    #[cfg(target_arch = "x86_64")]
+    fn construct_raidz(
+        fs_id: u64,
+        source: &str,
+        dataset: Option<&str>,
+    ) -> Result<Arc<dyn Filesystem>> {
+        let adapter = SharedZfsDev::open_raidz(source, |name| {
+            let dev = match name.strip_prefix("/dev/").unwrap_or(name) {
+                "nvme0n1" => crate::drivers::nvme::primary_nvme_block_device(),
+                _ => crate::drivers::virtio::block_device_by_name(name),
+            }?;
+            MossZfsBlockAdapter::new(dev).ok()
+        })
+        .map_err(zfs_err_to_kernel)?;
+        Ok(MossZfsFilesystem::mount_vdev(adapter, fs_id, dataset)?)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn construct_raidz(
+        _fs_id: u64,
+        _source: &str,
+        _dataset: Option<&str>,
+    ) -> Result<Arc<dyn Filesystem>> {
+        Err(KernelError::NotSupported)
     }
 }

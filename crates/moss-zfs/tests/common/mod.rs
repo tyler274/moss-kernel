@@ -965,6 +965,13 @@ pub fn build_boot_pool(bootfs: u64) -> Vec<u8> {
     .unwrap()
 }
 
+/// Like [`build_boot_pool`], with the encryption root `testpool` wrapped by `key`.
+pub fn build_encrypted_boot_pool(bootfs: u64, key: DatasetKey<'_>) -> Vec<u8> {
+    build_pool_disks(None, Some(key), 16384, Some(bootfs))
+        .pop()
+        .unwrap()
+}
+
 /// Build a self-contained multi-disk RAIDZ1/RAIDZ2 OpenZFS pool (`8 MiB` per disk)
 /// containing dataset `"testpool"`.
 pub fn build_minimal_synthetic_raidz_pool(parity: RaidzParity, dcols: usize) -> Vec<Vec<u8>> {

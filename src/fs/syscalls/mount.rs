@@ -130,19 +130,21 @@ pub async fn sys_mount(
     };
 
     let mut data_buf = [0u8; 2048];
+    let zfs_options;
     let mount_options = if fs_name == "zfs" {
-        // No ZFS mount data is supported yet. Never discard a selection and
-        // mount the default dataset instead, even for a RAIDZ source.
-        if !data.is_null() {
-            let first =
-                crate::memory::uaccess::copy_from_user(TUA::<u8>::from_value(data.value())).await?;
-            if first != 0 {
-                return Err(KernelError::OpNotSupported);
-            }
-        }
+        // ZFS mount data selects a dataset (`dataset=pool/fs`). The driver
+        // rejects unknown options so a selection is never silently dropped.
+        let data = if data.is_null() {
+            ""
+        } else {
+            UserCStr::from_ptr(TUA::<c_char>::from_value(data.value()))
+                .copy_from_user(&mut data_buf)
+                .await?
+        };
 
         // Only an explicit, privileged read-only source may name multiple raw devices.
-        if let Some(source) = dev_name.filter(|s| s.starts_with("raidz:")) {
+        let source = dev_name.filter(|s| s.starts_with("raidz:"));
+        if source.is_some() {
             if ctx
                 .shared()
                 .in_user_ns
@@ -153,10 +155,16 @@ pub async fn sys_mount(
             if !flags.contains(MountFlags::MS_RDONLY) {
                 return Err(KernelError::InvalidValue);
             }
-            Some(source)
-        } else {
-            None
         }
+        if data.starts_with("raidz:") {
+            return Err(KernelError::OpNotSupported);
+        }
+        zfs_options = match (source, data.is_empty()) {
+            (Some(source), true) => alloc::string::String::from(source),
+            (Some(source), false) => alloc::format!("{source},{data}"),
+            (None, _) => alloc::string::String::from(data),
+        };
+        (!zfs_options.is_empty()).then_some(zfs_options.as_str())
     } else if data.is_null() {
         None
     } else {

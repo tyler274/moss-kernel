@@ -3088,3 +3088,105 @@ fn oracle_m5i_snapshot_rollback_and_openzfs_zdb_oracle() {
         assert!(sc.is_clean(), "encraw rollback scrub failed: {sc:?}");
     }
 }
+
+/// Synthetic wrapping key generated at test time; never persisted.
+fn random_test_key() -> [u8; 32] {
+    use std::io::Read;
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .expect("read /dev/urandom");
+    key
+}
+
+/// The VFS flush path (`commit_and_reopen`) must republish encrypted heads with the
+/// retained wrapping key, for a nested child below the encryption root.
+#[test]
+fn encrypted_commit_and_reopen_nested_child() {
+    use moss_zfs::{DatasetKey, VecDevice, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
+
+    let mut key = random_test_key();
+    let image = common::build_encrypted_boot_pool(18, DatasetKey::Raw(&key));
+    let mut w = ZfsDatasetWriter::open_with_key(
+        VecDevice::new(image),
+        "testpool/ROOT/curie",
+        DatasetKey::Raw(&key),
+    )
+    .unwrap();
+    assert!(w.is_encrypted());
+    let root = w.root_ino();
+    let ino = w
+        .create_file(root, "sentinel", 0o600, 0, 0, b"enc-commit-1")
+        .unwrap();
+    let ds = w.commit_and_reopen().unwrap();
+    assert!(ds.crypt_key.is_some());
+    w.write_file(ino, 0, b"enc-commit-2").unwrap();
+    w.commit_and_reopen().unwrap();
+
+    let dev = w.into_device();
+    let pool = ZfsPool::open(&dev).unwrap();
+    assert!(
+        pool.open_dataset("testpool/ROOT/curie", DatasetKey::None)
+            .is_err()
+    );
+    let mut wrong = key;
+    wrong[0] ^= 1;
+    assert!(
+        pool.open_dataset("testpool/ROOT/curie", DatasetKey::Raw(&wrong))
+            .is_err()
+    );
+    let ds = pool
+        .open_dataset("testpool/ROOT/curie", DatasetKey::Raw(&key))
+        .unwrap();
+    let fs = ZplFilesystem::open(&dev, &ds).unwrap();
+    let ino = fs.resolve_path("/sentinel", true).unwrap();
+    assert_eq!(fs.read_file_all(ino).unwrap(), b"enc-commit-2");
+    key.fill(0);
+}
+
+/// Same, on a real OpenZFS 2.4.5 `aes-256-gcm` raw-key child dataset, when fixtures exist.
+#[test]
+fn encrypted_commit_and_reopen_openzfs_child() {
+    use moss_zfs::{DatasetKey, VecDevice, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
+
+    let dir = PathBuf::from(
+        std::env::var("MOSS_ZFS_ORACLE_DIR")
+            .unwrap_or_else(|_| String::from("/tmp/curie-zfs-oracle-fixtures-v2")),
+    );
+    let Ok(image) = std::fs::read(dir.join("encraw.img")) else {
+        eprintln!("skipping: no encraw.img in {}", dir.display());
+        return;
+    };
+    let key = std::fs::read(dir.join("encrypted-raw.key")).unwrap();
+    let mut w = ZfsDatasetWriter::open_with_key(
+        VecDevice::new(image),
+        "encraw/child",
+        DatasetKey::Raw(&key),
+    )
+    .unwrap();
+    let root = w.root_ino();
+    w.create_file(
+        root,
+        "moss-enc-child",
+        0o600,
+        0,
+        0,
+        b"moss writable encrypted child\n",
+    )
+    .unwrap();
+    w.commit_and_reopen().unwrap();
+    let dev = w.into_device();
+    if let Ok(out) = std::env::var("MOSS_ZFS_ENC_CHILD_OUT") {
+        std::fs::write(out, dev.as_slice()).unwrap();
+    }
+    let pool = ZfsPool::open(&dev).unwrap();
+    let ds = pool
+        .open_dataset("encraw/child", DatasetKey::Raw(&key))
+        .unwrap();
+    let fs = ZplFilesystem::open(&dev, &ds).unwrap();
+    let ino = fs.resolve_path("/moss-enc-child", true).unwrap();
+    assert_eq!(
+        fs.read_file_all(ino).unwrap(),
+        b"moss writable encrypted child\n"
+    );
+}

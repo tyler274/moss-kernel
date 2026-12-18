@@ -1738,17 +1738,21 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
     /// On error the publication point may already have passed. Discard this writer;
     /// retrying a partially drained TXG is not safe.
     pub fn commit_and_reopen(&mut self) -> Result<crate::OpenedDataset, ZfsError> {
-        if self.crypt_key.is_some() {
-            return Err(ZfsError::ReadOnlyDataset);
+        if self.crypt_key.is_some() && self.wrapping_key.is_none() {
+            return Err(ZfsError::MissingEncryptionKey);
         }
         let summary = self.commit_txg()?;
+        let key = match (&self.crypt_key, &self.wrapping_key) {
+            (Some(_), Some(wkey)) => DatasetKey::Wrapping(wkey),
+            _ => DatasetKey::None,
+        };
         let pool = ZfsPool::open(&self.dev)?;
         if pool.txg() != summary.committed_txg
             || pool.probe().active_uberblock.uberblock.rootbp != summary.new_rootbp
         {
             return Err(ZfsError::InvalidDmuObject("unexpected committed MOS"));
         }
-        let dataset = pool.open_dataset(&self.dataset_name, DatasetKey::None)?;
+        let dataset = pool.open_dataset(&self.dataset_name, key)?;
         if dataset.dsl_dataset.bp != summary.new_dataset_bp
             || crate::ZplFilesystem::open(&self.dev, &dataset)?.root_ino() != self.root_dir_ino
         {

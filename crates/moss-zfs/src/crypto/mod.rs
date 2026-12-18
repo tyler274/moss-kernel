@@ -206,6 +206,19 @@ impl WrappingKey {
     }
 }
 
+impl Drop for WrappingKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
+/// Overwrite key material with zeros in a way the optimizer cannot elide.
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    core::hint::black_box(&*bytes);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// On-disk wrapped key parameters read from a `DSL_CRYPTO_KEY` ZAP object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedKeyParams {
@@ -305,6 +318,7 @@ impl ZioCryptKey {
         master_key[..key_len].copy_from_slice(&plain[..key_len]);
         let mut hmac_key = [0u8; SHA512_HMAC_KEYLEN];
         hmac_key.copy_from_slice(&plain[key_len..key_len + SHA512_HMAC_KEYLEN]);
+        zeroize_bytes(&mut plain);
 
         Ok(Self {
             suite: params.suite,
@@ -354,7 +368,9 @@ impl ZioCryptKey {
             &aad[..aad_len],
             &plain,
             &mut cipher,
-        )?;
+        );
+        zeroize_bytes(&mut plain);
+        let mac = mac?;
 
         let mut hmac_key_enc = [0u8; SHA512_HMAC_KEYLEN];
         hmac_key_enc.copy_from_slice(&cipher[key_len..key_len + SHA512_HMAC_KEYLEN]);
@@ -700,6 +716,13 @@ impl ZioCryptKey {
             return Err(ZfsError::MacVerificationFailed);
         }
         Ok(())
+    }
+}
+
+impl Drop for ZioCryptKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.master_key);
+        zeroize_bytes(&mut self.hmac_key);
     }
 }
 
