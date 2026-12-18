@@ -2,9 +2,9 @@
   "$comment": "Proof-hygiene ratchet. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Counts only go up; every approved escape needs a justification.",
   "counts": {
     "verus_proof_fns": 153,
-    "kani_harnesses": 182,
+    "kani_harnesses": 191,
     "loom_tests": 39,
-    "miri_tests": 687,
+    "miri_tests": 693,
     "miri_doctests": 21
   },
   "approved_escapes": [
@@ -115,6 +115,48 @@
     },
     {
       "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/bus_guardian.rs",
+      "code": "let state: [ChannelState; N] = core::array::from_fn(|i| { let st: ChannelState = kani::any(); kani::assume(st.used <= schedule.slots[i].budget); st });",
+      "count": 1,
+      "justification": "Reachable-state invariant: admit never lets a channel use more than its slot budget, so any_reachable only builds states the guardian can actually be in."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(a <= b && b <= c);",
+      "count": 1,
+      "justification": "Symmetry: the midpoint does not depend on reading order, so the three correct clocks are taken sorted and the faulty clock is placed last."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(babbler < 3);",
+      "count": 1,
+      "justification": "Input domain: the harness instantiates GuardianSchedule<3>, so a channel index is 0, 1 or 2."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(c.abs_diff(a) <= precision);",
+      "count": 1,
+      "justification": "Precondition: the property assumes the three correct clocks already lie within precision of each other."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(ch < 3);",
+      "count": 1,
+      "justification": "Input domain: the harness instantiates GuardianSchedule<3>, so a channel index is 0, 1 or 2."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(f <= usize::MAX / 3);",
+      "count": 1,
+      "justification": "Domain bound: the assertion computes 3 * f in usize; f above usize::MAX/3 would wrap, and tolerates already rejects every f >= MAX_CLOCKS."
+    },
+    {
+      "kind": "kani::assume",
       "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
       "code": "kani::assume(faulty < 4);",
       "count": 1,
@@ -123,9 +165,37 @@
     {
       "kind": "kani::assume",
       "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(faulty.count_ones() as usize <= f && faulty < (1 << N));",
+      "count": 1,
+      "justification": "Input domain: faulty is a bitmask of at most f clocks, and N is 4 or 7 so bits at or above N are not clock indices."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(g.channel(victim) == h.channel(victim));",
+      "count": 1,
+      "justification": "Precondition: the property is that two guardians agreeing on the victim channel produce the same outcome for that channel."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
       "code": "kani::assume(i < 3);",
       "count": 1,
       "justification": "Input domain: TMR has exactly three channels; the index addresses a 3-element array."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(local < 4);",
+      "count": 1,
+      "justification": "Input domain: the harness uses four readings, so local indexes that array."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(n <= 4 && !tolerates(n, f));",
+      "count": 1,
+      "justification": "Tractability bound and precondition: n is capped at 4 to keep the harness tractable, and !tolerates is the rejection case the property covers."
     },
     {
       "kind": "kani::assume",
@@ -144,9 +214,30 @@
     {
       "kind": "kani::assume",
       "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(schedule.is_ok());",
+      "count": 1,
+      "justification": "Precondition: GuardianSchedule::new rejects invalid windows; the harness only exercises schedules the constructor accepts."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(tolerates(N, f));",
+      "count": 1,
+      "justification": "Precondition: the FTM correctness property is only claimed when n >= 3f + 1 and n <= MAX_CLOCKS."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
       "code": "kani::assume(v < 4);",
       "count": 1,
       "justification": "Tractability bound: Restricts channel outputs to four symbolic values, enough to express every agree/disagree pattern of three voters."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-ftmr/src/kani_proofs.rs",
+      "code": "kani::assume(victim < 3);",
+      "count": 1,
+      "justification": "Input domain: the harness instantiates GuardianSchedule<3>, so a channel index is 0, 1 or 2."
     },
     {
       "kind": "kani::assume",

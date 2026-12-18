@@ -19,7 +19,8 @@ pub const MAX_CLOCKS: usize = 16;
 /// Returns `true` when `n` readings can mask `f` Byzantine clocks (`n >= 3f + 1`).
 #[inline]
 pub const fn tolerates(n: usize, f: usize) -> bool {
-    n != 0 && n <= MAX_CLOCKS && f <= (n - 1) / 3
+    // `f` is bounded first so `3 * f` cannot overflow.
+    n <= MAX_CLOCKS && f < MAX_CLOCKS && 3 * f < n
 }
 
 /// Floor of `(a + b) / 2` without overflow.

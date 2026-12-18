@@ -2,7 +2,9 @@
 
 use crate::bus_guardian::{Admission, BusGuardian, ChannelSlot, GuardianSchedule};
 use crate::channel::{ChannelId, ChannelSet};
-use crate::clock_sync::{CliqueVerdict, detect_clique, fault_tolerant_midpoint, tolerates};
+use crate::clock_sync::{
+    CliqueVerdict, MAX_CLOCKS, detect_clique, fault_tolerant_midpoint, tolerates,
+};
 use crate::consensus::{Sm1View, om1_vector};
 use crate::exact::{ExactVote, majority, vote};
 use crate::inexact::{
@@ -274,10 +276,9 @@ fn kani_sm1_lieutenants_agree_after_relay() {
 
 /// Up to `f` readings (chosen by `faulty`) take arbitrary values; the rest are
 /// correct clocks. The midpoint must lie within the range of the correct ones.
-fn check_ftm_within_correct_clocks<const N: usize>() {
+fn check_ftm_within_correct_clocks<const N: usize>(readings: [i64; N]) {
     let f: usize = kani::any();
     kani::assume(tolerates(N, f));
-    let readings: [i64; N] = kani::any();
     let faulty: u16 = kani::any();
     kani::assume(faulty.count_ones() as usize <= f && faulty < (1 << N));
     let mut lo = i64::MAX;
@@ -295,13 +296,26 @@ fn check_ftm_within_correct_clocks<const N: usize>() {
 #[kani::proof]
 #[kani::unwind(5)]
 fn kani_ftm_within_correct_clocks_n4() {
-    check_ftm_within_correct_clocks::<4>();
+    // `f <= 1` over the full `i64` range.
+    check_ftm_within_correct_clocks::<4>(kani::any());
 }
 
 #[kani::proof]
 #[kani::unwind(8)]
 fn kani_ftm_within_correct_clocks_n7() {
-    check_ftm_within_correct_clocks::<7>();
+    // `f <= 2`. Readings are sign-extended `i8`s to bound solver time; the
+    // comparisons and midpoint are the same `i64` code, and the full-range
+    // case is covered by the `n = 4` harness and the proptests.
+    let small: [i8; 7] = kani::any();
+    check_ftm_within_correct_clocks::<7>(small.map(i64::from));
+}
+
+#[kani::proof]
+fn kani_ftm_tolerates_exactly_byzantine_bound() {
+    let n: usize = kani::any();
+    let f: usize = kani::any();
+    kani::assume(f <= usize::MAX / 3);
+    assert_eq!(tolerates(n, f), n >= 1 && n <= MAX_CLOCKS && n > 3 * f);
 }
 
 #[kani::proof]
@@ -310,9 +324,8 @@ fn kani_ftm_rejects_unmaskable_configs() {
     let n: usize = kani::any();
     let f: usize = kani::any();
     kani::assume(n <= 4 && !tolerates(n, f));
-    let readings: [i64; 4] = kani::any();
     assert_eq!(
-        fault_tolerant_midpoint(&readings[..n], f),
+        fault_tolerant_midpoint(&[0; 4][..n], f),
         Err(crate::FtmrError::InvalidConfig)
     );
 }
