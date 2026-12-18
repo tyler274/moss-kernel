@@ -5,6 +5,7 @@ use std::{
     thread,
 };
 
+mod drm_prime;
 mod epoll;
 mod fault_policy;
 #[cfg(target_arch = "aarch64")]

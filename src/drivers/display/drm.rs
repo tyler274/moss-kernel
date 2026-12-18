@@ -10,7 +10,7 @@ use libkernel::fs::attr::FilePermissions;
 use libkernel::memory::PAGE_SIZE;
 use libkernel::memory::address::{TUA, UA};
 
-use crate::drivers::display::system_display;
+use crate::drivers::display::{dma_buf, system_display};
 use crate::drivers::fs::dev::devfs;
 use crate::drivers::init::PlatformBus;
 use crate::drivers::{CharDriver, DriverManager, OpenableDevice, ReservedMajors};
@@ -21,6 +21,8 @@ use crate::memory::shared_anon::SharedAnon;
 use crate::memory::uaccess::{
     UserCopyable, copy_from_user, copy_to_user, copy_to_user_slice, validate_user_buf,
 };
+use crate::process::fd_table::{Fd, FdFlags};
+use crate::sched::current_work;
 use crate::sync::SpinLock;
 use libkernel_security::{SecurityError, toctou::SingleFetchGuard};
 
@@ -30,12 +32,17 @@ const DRM_IOCTL_GEM_FLINK: usize = 0xC008_640A;
 const DRM_IOCTL_GEM_OPEN: usize = 0xC010_640B;
 const DRM_IOCTL_GET_CAP: usize = 0xC010_640C;
 const DRM_IOCTL_SET_CLIENT_CAP: usize = 0x4010_640D;
+const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C_642D;
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: usize = 0xC00C_642E;
 const DRM_IOCTL_MODE_GETRESOURCES: usize = 0xC040_64A0;
 const DRM_IOCTL_MODE_CREATE_DUMB: usize = 0xC020_64B2;
 const DRM_IOCTL_MODE_MAP_DUMB: usize = 0xC010_64B3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: usize = 0xC004_64B4;
 
 const DRM_CAP_DUMB_BUFFER: u64 = 1;
+const DRM_CAP_PRIME: u64 = 5;
+const DRM_PRIME_CAP_IMPORT: u64 = 1;
+const DRM_PRIME_CAP_EXPORT: u64 = 2;
 const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 6;
 
 const DEFAULT_CRTC_ID: u32 = 100;
@@ -45,6 +52,10 @@ const DEFAULT_ENCODER_ID: u32 = 300;
 /// Bound per-fd dumb buffer allocations and single buffer size to prevent OOM.
 const MAX_DUMB_BUFFERS_PER_FD: usize = 256;
 const MAX_DUMB_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `DRM_CLOEXEC` and `DRM_RDWR`, the only flags `PRIME_HANDLE_TO_FD` accepts.
+const DRM_CLOEXEC: u32 = OpenFlags::O_CLOEXEC.bits();
+const DRM_RDWR: u32 = OpenFlags::O_RDWR.bits();
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -133,6 +144,14 @@ struct DrmGemOpen {
     size: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
 const _: () = {
     assert!(size_of::<DrmVersion>() == 64);
     assert!(align_of::<DrmVersion>() == 8);
@@ -144,6 +163,7 @@ const _: () = {
     assert!(size_of::<DrmGemClose>() == 8);
     assert!(size_of::<DrmGemFlink>() == 8);
     assert!(size_of::<DrmGemOpen>() == 16);
+    assert!(size_of::<DrmPrimeHandle>() == 12);
 };
 
 // SAFETY: Every DRM ABI struct above is `#[repr(C)]`, `Copy`, and plain data.
@@ -156,6 +176,7 @@ unsafe impl UserCopyable for DrmModeDestroyDumb {}
 unsafe impl UserCopyable for DrmGemClose {}
 unsafe impl UserCopyable for DrmGemFlink {}
 unsafe impl UserCopyable for DrmGemOpen {}
+unsafe impl UserCopyable for DrmPrimeHandle {}
 
 struct DumbBuffer {
     map_offset: u64,
@@ -174,6 +195,33 @@ impl DrmFileOps {
             next_handle: 1,
             dumb_buffers: SpinLock::new(BTreeMap::new()),
         }
+    }
+
+    /// Adds `backing` under a fresh handle with its own fake `mmap` offset.
+    fn insert_buffer(&mut self, size: u64, backing: Arc<SharedAnon>) -> Result<u32> {
+        let mut buffers = self.dumb_buffers.lock_save_irq();
+        if buffers.len() >= MAX_DUMB_BUFFERS_PER_FD {
+            return Err(KernelError::NoMemory);
+        }
+        for _ in 0..=MAX_DUMB_BUFFERS_PER_FD {
+            let cand = self.next_handle;
+            self.next_handle = self.next_handle.wrapping_add(1).max(1);
+            if cand != 0 && !buffers.contains_key(&cand) {
+                // Allocate a unique page-aligned fake offset per dumb buffer handle
+                // so multiple simultaneous `mmap(fd, ..., offset)` regions never collide.
+                let map_offset = (cand as u64) << 28;
+                buffers.insert(
+                    cand,
+                    DumbBuffer {
+                        map_offset,
+                        size,
+                        backing,
+                    },
+                );
+                return Ok(cand);
+            }
+        }
+        Err(KernelError::NoMemory)
     }
 }
 
@@ -269,6 +317,7 @@ impl FileOps for DrmFileOps {
                 .consume();
                 cap.value = match cap.capability {
                     DRM_CAP_DUMB_BUFFER | DRM_CAP_TIMESTAMP_MONOTONIC => 1,
+                    DRM_CAP_PRIME => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
                     _ => 0,
                 };
                 copy_to_user(TUA::<DrmGetCap>::from_value(argp), cap).await?;
@@ -340,6 +389,83 @@ impl FileOps for DrmFileOps {
                 req.handle = req.name;
                 req.size = size;
                 copy_to_user(TUA::<DrmGemOpen>::from_value(argp), req).await?;
+                Ok(0)
+            }
+            DRM_IOCTL_PRIME_HANDLE_TO_FD => {
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmPrimeHandle>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.handle == 0 || r.flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let (backing, size) = self
+                    .dumb_buffers
+                    .lock_save_irq()
+                    .get(&req.handle)
+                    .map(|b| (b.backing.clone(), b.size))
+                    .ok_or(FsError::NotFound)?;
+                let mut open_flags = if req.flags & DRM_RDWR != 0 {
+                    OpenFlags::O_RDWR
+                } else {
+                    OpenFlags::O_RDONLY
+                };
+                let fd_flags = if req.flags & DRM_CLOEXEC != 0 {
+                    open_flags |= OpenFlags::O_CLOEXEC;
+                    FdFlags::CLOEXEC
+                } else {
+                    FdFlags::empty()
+                };
+                let file = dma_buf::export(backing, size, open_flags);
+                let task = current_work();
+                let fd = task
+                    .fd_table
+                    .lock_save_irq()
+                    .insert_with_flags(file, fd_flags)?;
+                req.fd = fd.as_raw();
+                if let Err(e) = copy_to_user(TUA::<DrmPrimeHandle>::from_value(argp), req).await {
+                    let _ = task.fd_table.lock_save_irq().remove(fd);
+                    return Err(e);
+                }
+                Ok(0)
+            }
+            DRM_IOCTL_PRIME_FD_TO_HANDLE => {
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmPrimeHandle>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let file = current_work()
+                    .fd_table
+                    .lock_save_irq()
+                    .get(Fd(req.fd))
+                    .ok_or(KernelError::BadFd)?;
+                let buf = dma_buf::lookup(&file).ok_or(KernelError::InvalidValue)?;
+                drop(file);
+                // Importing the same pages again returns the existing handle.
+                let existing = self
+                    .dumb_buffers
+                    .lock_save_irq()
+                    .iter()
+                    .find(|(_, b)| Arc::ptr_eq(&b.backing, buf.backing()))
+                    .map(|(&handle, _)| handle);
+                let (handle, created) = match existing {
+                    Some(handle) => (handle, false),
+                    None => (self.insert_buffer(buf.size(), buf.backing().clone())?, true),
+                };
+                req.handle = handle;
+                if let Err(e) = copy_to_user(TUA::<DrmPrimeHandle>::from_value(argp), req).await {
+                    if created {
+                        self.dumb_buffers.lock_save_irq().remove(&handle);
+                    }
+                    return Err(e);
+                }
                 Ok(0)
             }
             DRM_IOCTL_MODE_GETRESOURCES => {
@@ -420,38 +546,7 @@ impl FileOps for DrmFileOps {
                 let backing = Arc::new(SharedAnon::new());
                 backing.truncate(aligned_size as usize);
 
-                let handle = {
-                    let mut buffers = self.dumb_buffers.lock_save_irq();
-                    if buffers.len() >= MAX_DUMB_BUFFERS_PER_FD {
-                        Err(KernelError::NoMemory)
-                    } else {
-                        let mut found = 0u32;
-                        for _ in 0..=MAX_DUMB_BUFFERS_PER_FD {
-                            let cand = self.next_handle;
-                            self.next_handle = self.next_handle.wrapping_add(1).max(1);
-                            if cand != 0 && !buffers.contains_key(&cand) {
-                                found = cand;
-                                break;
-                            }
-                        }
-                        if found == 0 {
-                            Err(KernelError::NoMemory)
-                        } else {
-                            // Allocate a unique page-aligned fake offset per dumb buffer handle
-                            // so multiple simultaneous `mmap(fd, ..., offset)` regions never collide.
-                            let map_offset = (found as u64) << 28;
-                            buffers.insert(
-                                found,
-                                DumbBuffer {
-                                    map_offset,
-                                    size: aligned_size,
-                                    backing,
-                                },
-                            );
-                            Ok(found)
-                        }
-                    }
-                }?;
+                let handle = self.insert_buffer(aligned_size, backing)?;
 
                 req.handle = handle;
                 req.pitch = pitch;
