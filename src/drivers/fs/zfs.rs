@@ -654,10 +654,15 @@ impl MossZfsFilesystem {
                     wkey
                 }
                 Err(err) => {
-                    // The key failed to unwrap the on-disk DSL crypto key, so it is wrong
-                    // for this pool: drop it, as `zfs load-key` would have refused it.
-                    // Object-set MAC failures below point at the data and keep the key.
-                    if matches!(err, ZfsError::MacVerificationFailed) && !k.authenticated {
+                    // The key failed to unwrap this dataset's DSL crypto key. When it was
+                    // loaded for this very dataset it is wrong: drop it, as `zfs load-key`
+                    // would have refused it. A key loaded for an ancestor may belong to a
+                    // different encryption root, so it is kept. Object-set MAC failures
+                    // below point at the data and keep the key too.
+                    if matches!(err, ZfsError::MacVerificationFailed)
+                        && !k.authenticated
+                        && *root == dataset_name
+                    {
                         evict_unauthenticated_key(root, k);
                     }
                     return Err(zfs_err_to_kernel(err));
