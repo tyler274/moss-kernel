@@ -26,6 +26,7 @@ members = [
     "crates/libkernel-ttd",
     "crates/libkernel-vmm",
     "crates/libkernel-perf",
+    "crates/libkernel-rdma",
     "crates/moss-ttd",
     "crates/moss-ostd",
     "libkernel",

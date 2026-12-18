@@ -49,7 +49,7 @@ jobs:
           -p libkernel-sync -p libkernel-memory -p libkernel-arch
           -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32
           -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm
-          -p libkernel-perf -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p moss-ostd -p libkernel
+          -p libkernel-perf -p libkernel-rdma -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p moss-ostd -p libkernel
           --target x86_64-unknown-linux-gnu
           --all-features --all-targets -- -D warnings
 
@@ -62,7 +62,7 @@ jobs:
             -p libkernel-sync -p libkernel-memory -p libkernel-arch \
             -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32 \
             -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm \
-            -p libkernel-perf -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p moss-ostd -p libkernel -p moss-uefi \
+            -p libkernel-perf -p libkernel-rdma -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p moss-ostd -p libkernel -p moss-uefi \
             --all-features --target x86_64-unknown-linux-gnu
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu arm64
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu x86_64
@@ -99,7 +99,7 @@ jobs:
             libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
             libkernel-sync libkernel-memory libkernel-arch \
             libkernel-vfs libkernel-fs-ext4 libkernel-fs-fat32 \
-            libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf \
+            libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf libkernel-rdma \
             libkernel-riscv64 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd moss-ostd
           do
             cargo check -p "$pkg" --no-default-features --target x86_64-unknown-none
@@ -120,7 +120,7 @@ jobs:
             libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
             libkernel-sync libkernel-arch \
             libkernel-fs-ext4 libkernel-fs-fat32 \
-            libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf \
+            libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf libkernel-rdma \
             libkernel-riscv64 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd moss-ttd moss-ostd libkernel
           do
             cargo test -p "$pkg" --target x86_64-unknown-linux-gnu
@@ -279,6 +279,7 @@ jobs:
           cargo kani --package libkernel-fs-squashfs
           cargo kani --package libkernel-vmm
           cargo kani --package libkernel-perf
+          cargo kani --package libkernel-rdma
           cargo kani --package libkernel-ttd
           cargo kani --package libkernel-security
           cargo kani --package libkernel-rt
@@ -324,13 +325,13 @@ jobs:
           RUSTFLAGS: "--cfg loom"
           LOOM_MAX_PREEMPTIONS: "2"
         run: |
-          cargo test --target x86_64-unknown-linux-gnu --release -p libkernel-sync -p libkernel-cpu -p libkernel-memory --all-features -p libkernel-proc-vm -p libkernel-arch -p libkernel-vmm -p libkernel-perf -p libkernel-rt -p libkernel-ftmr --lib loom_tests
+          cargo test --target x86_64-unknown-linux-gnu --release -p libkernel-sync -p libkernel-cpu -p libkernel-memory --all-features -p libkernel-proc-vm -p libkernel-arch -p libkernel-vmm -p libkernel-perf -p libkernel-rdma -p libkernel-rt -p libkernel-ftmr --lib loom_tests
 
       - name: Run Miri Tree Borrows checks (sync, cpu, proc-vm, memory, arch, vmm, pci, vfs, fs, perf)
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
         run: |
-          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm -p libkernel-pci -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-perf
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm -p libkernel-pci -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-perf -p libkernel-rdma
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-vmm -- --skip proptest_tests
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-arch
           cargo miri test --target x86_64-unknown-linux-gnu -p moss-ostd

@@ -839,6 +839,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-rdma"
+version = "0.2.2"
+dependencies = [
+ "bitflags 2.11.1",
+ "elymalloc-core",
+ "libkernel-security",
+ "loom",
+ "proptest",
+]
+
+[[package]]
 name = "libkernel-riscv64"
 version = "0.2.2"
 dependencies = [

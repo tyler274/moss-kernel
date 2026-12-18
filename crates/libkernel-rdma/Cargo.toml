@@ -1,0 +1,20 @@
+[package]
+name = "libkernel-rdma"
+version = "0.2.2"
+edition = "2024"
+description = "Pure-safe no_std RDMA control plane: acyclic verbs resource DAG, revoke-before-free DMA pin state machine, checked SGE bounds, and partition pin quotas for Moss"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+elymalloc-core = { git = "https://github.com/tyler274/ElyMalloc.git", branch = "main3", default-features = false, features = ["kernel"] }
+libkernel-security = { path = "../libkernel-security" }
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
+[lints]
+workspace = true
