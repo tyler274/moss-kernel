@@ -265,3 +265,75 @@ fn kani_copy_once_slice_and_guard_no_overread() {
         assert!(validated.is_err());
     }
 }
+
+fn any_rights() -> crate::capsicum::Rights {
+    let bits: u64 = kani::any();
+    kani::assume(bits & !crate::capsicum::Rights::ALL.bits() == 0);
+    crate::capsicum::Rights::from_bits(bits).unwrap()
+}
+
+#[kani::proof]
+fn kani_capsicum_rights_never_increase() {
+    use crate::capsicum::{CapError, FdRights};
+
+    let mut fd = FdRights::UNLIMITED;
+    let first = any_rights();
+    let _ = fd.limit(first);
+    let before = fd;
+    let res = fd.limit(any_rights());
+    assert!(before.rights().contains(fd.rights()));
+    if res.is_err() {
+        assert_eq!(res, Err(CapError::NotCapable));
+        assert_eq!(fd, before);
+    }
+    let needed = any_rights();
+    if fd.check(needed).is_ok() {
+        assert!(before.check(needed).is_ok());
+        assert!(first.contains(needed));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_capsicum_ioctl_list_never_grows() {
+    use crate::capsicum::{CapError, FdRights, IoctlList};
+
+    let a: [u32; 2] = kani::any();
+    let b: [u32; 2] = kani::any();
+    let mut fd = FdRights::UNLIMITED;
+    fd.limit_ioctls(IoctlList::new(&a).unwrap()).unwrap();
+    let res = fd.limit_ioctls(IoctlList::new(&b).unwrap());
+    let cmd: u32 = kani::any();
+    if fd.check_ioctl(cmd as usize).is_ok() {
+        assert!(a.contains(&cmd));
+        if res.is_ok() {
+            assert!(b.contains(&cmd));
+        }
+    }
+    if res.is_err() {
+        assert_eq!(res, Err(CapError::NotCapable));
+        // The failed limit left the first list in place.
+        assert!(fd.check_ioctl(a[0] as usize).is_ok());
+        assert!(fd.check_ioctl(a[1] as usize).is_ok());
+    }
+}
+
+#[kani::proof]
+fn kani_capsicum_mode_is_one_way() {
+    use crate::capsicum::{CapError, CapMode};
+
+    let mut mode = CapMode::default();
+    let enter_first: bool = kani::any();
+    if enter_first {
+        mode.enter();
+    }
+    let entered_again: bool = kani::any();
+    if entered_again {
+        mode.enter();
+    }
+    if enter_first || entered_again {
+        assert_eq!(mode.check_global(), Err(CapError::CapMode));
+    } else {
+        assert!(mode.check_global().is_ok());
+    }
+}

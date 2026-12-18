@@ -1,5 +1,6 @@
 //! Pure-safe `#![no_std]` exploit-mitigation & security policy primitives
 //! for Moss (`M7.8e` / `M9`):
+//! - [`capsicum`]: per-descriptor rights and one-way capability mode.
 //! - [`uaccess`]: fail-closed canonical userspace slice & `iovec` validation.
 //! - [`ptrace`]: Linux `ptrace_may_access` & `INTEGRITY` partition confinement.
 //! - [`mitigations`]: `kptr_restrict` scrubbing & x86_64/Zen 5 CPU mitigations.
@@ -10,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod capsicum;
 pub mod landlock;
 pub mod mitigations;
 pub mod ptrace;
