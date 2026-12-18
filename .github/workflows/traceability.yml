@@ -1,0 +1,38 @@
+name: traceability
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read # Needed to checkout the repository.
+  pull-requests: read # Needed to read the PR body and commits.
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number }}"
+  cancel-in-progress: true
+
+jobs:
+  traceability:
+    name: Tier 0 — PR traceability and AI attribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Self-test the checker
+        run: ./scripts/check-traceability.sh self-test
+
+      - name: Check PR body and commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.body // ""' > "${RUNNER_TEMP}/pr-body"
+          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/commits" \
+            --jq '.[] | "commit \(.sha)\n\(.commit.message)\n"' > "${RUNNER_TEMP}/pr-commits"
+          ./scripts/check-traceability.sh check "${RUNNER_TEMP}/pr-body" "${RUNNER_TEMP}/pr-commits"
