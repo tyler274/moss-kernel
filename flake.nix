@@ -12,9 +12,9 @@
         pkgs = import nixpkgs { inherit system; };
         toolchain = fenix.packages.${system}.fromToolchainFile {
           file = ./rust-toolchain.toml;
-          sha256 = "sha256-gIs/sWVA0osI/I+duBKhKaExKdVBPNswYHoS7H+gljI=";
+          sha256 = "sha256-9Alz7xA0ix2/fkXdzESZrX4Vuf44OkzfXAM89Tp8xvA=";
         };
-        shell = pkgs.mkShell {
+        shell = pkgs.mkShell ({
           buildInputs = with pkgs; [
             binutils
             dosfstools
@@ -22,16 +22,26 @@
             just
             jq
             lld
+            mtools
+            parted
             pkg-config
             python3
+            python3Packages.virt-firmware
             pkgsCross.aarch64-embedded.stdenv.cc
             pkgsCross.aarch64-embedded.stdenv.cc.bintools
             qemu
+            sbsigntool
+            swtpm
             toolchain
             minicom
             wget
           ];
-        };
+        }
+        # scripts/verify_uefi_secureboot.sh boots x86_64 q35 with this Secure Boot firmware.
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          OVMF_CODE_PATH = "${pkgs.OVMFFull.fd}/FV/OVMF_CODE.fd";
+          OVMF_VARS_PATH = "${pkgs.OVMFFull.fd}/FV/OVMF_VARS.fd";
+        });
       in
       {
         devShells.default = shell;

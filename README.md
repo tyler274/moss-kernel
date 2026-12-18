@@ -113,6 +113,10 @@ brew install qemu wget jq e2fsprogs just
 nix develop
 ```
 
+The dev shell provides QEMU for aarch64, x86_64 and riscv64 (with OpenSBI), plus `swtpm` and the
+signing tools. On `x86_64-linux` it also sets `OVMF_CODE_PATH` and `OVMF_VARS_PATH` to Secure Boot
+OVMF for `scripts/verify_uefi_secureboot.sh`.
+
 ### Running via QEMU
 
 To build the kernel and launch it in QEMU:

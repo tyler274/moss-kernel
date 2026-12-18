@@ -59,7 +59,6 @@ detect_ovmf() {
         "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
         "/usr/share/OVMF/OVMF_CODE.secboot.fd:/usr/share/OVMF/OVMF_VARS.fd"
         "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd"
-        "/run/libvirt/nix-ovmf/OVMF_CODE.fd:/run/libvirt/nix-ovmf/OVMF_VARS.fd"
     )
     local pair code vars
     for pair in "${pairs[@]}"; do
@@ -71,7 +70,7 @@ detect_ovmf() {
             return 0
         fi
     done
-    echo "ERROR: set OVMF_CODE_PATH and OVMF_VARS_PATH to Secure Boot OVMF firmware" >&2
+    echo "ERROR: run inside 'nix develop' or set OVMF_CODE_PATH and OVMF_VARS_PATH to Secure Boot OVMF firmware" >&2
     exit 1
 }
 
