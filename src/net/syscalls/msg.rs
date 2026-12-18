@@ -1,6 +1,5 @@
 //! Linux `sendmsg(2)` / `recvmsg(2)` with `AF_UNIX` `SCM_RIGHTS` FD passing.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
@@ -10,13 +9,13 @@ use libkernel::{
 };
 
 use crate::{
-    fs::{open_file::OpenFile, syscalls::iov::IoVec},
+    fs::syscalls::iov::IoVec,
     memory::uaccess::{
         UserCopyable, copy_from_user, copy_from_user_slice, copy_obj_array_from_user, copy_to_user,
         copy_to_user_slice,
     },
     net::sops::{RecvFlags, SendFlags},
-    process::fd_table::{Fd, FdFlags},
+    process::fd_table::{Fd, FdFlags, PassedFd},
     sched::syscall_ctx::ProcessCtx,
 };
 
@@ -76,7 +75,7 @@ const fn cmsg_align(len: usize) -> usize {
     (len + size_of::<usize>() - 1) & !(size_of::<usize>() - 1)
 }
 
-fn parse_scm_rights(ctx: &ProcessCtx, control: &[u8]) -> Result<Vec<Arc<OpenFile>>> {
+fn parse_scm_rights(ctx: &ProcessCtx, control: &[u8]) -> Result<Vec<PassedFd>> {
     let mut rights = Vec::new();
     let mut offset = 0usize;
     let hdr_len = cmsg_align(size_of::<UserCMsgHdr>());
@@ -103,8 +102,7 @@ fn parse_scm_rights(ctx: &ProcessCtx, control: &[u8]) -> Result<Vec<Arc<OpenFile
             let fd_table = ctx.shared().fd_table.lock_save_irq();
             for &chunk in data.as_chunks::<{ size_of::<i32>() }>().0 {
                 let raw_fd = i32::from_ne_bytes(chunk);
-                let file = fd_table.get(Fd(raw_fd)).ok_or(KernelError::BadFd)?;
-                rights.push(file);
+                rights.push(fd_table.get_passed(Fd(raw_fd))?);
             }
         }
 
@@ -260,7 +258,7 @@ pub async fn sys_recvmsg(
             {
                 let mut fd_table = ctx.shared().fd_table.lock_save_irq();
                 for f in rights.into_iter().take(fit_count) {
-                    match fd_table.insert_with_flags(f, fd_flags) {
+                    match fd_table.insert_passed(f, fd_flags) {
                         Ok(new_fd) => installed_fds.push(new_fd.as_raw()),
                         Err(_) => {
                             out_flags |= MSG_CTRUNC;

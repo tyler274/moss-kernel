@@ -217,3 +217,73 @@ fn test_capsicum_cap_enter() {
 }
 
 register_test!(test_capsicum_cap_enter);
+
+fn test_capsicum_scm_rights_keeps_rights() {
+    fs::write("/tmp/cap-scm", b"z").unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/tmp/cap-scm")
+        .unwrap();
+    let fd = file.as_raw_fd();
+    // SAFETY: every buffer passed to the kernel outlives the call, and the
+    // control buffer is sized with `CMSG_SPACE` for one descriptor.
+    unsafe {
+        assert_eq!(prctl(PR_MOSS_CAP_RIGHTS_LIMIT, fd as u64, CAP_READ, 0), 0);
+        let mut sv = [0i32; 2];
+        assert_eq!(
+            libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()),
+            0
+        );
+
+        let space = libc::CMSG_SPACE(size_of::<i32>() as u32) as usize;
+        let mut ctrl = vec![0u8; space];
+        let mut byte = [b'x'];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut msg: libc::msghdr = core::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<i32>() as u32) as _;
+        libc::CMSG_DATA(cmsg).cast::<i32>().write_unaligned(fd);
+        assert_eq!(libc::sendmsg(sv[0], &msg, 0), 1);
+
+        let mut rctrl = vec![0u8; space];
+        let mut rbyte = [0u8];
+        let mut riov = libc::iovec {
+            iov_base: rbyte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut rmsg: libc::msghdr = core::mem::zeroed();
+        rmsg.msg_iov = &mut riov;
+        rmsg.msg_iovlen = 1;
+        rmsg.msg_control = rctrl.as_mut_ptr().cast();
+        rmsg.msg_controllen = space as _;
+        assert_eq!(libc::recvmsg(sv[1], &mut rmsg, 0), 1);
+        let rcmsg = libc::CMSG_FIRSTHDR(&rmsg);
+        assert!(!rcmsg.is_null());
+        let got = libc::CMSG_DATA(rcmsg).cast::<i32>().read_unaligned();
+        assert!(got >= 0 && got != fd);
+
+        assert_eq!(
+            prctl(PR_MOSS_CAP_RIGHTS_GET, got as u64, 0, 0) as u64,
+            CAP_READ
+        );
+        assert_eq!(libc::write(got, c"w".as_ptr().cast(), 1), -1);
+        assert_eq!(errno(), ENOTCAPABLE);
+        for fd in [got, sv[0], sv[1]] {
+            assert_eq!(libc::close(fd), 0);
+        }
+    }
+    drop(file);
+    fs::remove_file("/tmp/cap-scm").unwrap();
+}
+
+register_test!(test_capsicum_scm_rights_keeps_rights);

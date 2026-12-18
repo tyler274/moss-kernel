@@ -1,7 +1,8 @@
 use crate::fs::fops::FileOps;
-use crate::fs::open_file::{FileCtx, OpenFile};
+use crate::fs::open_file::FileCtx;
 use crate::net::{ShutdownHow, SockAddr};
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use crate::process::fd_table::PassedFd;
+use alloc::{boxed::Box, vec::Vec};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core::pin::Pin;
@@ -124,11 +125,11 @@ pub trait SocketOps: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    fn send_rights(&mut self, _rights: Vec<Arc<OpenFile>>) -> libkernel::error::Result<()> {
+    fn send_rights(&mut self, _rights: Vec<PassedFd>) -> libkernel::error::Result<()> {
         Err(KernelError::NotSupported)
     }
 
-    fn recv_rights(&mut self) -> Vec<Arc<OpenFile>> {
+    fn recv_rights(&mut self) -> Vec<PassedFd> {
         Vec::new()
     }
 

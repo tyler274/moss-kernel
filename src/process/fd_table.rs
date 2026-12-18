@@ -40,6 +40,14 @@ bitflags::bitflags! {
     }
 }
 
+/// A descriptor in flight over `SCM_RIGHTS`. The receiver gets the sender's
+/// rights, so passing a descriptor never widens them.
+#[derive(Clone)]
+pub struct PassedFd {
+    file: Arc<OpenFile>,
+    rights: FdRights,
+}
+
 #[derive(Clone)]
 pub struct FileDescriptorEntry {
     file: Arc<OpenFile>,
@@ -115,6 +123,28 @@ impl FileDescriptorTable {
             .and_then(|entry| entry.as_mut())
             .map(|entry| &mut entry.rights)
             .ok_or(KernelError::BadFd)
+    }
+
+    /// Takes `fd` for passing over `SCM_RIGHTS`, keeping its rights.
+    pub fn get_passed(&self, fd: Fd) -> Result<PassedFd> {
+        let entry = self.entry(fd).ok_or(KernelError::BadFd)?;
+        Ok(PassedFd {
+            file: entry.file.clone(),
+            rights: entry.rights,
+        })
+    }
+
+    /// Installs a descriptor received over `SCM_RIGHTS` with the rights it
+    /// was sent with.
+    pub fn insert_passed(&mut self, passed: PassedFd, flags: FdFlags) -> Result<Fd> {
+        let fd = self.find_free_fd()?;
+        let entry = FileDescriptorEntry {
+            file: passed.file,
+            flags,
+            rights: passed.rights,
+        };
+        let _ = self.try_insert_at(fd, entry)?;
+        Ok(fd)
     }
 
     fn entry(&self, fd: Fd) -> Option<&FileDescriptorEntry> {

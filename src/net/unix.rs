@@ -1,8 +1,9 @@
-use crate::fs::open_file::{FileCtx, OpenFile};
+use crate::fs::open_file::FileCtx;
 use crate::kernel::kpipe::KPipe;
 use crate::memory::uaccess::{copy_from_user_slice, copy_to_user_slice};
 use crate::net::sops::{RecvFlags, SendFlags};
 use crate::net::{SockAddr, SockAddrUn, SocketOps};
+use crate::process::fd_table::PassedFd;
 use crate::process::thread_group::signal::{InterruptResult, Interruptable};
 use crate::sync::{CondVar, OnceLock, SpinLock};
 use alloc::boxed::Box;
@@ -29,7 +30,7 @@ struct Message {
 struct UnixPipeChannel {
     pipe: KPipe,
     peer_closed: CondVar<bool>,
-    rights: SpinLock<VecDeque<Vec<Arc<OpenFile>>>>,
+    rights: SpinLock<VecDeque<Vec<PassedFd>>>,
 }
 
 impl UnixPipeChannel {
@@ -62,7 +63,7 @@ struct UnixDgramChannel {
     queue: SpinLock<VecDeque<Message>>,
     wakers: SpinLock<WakerSet>,
     peer_closed: CondVar<bool>,
-    rights: SpinLock<VecDeque<Vec<Arc<OpenFile>>>>,
+    rights: SpinLock<VecDeque<Vec<PassedFd>>>,
 }
 
 impl UnixDgramChannel {
@@ -107,7 +108,7 @@ impl Inbox {
         }
     }
 
-    fn push_rights(&self, fds: Vec<Arc<OpenFile>>) {
+    fn push_rights(&self, fds: Vec<PassedFd>) {
         if fds.is_empty() {
             return;
         }
@@ -117,7 +118,7 @@ impl Inbox {
         }
     }
 
-    fn pop_rights(&self) -> Vec<Arc<OpenFile>> {
+    fn pop_rights(&self) -> Vec<PassedFd> {
         match self {
             Inbox::Pipe(ch) => ch.rights.lock_save_irq().pop_front().unwrap_or_default(),
             Inbox::Datagram(ch) => ch.rights.lock_save_irq().pop_front().unwrap_or_default(),
@@ -641,7 +642,7 @@ impl SocketOps for UnixSocket {
         self.inbox.poll_read_ready()
     }
 
-    fn send_rights(&mut self, rights: Vec<Arc<OpenFile>>) -> Result<()> {
+    fn send_rights(&mut self, rights: Vec<PassedFd>) -> Result<()> {
         if *self.wr_shutdown.lock_save_irq() {
             return Err(KernelError::BrokenPipe);
         }
@@ -652,7 +653,7 @@ impl SocketOps for UnixSocket {
         Ok(())
     }
 
-    fn recv_rights(&mut self) -> Vec<Arc<OpenFile>> {
+    fn recv_rights(&mut self) -> Vec<PassedFd> {
         self.inbox.pop_rights()
     }
 
