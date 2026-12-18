@@ -4,8 +4,11 @@
 # Usage: scripts/proof-ratchet.sh [--update] [--json] [ROOT]
 #
 # Recomputes from the tree:
-#   escapes           Verus `assume(`/`admit(`/`external_body` and Kani
-#                     `kani::assume`/`kani::stub_verified` sites. Each one must
+#   escapes           Verus `assume(`/`admit(` (also path-qualified),
+#                     `#[verifier::external_body]`, `#[verifier::external]`
+#                     and `assume_specification`; Kani `kani::assume(`,
+#                     `kani::stub_verified`, `kani::stub(` and
+#                     `kani::any_where`. Matching is per line. Each one must
 #                     match an `approved_escapes` entry (file, kind, exact code,
 #                     count) with a real justification.
 #   verus_proof_fns   `proof fn` items in formal/verus.
@@ -77,6 +80,7 @@ list_sources() {
 # brace depth is tracked to know which items a cfg attribute removes from a
 # Miri build and which inline module a test lives in.
 scan() {
+    # shellcheck disable=SC2016 # the single-quoted text is an AWK program
     "${AWK}" -v verus_list="${work}/verus-files" '
         function jstr(s) {
             gsub(/\\/, "\\\\", s)
@@ -143,17 +147,31 @@ scan() {
             t = trim(line)
             if (t == "") next
 
-            # Proof escapes.
-            if (is_verus[FILENAME]) {
-                if (t ~ /(^|[^a-zA-Z0-9_:])(assume|admit)[[:space:]]*\(/)
-                    emit("escape", ",\"kind\":" jstr(t ~ /(^|[^a-zA-Z0-9_:])admit[[:space:]]*\(/ ? "verus::admit" : "verus::assume") ",\"code\":" jstr(t))
+            # Proof escapes, matched with spacing around :: removed. A bare
+            # assume( counts only in Verus sources; a path-qualified Verus
+            # one (builtin::, vstd::prelude::) counts everywhere.
+            if (index(t, "assume") || index(t, "admit") || index(t, "extern") || index(t, "kani")) {
+                u = t " "
+                gsub(/[ \t]*::[ \t]*/, "::", u)
+                v = u
+                gsub(/kani::assume/, "", v)
+                if (v ~ /(^|[^A-Za-z0-9_.:])(assume|admit)[ \t]*\(/ && is_verus[FILENAME] || v ~ /(builtin|vstd|prelude)::(assume|admit)[ \t]*\(/)
+                    emit("escape", ",\"kind\":" jstr(v ~ /(^|[^A-Za-z0-9_])admit[ \t]*\(/ ? "verus::admit" : "verus::assume") ",\"code\":" jstr(t))
+                if (u ~ /verifier(::|[ \t]*\([ \t]*)external_body[^A-Za-z0-9_]/)
+                    emit("escape", ",\"kind\":\"verus::external_body\",\"code\":" jstr(t))
+                else if (u ~ /verifier(::|[ \t]*\([ \t]*)external[^A-Za-z0-9_]/)
+                    emit("escape", ",\"kind\":\"verus::external\",\"code\":" jstr(t))
+                if (u ~ /(^|[^A-Za-z0-9_])assume_specification[^A-Za-z0-9_]/)
+                    emit("escape", ",\"kind\":\"verus::assume_specification\",\"code\":" jstr(t))
+                if (u ~ /kani::assume[ \t]*\(/)
+                    emit("escape", ",\"kind\":\"kani::assume\",\"code\":" jstr(t))
+                if (u ~ /kani::stub_verified/)
+                    emit("escape", ",\"kind\":\"kani::stub_verified\",\"code\":" jstr(t))
+                else if (u ~ /kani::stub[ \t]*\(/)
+                    emit("escape", ",\"kind\":\"kani::stub\",\"code\":" jstr(t))
+                if (u ~ /kani::any_where/)
+                    emit("escape", ",\"kind\":\"kani::any_where\",\"code\":" jstr(t))
             }
-            if (t ~ /verifier(::|[ \t]*\([ \t]*)external_body/)
-                emit("escape", ",\"kind\":\"verus::external_body\",\"code\":" jstr(t))
-            if (t ~ /kani::assume[[:space:]]*\(/)
-                emit("escape", ",\"kind\":\"kani::assume\",\"code\":" jstr(t))
-            if (t ~ /kani::stub_verified/)
-                emit("escape", ",\"kind\":\"kani::stub_verified\",\"code\":" jstr(t))
 
             # Proof and test counts.
             if (in_formal && t ~ /(^|[^a-zA-Z0-9_])proof[[:space:]]+fn[[:space:]]/) emit("verus_proof_fn", "")

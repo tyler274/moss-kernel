@@ -2,9 +2,9 @@
   "$comment": "Proof-hygiene ratchet. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Counts only go up; every approved escape needs a justification.",
   "counts": {
     "verus_proof_fns": 153,
-    "kani_harnesses": 175,
+    "kani_harnesses": 177,
     "loom_tests": 37,
-    "miri_tests": 637
+    "miri_tests": 643
   },
   "forbid_unsafe": {
     "crates": 21,
@@ -381,6 +381,13 @@
     {
       "kind": "kani::assume",
       "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(pages >= 2 && pages <= 16 && cut >= 1 && cut < pages);",
+      "count": 1,
+      "justification": "Precondition: A split needs at least two pages and a cut strictly inside the VMA; the 16-page cap is a tractability bound."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
       "code": "kani::assume(size > 0 && size <= 0x1000_0000);",
       "count": 1,
       "justification": "Tractability bound: VMAs are non-empty; the 256 MiB bound keeps the model tractable and the bounds check is size-independent."
@@ -398,6 +405,27 @@
       "code": "kani::assume(start_raw.checked_add(size).is_some());",
       "count": 1,
       "justification": "Precondition: VMA construction rejects regions whose end would overflow."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(vma.overlaps(seal));",
+      "count": 1,
+      "justification": "Precondition: seal_split documents that vma must overlap seal, and mseal only calls it on VMAs that intersect the sealed range."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(vma_pages >= 1 && vma_pages <= 16 && seal_pages >= 1 && seal_pages <= 16);",
+      "count": 1,
+      "justification": "Tractability bound: VMAs and mseal ranges are non-empty (mseal rejects len 0); 16 pages covers every left/middle/right overlap shape."
+    },
+    {
+      "kind": "kani::assume",
+      "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
+      "code": "kani::assume(vma_start <= 64 && seal_start <= 64);",
+      "count": 1,
+      "justification": "Tractability bound: Keeps both regions inside a 64-page window so CBMC stays small; seal_split is translation-invariant, so the split rule does not depend on absolute addresses."
     },
     {
       "kind": "kani::assume",
