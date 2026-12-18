@@ -801,20 +801,39 @@ fn test_cache_exclusive_partition_flag() {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EINVAL)
         );
-        // With no L3 CBM assigned there is nothing to conflict with.
-        assert_eq!(
-            libc::syscall(
-                libc::SYS_prctl,
-                PR_MOSS_SET_CACHE_EXCLUSIVE,
-                1u64,
-                0u64,
-                0u64,
-                0u64
-            ),
-            0
+        // Exclusivity is only admitted where CAT can enforce it (bare metal, one
+        // L3 domain). Guests, multi-domain hosts and machines without CAT fail
+        // closed with EOPNOTSUPP and leave the flag clear.
+        let report = std::fs::read_to_string("/proc/kdebug").expect("read /proc/kdebug");
+        let enforceable = report.contains("cat: enforce=single-domain-untested");
+        assert!(
+            enforceable
+                || report.contains("cat: enforce=none")
+                || report.contains("cat: enforce=guest")
+                || report.contains("cat: enforce=local-domain"),
+            "{report}"
+        );
+        let ret = libc::syscall(
+            libc::SYS_prctl,
+            PR_MOSS_SET_CACHE_EXCLUSIVE,
+            1u64,
+            0u64,
+            0u64,
+            0u64,
         );
         let report = std::fs::read_to_string("/proc/kdebug").expect("read /proc/kdebug");
-        assert!(report.contains("cache_excl=true"), "{report}");
+        if enforceable {
+            // With no L3 CBM assigned there is nothing to conflict with.
+            assert_eq!(ret, 0);
+            assert!(report.contains("cache_excl=true"), "{report}");
+        } else {
+            assert_eq!(ret, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EOPNOTSUPP)
+            );
+            assert!(!report.contains("cache_excl=true"), "{report}");
+        }
         assert_eq!(
             libc::syscall(
                 libc::SYS_prctl,

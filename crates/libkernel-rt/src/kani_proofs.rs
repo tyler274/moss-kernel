@@ -166,8 +166,8 @@ fn kani_fault_policy_quarantine_is_monotone() {
 
 mod rt_m8_1 {
     use crate::cache_partition::{
-        CatCapabilities, CatPlan, CatRequest, ColourPlan, ColourRequest, Criticality, LlcGeometry,
-        WayMask,
+        CatCapabilities, CatEnforcement, CatPlan, CatRequest, ClosMasks, ClosMember, ClosRequest,
+        ColourPlan, ColourRequest, Criticality, LlcGeometry, WayMask,
     };
     use crate::memguard::{CoreBudget, CoreRegulator, MemGuardConfig, Regulation};
     use crate::multicore::{CoreBinding, CoreMask, CoreWindow, MultiCoreSchedule};
@@ -226,6 +226,60 @@ mod rt_m8_1 {
                     && w.cores.contains(core)
                     && w.start_ns <= t
                     && t < w.end_ns));
+            }
+        }
+    }
+
+    /// An admitted safety CLOS never overlaps `CLOS 0` or another member's CLOS,
+    /// and nothing is admitted as safety where CAT cannot enforce it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_clos_admission_safety_exclusive() {
+        let caps = CatCapabilities {
+            cbm_len: 8,
+            num_clos: 4,
+            contiguous_cbm: kani::any(),
+            cdp: false,
+        };
+        let enforcement = match kani::any::<u8>() % 4 {
+            0 => CatEnforcement::Unavailable,
+            1 => CatEnforcement::Guest,
+            2 => CatEnforcement::LocalDomainOnly,
+            _ => CatEnforcement::SingleDomainUntested,
+        };
+        let crit = |s: bool| {
+            if s {
+                Criticality::Safety
+            } else {
+                Criticality::BestEffort
+            }
+        };
+        let mut masks = ClosMasks::new();
+        let other_clos: u16 = kani::any();
+        kani::assume(other_clos < 4);
+        masks.record(0, kani::any::<u32>() & 0xff);
+        masks.record(other_clos, kani::any::<u32>() & 0xff);
+        let other = ClosMember {
+            clos: other_clos,
+            criticality: crit(kani::any()),
+        };
+        let req = ClosRequest {
+            clos: kani::any(),
+            cbm: if kani::any() { Some(kani::any()) } else { None },
+            criticality: crit(kani::any()),
+        };
+        if let Ok(mine) = masks.admit(caps, enforcement, req, &[other]) {
+            if let Some(m) = req.cbm {
+                assert_eq!(mine, m);
+            }
+            if req.criticality == Criticality::Safety {
+                assert!(enforcement.enforces_exclusivity());
+                assert!(req.clos != 0);
+                assert_eq!(mine & masks.effective(0, caps), 0);
+                if other.clos != 0 {
+                    assert!(other.clos != req.clos);
+                    assert_eq!(mine & masks.effective(other.clos, caps), 0);
+                }
             }
         }
     }

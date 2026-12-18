@@ -119,7 +119,10 @@ proptest! {
 }
 
 mod rt_m8_1 {
-    use crate::cache_partition::{ColourPlan, ColourRequest, Criticality, LlcGeometry};
+    use crate::cache_partition::{
+        CatCapabilities, CatEnforcement, ClosMasks, ClosMember, ClosRequest, ColourPlan,
+        ColourRequest, Criticality, LlcGeometry,
+    };
     use crate::memguard::{CoreBudget, CoreRegulator, MemGuardConfig, Regulation};
     use crate::multicore::{
         BarrierArrival, CoreBinding, CoreMask, CoreWindow, MifBarrier, MultiCoreSchedule,
@@ -250,6 +253,56 @@ mod rt_m8_1 {
                 r.replenish();
             }
             prop_assert_eq!(r.overruns(), expected);
+        }
+
+        /// Replays random QoS calls through `ClosMasks` the way the kernel does
+        /// (admit, then record what was programmed) and checks after every step
+        /// that no safety CLOS shares a way with CLOS 0 or any other used CLOS.
+        #[test]
+        fn clos_admission_keeps_safety_ways_exclusive(
+            steps in proptest::collection::vec(
+                (0usize..4, 0u16..6, proptest::option::of(0u32..16), 0u32..16, any::<bool>()),
+                1..24,
+            ),
+        ) {
+            let caps = CatCapabilities { cbm_len: 8, num_clos: 6, contiguous_cbm: true, cdp: false };
+            let crit = |s| if s { Criticality::Safety } else { Criticality::BestEffort };
+            let mut masks = ClosMasks::new();
+            // Four partitions: (clos, safety).
+            let mut parts = [(0u16, false); 4];
+            for (who, clos, lo, len, safety) in steps {
+                // `len` 0 means "keep the CLOS's mask"; otherwise a contiguous run.
+                let cbm = lo.filter(|_| len != 0).map(|lo| ((1u32 << len.min(8)) - 1) << (lo % 8));
+                let req = ClosRequest { clos, cbm, criticality: crit(safety) };
+                let others: Vec<ClosMember> = parts
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != who)
+                    .map(|(_, &(c, s))| ClosMember { clos: c, criticality: crit(s) })
+                    .collect();
+                let enforcement = CatEnforcement::SingleDomainUntested;
+                if let Ok(mask) = masks.admit(caps, enforcement, req, &others) {
+                    if let Some(m) = cbm {
+                        prop_assert_eq!(mask, m);
+                        masks.record(clos, m);
+                    }
+                    parts[who] = (clos, safety);
+                }
+                for (i, &(c, s)) in parts.iter().enumerate() {
+                    if !s || c == 0 {
+                        continue;
+                    }
+                    let mine = masks.effective(c, caps);
+                    prop_assert_eq!(mine & masks.effective(0, caps), 0);
+                    for (j, &(oc, _)) in parts.iter().enumerate() {
+                        if i == j || oc == 0 {
+                            continue;
+                        }
+                        prop_assert_ne!(oc, c);
+                        prop_assert_eq!(mine & masks.effective(oc, caps), 0);
+                    }
+                }
+            }
         }
     }
 }

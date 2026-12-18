@@ -60,6 +60,10 @@ pub enum RtError {
     InvalidCachePlan,
     /// A safety partition's cache share overlaps another partition's.
     CacheIsolationViolated,
+    /// A CLOS already carries a different capacity bitmask.
+    ClosMaskConflict,
+    /// The platform cannot enforce the requested cache allocation.
+    CacheIsolationUnenforceable,
 }
 
 #[cfg(test)]

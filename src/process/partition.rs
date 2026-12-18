@@ -24,11 +24,13 @@ use crate::process::ctx::UserCtx;
 use crate::process::thread_group::signal::{SigId, SigSet};
 use crate::sync::{OnceLock, SpinLock};
 use libkernel::proc::caps::CapabilitiesFlags;
+#[cfg(target_arch = "x86_64")]
+use libkernel_rt::cache_partition::{
+    CatCapabilities, ClosMember, ClosRequest, l3_domains, l3_sharing_from_cache_leaf,
+};
 use libkernel_rt::{
     RtError,
-    cache_partition::{
-        CatCapabilities, CatPlan, CatRequest, Criticality, MAX_CACHE_PARTITIONS, WayMask,
-    },
+    cache_partition::{CatEnforcement, ClosMasks, Criticality},
     cbs::{CBS_BANDWIDTH_SCALE, CbsParams, CbsServerState, admission_check},
     fault_policy::{
         AtomicPartitionBudget, FaultAction, FaultOutcome, FaultPolicyConfig, PartitionFaultState,
@@ -139,13 +141,16 @@ static ROOT_PARTITION: OnceLock<Arc<PartitionRecord>> = OnceLock::new();
 static PARTITIONS: OnceLock<SpinLock<BTreeMap<u32, Weak<PartitionRecord>>>> = OnceLock::new();
 static PARTITION_ACL: OnceLock<SpinLock<PartitionAclMatrix>> = OnceLock::new();
 static NEXT_PARTITION_ID: AtomicU32 = AtomicU32::new(1);
-static CAT_ADMISSION: SpinLock<()> = SpinLock::new(());
+/// L3 masks programmed per CLOS (`RT-M8.1`); holding it serialises CAT admission
+/// with programming and publishing what it admitted.
+static CAT_ADMISSION: SpinLock<ClosMasks> = SpinLock::new(ClosMasks::new());
 
 fn map_rt_err(err: RtError) -> KernelError {
     match err {
         RtError::CrossPartitionDenied | RtError::Quarantined => KernelError::NotPermitted,
         RtError::BandwidthExceeded => KernelError::InUse,
-        RtError::CacheIsolationViolated => KernelError::InUse,
+        RtError::CacheIsolationViolated | RtError::ClosMaskConflict => KernelError::InUse,
+        RtError::CacheIsolationUnenforceable => KernelError::OpNotSupported,
         _ => KernelError::InvalidValue,
     }
 }
@@ -578,101 +583,86 @@ fn cat_capabilities(f: &libkernel::cpu_features::CpuFeatures) -> CatCapabilities
     }
 }
 
-/// Validates an L3 assignment of `part` to `clos` against every other live
-/// partition, using the `RT-M8.1` [`CatPlan`] model: a safety (exclusive)
-/// partition's ways must not overlap anyone else's.
+/// How far L3 CAT way masks hold on this machine (`RT-M8.1`).
 ///
-/// The plan is built per CLOS, because partitions on one CLOS share its
-/// hardware mask:
-/// - joining a CLOS that has another member is sharing ways, so it is refused
-///   when either side is exclusive;
-/// - a CLOS carries one mask, so a member may not program a different one;
-/// - `cbm == 0` joins with the CLOS's current mask, and a CLOS nobody
-///   programmed is assumed to hold its reset value (all ways).
-///
-/// `CLOS 0` is the default every untagged task runs in, so an exclusive
-/// partition may not use it. Callers hold `CAT_ADMISSION`.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn admit_cat_plan(
-    part: &Arc<PartitionRecord>,
-    clos: u16,
-    cbm: u32,
-    exclusive: bool,
-    caps: CatCapabilities,
-) -> Result<()> {
-    if clos == 0 {
-        return if exclusive {
-            Err(KernelError::InUse)
-        } else {
-            Ok(())
-        };
-    }
-    let all_ways = if caps.cbm_len >= 32 {
-        u32::MAX
-    } else {
-        (1u32 << caps.cbm_len) - 1
+/// Safety partitions are admitted only on bare metal with a single L3 domain:
+/// under a hypervisor the host owns the LLC, and with several L3 domains the
+/// mask MSRs written by `program_qos_policy` reach only the calling CPU's
+/// domain. A topology that cannot be read counts as several domains.
+#[cfg(target_arch = "x86_64")]
+fn cat_enforcement(f: &libkernel::cpu_features::CpuFeatures) -> CatEnforcement {
+    use crate::arch::x86_64::{acpi, cpu_ops::cpuid};
+    use libkernel::cpu_features::CpuVendor;
+
+    let hypervisor = cpuid(1, 0).ecx & (1 << 31) != 0;
+    let cache_leaf = match f.vendor {
+        CpuVendor::Intel if cpuid(0, 0).eax >= 4 => Some(4),
+        CpuVendor::Amd if cpuid(0x8000_0000, 0).eax >= 0x8000_001d => Some(0x8000_001d),
+        _ => None,
     };
-    let others: Vec<Arc<PartitionRecord>> = {
+    let sharing = cache_leaf.and_then(|leaf| {
+        (0..8)
+            .map(|sub| cpuid(leaf, sub).eax)
+            .take_while(|eax| eax & 0x1f != 0)
+            .find_map(l3_sharing_from_cache_leaf)
+    });
+    let topo = acpi::topology();
+    let domains = match (sharing, topo.source) {
+        (None, _) | (_, acpi::TopologySource::SingleCpuFallback) => None,
+        (Some(sharing), _) => l3_domains(topo.apic_ids(), sharing),
+    };
+    CatEnforcement::classify(
+        f.flags.contains(CpuFeatureFlags::CAT_L3),
+        hypervisor,
+        domains,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+fn current_cat_enforcement() -> CatEnforcement {
+    cat_enforcement(&crate::arch::x86_64::cpu_ops::cpu_features())
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn current_cat_enforcement() -> CatEnforcement {
+    CatEnforcement::Unavailable
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn criticality(exclusive: bool) -> Criticality {
+    if exclusive {
+        Criticality::Safety
+    } else {
+        Criticality::BestEffort
+    }
+}
+
+/// Admits `part` onto `req.clos` against every other live partition with
+/// [`ClosMasks::admit`], returning the mask the CLOS holds afterwards. Callers
+/// hold `CAT_ADMISSION` and pass its table as `masks`.
+#[cfg(target_arch = "x86_64")]
+fn admit_clos(
+    masks: &ClosMasks,
+    part: &Arc<PartitionRecord>,
+    req: ClosRequest,
+    f: &libkernel::cpu_features::CpuFeatures,
+) -> Result<u32> {
+    let live: Vec<Arc<PartitionRecord>> = {
         let reg = registry().lock_save_irq();
         reg.values()
             .filter_map(Weak::upgrade)
             .filter(|p| p.id != part.id)
             .collect()
     };
-    // (clos, programmed mask or 0, has an exclusive member)
-    let mut members: Vec<(u16, u32, bool)> = Vec::new();
-    for p in others {
-        let qos = *p.qos.lock_save_irq();
-        if qos.clos_id == 0 {
-            continue;
-        }
-        let p_exclusive = p.cache_exclusive.load(Ordering::Acquire);
-        match members.iter_mut().find(|m| m.0 == qos.clos_id) {
-            Some(m) => {
-                if m.1 == 0 {
-                    m.1 = qos.l3_cbm_mask;
-                }
-                m.2 |= p_exclusive;
-            }
-            None => members.push((qos.clos_id, qos.l3_cbm_mask, p_exclusive)),
-        }
-    }
-    let mut mine = cbm;
-    if let Some(i) = members.iter().position(|m| m.0 == clos) {
-        let (_, mask, shared_exclusive) = members.swap_remove(i);
-        if exclusive || shared_exclusive || (mask != 0 && cbm != 0 && mask != cbm) {
-            return Err(KernelError::InUse);
-        }
-        if mine == 0 {
-            mine = mask;
-        }
-    }
-    if members.len() >= MAX_CACHE_PARTITIONS {
-        return Err(KernelError::InUse);
-    }
-    let crit = |e: bool| {
-        if e {
-            Criticality::Safety
-        } else {
-            Criticality::BestEffort
-        }
-    };
-    let ways = |m: u32| WayMask::Unified(if m == 0 { all_ways } else { m });
-    let mut requests: Vec<CatRequest> = Vec::with_capacity(members.len() + 1);
-    requests.push(CatRequest {
-        partition: RtPartitionId(0),
-        criticality: crit(exclusive),
-        ways: ways(mine),
-    });
-    for (i, &(_, mask, ex)) in members.iter().enumerate() {
-        requests.push(CatRequest {
-            partition: RtPartitionId(u16::try_from(i + 1).unwrap_or(u16::MAX)),
-            criticality: crit(ex),
-            ways: ways(mask),
-        });
-    }
-    CatPlan::new(caps, &requests)
-        .map(|_| ())
+    let others: Vec<ClosMember> = live
+        .iter()
+        .map(|p| ClosMember {
+            clos: p.qos.lock_save_irq().clos_id,
+            criticality: criticality(p.cache_exclusive.load(Ordering::Acquire)),
+        })
+        .collect();
+    masks
+        .admit(cat_capabilities(f), cat_enforcement(f), req, &others)
         .map_err(|e| match e {
             // Out of free CLOS: the hardware is busy, not the request invalid.
             RtError::CapacityExceeded => KernelError::InUse,
@@ -682,13 +672,13 @@ fn admit_cat_plan(
 
 /// Marks `task`'s partition as a cache-safety partition (`RT-M8.1`): from now on
 /// no other partition may be given L3 ways overlapping its CBM, and it may not be
-/// given ways another partition already holds
+/// given ways another partition, or `CLOS 0`, already holds
 /// (`prctl(PR_MOSS_SET_CACHE_EXCLUSIVE, 0|1)`).
 ///
-/// Enabling re-validates the partition's current CLOS, so the flag is never
-/// set on a configuration that already violates it. An exclusive partition may
-/// not use `CLOS 0`. Without L3 CAT (or off x86_64) the flag is recorded but
-/// there is nothing to enforce.
+/// Enabling fails with `EOPNOTSUPP` unless CAT can enforce exclusivity (bare
+/// metal with one L3 domain), and re-validates the partition's current CLOS so
+/// the flag is never set on a configuration that already violates it. Clearing
+/// the flag always succeeds.
 pub fn configure_cache_exclusive(task: &Task, exclusive: bool) -> Result<usize> {
     {
         let creds = task.creds.lock_save_irq();
@@ -704,21 +694,24 @@ pub fn configure_cache_exclusive(task: &Task, exclusive: bool) -> Result<usize> 
     {
         return Err(KernelError::NotPermitted);
     }
-    let _cat_guard = CAT_ADMISSION.lock_save_irq();
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    let masks = CAT_ADMISSION.lock_save_irq();
+    if exclusive && !current_cat_enforcement().enforces_exclusivity() {
+        return Err(KernelError::OpNotSupported);
+    }
     #[cfg(target_arch = "x86_64")]
     if exclusive {
         let features = crate::arch::x86_64::cpu_ops::cpu_features();
-        let qos = *part.qos.lock_save_irq();
-        // On `CLOS 0` the partition holds no ways yet; admission then runs when
-        // it is given a CLOS.
-        if qos.clos_id != 0 && features.flags.contains(CpuFeatureFlags::CAT_L3) {
-            admit_cat_plan(
-                &part,
-                qos.clos_id,
-                qos.l3_cbm_mask,
-                true,
-                cat_capabilities(&features),
-            )?;
+        let clos = part.qos.lock_save_irq().clos_id;
+        // On `CLOS 0` the partition holds no ways of its own yet; admission
+        // runs when it is given a CLOS.
+        if clos != 0 {
+            let req = ClosRequest {
+                clos,
+                cbm: None,
+                criticality: Criticality::Safety,
+            };
+            admit_clos(&masks, &part, req, &features)?;
         }
     }
     part.cache_exclusive.store(exclusive, Ordering::Release);
@@ -753,8 +746,9 @@ pub fn configure_partition_qos(
         return Err(KernelError::NotPermitted);
     }
 
-    // Serialises CAT admission with publishing the policy it admitted.
-    let _cat_guard = CAT_ADMISSION.lock_save_irq();
+    // Serialises CAT admission with programming and publishing what it admitted.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables, unused_mut))]
+    let mut masks = CAT_ADMISSION.lock_save_irq();
     #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut policy = PartitionQosPolicy {
         clos_id,
@@ -773,7 +767,8 @@ pub fn configure_partition_qos(
             policy.l3_cbm_mask = mask;
         }
         // Any CLOS change is admitted, including a zero mask, which joins the
-        // CLOS with whatever ways it already has.
+        // CLOS with the ways it already holds; the policy then records those
+        // ways, not zero.
         if features.flags.contains(CpuFeatureFlags::CAT_L3)
             && let Some(eff_clos) = features.effective_clos_id(clos_id)
         {
@@ -784,13 +779,12 @@ pub fn configure_partition_qos(
             if current != 0 && current != eff_clos {
                 return Err(KernelError::InUse);
             }
-            admit_cat_plan(
-                &part,
-                eff_clos,
-                policy.l3_cbm_mask,
-                part.cache_exclusive.load(Ordering::Acquire),
-                cat_capabilities(&features),
-            )?;
+            let req = ClosRequest {
+                clos: eff_clos,
+                cbm: (raw_cbm_mask != 0).then_some(policy.l3_cbm_mask),
+                criticality: criticality(part.cache_exclusive.load(Ordering::Acquire)),
+            };
+            policy.l3_cbm_mask = admit_clos(&masks, &part, req, &features)?;
         }
         if let Some(eff_clos) = features.effective_clos_id(clos_id) {
             let eff_rmid = features.clamp_rmid(rmid);
@@ -812,6 +806,9 @@ pub fn configure_partition_qos(
                 sanitized_cbm,
                 clamped_mba,
             );
+            if let Some(cbm) = sanitized_cbm {
+                masks.record(eff_clos, cbm);
+            }
         } else {
             policy.clos_id = 0;
             policy.rmid = 0;
@@ -965,6 +962,8 @@ pub fn format_partition_health_report(w: &mut impl fmt::Write) -> fmt::Result {
             f.mba_cos_max,
         )?;
     }
+
+    writeln!(w, "cat: enforce={}", current_cat_enforcement().as_str())?;
 
     let snapshot: Vec<Arc<PartitionRecord>> = {
         let mut reg = registry().lock_save_irq();

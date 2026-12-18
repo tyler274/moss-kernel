@@ -7,6 +7,9 @@
 //! - [`ColourPlan`]: software page colouring for LLCs without CAT. Physical frames
 //!   are grouped by the LLC set-index bits above the page offset, and each partition
 //!   may only be given frames of its own colours.
+//! - [`ClosMasks`]: per-CLOS admission against the masks the kernel actually
+//!   programmed, with `CLOS 0` as an always-present best-effort member, gated on
+//!   what the platform can enforce ([`CatEnforcement`]).
 //!
 //! This module only validates plans. Writing `IA32_L3_QOS_MASK_n`/`PQR_ASSOC` (or
 //! the AMD equivalents) and filtering the frame allocator are kernel work.
@@ -172,6 +175,268 @@ impl CatPlan {
             .iter()
             .position(|e| e.partition == partition)
             .map(|i| ((i + 1) as u8, self.entries[i].ways))
+    }
+}
+
+/// Number of CLOS tracked by [`ClosMasks`] (`CatCapabilities::num_clos` is a `u8`).
+pub const MAX_CLOS: usize = 256;
+
+/// How far CAT way masks can be relied on for safety exclusivity on this platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatEnforcement {
+    /// No L3 CAT: way masks are not enforced at all.
+    Unavailable,
+    /// Running under a hypervisor: the host owns real LLC allocation, and guest
+    /// mask writes may be ignored, emulated or shared with other guests.
+    Guest,
+    /// Bare metal with several L3 domains, or a topology that could not be read.
+    /// Mask MSRs are per L3 domain and the kernel writes them only on the calling
+    /// CPU, so a mask holds on that CPU's domain alone.
+    LocalDomainOnly,
+    /// Bare metal with one L3 domain: a mask written on any CPU applies to every
+    /// CPU. This is the only mode that admits safety partitions, and it has not
+    /// been validated on CAT hardware.
+    SingleDomainUntested,
+}
+
+impl CatEnforcement {
+    /// Classifies the platform. `l3_domains` is `None` when the topology is unknown,
+    /// which is treated like several domains (fail closed).
+    pub const fn classify(cat_l3: bool, hypervisor: bool, l3_domains: Option<usize>) -> Self {
+        if !cat_l3 {
+            Self::Unavailable
+        } else if hypervisor {
+            Self::Guest
+        } else if matches!(l3_domains, Some(1)) {
+            Self::SingleDomainUntested
+        } else {
+            Self::LocalDomainOnly
+        }
+    }
+
+    /// Whether a safety partition may be admitted.
+    #[inline]
+    pub const fn enforces_exclusivity(self) -> bool {
+        matches!(self, Self::SingleDomainUntested)
+    }
+
+    /// Short label for diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "none",
+            Self::Guest => "guest",
+            Self::LocalDomainOnly => "local-domain",
+            Self::SingleDomainUntested => "single-domain-untested",
+        }
+    }
+}
+
+/// Number of logical processors sharing the L3 described by one deterministic
+/// cache parameters leaf (`CPUID.04H` on Intel, `CPUID.8000_001DH` on AMD), or
+/// `None` if `eax` describes no cache or a level other than 3.
+pub const fn l3_sharing_from_cache_leaf(eax: u32) -> Option<u32> {
+    let cache_type = eax & 0x1f;
+    let level = (eax >> 5) & 0x7;
+    if cache_type == 0 || level != 3 {
+        return None;
+    }
+    Some(((eax >> 14) & 0xfff) + 1)
+}
+
+/// Counts distinct L3 domains among `apic_ids`, where `sharing` logical
+/// processors share one L3 (the domain is the APIC ID with its low
+/// `ceil(log2(sharing))` bits cleared). Returns `None` for an empty list or `sharing == 0`.
+pub fn l3_domains(apic_ids: &[u32], sharing: u32) -> Option<usize> {
+    if apic_ids.is_empty() || sharing == 0 {
+        return None;
+    }
+    let shift = sharing.next_power_of_two().trailing_zeros();
+    let domain = |id: u32| id.checked_shr(shift).unwrap_or(0);
+    let mut count = 0;
+    for (i, &id) in apic_ids.iter().enumerate() {
+        if !apic_ids[..i].iter().any(|&prev| domain(prev) == domain(id)) {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+/// Another live partition's CLOS, as seen by [`ClosMasks::admit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosMember {
+    /// CLOS the partition's tasks are tagged with.
+    pub clos: u16,
+    /// Isolation requirement of the partition.
+    pub criticality: Criticality,
+}
+
+/// A partition's request to run in `clos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosRequest {
+    /// Target CLOS.
+    pub clos: u16,
+    /// Mask to program, or `None` to keep whatever the CLOS already holds.
+    pub cbm: Option<u32>,
+    /// Isolation requirement of the requesting partition.
+    pub criticality: Criticality,
+}
+
+/// The L3 masks the kernel has programmed, one per CLOS.
+///
+/// A mask MSR keeps its value after the partitions that set it exit, so this
+/// table, not the live partitions' records, is what a CLOS holds. A CLOS that
+/// was never programmed is assumed to hold every way, which over-approximates
+/// whatever firmware left there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosMasks {
+    programmed: [u32; MAX_CLOS],
+}
+
+impl Default for ClosMasks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClosMasks {
+    /// Table with no CLOS programmed.
+    pub const fn new() -> Self {
+        Self {
+            programmed: [0; MAX_CLOS],
+        }
+    }
+
+    /// Mask last recorded for `clos`, if any.
+    #[inline]
+    pub fn programmed(&self, clos: u16) -> Option<u32> {
+        self.programmed
+            .get(usize::from(clos))
+            .copied()
+            .filter(|&m| m != 0)
+    }
+
+    /// Ways `clos` currently allocates into: its programmed mask, or all ways.
+    pub fn effective(&self, clos: u16, caps: CatCapabilities) -> u32 {
+        self.programmed(clos).unwrap_or_else(|| all_ways(caps))
+    }
+
+    /// Records that `mask` was written to `clos`. Zero masks and out-of-range CLOS are ignored.
+    pub fn record(&mut self, clos: u16, mask: u32) {
+        if let Some(slot) = self.programmed.get_mut(usize::from(clos))
+            && mask != 0
+        {
+            *slot = mask;
+        }
+    }
+
+    /// Admits `req` against `others`, returning the mask `req.clos` holds afterwards.
+    ///
+    /// - A safety request needs [`CatEnforcement::enforces_exclusivity`]
+    ///   ([`RtError::CacheIsolationUnenforceable`]) and a CLOS other than 0.
+    /// - Sharing a CLOS with another partition is sharing its ways, so it is
+    ///   refused when either side is safety; a shared CLOS (other than 0) also keeps
+    ///   its mask ([`RtError::ClosMaskConflict`]).
+    /// - `CLOS 0` runs every untagged task, so it is always present as a
+    ///   best-effort member with its effective mask: no safety CLOS may overlap
+    ///   it, and narrowing it may not overlap a safety CLOS.
+    /// - The remaining CLOS go through [`CatPlan::new`].
+    pub fn admit(
+        &self,
+        caps: CatCapabilities,
+        enforcement: CatEnforcement,
+        req: ClosRequest,
+        others: &[ClosMember],
+    ) -> Result<u32, RtError> {
+        if caps.cbm_len == 0 || caps.cbm_len > 32 || caps.num_clos < 2 {
+            return Err(RtError::InvalidCachePlan);
+        }
+        if req.clos >= u16::from(caps.num_clos) {
+            return Err(RtError::InvalidCachePlan);
+        }
+        let safety = req.criticality == Criticality::Safety;
+        if safety && !enforcement.enforces_exclusivity() {
+            return Err(RtError::CacheIsolationUnenforceable);
+        }
+        if safety && req.clos == 0 {
+            return Err(RtError::CacheIsolationViolated);
+        }
+        let current = self.effective(req.clos, caps);
+        let mine = match req.cbm {
+            None => current,
+            Some(m) if cbm_valid(m, caps) => m,
+            Some(_) => return Err(RtError::InvalidCachePlan),
+        };
+
+        // Distinct CLOS other than 0 and `req.clos`, with whether any member is safety.
+        let mut groups = [(0u16, false); MAX_CACHE_PARTITIONS];
+        let mut n = 0;
+        for o in others {
+            // Everyone on `CLOS 0` is best-effort there, whatever their flag says:
+            // a safety partition holds no ways of its own until it leaves it.
+            if o.clos == 0 {
+                continue;
+            }
+            let other_safety = o.criticality == Criticality::Safety;
+            if o.clos == req.clos {
+                if safety || other_safety {
+                    return Err(RtError::CacheIsolationViolated);
+                }
+                if mine != current {
+                    return Err(RtError::ClosMaskConflict);
+                }
+                continue;
+            }
+            match groups[..n].iter_mut().find(|g| g.0 == o.clos) {
+                Some(g) => g.1 |= other_safety,
+                None if n < MAX_CACHE_PARTITIONS => {
+                    groups[n] = (o.clos, other_safety);
+                    n += 1;
+                }
+                None => return Err(RtError::CapacityExceeded),
+            }
+        }
+
+        let clos0 = if req.clos == 0 {
+            mine
+        } else {
+            self.effective(0, caps)
+        };
+        let mut requests = [EMPTY_CAT; MAX_CACHE_PARTITIONS];
+        let mut count = 0;
+        let mut push = |criticality: Criticality, ways: u32| -> Result<(), RtError> {
+            if criticality == Criticality::Safety && ways & clos0 != 0 {
+                return Err(RtError::CacheIsolationViolated);
+            }
+            let slot = requests.get_mut(count).ok_or(RtError::CapacityExceeded)?;
+            *slot = CatRequest {
+                partition: PartitionId(count as u16),
+                criticality,
+                ways: WayMask::Unified(ways),
+            };
+            count += 1;
+            Ok(())
+        };
+        if req.clos != 0 {
+            push(req.criticality, mine)?;
+        }
+        for &(clos, group_safety) in &groups[..n] {
+            let criticality = if group_safety {
+                Criticality::Safety
+            } else {
+                Criticality::BestEffort
+            };
+            push(criticality, self.effective(clos, caps))?;
+        }
+        CatPlan::new(caps, &requests[..count])?;
+        Ok(mine)
+    }
+}
+
+fn all_ways(caps: CatCapabilities) -> u32 {
+    if caps.cbm_len >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << caps.cbm_len) - 1
     }
 }
 
@@ -410,6 +675,239 @@ mod tests {
                 ],
             ),
             Err(RtError::DuplicatePartitionId)
+        );
+    }
+
+    const BARE: CatEnforcement = CatEnforcement::SingleDomainUntested;
+
+    fn req(clos: u16, cbm: Option<u32>, criticality: Criticality) -> ClosRequest {
+        ClosRequest {
+            clos,
+            cbm,
+            criticality,
+        }
+    }
+
+    fn member(clos: u16, criticality: Criticality) -> ClosMember {
+        ClosMember { clos, criticality }
+    }
+
+    /// Makes room for safety ways by narrowing `CLOS 0` to the top byte.
+    fn narrowed_clos0() -> ClosMasks {
+        let mut masks = ClosMasks::new();
+        let m = masks
+            .admit(
+                CAPS,
+                BARE,
+                req(0, Some(0xff00), Criticality::BestEffort),
+                &[],
+            )
+            .unwrap();
+        masks.record(0, m);
+        masks
+    }
+
+    #[test]
+    fn zero_cbm_keeps_the_programmed_mask() {
+        let mut masks = narrowed_clos0();
+        let m = masks
+            .admit(
+                CAPS,
+                BARE,
+                req(2, Some(0x00f0), Criticality::BestEffort),
+                &[],
+            )
+            .unwrap();
+        masks.record(2, m);
+        // A zero-mask re-call joins with the hardware's mask; it must not read as
+        // "never programmed" (all ways), and recording zero must not clear it.
+        let others = [member(2, Criticality::BestEffort)];
+        assert_eq!(
+            masks.admit(CAPS, BARE, req(2, None, Criticality::BestEffort), &others),
+            Ok(0x00f0)
+        );
+        masks.record(2, 0);
+        assert_eq!(masks.programmed(2), Some(0x00f0));
+        // Admission sees CLOS 2 as 0x00f0, not all ways: a safety partition on
+        // 0x000f is admitted and one on 0x0030 is refused.
+        assert_eq!(
+            masks.admit(
+                CAPS,
+                BARE,
+                req(3, Some(0x000f), Criticality::Safety),
+                &others
+            ),
+            Ok(0x000f)
+        );
+        assert_eq!(
+            masks.admit(
+                CAPS,
+                BARE,
+                req(3, Some(0x0030), Criticality::Safety),
+                &others
+            ),
+            Err(RtError::CacheIsolationViolated)
+        );
+        // A shared CLOS keeps one mask.
+        assert_eq!(
+            masks.admit(
+                CAPS,
+                BARE,
+                req(2, Some(0x0030), Criticality::BestEffort),
+                &others
+            ),
+            Err(RtError::ClosMaskConflict)
+        );
+    }
+
+    #[test]
+    fn clos0_overlap_breaks_exclusivity() {
+        // Untagged tasks run on CLOS 0 with every way until it is narrowed.
+        let masks = ClosMasks::new();
+        assert_eq!(
+            masks.admit(CAPS, BARE, req(1, Some(0x000f), Criticality::Safety), &[]),
+            Err(RtError::CacheIsolationViolated)
+        );
+        let mut masks = narrowed_clos0();
+        let m = masks
+            .admit(CAPS, BARE, req(1, Some(0x000f), Criticality::Safety), &[])
+            .unwrap();
+        masks.record(1, m);
+        // Widening CLOS 0 back over the safety ways is refused.
+        let safety = [member(1, Criticality::Safety)];
+        assert_eq!(
+            masks.admit(
+                CAPS,
+                BARE,
+                req(0, Some(0xffff), Criticality::BestEffort),
+                &safety
+            ),
+            Err(RtError::CacheIsolationViolated)
+        );
+        assert_eq!(
+            masks.admit(
+                CAPS,
+                BARE,
+                req(0, Some(0xf000), Criticality::BestEffort),
+                &safety
+            ),
+            Ok(0xf000)
+        );
+        // Safety partitions never run on CLOS 0, and nobody joins a safety CLOS.
+        assert_eq!(
+            masks.admit(CAPS, BARE, req(0, None, Criticality::Safety), &[]),
+            Err(RtError::CacheIsolationViolated)
+        );
+        assert_eq!(
+            masks.admit(CAPS, BARE, req(1, None, Criticality::BestEffort), &safety),
+            Err(RtError::CacheIsolationViolated)
+        );
+        // A safety partition still waiting on CLOS 0 holds no ways of its own.
+        assert_eq!(
+            masks.admit(
+                CAPS,
+                BARE,
+                req(0, Some(0xff00), Criticality::BestEffort),
+                &[member(0, Criticality::Safety)]
+            ),
+            Ok(0xff00)
+        );
+    }
+
+    #[test]
+    fn safety_needs_single_domain_bare_metal() {
+        let masks = narrowed_clos0();
+        let safety = req(1, Some(0x000f), Criticality::Safety);
+        for e in [
+            CatEnforcement::Unavailable,
+            CatEnforcement::Guest,
+            CatEnforcement::LocalDomainOnly,
+        ] {
+            assert!(!e.enforces_exclusivity());
+            assert_eq!(
+                masks.admit(CAPS, e, safety, &[]),
+                Err(RtError::CacheIsolationUnenforceable)
+            );
+            // Best-effort QoS is still allowed; it promises no isolation.
+            assert!(
+                masks
+                    .admit(CAPS, e, req(2, Some(0x00f0), Criticality::BestEffort), &[])
+                    .is_ok()
+            );
+        }
+        assert_eq!(masks.admit(CAPS, BARE, safety, &[]), Ok(0x000f));
+
+        assert_eq!(
+            CatEnforcement::classify(false, false, Some(1)),
+            CatEnforcement::Unavailable
+        );
+        assert_eq!(
+            CatEnforcement::classify(true, true, Some(1)),
+            CatEnforcement::Guest
+        );
+        assert_eq!(
+            CatEnforcement::classify(true, false, Some(2)),
+            CatEnforcement::LocalDomainOnly
+        );
+        assert_eq!(
+            CatEnforcement::classify(true, false, None),
+            CatEnforcement::LocalDomainOnly
+        );
+        assert_eq!(CatEnforcement::classify(true, false, Some(1)), BARE);
+    }
+
+    #[test]
+    fn l3_domains_from_cpuid_and_apic_ids() {
+        // CPUID.04H subleaf 3 on a part whose L3 is shared by 32 threads:
+        // type 3 (unified), level 3, 31 in bits 25:14.
+        let eax = 3 | (3 << 5) | (31 << 14);
+        assert_eq!(l3_sharing_from_cache_leaf(eax), Some(32));
+        assert_eq!(l3_sharing_from_cache_leaf(1 | (1 << 5)), None);
+        assert_eq!(l3_sharing_from_cache_leaf(0), None);
+
+        let one_socket: [u32; 4] = [0, 1, 2, 3];
+        assert_eq!(l3_domains(&one_socket, 32), Some(1));
+        // Second socket starts at APIC ID 32.
+        let two_sockets: [u32; 4] = [0, 1, 32, 33];
+        assert_eq!(l3_domains(&two_sockets, 32), Some(2));
+        // Zen CCX: 16 threads per L3, so IDs 0 and 16 are different domains.
+        assert_eq!(l3_domains(&[0, 16], 16), Some(2));
+        // Non-power-of-two sharing rounds up, as the APIC ID layout does.
+        assert_eq!(l3_domains(&[0, 11, 12], 12), Some(1));
+        assert_eq!(l3_domains(&[], 32), None);
+        assert_eq!(l3_domains(&[0], 0), None);
+    }
+
+    #[test]
+    fn clos_admission_rejects_bad_requests() {
+        let masks = ClosMasks::new();
+        let small = CatCapabilities {
+            num_clos: 4,
+            ..CAPS
+        };
+        assert_eq!(
+            masks.admit(small, BARE, req(4, None, Criticality::BestEffort), &[]),
+            Err(RtError::InvalidCachePlan)
+        );
+        assert_eq!(
+            masks.admit(
+                small,
+                BARE,
+                req(1, Some(0b101), Criticality::BestEffort),
+                &[]
+            ),
+            Err(RtError::InvalidCachePlan)
+        );
+        // Joining a CLOS other partitions already use takes no extra CLOS.
+        let busy = [
+            member(1, Criticality::BestEffort),
+            member(2, Criticality::BestEffort),
+            member(3, Criticality::BestEffort),
+        ];
+        assert!(
+            masks
+                .admit(small, BARE, req(1, None, Criticality::BestEffort), &busy)
+                .is_ok()
         );
     }
 
