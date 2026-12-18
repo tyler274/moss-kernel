@@ -33,11 +33,13 @@ AUDITED_CRATES=(
     "crates/libkernel-vfs"
     "crates/libkernel-fs-tmpfs"
     "crates/moss-zfs-simd"
+    "crates/moss-ostd"
 )
 
 STRICT_SAFETY_CRATES=(
     "crates/libkernel-core"
     "crates/libkernel-arch"
+    "crates/moss-ostd"
 )
 
 # Ensure every crate under crates/ is explicitly classified.

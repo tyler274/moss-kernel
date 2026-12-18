@@ -187,16 +187,17 @@ impl NptPageTable {
 
     #[inline]
     fn read_entry(&self, table_idx: usize, slot: usize) -> u64 {
-        let ptr = self.tables[table_idx].as_slice().as_ptr() as *const u64;
-        // SAFETY: `table_idx < tables.len()` and `slot < 512` within 4 KiB page.
-        u64::from_le(unsafe { ptr::read_volatile(ptr.add(slot)) })
+        let raw: u64 = self.tables[table_idx]
+            .read_volatile(slot * size_of::<u64>())
+            .expect("NPT slot is within its 4 KiB table");
+        u64::from_le(raw)
     }
 
     #[inline]
     fn write_entry(&mut self, table_idx: usize, slot: usize, val: u64) {
-        let ptr = self.tables[table_idx].as_mut_ptr() as *mut u64;
-        // SAFETY: `table_idx < tables.len()` and `slot < 512` within 4 KiB page.
-        unsafe { ptr::write_volatile(ptr.add(slot), val.to_le()) };
+        self.tables[table_idx]
+            .write_volatile(slot * size_of::<u64>(), val.to_le())
+            .expect("NPT slot is within its 4 KiB table");
     }
 
     /// Discard a stopped vCPU's private shadow mappings, retaining its root PA.

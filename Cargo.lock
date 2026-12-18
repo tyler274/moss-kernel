@@ -955,6 +955,7 @@ dependencies = [
  "libkernel-vmm",
  "log",
  "moss-macros",
+ "moss-ostd",
  "moss-zfs",
  "moss-zfs-ioctl",
  "object",
@@ -976,6 +977,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "moss-ostd"
+version = "0.1.0"
+dependencies = [
+ "libkernel-core",
+ "libkernel-memory",
+ "libkernel-pci",
+ "libkernel-sync",
 ]
 
 [[package]]

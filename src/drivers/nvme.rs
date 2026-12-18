@@ -67,6 +67,30 @@ struct NvmeCqe {
     cid_status: u32,
 }
 
+impl NvmeSqe {
+    /// Encodes the entry as the 16 dwords the controller reads.
+    fn to_dwords(self) -> [u32; 16] {
+        [
+            self.cdw0,
+            self.nsid,
+            self.rsvd2[0],
+            self.rsvd2[1],
+            self.mptr as u32,
+            (self.mptr >> 32) as u32,
+            self.prp1 as u32,
+            (self.prp1 >> 32) as u32,
+            self.prp2 as u32,
+            (self.prp2 >> 32) as u32,
+            self.cdw10,
+            self.cdw11,
+            self.cdw12,
+            self.cdw13,
+            self.cdw14,
+            self.cdw15,
+        ]
+    }
+}
+
 const _: () = {
     assert!(size_of::<NvmeSqe>() == 64);
     assert!(size_of::<NvmeCqe>() == 16);
@@ -99,18 +123,21 @@ impl NvmeQueuePair {
         })
     }
 
-    fn write_sqe(&mut self, slot: u16, sqe: NvmeSqe) {
-        let ptr = self.sq_buf.as_mut_ptr().cast::<NvmeSqe>();
-        // SAFETY: `slot < QUEUE_DEPTH` and `sq_buf` holds `QUEUE_DEPTH` 64-byte SQEs.
-        unsafe {
-            ptr.add(slot as usize).write_volatile(sqe);
-        }
+    fn write_sqe(&mut self, slot: u16, sqe: NvmeSqe) -> Result<()> {
+        self.sq_buf
+            .write_volatile(slot as usize * size_of::<NvmeSqe>(), sqe.to_dwords())
     }
 
-    fn read_cqe(&self, slot: u16) -> NvmeCqe {
-        let ptr = self.cq_buf.as_slice().as_ptr().cast::<NvmeCqe>();
-        // SAFETY: `slot < QUEUE_DEPTH` and `cq_buf` holds `QUEUE_DEPTH` 16-byte CQEs.
-        unsafe { ptr.add(slot as usize).read_volatile() }
+    fn read_cqe(&self, slot: u16) -> Result<NvmeCqe> {
+        let dw: [u32; 4] = self
+            .cq_buf
+            .read_volatile(slot as usize * size_of::<NvmeCqe>())?;
+        Ok(NvmeCqe {
+            dw0: dw[0],
+            rsvd: dw[1],
+            sq_head_id: dw[2],
+            cid_status: dw[3],
+        })
     }
 }
 
@@ -190,7 +217,7 @@ impl NvmeController {
     ) -> Result<NvmeCqe> {
         let (slot, cid) = q.ring.alloc_submission();
         sqe.cdw0 = (sqe.cdw0 & 0xFFFF) | ((cid as u32) << 16);
-        q.write_sqe(slot, sqe);
+        q.write_sqe(slot, sqe)?;
 
         fence(Ordering::SeqCst);
         let sq_db_off = NVME_REG_DBS + (2 * q.qid as usize) * db_stride_bytes;
@@ -201,7 +228,7 @@ impl NvmeController {
 
         for _ in 0..5_000_000u32 {
             fence(Ordering::SeqCst);
-            let cqe = q.read_cqe(q.ring.cq_head);
+            let cqe = q.read_cqe(q.ring.cq_head)?;
             let phase = ((cqe.cid_status >> 16) & 1) != 0;
             if phase == q.ring.cq_phase {
                 let cqe_cid = (cqe.cid_status & 0xFFFF) as u16;
@@ -255,12 +282,9 @@ impl NvmeController {
             return Err(KernelError::TooLarge);
         }
 
-        let list_ptr = self.prp_list_buf.as_mut_ptr().cast::<u64>();
         for i in 0..pages {
-            // SAFETY: `pages <= MAX_PRPS_PER_PAGE` fits inside the 4 KiB `prp_list_buf`.
-            unsafe {
-                list_ptr.add(i).write_volatile(cur_pa);
-            }
+            self.prp_list_buf
+                .write_volatile(i * size_of::<u64>(), cur_pa)?;
             cur_pa += PAGE_SIZE as u64;
             remaining = remaining.saturating_sub(PAGE_SIZE);
         }
@@ -279,10 +303,6 @@ pub struct NvmeDevice {
     nsid: u32,
     interrupt_mode: PciInterruptMode,
 }
-
-// SAFETY: `NvmeController` owns coherent `DmaBuffer` pages and UC MMIO VA protected by `SpinLock`.
-unsafe impl Send for NvmeDevice {}
-unsafe impl Sync for NvmeDevice {}
 
 impl Driver for NvmeDevice {
     fn name(&self) -> &'static str {

@@ -1,0 +1,19 @@
+[package]
+name = "moss-ostd"
+version = "0.1.0"
+edition = "2024"
+description = "Audited hardware-unsafe TCB for Moss: safe APIs over DMA memory and other hardware resources"
+license = "MIT"
+
+[dependencies]
+libkernel-core = { workspace = true }
+libkernel-memory = { workspace = true, features = ["alloc"] }
+libkernel-pci = { workspace = true }
+
+[dev-dependencies]
+libkernel-core = { workspace = true, features = ["test-utils"] }
+libkernel-memory = { workspace = true, features = ["test-utils"] }
+libkernel-sync = { workspace = true }
+
+[lints]
+workspace = true

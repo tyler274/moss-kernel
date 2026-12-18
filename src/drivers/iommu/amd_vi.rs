@@ -108,17 +108,17 @@ impl AmdViDomain {
 
     #[inline]
     fn read_entry(&self, table_idx: usize, slot: usize) -> u64 {
-        let base = self.tables[table_idx].as_slice().as_ptr() as *const u64;
-        // SAFETY: `table_idx < self.tables.len()` and `slot < 512` within a 4 KiB page.
-        let raw = unsafe { ptr::read_volatile(base.add(slot)) };
+        let raw: u64 = self.tables[table_idx]
+            .read_volatile(slot * size_of::<u64>())
+            .expect("I/O page-table slot is within its 4 KiB table");
         u64::from_le(raw)
     }
 
     #[inline]
     fn write_entry(&mut self, table_idx: usize, slot: usize, val: u64) {
-        let base = self.tables[table_idx].as_mut_ptr() as *mut u64;
-        // SAFETY: `table_idx < self.tables.len()` and `slot < 512` within a 4 KiB page.
-        unsafe { ptr::write_volatile(base.add(slot), val.to_le()) };
+        self.tables[table_idx]
+            .write_volatile(slot * size_of::<u64>(), val.to_le())
+            .expect("I/O page-table slot is within its 4 KiB table");
     }
 
     /// Maps one 4 KiB page `iova -> pa` in this domain's I/O page table.
@@ -369,6 +369,16 @@ impl AmdViController {
         Ok(())
     }
 
+    /// Copies one encoded command into the ring slot at `cmd_tail`.
+    fn write_cmd_entry(&mut self, bytes: &[u8; RING_ENTRY_SIZE]) -> Result<()> {
+        self.cmd_buf
+            .as_mut_slice()
+            .get_mut(self.cmd_tail..self.cmd_tail + RING_ENTRY_SIZE)
+            .ok_or(KernelError::InvalidValue)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
     fn enqueue_raw(&mut self, cmd: AmdViCommand) -> Result<()> {
         let cmd_bytes = cmd.to_le_bytes().ok_or(KernelError::InvalidValue)?;
         let len = ring_bytes(CMD_LOG2);
@@ -387,14 +397,7 @@ impl AmdViController {
             return Err(KernelError::TimedOut);
         }
 
-        // SAFETY: `self.cmd_tail + RING_ENTRY_SIZE <= len` and `cmd_buf` has size `len`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                cmd_bytes.as_ptr(),
-                self.cmd_buf.as_mut_ptr().add(self.cmd_tail),
-                RING_ENTRY_SIZE,
-            );
-        }
+        self.write_cmd_entry(&cmd_bytes)?;
         self.cmd_tail = ring_advance(self.cmd_tail, len);
         Ok(())
     }
@@ -407,9 +410,7 @@ impl AmdViController {
         self.completion_seq = self.completion_seq.wrapping_add(1);
         let sentinel = 0xCA7E_0000_0000_0000u64 | (self.completion_seq & 0xFFFF_FFFF);
         let store_pa = self.completion_buf.phys_addr();
-        let store_va = self.completion_buf.as_mut_ptr() as *mut u64;
-        // SAFETY: `completion_buf` is a valid zeroed 4 KiB page.
-        unsafe { ptr::write_volatile(store_va, 0) };
+        self.completion_buf.write_volatile::<u64>(0, 0)?;
 
         let wait_bytes = AmdViCommand::CompletionWait {
             store_pa,
@@ -432,13 +433,7 @@ impl AmdViController {
             return Err(KernelError::TimedOut);
         }
 
-        unsafe {
-            ptr::copy_nonoverlapping(
-                wait_bytes.as_ptr(),
-                self.cmd_buf.as_mut_ptr().add(self.cmd_tail),
-                RING_ENTRY_SIZE,
-            );
-        }
+        self.write_cmd_entry(&wait_bytes)?;
         self.cmd_tail = ring_advance(self.cmd_tail, len);
 
         fence(Ordering::SeqCst);
@@ -446,7 +441,7 @@ impl AmdViController {
 
         for _ in 0..POLL_SPIN_LIMIT {
             fence(Ordering::SeqCst);
-            let observed = unsafe { ptr::read_volatile(store_va) };
+            let observed: u64 = self.completion_buf.read_volatile(0)?;
             if observed == sentinel {
                 return Ok(());
             }
@@ -468,14 +463,11 @@ impl AmdViController {
             return Err(KernelError::InvalidValue);
         }
         let bytes = dte.to_le_bytes();
-        // SAFETY: `idx < self.dev_table_entries` and `dev_table` holds `dev_table_entries * DTE_SIZE`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                self.dev_table.as_mut_ptr().add(idx * DTE_SIZE),
-                DTE_SIZE,
-            );
-        }
+        self.dev_table
+            .as_mut_slice()
+            .get_mut(idx * DTE_SIZE..(idx + 1) * DTE_SIZE)
+            .ok_or(KernelError::InvalidValue)?
+            .copy_from_slice(&bytes);
         fence(Ordering::SeqCst);
         self.submit_and_wait(Some(AmdViCommand::InvalidateDevtabEntry { devid }))
     }
@@ -493,10 +485,11 @@ impl AmdViController {
 
         while head != hw_tail && drained.len() < (1 << EVT_LOG2) {
             let mut dwords = [0u32; 4];
-            let evt_base = self.evt_log.as_slice().as_ptr();
             for (i, dw) in dwords.iter_mut().enumerate() {
-                // SAFETY: `head + i * 4 < len` within `evt_log`.
-                let raw = unsafe { ptr::read_volatile(evt_base.add(head + i * 4) as *const u32) };
+                let raw: u32 = self
+                    .evt_log
+                    .read_volatile(head + i * 4)
+                    .expect("event-log head stays inside the ring");
                 *dw = u32::from_le(raw);
             }
             let evt = decode_event(dwords);
