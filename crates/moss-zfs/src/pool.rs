@@ -465,10 +465,7 @@ impl<D: BlockDevice> ZfsPool<D> {
             DatasetKey::Raw(raw) => WrappingKey::from_raw_slice(raw)?,
             DatasetKey::Wrapping(wkey) => wkey.clone(),
             DatasetKey::Passphrase(pass) => {
-                let (salt, iters) = match (on_disk.pbkdf2_salt, on_disk.pbkdf2_iters) {
-                    (Some(s), Some(i)) => (s, i),
-                    _ => inherited_pbkdf2.ok_or(ZfsError::MissingConfigField("pbkdf2salt"))?,
-                };
+                let (salt, iters) = pbkdf2_params(&on_disk, inherited_pbkdf2)?;
                 WrappingKey::from_passphrase(pass, salt, iters)?
             }
         };
@@ -527,11 +524,7 @@ impl<D: BlockDevice> ZfsPool<D> {
                         DatasetKey::Raw(raw) => on_disk.unwrap_with_raw(raw)?,
                         DatasetKey::Wrapping(wkey) => ZioCryptKey::unwrap(wkey, &on_disk.wrapped)?,
                         DatasetKey::Passphrase(pass) => {
-                            let (salt, iters) = match (on_disk.pbkdf2_salt, on_disk.pbkdf2_iters) {
-                                (Some(s), Some(i)) => (s, i),
-                                _ => inherited_pbkdf2
-                                    .ok_or(ZfsError::MissingConfigField("pbkdf2salt"))?,
-                            };
+                            let (salt, iters) = pbkdf2_params(&on_disk, inherited_pbkdf2)?;
                             let wkey = WrappingKey::from_passphrase(pass, salt, iters)?;
                             ZioCryptKey::unwrap(&wkey, &on_disk.wrapped)?
                         }
@@ -563,6 +556,18 @@ impl<D: BlockDevice> ZfsPool<D> {
             checksum_salt: self.checksum_salt,
             crypt_key,
         })
+    }
+}
+
+/// PBKDF2 `(salt, iters)` for a passphrase key: the dataset's own on-disk values,
+/// else those inherited from its encryption root.
+fn pbkdf2_params(
+    on_disk: &OnDiskCryptoKey,
+    inherited: Option<(u64, u64)>,
+) -> Result<(u64, u64), ZfsError> {
+    match (on_disk.pbkdf2_salt, on_disk.pbkdf2_iters) {
+        (Some(salt), Some(iters)) => Ok((salt, iters)),
+        _ => inherited.ok_or(ZfsError::MissingConfigField("pbkdf2salt")),
     }
 }
 

@@ -633,7 +633,14 @@ impl MossZfsFilesystem {
                 if let (ZfsError::MacVerificationFailed, Some((root, k))) = (&err, &loaded_key)
                     && !k.authenticated
                 {
-                    LOADED_KEYS.lock_save_irq().remove(*root);
+                    let mut keys = LOADED_KEYS.lock_save_irq();
+                    // Only evict the key this mount tried, not one reloaded meanwhile.
+                    if keys
+                        .get(*root)
+                        .is_some_and(|stored| stored.same_material(k))
+                    {
+                        keys.remove(*root);
+                    }
                 }
                 return Err(zfs_err_to_kernel(err));
             }
