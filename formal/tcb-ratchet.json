@@ -1,0 +1,34 @@
+{
+  "$comment": "TCB ratchet: the #![forbid(unsafe_code)] share by crate and by lines, as scripts/tcb-coverage-report.sh counts them. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Shares only go up and no crate leaves forbid_crates.",
+  "target_pct": 88,
+  "crate_share": {
+    "pct": 70.9,
+    "forbid_crates": [
+      "crates/libkernel-cpu",
+      "crates/libkernel-fs-ext4",
+      "crates/libkernel-fs-fat32",
+      "crates/libkernel-fs-squashfs",
+      "crates/libkernel-ftmr",
+      "crates/libkernel-ntsync",
+      "crates/libkernel-pci",
+      "crates/libkernel-perf",
+      "crates/libkernel-proc",
+      "crates/libkernel-proc-vm",
+      "crates/libkernel-rdma",
+      "crates/libkernel-riscv64",
+      "crates/libkernel-rt",
+      "crates/libkernel-security",
+      "crates/libkernel-ttd",
+      "crates/libkernel-vmm",
+      "crates/moss-bhyve",
+      "crates/moss-ttd",
+      "crates/moss-zfs",
+      "crates/moss-zfs-cli",
+      "crates/moss-zfs-ioctl",
+      "libkernel"
+    ]
+  },
+  "loc_share": {
+    "pct": 47.4
+  }
+}

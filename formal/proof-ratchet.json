@@ -4,36 +4,8 @@
     "verus_proof_fns": 153,
     "kani_harnesses": 182,
     "loom_tests": 39,
-    "miri_tests": 678
-  },
-  "forbid_unsafe": {
-    "crates": 22,
-    "total_crates": 31,
-    "crate_pct": 70.9,
-    "forbid_crates": [
-      "crates/libkernel-cpu",
-      "crates/libkernel-fs-ext4",
-      "crates/libkernel-fs-fat32",
-      "crates/libkernel-fs-squashfs",
-      "crates/libkernel-ftmr",
-      "crates/libkernel-ntsync",
-      "crates/libkernel-pci",
-      "crates/libkernel-perf",
-      "crates/libkernel-proc",
-      "crates/libkernel-proc-vm",
-      "crates/libkernel-rdma",
-      "crates/libkernel-riscv64",
-      "crates/libkernel-rt",
-      "crates/libkernel-security",
-      "crates/libkernel-ttd",
-      "crates/libkernel-vmm",
-      "crates/moss-bhyve",
-      "crates/moss-ttd",
-      "crates/moss-zfs",
-      "crates/moss-zfs-cli",
-      "crates/moss-zfs-ioctl",
-      "libkernel"
-    ]
+    "miri_tests": 687,
+    "miri_doctests": 21
   },
   "approved_escapes": [
     {
@@ -461,7 +433,7 @@
       "file": "crates/libkernel-proc-vm/src/kani_proofs.rs",
       "code": "kani::assume(vma_pages >= 1 && vma_pages <= 16 && seal_pages >= 1 && seal_pages <= 16);",
       "count": 1,
-      "justification": "Tractability bound: VMAs and mseal ranges are non-empty (mseal rejects len 0); 16 pages covers every left/middle/right overlap shape."
+      "justification": "Tractability bound: VMAs and mseal ranges are non-empty (mseal returns early on len 0, so it never splits a VMA with an empty range); 16 pages covers every left/middle/right overlap shape."
     },
     {
       "kind": "kani::assume",
