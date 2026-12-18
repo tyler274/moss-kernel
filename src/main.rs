@@ -546,8 +546,20 @@ async fn run_x86_64_nvme_gpu_smoke() {
             iommu_summary.total_events, 0,
             "AMD-Vi reported unexpected fault events during NVMe PRP DMA"
         );
-        drivers::iommu::amd_vi::run_domain_command_selftest()
-            .expect("AMD-Vi 4-level I/O page table & CompletionWait selftest failed");
+        // Moss has no xHCI driver, so the qemu-xhci function issues no DMA and
+        // can be bound to a scratch domain without disturbing a live device.
+        let idle_xhci = pci_devs
+            .iter()
+            .find(|d| d.class_code == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30)
+            .map(|d| d.bdf);
+        drivers::iommu::amd_vi::run_domain_command_selftest(idle_xhci)
+            .expect("AMD-Vi domain page table, bind and teardown selftest failed");
+        let after = drivers::iommu::amd_vi::summary().expect("AMD-Vi summary");
+        assert_eq!(
+            (after.total_events, after.config_errors),
+            (0, 0),
+            "AMD-Vi reported events during the domain bind selftest"
+        );
     }
 
     let amd_vi_units = drivers::iommu::amd_vi::summary().map_or(0, |s| s.unit_count);

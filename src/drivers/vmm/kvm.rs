@@ -242,7 +242,7 @@ pub struct KvmVm {
 impl KvmVm {
     fn new() -> Result<Self> {
         let iommu_domain = if acpi::ivrs_bytes().is_some() {
-            amd_vi::allocate_domain_id().and_then(|id| amd_vi::AmdViDomain::new(id).ok())
+            amd_vi::AmdViDomain::new().ok()
         } else {
             None
         };

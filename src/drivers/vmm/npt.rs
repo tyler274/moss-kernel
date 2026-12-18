@@ -74,6 +74,19 @@ impl KvmMemorySlot {
     }
 }
 
+/// Frees `slot`'s guest pages only when no device can still reach them;
+/// otherwise the pages are leaked.
+fn free_slot_if(slot: KvmMemorySlot, flushed: bool) {
+    if !flushed {
+        log::warn!(
+            "npt: leaking {} guest pages of slot {} after a failed IOTLB flush",
+            slot.pages.len(),
+            slot.slot_id
+        );
+        core::mem::forget(slot.pages);
+    }
+}
+
 /// Hardware 4-level AMD Nested Page Table + slot registry for one KVM VM.
 pub struct NptPageTable {
     tables: Vec<DmaBuffer>,
@@ -82,6 +95,26 @@ pub struct NptPageTable {
     generation: u64,
     /// Optional strict-isolation AMD-Vi domain shadowing guest memory for passthrough.
     iommu_domain: Option<AmdViDomain>,
+}
+
+impl Drop for NptPageTable {
+    /// VM teardown: revoke device access through the IOMMU domain before the
+    /// guest pages in `slots` are freed. If revocation fails the pages are
+    /// leaked rather than handed back while a device may still reach them.
+    fn drop(&mut self) {
+        let Some(dom) = self.iommu_domain.as_mut() else {
+            return;
+        };
+        if let Err(e) = dom.revoke() {
+            log::warn!(
+                "npt: revoking IOMMU domain {} failed ({e}); leaking guest memory",
+                dom.domain_id()
+            );
+            for slot in self.slots.drain(..) {
+                free_slot_if(slot, false);
+            }
+        }
+    }
 }
 
 impl NptPageTable {
@@ -268,7 +301,11 @@ impl NptPageTable {
         Ok(())
     }
 
-    fn unmap_gpa_range(&mut self, base_gpa: u64, page_count: usize) {
+    /// Unmaps `page_count` pages from both the NPT and the IOMMU domain.
+    /// Returns `false` if the IOTLB could not be flushed, in which case a
+    /// device may still reach the pages and they must not be freed.
+    #[must_use]
+    fn unmap_gpa_range(&mut self, base_gpa: u64, page_count: usize) -> bool {
         for idx in 0..page_count {
             let gpa = base_gpa + (idx as u64) * (PAGE_SIZE as u64);
             let _ = self.unmap_4k(gpa);
@@ -276,8 +313,15 @@ impl NptPageTable {
                 let _ = dom.unmap_4k(gpa);
             }
         }
-        if let Some(dom) = self.iommu_domain.as_ref() {
-            let _ = amd_vi::invalidate_domain_all(dom.domain_id());
+        let Some(dom) = self.iommu_domain.as_ref() else {
+            return true;
+        };
+        match amd_vi::invalidate_domain_all(dom.domain_id()) {
+            Ok(()) | Err(KernelError::NotSupported) => true,
+            Err(e) => {
+                log::warn!("npt: IOTLB flush of domain {} failed: {e}", dom.domain_id());
+                false
+            }
         }
     }
 
@@ -307,9 +351,9 @@ impl NptPageTable {
         // Unmap and invalidate any replaced slot BEFORE dropping its PageAllocations.
         if let Some(old_pos) = self.slots.iter().position(|s| s.slot_id == slot.slot_id) {
             let old_slot = self.slots.remove(old_pos);
-            self.unmap_gpa_range(old_slot.guest_phys_addr, old_slot.pages.len());
+            let flushed = self.unmap_gpa_range(old_slot.guest_phys_addr, old_slot.pages.len());
             self.generation = self.generation.wrapping_add(1);
-            drop(old_slot);
+            free_slot_if(old_slot, flushed);
         }
 
         let initial_perm = if slot.readonly {
@@ -323,13 +367,15 @@ impl NptPageTable {
             let gpa = slot.guest_phys_addr + (idx as u64) * (PAGE_SIZE as u64);
             let hpa = slot.pages[idx].region().start_address().value() as u64;
             if let Err(err) = self.map_4k(gpa, hpa, initial_perm) {
-                self.unmap_gpa_range(slot.guest_phys_addr, idx);
+                let flushed = self.unmap_gpa_range(slot.guest_phys_addr, idx);
+                free_slot_if(slot, flushed);
                 return Err(err);
             }
             if let Some(dom) = self.iommu_domain.as_mut()
                 && let Err(err) = dom.map_4k(gpa, hpa, true, !slot.readonly)
             {
-                self.unmap_gpa_range(slot.guest_phys_addr, idx + 1);
+                let flushed = self.unmap_gpa_range(slot.guest_phys_addr, idx + 1);
+                free_slot_if(slot, flushed);
                 return Err(err);
             }
         }

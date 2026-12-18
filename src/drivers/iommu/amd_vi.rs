@@ -5,9 +5,14 @@
 //! `1` so early boot devices (NVMe, VirtIO, xHCI) keep functioning with active
 //! IOMMU enforcement, plus 4-level I/O page table domains and command-ring
 //! invalidation/completion synchronization.
+//!
+//! Isolated domains own their domain ID through a [`DomainRegistry`]: a device
+//! is bound to at most one domain, and dropping a domain points its devices at
+//! a blocked DTE and flushes the IOTLB before the ID and the I/O page tables
+//! are released.
 
 use alloc::{collections::BTreeMap, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering, fence};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 use libkernel::{
     error::{KernelError, Result},
@@ -19,15 +24,15 @@ use libkernel::{
             CTRL_HT_TUN_EN, CTRL_IOMMU_EN, CTRL_ISOC, CTRL_PASS_PW, CTRL_RES_PASS_PW,
             DEV_TABLE_MAX_ENTRIES, DTE_SIZE, Dte, EFR_IA_SUP, IOVA_LIMIT_4LEVEL,
             IVHD_FLAG_HT_TUN_EN, IVHD_FLAG_ISOC, IVHD_FLAG_PASS_PW, IVHD_FLAG_RES_PASS_PW,
-            IvhdUnit, IvrsBlock, MAX_DOMAIN_ID, MMIO_CMD_BUF_BASE, MMIO_CMD_HEAD, MMIO_CMD_TAIL,
-            MMIO_CONTROL, MMIO_DEV_TABLE_BASE, MMIO_EVT_HEAD, MMIO_EVT_LOG_BASE, MMIO_EVT_TAIL,
-            MMIO_EXCL_BASE, MMIO_EXCL_LIMIT, MMIO_EXT_FEATURES, MMIO_REGION_LEN, MMIO_STATUS,
-            PHYS_PAGE_MASK, RING_ENTRY_SIZE, STATUS_CMD_BUF_RUN, STATUS_EVT_LOG_INT,
-            STATUS_EVT_LOG_RUN, STATUS_EVT_OVERFLOW, bdf_to_devid, decode_event, devid_to_bdf,
-            encode_dev_table_base, encode_ring_base, io_pde, io_pt_index, io_pte_4k, io_pte_decode,
-            ivhd_supersedes, ivrs_blocks, parse_ivrs_header, ring_advance, ring_bytes,
-            ring_free_entries, ring_ptr,
+            IvhdUnit, IvrsBlock, MMIO_CMD_BUF_BASE, MMIO_CMD_HEAD, MMIO_CMD_TAIL, MMIO_CONTROL,
+            MMIO_DEV_TABLE_BASE, MMIO_EVT_HEAD, MMIO_EVT_LOG_BASE, MMIO_EVT_TAIL, MMIO_EXCL_BASE,
+            MMIO_EXCL_LIMIT, MMIO_EXT_FEATURES, MMIO_REGION_LEN, MMIO_STATUS, PHYS_PAGE_MASK,
+            RING_ENTRY_SIZE, STATUS_CMD_BUF_RUN, STATUS_EVT_LOG_INT, STATUS_EVT_LOG_RUN,
+            STATUS_EVT_OVERFLOW, bdf_to_devid, decode_event, devid_to_bdf, encode_dev_table_base,
+            encode_ring_base, io_pde, io_pt_index, io_pte_4k, io_pte_decode, ivhd_supersedes,
+            ivrs_blocks, parse_ivrs_header, ring_advance, ring_bytes, ring_free_entries, ring_ptr,
         },
+        amd_vi_domain::{DomainError, DomainRegistry},
     },
 };
 use log::{debug, info, warn};
@@ -68,12 +73,13 @@ pub struct AmdViDomain {
 }
 
 impl AmdViDomain {
-    /// Allocates a fresh 4-level I/O page-table domain for `domain_id` (`2..=MAX_DOMAIN_ID`).
-    pub fn new(domain_id: u16) -> Result<Self> {
-        if domain_id <= PASSTHROUGH_DOMAIN_ID || domain_id > MAX_DOMAIN_ID {
-            return Err(KernelError::InvalidValue);
-        }
+    /// Allocates a fresh 4-level I/O page-table domain with its own domain ID.
+    pub fn new() -> Result<Self> {
         let root = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
+        let domain_id = DOMAINS
+            .lock_save_irq()
+            .alloc()
+            .map_err(domain_err_to_kernel)?;
         let root_pa = root.phys_addr();
         let tables = vec![root];
         let mut pa_to_idx = BTreeMap::new();
@@ -181,6 +187,53 @@ impl AmdViDomain {
         self.write_entry(table_idx, leaf_slot, 0);
         fence(Ordering::SeqCst);
         Ok(true)
+    }
+}
+
+impl AmdViDomain {
+    /// Revokes device access to this domain: every bound device is pointed at
+    /// a blocked DTE and the domain's IOTLB entries are flushed. Once this
+    /// returns `Ok`, no device can reach memory mapped through the domain, so
+    /// that memory may be freed. On error some device may still reach it.
+    pub fn revoke(&mut self) -> Result<()> {
+        let mut domains = DOMAINS.lock_save_irq();
+        let blocked = Dte::blocked(PASSTHROUGH_DOMAIN_ID).ok_or(KernelError::InvalidValue)?;
+        while let Some(devid) = domains.any_device_of(self.domain_id) {
+            write_dte_all(devid, blocked)?;
+            domains
+                .unbind(devid, self.domain_id)
+                .map_err(domain_err_to_kernel)?;
+        }
+        match invalidate_domain_all(self.domain_id) {
+            // Without an active IOMMU no device was ever bound or cached.
+            Ok(()) | Err(KernelError::NotSupported) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for AmdViDomain {
+    /// Revokes device access before the I/O page tables are freed. If that
+    /// fails the tables and the domain ID are leaked, because a device may
+    /// still be walking them.
+    fn drop(&mut self) {
+        if let Err(e) = self.revoke() {
+            warn!(
+                "amd-vi: leaking domain {} and its I/O page tables: {e}",
+                self.domain_id
+            );
+            core::mem::forget(core::mem::take(&mut self.tables));
+            return;
+        }
+        let _ = DOMAINS.lock_save_irq().release(self.domain_id);
+    }
+}
+
+fn domain_err_to_kernel(err: DomainError) -> KernelError {
+    match err {
+        DomainError::Exhausted | DomainError::BindingTableFull => KernelError::NoMemory,
+        DomainError::UnknownDomain(_) | DomainError::NotBound(_) => KernelError::InvalidValue,
+        DomainError::DeviceBound { .. } | DomainError::DomainBusy { .. } => KernelError::InUse,
     }
 }
 
@@ -464,6 +517,17 @@ impl AmdViController {
         self.submit_and_wait(Some(AmdViCommand::InvalidateDevtabEntry { devid }))
     }
 
+    fn read_dte(&self, devid: u16) -> Result<Dte> {
+        let idx = devid as usize;
+        let bytes = self
+            .dev_table
+            .as_slice()
+            .get(idx * DTE_SIZE..(idx + 1) * DTE_SIZE)
+            .and_then(|b| <&[u8; DTE_SIZE]>::try_from(b).ok())
+            .ok_or(KernelError::InvalidValue)?;
+        Ok(Dte::from_le_bytes(bytes))
+    }
+
     fn drain_events(&mut self) -> Vec<AmdViEvent> {
         let status = self.read_mmio64(MMIO_STATUS);
         if (status & STATUS_EVT_OVERFLOW) != 0 {
@@ -534,22 +598,24 @@ fn resolve_mmio_base(unit: &IvhdUnit<'_>) -> Option<u64> {
 
 static AMD_VI_UNITS: SpinLock<Vec<AmdViController>> = SpinLock::new(Vec::new());
 static AMD_VI_READY: AtomicBool = AtomicBool::new(false);
-static NEXT_DOMAIN_ID: AtomicU16 = AtomicU16::new(PASSTHROUGH_DOMAIN_ID + 1);
+/// Maximum number of devices bound to isolated domains at once.
+const MAX_BOUND_DEVICES: usize = 64;
 
-/// Allocates a unique isolated domain ID in `2..=MAX_DOMAIN_ID`.
-pub fn allocate_domain_id() -> Option<u16> {
-    loop {
-        let cur = NEXT_DOMAIN_ID.load(Ordering::Relaxed);
-        if cur > MAX_DOMAIN_ID {
-            return None;
-        }
-        if NEXT_DOMAIN_ID
-            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Some(cur);
-        }
+/// Isolated domain IDs and device bindings. Lock order: `DOMAINS` before
+/// `AMD_VI_UNITS`.
+static DOMAINS: SpinLock<DomainRegistry<MAX_BOUND_DEVICES>> = SpinLock::new(DomainRegistry::new());
+
+/// Writes `dte` for `devid` on every unit, or fails with `NotSupported` when
+/// AMD-Vi is inactive.
+fn write_dte_all(devid: u16, dte: Dte) -> Result<()> {
+    if !AMD_VI_READY.load(Ordering::Acquire) {
+        return Err(KernelError::NotSupported);
     }
+    let mut units = AMD_VI_UNITS.lock_save_irq();
+    for unit in units.iter_mut() {
+        unit.write_dte(devid, dte)?;
+    }
+    Ok(())
 }
 
 /// Discovers and initializes AMD-Vi IOMMU hardware from ACPI `IVRS`.
@@ -636,44 +702,50 @@ pub fn probe() -> bool {
     true
 }
 
-/// Attaches PCIe function `bdf` to translated domain `domain`.
-pub fn attach_domain(bdf: PciBdf, domain: &AmdViDomain, read: bool, write: bool) -> Result<()> {
-    if !AMD_VI_READY.load(Ordering::Acquire) {
+/// Requester ID of `bdf`. Only segment 0 is brought up by [`probe`].
+fn segment0_devid(bdf: PciBdf) -> Result<u16> {
+    if bdf.segment != 0 {
         return Err(KernelError::NotSupported);
     }
-    let devid = bdf_to_devid(bdf.bus, bdf.device, bdf.function);
-    let dte = domain.dte(read, write)?;
-    let mut units = AMD_VI_UNITS.lock_save_irq();
-    let mut matched = false;
-    for unit in units.iter_mut().filter(|u| u.pci_segment == bdf.segment) {
-        unit.write_dte(devid, dte)?;
-        matched = true;
-    }
-    if matched {
-        Ok(())
-    } else {
-        Err(KernelError::NotSupported)
-    }
+    Ok(bdf_to_devid(bdf.bus, bdf.device, bdf.function))
 }
 
-/// Restores PCIe function `bdf` to passthrough domain `1`.
-pub fn detach_to_passthrough(bdf: PciBdf) -> Result<()> {
-    if !AMD_VI_READY.load(Ordering::Acquire) {
-        return Err(KernelError::NotSupported);
+/// Binds PCIe function `bdf` to translated domain `domain`. Fails with
+/// `InUse` if the device is already bound to any isolated domain.
+pub fn attach_domain(bdf: PciBdf, domain: &AmdViDomain, read: bool, write: bool) -> Result<()> {
+    let devid = segment0_devid(bdf)?;
+    let dte = domain.dte(read, write)?;
+    let mut domains = DOMAINS.lock_save_irq();
+    domains
+        .bind(devid, domain.domain_id)
+        .map_err(domain_err_to_kernel)?;
+    if let Err(e) = write_dte_all(devid, dte) {
+        // A partial DTE update may have reached some units, so block the device
+        // rather than leaving it half-bound.
+        if let Some(blocked) = Dte::blocked(PASSTHROUGH_DOMAIN_ID) {
+            let _ = write_dte_all(devid, blocked);
+        }
+        let _ = domains.unbind(devid, domain.domain_id);
+        return Err(e);
     }
-    let devid = bdf_to_devid(bdf.bus, bdf.device, bdf.function);
+    Ok(())
+}
+
+/// Returns PCIe function `bdf` from `domain` to passthrough domain `1` and
+/// flushes the domain's IOTLB entries, so the device can no longer reach the
+/// domain's pages once this returns.
+pub fn detach_to_passthrough(bdf: PciBdf, domain: &AmdViDomain) -> Result<()> {
+    let devid = segment0_devid(bdf)?;
+    let mut domains = DOMAINS.lock_save_irq();
+    if domains.bound_domain(devid) != Some(domain.domain_id) {
+        return Err(KernelError::InvalidValue);
+    }
     let dte = Dte::passthrough(PASSTHROUGH_DOMAIN_ID).ok_or(KernelError::InvalidValue)?;
-    let mut units = AMD_VI_UNITS.lock_save_irq();
-    let mut matched = false;
-    for unit in units.iter_mut().filter(|u| u.pci_segment == bdf.segment) {
-        unit.write_dte(devid, dte)?;
-        matched = true;
-    }
-    if matched {
-        Ok(())
-    } else {
-        Err(KernelError::NotSupported)
-    }
+    write_dte_all(devid, dte)?;
+    domains
+        .unbind(devid, domain.domain_id)
+        .map_err(domain_err_to_kernel)?;
+    invalidate_domain_all(domain.domain_id)
 }
 
 /// Invalidates a single 4 KiB page mapping of `domain_id` across all initialized IOMMUs.
@@ -728,12 +800,17 @@ pub fn drain_and_check_events() -> (usize, usize) {
 /// Exercises 4-level I/O page table allocation + command invalidation +
 /// `CompletionWait` on a scratch domain against the live IOMMU hardware without
 /// altering any active device DTE.
-pub fn run_domain_command_selftest() -> Result<()> {
+///
+/// When `idle` names a function that no driver is using, it is also bound to
+/// the domain, checked in every unit's Device Table, refused a second binding,
+/// detached, rebound, and finally blocked by dropping the domain, after which
+/// the domain ID is reusable.
+pub fn run_domain_command_selftest(idle: Option<PciBdf>) -> Result<()> {
     if !AMD_VI_READY.load(Ordering::Acquire) {
         return Err(KernelError::NotSupported);
     }
-    let dom_id = allocate_domain_id().ok_or(KernelError::NoMemory)?;
-    let mut domain = AmdViDomain::new(dom_id)?;
+    let mut domain = AmdViDomain::new()?;
+    let dom_id = domain.domain_id();
     let page = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
     let pa = page.phys_addr();
     let test_iova = 0x0010_0000_0000u64; // distinct L4/L3/L2/L1 indices
@@ -741,7 +818,55 @@ pub fn run_domain_command_selftest() -> Result<()> {
     invalidate_domain_page(dom_id, test_iova)?;
     assert!(domain.unmap_4k(test_iova)?);
     invalidate_domain_all(dom_id)?;
+
+    let Some(bdf) = idle else {
+        return Ok(());
+    };
+    let devid = segment0_devid(bdf)?;
+    let expect = |want: Dte| -> Result<()> {
+        if read_dte_all(devid)?.iter().all(|d| *d == want) {
+            Ok(())
+        } else {
+            Err(KernelError::Fault)
+        }
+    };
+    let passthrough = Dte::passthrough(PASSTHROUGH_DOMAIN_ID).ok_or(KernelError::InvalidValue)?;
+    let blocked = Dte::blocked(PASSTHROUGH_DOMAIN_ID).ok_or(KernelError::InvalidValue)?;
+
+    attach_domain(bdf, &domain, true, true)?;
+    expect(domain.dte(true, true)?)?;
+    let other = AmdViDomain::new()?;
+    if attach_domain(bdf, &other, true, true) != Err(KernelError::InUse) {
+        return Err(KernelError::Fault);
+    }
+    expect(domain.dte(true, true)?)?;
+    drop(other);
+
+    detach_to_passthrough(bdf, &domain)?;
+    expect(passthrough)?;
+    attach_domain(bdf, &domain, true, false)?;
+    drop(domain);
+    expect(blocked)?;
+
+    // The dropped domain's ID is free again and the device is unbound.
+    let again = AmdViDomain::new()?;
+    if again.domain_id() != dom_id {
+        return Err(KernelError::Fault);
+    }
+    attach_domain(bdf, &again, true, true)?;
+    detach_to_passthrough(bdf, &again)?;
+    expect(passthrough)?;
+    info!(
+        "amd-vi: domain bind self-test passed on {:02x}:{:02x}.{} (domain {dom_id})",
+        bdf.bus, bdf.device, bdf.function
+    );
     Ok(())
+}
+
+/// The DTE for `devid` in every unit's Device Table.
+fn read_dte_all(devid: u16) -> Result<Vec<Dte>> {
+    let units = AMD_VI_UNITS.lock_save_irq();
+    units.iter().map(|u| u.read_dte(devid)).collect()
 }
 
 /// Returns a summary of active AMD-Vi units, or `None` if AMD-Vi is dormant.
