@@ -1231,6 +1231,8 @@ pub enum ReplyStatus {
     InvalidArg = 22,
     /// Checksum or authentication failure (`EIO`).
     IoChecksum = 5,
+    /// Target is still in use, e.g. a key with mounted datasets (`EBUSY`).
+    Busy = 16,
 }
 
 impl ReplyStatus {
@@ -1240,6 +1242,7 @@ impl ReplyStatus {
             0 => Ok(Self::Ok),
             2 => Ok(Self::NotFound),
             5 => Ok(Self::IoChecksum),
+            16 => Ok(Self::Busy),
             22 => Ok(Self::InvalidArg),
             30 => Ok(Self::ReadOnly),
             _ => Err(IoctlError::InvalidStatus),

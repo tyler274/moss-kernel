@@ -64,6 +64,9 @@ static LOADED_KEYS: SpinLock<BTreeMap<String, LoadedKey>> = SpinLock::new(BTreeM
 struct LoadedKey {
     format: moss_zfs_ioctl::KeyFormat,
     bytes: Vec<u8>,
+    /// The key has unwrapped the on-disk DSL crypto key at least once, so a
+    /// later MAC failure points at the data rather than the key.
+    authenticated: bool,
 }
 
 impl LoadedKey {
@@ -73,12 +76,26 @@ impl LoadedKey {
             moss_zfs_ioctl::KeyFormat::Passphrase => DatasetKey::Passphrase(&self.bytes),
         }
     }
+
+    /// Constant-time check that `other` holds the same key, so a key reloaded
+    /// while a mount ran is not marked authenticated by the old key's result.
+    fn same_material(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.bytes.len() == other.bytes.len()
+            && self
+                .bytes
+                .iter()
+                .zip(&other.bytes)
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+    }
 }
 
 impl Drop for LoadedKey {
     fn drop(&mut self) {
         self.bytes.fill(0);
         core::hint::black_box(self.bytes.as_slice());
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -107,9 +124,10 @@ fn handle_load_key(
 ) -> moss_zfs_ioctl::ReplyStatus {
     use moss_zfs_ioctl::ReplyStatus;
 
-    let key = LoadedKey {
+    let mut key = LoadedKey {
         format: req.format,
         bytes: req.key_bytes().to_vec(),
+        authenticated: false,
     };
     let name = req.dataset_name.as_str();
     if LOADED_KEYS.lock_save_irq().contains_key(name) {
@@ -124,7 +142,7 @@ fn handle_load_key(
             Err(_) => return ReplyStatus::IoChecksum,
         };
         match pool.open_encrypted_head(name, key.dataset_key()) {
-            Ok(_) => {}
+            Ok(_) => key.authenticated = true,
             Err(ZfsError::DatasetNotFound) => return ReplyStatus::NotFound,
             Err(_) => return ReplyStatus::InvalidArg,
         }
@@ -152,7 +170,7 @@ fn handle_unload_key(mounts: &[Arc<ZfsMountState>], name: &str) -> moss_zfs_ioct
                     .is_some_and(|rest| rest.starts_with('/')))
     });
     if busy {
-        return ReplyStatus::InvalidArg;
+        return ReplyStatus::Busy;
     }
     match LOADED_KEYS.lock_save_irq().remove(name) {
         Some(_) => ReplyStatus::Ok,
@@ -595,20 +613,39 @@ impl MossZfsFilesystem {
             return Err(FsError::NotFound.into());
         }
         let loaded_key = loaded_key_for(&dataset_name);
-        let key = loaded_key
+        // Derive the wrapping key once (PBKDF2 for passphrases) and reuse it for
+        // both the read-side open and the writer.
+        let wrapping_key = match &loaded_key {
+            Some((_, k)) => pool
+                .wrapping_key_for(&dataset_name, k.dataset_key())
+                .map_err(zfs_err_to_kernel)?,
+            None => None,
+        };
+        let key = wrapping_key
             .as_ref()
-            .map_or(DatasetKey::None, |(_, k)| k.dataset_key());
+            .map_or(DatasetKey::None, DatasetKey::Wrapping);
         let dataset = match pool.open_dataset(&dataset_name, key) {
             Ok(dataset) => dataset,
             Err(err) => {
-                // A key that fails AES-GCM unwrapping is wrong for this pool: drop it,
-                // as `zfs load-key` would have refused it.
-                if let (ZfsError::MacVerificationFailed, Some((root, _))) = (&err, &loaded_key) {
+                // A key that never unwrapped the on-disk DSL crypto key is wrong for this
+                // pool: drop it, as `zfs load-key` would have refused it. A key that has
+                // authenticated before is kept, since the failure then points at the data.
+                if let (ZfsError::MacVerificationFailed, Some((root, k))) = (&err, &loaded_key)
+                    && !k.authenticated
+                {
                     LOADED_KEYS.lock_save_irq().remove(*root);
                 }
                 return Err(zfs_err_to_kernel(err));
             }
         };
+        if let Some((root, k)) = &loaded_key
+            && dataset.crypt_key.is_some()
+            && !k.authenticated
+            && let Some(stored) = LOADED_KEYS.lock_save_irq().get_mut(*root)
+            && stored.same_material(k)
+        {
+            stored.authenticated = true;
+        }
         let root_ino = {
             let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
             zpl.root_ino()
@@ -633,6 +670,7 @@ impl MossZfsFilesystem {
                 }
             }
         };
+        drop(wrapping_key);
         drop(loaded_key);
         let rw_mode = if writer.is_some() { "rw" } else { "ro" };
         let crypt = if dataset.crypt_key.is_some() {
