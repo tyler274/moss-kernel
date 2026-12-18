@@ -20,6 +20,7 @@ members = [
     "crates/libkernel-proc-vm",
     "crates/libkernel-riscv64",
     "crates/libkernel-rt",
+    "crates/libkernel-ftmr",
     "crates/libkernel-security",
     "crates/libkernel-ttd",
     "crates/libkernel-vmm",
@@ -35,6 +36,7 @@ members = [
 [workspace.dependencies]
 async-trait = "0.1.89"
 bitflags = "2.11"
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 ext4plus = "0.1.0-rc.2"
 intrusive-collections = { version = "0.10.0", default-features = false }
 log = "0.4"

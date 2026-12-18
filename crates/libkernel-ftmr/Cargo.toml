@@ -1,0 +1,18 @@
+[package]
+name = "libkernel-ftmr"
+version = "0.2.2"
+edition = "2024"
+description = "Pure-safe no_std redundancy voters for Moss: exact 2oo3/2oo2, mid-value select, monotone quorum degradation and OM(1)/SM(1) agreement"
+license = "MIT"
+
+[dependencies]
+blake3 = { workspace = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+proptest = "1.6"
+
+[lints]
+workspace = true
