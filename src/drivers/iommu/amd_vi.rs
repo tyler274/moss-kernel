@@ -728,8 +728,14 @@ pub fn attach_domain(bdf: PciBdf, domain: &AmdViDomain, read: bool, write: bool)
         // rather than leaving it half-bound. If blocking fails too, a unit may
         // still translate through this domain: keep the binding so that
         // dropping the domain revokes it again or leaks its page tables.
-        if write_dte_all(devid, blocked).is_ok() {
-            let _ = domains.unbind(devid, domain.domain_id);
+        match write_dte_all(devid, blocked) {
+            Ok(()) => {
+                let _ = domains.unbind(devid, domain.domain_id);
+            }
+            Err(block_err) => warn!(
+                "amd-vi: attach of devid 0x{devid:04x} to domain {} failed ({e:?}) and blocking it failed too ({block_err:?}); keeping it bound",
+                domain.domain_id
+            ),
         }
         return Err(e);
     }
