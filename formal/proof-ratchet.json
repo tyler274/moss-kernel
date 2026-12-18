@@ -4,7 +4,7 @@
     "verus_proof_fns": 153,
     "kani_harnesses": 182,
     "loom_tests": 39,
-    "miri_tests": 669
+    "miri_tests": 678
   },
   "forbid_unsafe": {
     "crates": 22,

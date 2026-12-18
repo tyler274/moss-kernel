@@ -56,15 +56,35 @@ pub struct FileDescriptorEntry {
     rights: FdRights,
 }
 
-#[derive(Clone)]
 pub struct FileDescriptorTable {
     entries: Vec<Option<FileDescriptorEntry>>,
+    /// Numbers taken by [`Self::reserve`] whose file is not installed yet, as
+    /// Linux `get_unused_fd_flags` before `fd_install`. Each is below
+    /// `entries.len()` and its entry is `None`.
+    reserved: Vec<usize>,
     next_fd_hint: usize,
     nofile_limit: usize,
 }
 
 const DEFAULT_NOFILE_LIMIT: usize = 1024;
 const MAX_FDS: usize = 65536;
+
+impl Clone for FileDescriptorTable {
+    /// A copy does not inherit reservations: the thread holding one installs
+    /// into the table it reserved from, so the copy's numbers are free, as in
+    /// Linux `dup_fd`.
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            reserved: Vec::new(),
+            next_fd_hint: self
+                .reserved
+                .iter()
+                .fold(self.next_fd_hint, |hint, &idx| hint.min(idx)),
+            nofile_limit: self.nofile_limit,
+        }
+    }
+}
 
 impl Default for FileDescriptorTable {
     fn default() -> Self {
@@ -76,6 +96,7 @@ impl FileDescriptorTable {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            reserved: Vec::new(),
             next_fd_hint: 0,
             nofile_limit: DEFAULT_NOFILE_LIMIT,
         }
@@ -183,6 +204,10 @@ impl FileDescriptorTable {
         if fd_idx >= self.effective_limit() {
             return Err(KernelError::BadFd);
         }
+        // Linux `do_dup2` refuses a number taken but not yet installed.
+        if self.reserved.contains(&fd_idx) {
+            return Err(KernelError::InUse);
+        }
 
         if fd_idx >= self.entries.len() {
             // We need to resize the vector to accommodate the new FD.
@@ -209,7 +234,7 @@ impl FileDescriptorTable {
 
         let scan_end = self.entries.len().min(limit);
         for i in start_idx..scan_end {
-            if self.entries[i].is_none() {
+            if self.is_free(i) {
                 let fd = Fd(i as i32);
                 let _ = self.try_insert_at(fd, entry)?;
                 return Ok(fd);
@@ -323,13 +348,61 @@ impl FileDescriptorTable {
         }
     }
 
+    fn is_free(&self, idx: usize) -> bool {
+        self.entries[idx].is_none() && !self.reserved.contains(&idx)
+    }
+
+    /// Takes the lowest free descriptor number without installing a file, as
+    /// Linux `get_unused_fd_flags`. No lookup, `close` or `dup2` sees the
+    /// number until [`Self::install_reserved`]; [`Self::unreserve`] gives it
+    /// back.
+    pub fn reserve(&mut self) -> Result<Fd> {
+        let fd = self.find_free_fd()?;
+        let idx = fd.0 as usize;
+        if idx >= self.entries.len() {
+            self.entries.resize_with(idx + 1, || None);
+        }
+        self.reserved.push(idx);
+        Ok(fd)
+    }
+
+    /// Installs `file` at a number from [`Self::reserve`], as Linux
+    /// `fd_install`. Returns the file back if `fd` is not reserved here, which
+    /// happens only when the table was replaced since the reservation.
+    pub fn install_reserved(
+        &mut self,
+        fd: Fd,
+        file: Arc<OpenFile>,
+        flags: FdFlags,
+    ) -> core::result::Result<(), Arc<OpenFile>> {
+        let Some(pos) = self.reserved.iter().position(|&idx| idx == fd.0 as usize) else {
+            return Err(file);
+        };
+        let idx = self.reserved.swap_remove(pos);
+        self.entries[idx] = Some(FileDescriptorEntry {
+            file,
+            flags,
+            rights: FdRights::UNLIMITED,
+        });
+        Ok(())
+    }
+
+    /// Releases a number from [`Self::reserve`] without installing anything,
+    /// as Linux `put_unused_fd`.
+    pub fn unreserve(&mut self, fd: Fd) {
+        if let Some(pos) = self.reserved.iter().position(|&idx| idx == fd.0 as usize) {
+            let idx = self.reserved.swap_remove(pos);
+            self.next_fd_hint = self.next_fd_hint.min(idx);
+        }
+    }
+
     /// Finds the lowest-numbered available file descriptor within `RLIMIT_NOFILE`.
     fn find_free_fd(&mut self) -> Result<Fd> {
         let limit = self.effective_limit();
         let scan_end = self.entries.len().min(limit);
         // Start searching from our hint.
         for i in self.next_fd_hint..scan_end {
-            if self.entries[i].is_none() {
+            if self.is_free(i) {
                 self.next_fd_hint = i + 1;
                 return Ok(Fd(i as i32));
             }

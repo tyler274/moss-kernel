@@ -11,6 +11,11 @@
 //! context before `GET_CONTEXT` is `EINVAL`, a second `GET_CONTEXT` is `EINVAL`, an
 //! unknown port is `EINVAL`, a handle naming no live object is `ENOENT`, and a handle
 //! naming an object of another type is `EINVAL`.
+//!
+//! PDs are charged twice: to the device-wide [`PdBudget`] reported as `max_pd` (`ENOMEM`
+//! when spent), and to the opener's per-uid quota from [`UserPdQuotas`], [`USER_MAX_PD`]
+//! by default (`EAGAIN` when spent). The per-uid quota is what keeps one unprivileged user
+//! from exhausting `max_pd` for everyone else.
 
 extern crate alloc;
 
@@ -22,14 +27,91 @@ use crate::uapi::{
     response_copy,
 };
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt;
+use core::future::Future;
 use core::sync::atomic::{AtomicU32, Ordering};
+use elymalloc_core::{ArenaConfig, ArenaQuota};
 
 /// Table slots per file: the device, one context, and [`FILE_MAX_PD`] protection domains.
 pub const TABLE_SLOTS: usize = 32;
 /// Protection domains one file may hold at once.
 pub const FILE_MAX_PD: u32 = TABLE_SLOTS as u32 - 2;
+
+/// Protection domains one uid may hold at once across every file it opened: a quarter of
+/// the Moss device's 1024, so one user can never take the whole device-wide `max_pd`.
+pub const USER_MAX_PD: u32 = 256;
+
+/// Per-uid protection domain quotas.
+///
+/// Each uid gets one [`ArenaQuota`] counting one unit per live PD, capped at the
+/// registry's limit. Every file opened by that uid charges the same quota on `ALLOC_PD`,
+/// and `DEALLOC_PD` and file teardown refund it. A spent quota is `EAGAIN`, as Linux
+/// returns when an rdma cgroup limit is reached; the device-wide [`PdBudget`] still
+/// applies on top and is `ENOMEM`. Quotas no open file holds are dropped on the next
+/// lookup.
+pub struct UserPdQuotas {
+    max: u32,
+    users: BTreeMap<u32, Arc<ArenaQuota>>,
+}
+
+impl fmt::Debug for UserPdQuotas {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserPdQuotas")
+            .field("max", &self.max)
+            .field("users", &self.users.len())
+            .finish()
+    }
+}
+
+impl UserPdQuotas {
+    /// Creates a registry giving every uid `max` live PDs.
+    pub const fn new(max: u32) -> Self {
+        Self {
+            max,
+            users: BTreeMap::new(),
+        }
+    }
+
+    /// The quota shared by every file `uid` opens.
+    pub fn quota_for(&mut self, uid: u32) -> Arc<ArenaQuota> {
+        self.users.retain(|_, quota| Arc::strong_count(quota) > 1);
+        let max = self.max as usize;
+        Arc::clone(
+            self.users
+                .entry(uid)
+                .or_insert_with(|| Arc::new(ArenaQuota::new(ArenaConfig::partition(max)))),
+        )
+    }
+
+    /// Number of uids with a quota held by an open file.
+    pub fn users(&self) -> usize {
+        self.users
+            .values()
+            .filter(|quota| Arc::strong_count(quota) > 1)
+            .count()
+    }
+}
+
+/// One descriptor slot for the `GET_CONTEXT` async event file, following Linux
+/// `get_unused_fd_flags` and `fd_install`.
+///
+/// [`reserve`](Self::reserve) takes the lowest free number without making it visible to
+/// any other thread. [`publish`](Self::publish) installs the file there. Dropping a slot
+/// that was reserved but not published must release the number, which keeps a faulting
+/// or cancelled `GET_CONTEXT` from touching any descriptor userspace can see.
+pub trait AsyncFdSlot {
+    /// Error returned when no descriptor number is free.
+    type Error;
+
+    /// Reserves a descriptor number and returns it.
+    fn reserve(&mut self) -> Result<u32, Self::Error>;
+
+    /// Installs the event file at the reserved number.
+    fn publish(self);
+}
 
 /// Device-wide protection domain budget shared by every open file, reported as
 /// `max_pd`. A file that leaked PDs on close would exhaust it.
@@ -170,9 +252,8 @@ impl Reply {
 /// What the kernel must do to finish a command [`UverbsFile::execute`] accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// A context was opened. Install an async event fd, then copy
-    /// [`UverbsFile::context_reply`]; if either fails, call
-    /// [`UverbsFile::abort_context`].
+    /// A context was opened. Finish it with [`UverbsFile::finish_context`], which reserves
+    /// the async event fd, copies the response and only then publishes the fd.
     Context {
         /// User address of the response buffer.
         response: u64,
@@ -192,18 +273,29 @@ pub enum Outcome {
 }
 
 /// Resources of one open uverbs file.
-#[derive(Debug)]
 pub struct UverbsFile {
     table: Box<ResourceTable<TABLE_SLOTS>>,
     device: Handle<kind::Device>,
     context: Option<Handle<kind::Context>>,
     pds: Vec<Handle<kind::Pd>>,
     budget: Arc<PdBudget>,
+    user: Arc<ArenaQuota>,
+}
+
+impl fmt::Debug for UverbsFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UverbsFile")
+            .field("context", &self.context)
+            .field("pds", &self.pds)
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UverbsFile {
-    /// Creates the state for a newly opened file charging PDs to `budget`.
-    pub fn new(budget: Arc<PdBudget>) -> Result<Self, RdmaError> {
+    /// Creates the state for a newly opened file charging PDs to the device-wide `budget`
+    /// and to `user`, the opener's quota from [`UserPdQuotas::quota_for`].
+    pub fn new(budget: Arc<PdBudget>, user: Arc<ArenaQuota>) -> Result<Self, RdmaError> {
         let mut table = Box::new(ResourceTable::new());
         let device = table.create_device()?;
         Ok(Self {
@@ -212,6 +304,7 @@ impl UverbsFile {
             context: None,
             pds: Vec::new(),
             budget,
+            user,
         })
     }
 
@@ -248,6 +341,46 @@ impl UverbsFile {
         Ok(())
     }
 
+    /// Finishes a `GET_CONTEXT` that [`execute`](Self::execute) accepted, in the order Linux
+    /// `ib_uverbs_get_context` uses: reserve the async event fd in `slot`, `copy` the
+    /// response naming it to userspace, then publish the fd. If no fd is free or the copy
+    /// fails, the reservation is dropped unpublished and the context is undone, so no other
+    /// descriptor is ever closed or replaced.
+    pub async fn finish_context<S, E, C, F>(
+        &mut self,
+        dev: &SoftDevice,
+        response: u64,
+        core_out: usize,
+        mut slot: S,
+        copy: C,
+    ) -> Result<(), E>
+    where
+        S: AsyncFdSlot,
+        E: From<S::Error>,
+        C: FnOnce(Reply) -> F,
+        F: Future<Output = Result<(), E>>,
+    {
+        let fd = match slot.reserve() {
+            Ok(fd) => fd,
+            Err(err) => {
+                drop(slot);
+                self.abort_context();
+                return Err(err.into());
+            }
+        };
+        match copy(Self::context_reply(dev, fd, response, core_out)).await {
+            Ok(()) => {
+                slot.publish();
+                Ok(())
+            }
+            Err(err) => {
+                drop(slot);
+                self.abort_context();
+                Err(err)
+            }
+        }
+    }
+
     /// Undoes a context opened by this `GET_CONTEXT` whose fd or response failed.
     pub fn abort_context(&mut self) {
         if let Some(context) = self.context
@@ -258,7 +391,7 @@ impl UverbsFile {
         }
     }
 
-    /// Wire response for `GET_CONTEXT` with the installed async event fd.
+    /// Wire response for `GET_CONTEXT` naming the reserved async event fd.
     pub fn context_reply(dev: &SoftDevice, async_fd: u32, response: u64, core_out: usize) -> Reply {
         let resp = GetContextResp {
             async_fd,
@@ -267,20 +400,32 @@ impl UverbsFile {
         Reply::new(response, &resp.encode(), core_out)
     }
 
-    /// Allocates a protection domain and returns its userspace handle.
+    /// Allocates a protection domain and returns its userspace handle. A spent user quota
+    /// is `EAGAIN`; a spent device budget or file table is `ENOMEM`.
     pub fn alloc_pd(&mut self) -> Result<u32, UverbsError> {
         let context = self.context()?;
-        self.budget.try_charge()?;
+        if !self.user.try_charge(1) {
+            return Err(UverbsError::Again);
+        }
+        if let Err(err) = self.budget.try_charge() {
+            self.user.release(1);
+            return Err(err);
+        }
         match self.table.alloc_pd(context) {
             Ok(pd) => {
                 self.pds.push(pd);
                 Ok(pd.key().0)
             }
             Err(err) => {
-                self.budget.refund();
+                self.refund_pd();
                 Err(err.into())
             }
         }
+    }
+
+    fn refund_pd(&self) {
+        self.budget.refund();
+        self.user.release(1);
     }
 
     /// Frees the protection domain named by `handle`.
@@ -294,7 +439,7 @@ impl UverbsFile {
         let pd = Handle::<kind::Pd>::from_key(key);
         self.table.destroy(pd)?;
         self.pds.retain(|live| *live != pd);
-        self.budget.refund();
+        self.refund_pd();
         Ok(())
     }
 
@@ -305,7 +450,7 @@ impl UverbsFile {
         for pd in core::mem::take(&mut self.pds) {
             // No command creates PD children yet, so destroy cannot report Busy.
             if self.table.destroy(pd).is_ok() {
-                self.budget.refund();
+                self.refund_pd();
                 freed += 1;
             }
         }

@@ -242,47 +242,222 @@ fn test_uverbs_malformed_commands_return_linux_errnos() {
 
 register_test!(test_uverbs_malformed_commands_return_linux_errnos);
 
-/// Allocates the device's whole PD budget, closes the file without freeing any PD, and
-/// shows a new file can allocate the whole budget again.
-fn test_uverbs_close_frees_every_pd() {
-    fn fill(fd: i32) -> usize {
-        let mut n = 0;
-        loop {
-            match alloc_pd(fd) {
-                Ok(_) => n += 1,
-                Err(libc::ENOMEM) => return n,
-                Err(e) => panic!("ALLOC_PD: errno {e}"),
-            }
+/// Allocates PDs until the file, user or device limit refuses one.
+fn fill(fd: i32) -> usize {
+    let mut n = 0;
+    loop {
+        match alloc_pd(fd) {
+            Ok(_) => n += 1,
+            Err(libc::ENOMEM | libc::EAGAIN) => return n,
+            Err(e) => panic!("ALLOC_PD: errno {e}"),
         }
     }
+}
 
+/// Opens files and fills each until a limit other than the per-file table stops it.
+/// Returns the open `(fd, async_fd)` pairs and the PDs they hold.
+fn flood() -> (Vec<(i32, i32)>, usize) {
+    let mut files = Vec::new();
+    let mut total = 0;
+    loop {
+        let fd = open_uverbs();
+        let async_fd = get_context(fd);
+        let n = fill(fd);
+        files.push((fd, async_fd));
+        total += n;
+        // A file that hit its own table limit leaves the user and device budgets unspent.
+        if n < 30 {
+            return (files, total);
+        }
+    }
+}
+
+fn close_all(files: Vec<(i32, i32)>) {
+    for (fd, async_fd) in files {
+        unsafe {
+            libc::close(async_fd);
+            libc::close(fd);
+        }
+    }
+}
+
+/// Allocates the caller's whole PD quota, closes the files without freeing any PD, and
+/// shows new files can allocate the whole quota again.
+fn test_uverbs_close_frees_every_pd() {
     let mut max_pd = None;
     for round in 0..3 {
-        let mut files = Vec::new();
-        let mut total = 0;
-        loop {
-            let fd = open_uverbs();
-            let async_fd = get_context(fd);
-            let n = fill(fd);
-            files.push((fd, async_fd));
-            total += n;
-            // A file that hit its own table limit leaves the device budget unspent.
-            if n < 30 {
-                break;
-            }
-        }
+        let (files, total) = flood();
         match max_pd {
             None => max_pd = Some(total),
             Some(m) => assert_eq!(total, m, "round {round}: closed files leaked PDs"),
         }
-        for (fd, async_fd) in files {
-            unsafe {
-                libc::close(async_fd);
-                libc::close(fd);
-            }
-        }
+        close_all(files);
     }
     assert!(max_pd.unwrap() >= 64);
 }
 
 register_test!(test_uverbs_close_frees_every_pd);
+
+/// Lowest descriptor number `open` would hand out now.
+fn lowest_free_fd() -> i32 {
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    assert!(fd >= 0);
+    unsafe { libc::close(fd) };
+    fd
+}
+
+fn fd_is_open(fd: i32) -> bool {
+    unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+}
+
+/// A `GET_CONTEXT` whose response copy faults on a `PROT_NONE` page fails with `EFAULT`,
+/// publishes no async fd, and never closes a descriptor another thread opened meanwhile.
+fn test_uverbs_faulting_get_context_leaves_other_fds_untouched() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // A mapped page with no access: the copy faults, and unlike an unmapped page no later
+    // mmap (such as a thread stack) can take the address.
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(page, libc::MAP_FAILED);
+    let faulting = (page as u64).to_le_bytes();
+
+    let fd = open_uverbs();
+    let keep = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    assert!(keep >= 0);
+    let free = lowest_free_fd();
+    assert_eq!(
+        write_cmd(fd, &cmd(CMD_GET_CONTEXT, 2, &faulting)),
+        Err(libc::EFAULT)
+    );
+    assert!(fd_is_open(fd) && fd_is_open(keep));
+    assert!(!fd_is_open(free), "no async fd was published");
+    assert_eq!(lowest_free_fd(), free, "the reserved number was released");
+
+    // Another thread opens files while faulting GET_CONTEXTs run. Closing the async fd by
+    // number on the error path would close one of these; reserving the number never does.
+    let stop = Arc::new(AtomicBool::new(false));
+    let racer = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut checked = 0u32;
+            while !stop.load(Ordering::Acquire) {
+                let mine =
+                    unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                assert!(mine >= 0);
+                unsafe { libc::sched_yield() };
+                assert!(fd_is_open(mine), "fd {mine} was closed by another thread");
+                unsafe { libc::close(mine) };
+                checked += 1;
+            }
+            checked
+        })
+    };
+    for _ in 0..200 {
+        let other = open_uverbs();
+        assert_eq!(
+            write_cmd(other, &cmd(CMD_GET_CONTEXT, 2, &faulting)),
+            Err(libc::EFAULT)
+        );
+        unsafe { libc::close(other) };
+    }
+    stop.store(true, Ordering::Release);
+    assert!(racer.join().unwrap() > 0);
+    assert!(fd_is_open(fd) && fd_is_open(keep));
+
+    // The file whose GET_CONTEXT faulted can open its context afterwards.
+    let async_fd = get_context(fd);
+    unsafe {
+        libc::close(async_fd);
+        libc::close(keep);
+        libc::close(fd);
+        libc::munmap(page, 4096);
+    }
+}
+
+register_test!(test_uverbs_faulting_get_context_leaves_other_fds_untouched);
+
+/// Runs `f` in a child switched to `uid` and returns its exit status.
+fn as_user(uid: u32, f: impl FnOnce() -> i32) -> libc::pid_t {
+    unsafe {
+        let child = libc::fork();
+        assert!(child >= 0);
+        if child == 0 {
+            if libc::setgid(uid) != 0 || libc::setuid(uid) != 0 {
+                libc::_exit(100);
+            }
+            libc::_exit(f());
+        }
+        child
+    }
+}
+
+fn wait_ok(child: libc::pid_t, what: &str) {
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status), "{what}: status {status:#x}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "{what} failed");
+}
+
+/// One unprivileged user flooding PDs stops at its own quota with `EAGAIN`, while a second
+/// user still allocates its whole quota.
+fn test_uverbs_pd_flood_does_not_block_another_user() {
+    let mut ready = [0i32; 2];
+    let mut done = [0i32; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    assert_eq!(
+        unsafe { libc::pipe2(done.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+
+    let flooder = as_user(1000, || {
+        let (files, total) = flood();
+        let fd = files.last().unwrap().0;
+        let step = if total != 256 {
+            1
+        } else if alloc_pd(fd) != Err(libc::EAGAIN) {
+            2
+        } else {
+            0
+        };
+        // Hold every PD until the second user has finished.
+        let byte = [step as u8];
+        unsafe { libc::write(ready[1], byte.as_ptr().cast(), 1) };
+        let mut wait = [0u8; 1];
+        unsafe { libc::read(done[0], wait.as_mut_ptr().cast(), 1) };
+        close_all(files);
+        step
+    });
+    let mut step = [0u8; 1];
+    assert_eq!(
+        unsafe { libc::read(ready[0], step.as_mut_ptr().cast(), 1) },
+        1
+    );
+    assert_eq!(step[0], 0, "flooder step {} failed", step[0]);
+
+    let second = as_user(1001, || {
+        let (files, total) = flood();
+        close_all(files);
+        if total == 256 { 0 } else { 1 }
+    });
+    wait_ok(second, "second user");
+    unsafe { libc::write(done[1], [0u8].as_ptr().cast(), 1) };
+    wait_ok(flooder, "flooder");
+    for fd in ready.into_iter().chain(done) {
+        unsafe { libc::close(fd) };
+    }
+}
+
+register_test!(test_uverbs_pd_flood_does_not_block_another_user);

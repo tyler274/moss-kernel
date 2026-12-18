@@ -422,16 +422,17 @@ impl FileOps for DrmFileOps {
                     FdFlags::empty()
                 };
                 let file = dma_buf::export(backing, size, open_flags);
-                let task = current_work();
-                let fd = task
-                    .fd_table
-                    .lock_save_irq()
-                    .insert_with_flags(file, fd_flags)?;
+                // Reserve, copy, then install, as Linux `get_unused_fd_flags` and
+                // `fd_install`: a faulting copy must not close a number another thread
+                // may already have reused.
+                let table = current_work().fd_table.clone();
+                let fd = table.lock_save_irq().reserve()?;
                 req.fd = fd.as_raw();
                 if let Err(e) = copy_to_user(TUA::<DrmPrimeHandle>::from_value(argp), req).await {
-                    let _ = task.fd_table.lock_save_irq().remove(fd);
+                    table.lock_save_irq().unreserve(fd);
                     return Err(e);
                 }
+                let _ = table.lock_save_irq().install_reserved(fd, file, fd_flags);
                 Ok(0)
             }
             DRM_IOCTL_PRIME_FD_TO_HANDLE => {

@@ -48,6 +48,9 @@ pub enum UverbsError {
     NoMem,
     /// `EBUSY`: object still has dependents.
     Busy,
+    /// `EAGAIN`: the caller's per-user object quota is spent, as Linux returns when an
+    /// rdma cgroup limit is reached.
+    Again,
 }
 
 impl UverbsError {
@@ -61,6 +64,7 @@ impl UverbsError {
             Self::NoEnt => 2,
             Self::NoMem => 12,
             Self::Busy => 16,
+            Self::Again => 11,
         }
     }
 }

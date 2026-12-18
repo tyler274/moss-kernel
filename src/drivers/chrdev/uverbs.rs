@@ -6,6 +6,10 @@
 //! kernel buffer, decodes it with [`decode_write`], executes it, and copies the response
 //! out. `ioctl(2)` is `ENOTTY`, which tells `libibverbs` to use the write ABI. Closing the
 //! file destroys every PD and the context.
+//!
+//! The node is mode 0666. PDs are limited per real uid to [`USER_MAX_PD`] (`EAGAIN` when
+//! spent) on top of the device-wide [`DEVICE_MAX_PD`] (`ENOMEM`), so one unprivileged user
+//! cannot exhaust `max_pd` for everyone else.
 
 use alloc::{boxed::Box, sync::Arc, vec};
 use async_trait::async_trait;
@@ -18,7 +22,9 @@ use libkernel::{
 };
 use libkernel_rdma::{
     uapi::{CMD_HDR_SIZE, UverbsError, decode_write},
-    uverbs::{Outcome, PdBudget, Reply, SoftDevice, UverbsFile},
+    uverbs::{
+        AsyncFdSlot, Outcome, PdBudget, Reply, SoftDevice, USER_MAX_PD, UserPdQuotas, UverbsFile,
+    },
 };
 
 use crate::{
@@ -30,10 +36,11 @@ use crate::{
     kernel_driver,
     memory::uaccess::{copy_from_user_slice, copy_to_user_slice, validate_user_buf},
     process::{
-        fd_table::FdFlags,
+        fd_table::{Fd, FdFlags, FileDescriptorTable},
         thread_group::signal::{InterruptResult, Interruptable},
     },
     sched::current_work,
+    sync::SpinLock,
 };
 
 /// Linux `IB_UVERBS_BASE_MINOR`.
@@ -52,6 +59,7 @@ fn errno(err: UverbsError) -> KernelError {
         UverbsError::NoEnt => KernelError::Fs(FsError::NotFound),
         UverbsError::NoMem => KernelError::NoMemory,
         UverbsError::Busy => KernelError::InUse,
+        UverbsError::Again => KernelError::TryAgain,
     }
 }
 
@@ -103,32 +111,63 @@ struct UverbsFileOps {
     file: UverbsFile,
 }
 
-impl UverbsFileOps {
-    async fn get_context(&mut self, response: u64, core_out: usize) -> Result<()> {
+/// The async event fd of one `GET_CONTEXT`, reserved in the caller's fd table and installed
+/// only after the response reached userspace. Until then no other thread can see, close or
+/// reuse the number; dropping an unpublished slot gives the number back.
+struct EventFdSlot {
+    table: Arc<SpinLock<FileDescriptorTable>>,
+    fd: Option<Fd>,
+}
+
+impl AsyncFdSlot for EventFdSlot {
+    type Error = KernelError;
+
+    fn reserve(&mut self) -> Result<u32> {
+        let fd = self.table.lock_save_irq().reserve()?;
+        self.fd = Some(fd);
+        Ok(fd.as_raw() as u32)
+    }
+
+    fn publish(mut self) {
+        let Some(fd) = self.fd.take() else {
+            return;
+        };
         let event = Arc::new(OpenFile::new(
             Box::new(AsyncEventFile),
             OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
         ));
-        let task = current_work();
-        let fd = task
-            .fd_table
+        // Fails only if an exec replaced the table since `reserve`; the event file is then
+        // dropped, as Linux drops it when the reserving table is gone.
+        let _ = self
+            .table
             .lock_save_irq()
-            .insert_with_flags(event, FdFlags::CLOEXEC);
-        let fd = match fd {
-            Ok(fd) => fd,
-            Err(err) => {
-                self.file.abort_context();
-                return Err(err);
-            }
-        };
-        let reply =
-            UverbsFile::context_reply(&self.dev.soft, fd.as_raw() as u32, response, core_out);
-        if let Err(err) = copy_reply(&reply).await {
-            task.fd_table.lock_save_irq().remove(fd);
-            self.file.abort_context();
-            return Err(err);
+            .install_reserved(fd, event, FdFlags::CLOEXEC);
+    }
+}
+
+impl Drop for EventFdSlot {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            self.table.lock_save_irq().unreserve(fd);
         }
-        Ok(())
+    }
+}
+
+impl UverbsFileOps {
+    async fn get_context(&mut self, response: u64, core_out: usize) -> Result<()> {
+        let slot = EventFdSlot {
+            table: Arc::clone(&current_work().fd_table),
+            fd: None,
+        };
+        self.file
+            .finish_context(
+                &self.dev.soft,
+                response,
+                core_out,
+                slot,
+                |reply| async move { copy_reply(&reply).await },
+            )
+            .await
     }
 }
 
@@ -177,14 +216,19 @@ impl FileOps for UverbsFileOps {
 struct UverbsDevice {
     soft: SoftDevice,
     budget: Arc<PdBudget>,
+    users: SpinLock<UserPdQuotas>,
 }
 
 struct UverbsOpenable(Arc<UverbsDevice>);
 
 impl OpenableDevice for UverbsOpenable {
     fn open(&self, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        // PDs are charged to the opener's real uid for the life of the file, as Linux charges
+        // rdma cgroup resources to the opener.
+        let uid: u32 = current_work().creds.lock_save_irq().uid().into();
+        let user = self.0.users.lock_save_irq().quota_for(uid);
         let file =
-            UverbsFile::new(Arc::clone(&self.0.budget)).map_err(|_| KernelError::NoMemory)?;
+            UverbsFile::new(Arc::clone(&self.0.budget), user).map_err(|_| KernelError::NoMemory)?;
         Ok(Arc::new(OpenFile::new(
             Box::new(UverbsFileOps {
                 dev: Arc::clone(&self.0),
@@ -219,6 +263,7 @@ pub fn uverbs_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Re
     let dev = Arc::new(UverbsDevice {
         soft: SoftDevice::moss(DEVICE_MAX_PD),
         budget: Arc::new(PdBudget::new(DEVICE_MAX_PD)),
+        users: SpinLock::new(UserPdQuotas::new(USER_MAX_PD)),
     });
     dm.register_char_driver(
         major,
