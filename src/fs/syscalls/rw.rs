@@ -2,18 +2,14 @@ use crate::{
     fs::syscalls::chmod::clear_suid_sgid_if_needed, memory::uaccess::validate_user_buf,
     process::fd_table::Fd, sched::syscall_ctx::ProcessCtx,
 };
-use libkernel::{
-    error::{KernelError, Result},
-    memory::address::UA,
-};
+use libkernel::{error::Result, memory::address::UA};
 
 pub async fn sys_write(ctx: &ProcessCtx, fd: Fd, user_buf: UA, count: usize) -> Result<usize> {
     let task = ctx.shared().clone();
     let file = task
         .fd_table
         .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+        .get_checked(fd, libkernel_security::capsicum::Rights::WRITE)?;
     validate_user_buf(user_buf, count)?;
 
     let t0 = crate::drivers::timer::uptime();
@@ -39,8 +35,7 @@ pub async fn sys_read(ctx: &ProcessCtx, fd: Fd, user_buf: UA, count: usize) -> R
         .shared()
         .fd_table
         .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+        .get_checked(fd, libkernel_security::capsicum::Rights::READ)?;
     validate_user_buf(user_buf, count)?;
 
     let t0 = crate::drivers::timer::uptime();
@@ -63,11 +58,11 @@ pub async fn sys_pwrite64(
     offset: u64,
 ) -> Result<usize> {
     let task = ctx.shared().clone();
-    let file = task
-        .fd_table
-        .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+    let file = task.fd_table.lock_save_irq().get_checked(
+        fd,
+        libkernel_security::capsicum::Rights::WRITE
+            .union(libkernel_security::capsicum::Rights::SEEK),
+    )?;
     validate_user_buf(user_buf, count)?;
 
     let written = {
@@ -89,12 +84,11 @@ pub async fn sys_pread64(
     count: usize,
     offset: u64,
 ) -> Result<usize> {
-    let file = ctx
-        .shared()
-        .fd_table
-        .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+    let file = ctx.shared().fd_table.lock_save_irq().get_checked(
+        fd,
+        libkernel_security::capsicum::Rights::READ
+            .union(libkernel_security::capsicum::Rights::SEEK),
+    )?;
     validate_user_buf(user_buf, count)?;
 
     let (ops, _ctx) = &mut *file.lock().await;

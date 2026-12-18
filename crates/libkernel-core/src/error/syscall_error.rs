@@ -51,6 +51,9 @@ pub const EAFNOSUPPORT: isize = -97;
 pub const EOPNOTSUPP: isize = -95;
 pub const ETIMEDOUT: isize = -110;
 pub const ECANCELED: isize = -125;
+/// Capsicum errnos, numbered as in the Linux Capsicum port.
+pub const ECAPMODE: isize = -134;
+pub const ENOTCAPABLE: isize = -135;
 
 pub fn kern_err_to_syscall(err: KernelError) -> isize {
     match err {
@@ -87,6 +90,8 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
         KernelError::AddressFamilyNotSupported => EAFNOSUPPORT,
         KernelError::Cancelled => ECANCELED,
         KernelError::Deadlock => EDEADLK,
+        KernelError::CapMode => ECAPMODE,
+        KernelError::NotCapable => ENOTCAPABLE,
         e => todo!("{e}"),
     }
 }

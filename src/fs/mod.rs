@@ -483,6 +483,11 @@ impl VFS {
             let attr = next_inode.getattr().await?;
 
             if attr.file_type == FileType::Symlink && (follow_last_sym || !components.is_empty()) {
+                // A symlink could lead out of the directory a capability-mode
+                // lookup is confined to, so it is never followed there.
+                if task.is_some_and(|t| crate::process::capsicum::mode(&t.process).is_on()) {
+                    return Err(KernelError::NotCapable);
+                }
                 symlink_count += 1;
                 if symlink_count > MAX_SYMLINK {
                     return Err(FsError::Loop.into()); // prevent infinite looping

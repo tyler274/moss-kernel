@@ -7,12 +7,13 @@ use crate::{
     sched::syscall_ctx::ProcessCtx,
 };
 use libkernel::{
-    error::{KernelError, Result},
+    error::Result,
     fs::{OpenFlags, attr::FilePermissions, path::Path},
     memory::address::TUA,
 };
 
 pub async fn sys_truncate(ctx: &ProcessCtx, path: TUA<c_char>, new_size: usize) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let mut buf = [0; 1024];
 
     let task = ctx.shared().clone();
@@ -44,8 +45,7 @@ pub async fn sys_ftruncate(ctx: &ProcessCtx, fd: Fd, new_size: usize) -> Result<
     let fd = task
         .fd_table
         .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+        .get_checked(fd, libkernel_security::capsicum::Rights::WRITE)?;
 
     {
         let (ops, fctx) = &mut *fd.lock().await;

@@ -18,8 +18,7 @@ pub async fn sys_accept4(
         .shared()
         .fd_table
         .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+        .get_checked(fd, libkernel_security::capsicum::Rights::ACCEPT)?;
 
     let (ops, _ctx) = &mut *file.lock().await;
 

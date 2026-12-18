@@ -22,6 +22,7 @@ pub async fn sys_sethostname(
     name_ptr: TUA<c_char>,
     name_len: usize,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     {
         let task = ctx.shared();
         let ns_allowed = task.in_user_ns.load(core::sync::atomic::Ordering::Acquire)

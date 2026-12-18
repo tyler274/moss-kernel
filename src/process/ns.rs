@@ -19,6 +19,7 @@ const SUPPORTED_UNSHARE_FLAGS: u32 = CloneFlags::CLONE_FILES.bits()
     | CloneFlags::CLONE_NEWNET.bits();
 
 pub async fn sys_unshare(ctx: &ProcessCtx, unshare_flags: u32) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     if (unshare_flags & !SUPPORTED_UNSHARE_FLAGS) != 0 {
         return Err(KernelError::InvalidValue);
     }

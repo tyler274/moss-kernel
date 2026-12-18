@@ -38,8 +38,7 @@ pub async fn sys_sendto(
         .shared()
         .fd_table
         .lock_save_irq()
-        .get(fd)
-        .ok_or(libkernel::error::KernelError::BadFd)?;
+        .get_checked(fd, libkernel_security::capsicum::Rights::WRITE)?;
     if flags != 0 && flags != MSG_NOSIGNAL {
         log::warn!("sys_sendto: flags parameter is not supported yet: {flags}");
     }

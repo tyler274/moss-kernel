@@ -8,6 +8,7 @@ use libkernel::{
     error::{FsError, KernelError, Result},
     fs::{FileType, Inode, path::Path},
 };
+use libkernel_security::capsicum::{Rights, check_beneath};
 
 pub mod access;
 pub mod chmod;
@@ -43,13 +44,30 @@ async fn resolve_at_start_node(
     path: &Path,
     flags: AtFlags,
 ) -> Result<Arc<dyn Inode>> {
+    let task = ctx.shared().clone();
+    let cap_mode = crate::process::capsicum::mode(&task.process).is_on();
+    if cap_mode && (path.is_absolute() || dirfd.is_atcwd()) {
+        return Err(KernelError::CapMode);
+    }
     if flags.contains(AtFlags::AT_EMPTY_PATH) && path.as_str().is_empty() {
         // just return a dummy, since it'll operate on dirfd anyways
         return Ok(Arc::new(DummyInode {}));
     }
-    let task = ctx.shared().clone();
 
-    let start_node: Arc<dyn Inode> = if path.is_absolute() {
+    let start_node: Arc<dyn Inode> = if cap_mode {
+        // Capability mode: only lookups beneath a held directory with
+        // `LOOKUP`, and never through `..`.
+        check_beneath(path.as_str().as_bytes()).map_err(crate::process::capsicum::errno)?;
+        let file = task
+            .fd_table
+            .lock_save_irq()
+            .get_checked(dirfd, Rights::LOOKUP)?;
+        let inode = file.inode().ok_or(KernelError::NotSupported)?;
+        if inode.getattr().await?.file_type != FileType::Directory {
+            return Err(FsError::NotADirectory.into());
+        }
+        inode
+    } else if path.is_absolute() {
         // Absolute path ignores dirfd.
         task.root.lock_save_irq().0.clone()
     } else if dirfd.is_atcwd() {

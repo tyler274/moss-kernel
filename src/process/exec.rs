@@ -507,6 +507,7 @@ pub async fn sys_execve(
     mut usr_argv: TUA<TUA<c_char>>,
     mut usr_env: TUA<TUA<c_char>>,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let task = ctx.shared().clone();
     let mut buf = [0; 1024];
     let mut argv = Vec::new();

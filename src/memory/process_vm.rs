@@ -192,6 +192,7 @@ pub async fn sys_process_vm_readv(
     riov_count: usize,
     flags: usize,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&current_work().process)?;
     process_vm_rw(
         pid, local_iov, liov_count, remote_iov, riov_count, flags, false,
     )
@@ -206,6 +207,7 @@ pub async fn sys_process_vm_writev(
     riov_count: usize,
     flags: usize,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&current_work().process)?;
     process_vm_rw(
         pid, local_iov, liov_count, remote_iov, riov_count, flags, true,
     )

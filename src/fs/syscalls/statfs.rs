@@ -97,6 +97,7 @@ pub async fn sys_statfs(
     path: TUA<c_char>,
     stat: TUA<StatFs>,
 ) -> libkernel::error::Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let mut buf = [0; 1024];
     let path = Path::new(UserCStr::from_ptr(path).copy_from_user(&mut buf).await?);
     if path.as_str().is_empty() {

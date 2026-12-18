@@ -14,6 +14,7 @@ pub async fn sys_reboot(
     op: u32,
     _arg: usize,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     ctx.shared()
         .creds
         .lock_save_irq()

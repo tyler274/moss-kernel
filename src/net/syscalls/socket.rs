@@ -21,6 +21,7 @@ pub async fn sys_socket(
     type_: i32,
     protocol: i32,
 ) -> libkernel::error::Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let close_on_exec = (type_ & CLOSE_ON_EXEC) != 0;
     let nonblock = (type_ & NONBLOCK) != 0;
     // Mask out flags

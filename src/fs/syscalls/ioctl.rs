@@ -52,12 +52,13 @@ pub async fn sys_ioctl(ctx: &ProcessCtx, fd: Fd, request: usize, arg: usize) -> 
         _ => {}
     }
 
-    let file = ctx
-        .shared()
-        .fd_table
-        .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+    let file = {
+        let fds = ctx.shared().fd_table.lock_save_irq();
+        fds.rights(fd)?
+            .check_ioctl(request)
+            .map_err(crate::process::capsicum::errno)?;
+        fds.get(fd).ok_or(KernelError::BadFd)?
+    };
 
     let (ops, file_ctx) = &mut *file.lock().await;
     ops.ioctl(file_ctx, request, arg).await

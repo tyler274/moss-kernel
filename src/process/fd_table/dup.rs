@@ -18,11 +18,9 @@ pub fn dup_fd(ctx: &ProcessCtx, fd: Fd, min_fd: Option<Fd>) -> Result<Fd> {
     files.set_nofile_limit(nofile);
 
     let file = files.get(fd).ok_or(KernelError::BadFd)?;
+    let rights = files.rights(fd)?;
 
-    let new_fd = match min_fd {
-        Some(min_fd) => files.insert_above(min_fd, file.clone())?,
-        None => files.insert(file.clone())?,
-    };
+    let new_fd = files.insert_above(min_fd.unwrap_or(Fd(0)), file, rights)?;
 
     Ok(new_fd)
 }
@@ -56,6 +54,7 @@ pub fn sys_dup3(ctx: &ProcessCtx, oldfd: Fd, newfd: Fd, flags: u32) -> Result<us
     files.set_nofile_limit(nofile);
 
     let old_file = files.get(oldfd).ok_or(KernelError::BadFd)?;
+    let rights = files.rights(oldfd)?;
 
     let _ = files.try_insert_at(
         newfd,
@@ -66,6 +65,7 @@ pub fn sys_dup3(ctx: &ProcessCtx, oldfd: Fd, newfd: Fd, flags: u32) -> Result<us
             } else {
                 FdFlags::empty()
             },
+            rights,
         },
     )?;
 

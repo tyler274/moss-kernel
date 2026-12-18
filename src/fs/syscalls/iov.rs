@@ -31,8 +31,7 @@ pub async fn sys_writev(
     let file = task
         .fd_table
         .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+        .get_checked(fd, libkernel_security::capsicum::Rights::WRITE)?;
 
     if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
         return Err(KernelError::InvalidValue);
@@ -66,8 +65,7 @@ pub async fn sys_readv(
         .shared()
         .fd_table
         .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+        .get_checked(fd, libkernel_security::capsicum::Rights::READ)?;
 
     if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
         return Err(KernelError::InvalidValue);
@@ -113,11 +111,11 @@ pub async fn sys_pwritev2(
     _flags: u32, // TODO: implement these flags
 ) -> Result<usize> {
     let task = ctx.shared().clone();
-    let file = task
-        .fd_table
-        .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+    let file = task.fd_table.lock_save_irq().get_checked(
+        fd,
+        libkernel_security::capsicum::Rights::WRITE
+            .union(libkernel_security::capsicum::Rights::SEEK),
+    )?;
 
     if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
         return Err(KernelError::InvalidValue);
@@ -149,12 +147,11 @@ pub async fn sys_preadv2(
     offset: u64,
     _flags: u32,
 ) -> Result<usize> {
-    let file = ctx
-        .shared()
-        .fd_table
-        .lock_save_irq()
-        .get(fd)
-        .ok_or(KernelError::BadFd)?;
+    let file = ctx.shared().fd_table.lock_save_irq().get_checked(
+        fd,
+        libkernel_security::capsicum::Rights::READ
+            .union(libkernel_security::capsicum::Rights::SEEK),
+    )?;
 
     if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
         return Err(KernelError::InvalidValue);

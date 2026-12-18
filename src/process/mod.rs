@@ -38,6 +38,7 @@ use thread_group::signal::{AtomicSigSet, SigId};
 use thread_group::{Tgid, ThreadGroup};
 
 pub mod caps;
+pub mod capsicum;
 pub mod clone;
 pub mod creds;
 pub mod ctx;

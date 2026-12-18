@@ -5,6 +5,7 @@ use std::{
     thread,
 };
 
+mod capsicum;
 mod drm_prime;
 mod epoll;
 mod fault_policy;

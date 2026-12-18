@@ -14,7 +14,7 @@ use alloc::{
     vec::Vec,
 };
 use builder::ThreadGroupBuilder;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::{fmt::Display, sync::atomic::Ordering};
 use libkernel::{fs::pathbuf::PathBuf, sync::condvar::WakeupType};
 use pid::PidT;
@@ -122,6 +122,9 @@ pub struct ThreadGroup {
     pub stime: AtomicUsize,
     pub last_account: AtomicUsize,
     pub executable: SpinLock<Option<PathBuf>>,
+    /// Capsicum capability mode. Set once by `cap_enter`, never cleared, and
+    /// copied to children by `fork`.
+    pub cap_mode: AtomicBool,
 }
 
 unsafe impl Send for ThreadGroup {}
@@ -148,6 +151,9 @@ impl ThreadGroup {
         }
 
         let new_tg = builder.build();
+        if self.cap_mode.load(Ordering::Acquire) {
+            new_tg.cap_mode.store(true, Ordering::Release);
+        }
 
         self.children
             .lock_save_irq()

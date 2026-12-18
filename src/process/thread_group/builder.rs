@@ -1,4 +1,4 @@
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use alloc::{collections::btree_map::BTreeMap, sync::Arc};
 
@@ -101,6 +101,7 @@ impl ThreadGroupBuilder {
             state: SpinLock::new(ProcessState::Running),
             tasks: SpinLock::new(BTreeMap::new()),
             executable: SpinLock::new(None),
+            cap_mode: AtomicBool::new(false),
         });
 
         TG_LIST

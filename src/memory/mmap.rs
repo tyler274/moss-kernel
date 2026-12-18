@@ -117,12 +117,20 @@ pub async fn sys_mmap(
             return Err(KernelError::InvalidValue);
         }
 
-        let file = ctx
-            .shared()
-            .fd_table
-            .lock_save_irq()
-            .get(fd)
-            .ok_or(KernelError::BadFd)?;
+        // Any file mapping needs `MMAP_R`, even `PROT_NONE`, as FreeBSD's
+        // `CAP_MMAP` does.
+        let file = {
+            let fds = ctx.shared().fd_table.lock_save_irq();
+            fds.rights(fd)?
+                .check_mmap(
+                    true,
+                    prot & PROT_WRITE != 0,
+                    prot & PROT_EXEC != 0,
+                    is_shared,
+                )
+                .map_err(crate::process::capsicum::errno)?;
+            fds.get(fd).ok_or(KernelError::BadFd)?
+        };
 
         if is_shared {
             let (memfd_backing, dev_backing, open_flags, file_inode, file_path) = {

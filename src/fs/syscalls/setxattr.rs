@@ -68,6 +68,7 @@ pub async fn sys_setxattr(
     size: usize,
     flags: i32,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let mut buf = [0; 1024];
 
     let path = Path::new(UserCStr::from_ptr(path).copy_from_user(&mut buf).await?);

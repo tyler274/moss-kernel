@@ -374,6 +374,7 @@ pub async fn sys_perf_event_open(
     group_fd: i32,
     flags: usize,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     if (flags & !PERF_ALLOWED_FLAGS) != 0 || pid < -1 || cpu < -1 {
         return Err(KernelError::InvalidValue);
     }

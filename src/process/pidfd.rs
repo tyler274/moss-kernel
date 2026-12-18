@@ -160,6 +160,7 @@ impl FileOps for PidFile {
 }
 
 pub async fn sys_pidfd_open(ctx: &ProcessCtx, pid: PidT, flags: u32) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     if pid <= 0 {
         return Err(KernelError::InvalidValue);
     }

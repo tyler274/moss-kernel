@@ -9,6 +9,7 @@ pub async fn sys_bind(
     addr: UA,
     addrlen: SocketLen,
 ) -> libkernel::error::Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let file = ctx
         .shared()
         .fd_table

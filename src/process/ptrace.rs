@@ -327,6 +327,7 @@ pub async fn ptrace_stop(ctx: &ProcessCtx, point: TracePoint) -> bool {
 }
 
 pub async fn sys_ptrace(ctx: &ProcessCtx, op: i32, pid: PidT, addr: UA, data: UA) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     let op = PtraceOperation::try_from(op)?;
 
     if op == PtraceOperation::TraceMe {

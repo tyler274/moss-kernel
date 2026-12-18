@@ -540,6 +540,7 @@ pub async fn sys_inotify_add_watch(
     pathname: TUA<c_char>,
     mask: u32,
 ) -> Result<usize> {
+    crate::process::capsicum::check_global(&ctx.shared().process)?;
     if mask & !INOTIFY_ALLOWED_MASK != 0
         || mask & IN_ALL_EVENTS == 0
         || (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0)

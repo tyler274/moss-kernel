@@ -301,6 +301,15 @@ pub enum KernelError {
     #[error("Resource deadlock avoided")]
     Deadlock,
 
+    /// Not permitted in capability mode (`ECAPMODE`).
+    #[error("Not permitted in capability mode")]
+    CapMode,
+
+    /// The descriptor's capability rights do not allow the operation
+    /// (`ENOTCAPABLE`).
+    #[error("Capability rights insufficient")]
+    NotCapable,
+
     /// Other error with a static description.
     #[error("{0}")]
     Other(&'static str),

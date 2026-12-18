@@ -1,6 +1,7 @@
 use crate::{fs::open_file::OpenFile, memory::uaccess::UserCopyable};
 use alloc::{sync::Arc, vec::Vec};
 use libkernel::error::{FsError, KernelError, Result};
+use libkernel_security::capsicum::{FdRights, Rights};
 
 pub mod dup;
 pub mod fcntl;
@@ -43,6 +44,8 @@ bitflags::bitflags! {
 pub struct FileDescriptorEntry {
     file: Arc<OpenFile>,
     flags: FdFlags,
+    /// Capsicum rights. Copied by `dup` and `fork`, kept across `exec`.
+    rights: FdRights,
 }
 
 #[derive(Clone)]
@@ -88,6 +91,37 @@ impl FileDescriptorTable {
             .map(|entry| entry.file.clone())
     }
 
+    /// Gets the file behind `fd` if the descriptor holds every right in
+    /// `needed`.
+    pub fn get_checked(&self, fd: Fd, needed: Rights) -> Result<Arc<OpenFile>> {
+        let entry = self.entry(fd).ok_or(KernelError::BadFd)?;
+        entry
+            .rights
+            .check(needed)
+            .map_err(crate::process::capsicum::errno)?;
+        Ok(entry.file.clone())
+    }
+
+    /// The Capsicum rights of `fd`.
+    pub fn rights(&self, fd: Fd) -> Result<FdRights> {
+        Ok(self.entry(fd).ok_or(KernelError::BadFd)?.rights)
+    }
+
+    /// Mutable access to the Capsicum rights of `fd`.
+    pub fn rights_mut(&mut self, fd: Fd) -> Result<&mut FdRights> {
+        let fd_idx = usize::try_from(fd.0).map_err(|_| KernelError::BadFd)?;
+        self.entries
+            .get_mut(fd_idx)
+            .and_then(|entry| entry.as_mut())
+            .map(|entry| &mut entry.rights)
+            .ok_or(KernelError::BadFd)
+    }
+
+    fn entry(&self, fd: Fd) -> Option<&FileDescriptorEntry> {
+        let fd_idx = usize::try_from(fd.0).ok()?;
+        self.entries.get(fd_idx).and_then(|entry| entry.as_ref())
+    }
+
     /// Inserts a new file into the table, returning the new file descriptor.
     pub fn insert(&mut self, file: Arc<OpenFile>) -> Result<Fd> {
         self.insert_with_flags(file, FdFlags::default())
@@ -97,7 +131,11 @@ impl FileDescriptorTable {
     pub fn insert_with_flags(&mut self, file: Arc<OpenFile>, flags: FdFlags) -> Result<Fd> {
         let fd = self.find_free_fd()?;
 
-        let entry = FileDescriptorEntry { file, flags };
+        let entry = FileDescriptorEntry {
+            file,
+            flags,
+            rights: FdRights::UNLIMITED,
+        };
 
         let _ = self.try_insert_at(fd, entry)?;
 
@@ -126,7 +164,7 @@ impl FileDescriptorTable {
 
     /// Insert the given entry at or above the specified index, returning the
     /// file descriptor used.
-    fn insert_above(&mut self, min_fd: Fd, file: Arc<OpenFile>) -> Result<Fd> {
+    fn insert_above(&mut self, min_fd: Fd, file: Arc<OpenFile>, rights: FdRights) -> Result<Fd> {
         let start_idx = usize::try_from(min_fd.0).map_err(|_| KernelError::InvalidValue)?;
         let limit = self.effective_limit();
         if start_idx >= limit {
@@ -136,6 +174,7 @@ impl FileDescriptorTable {
         let entry = FileDescriptorEntry {
             file,
             flags: FdFlags::default(),
+            rights,
         };
 
         let scan_end = self.entries.len().min(limit);
