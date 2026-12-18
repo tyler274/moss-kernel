@@ -16,8 +16,8 @@ use crate::{
         Arch, ArchImpl,
         x86_64::{
             cpu_ops::{
-                self, EFER_SCE, IA32_EFER, IA32_FMASK, IA32_LSTAR, IA32_STAR, RFLAGS_DF, RFLAGS_IF,
-                RFLAGS_TF,
+                self, EFER_SCE, IA32_EFER, IA32_FMASK, IA32_LSTAR, IA32_STAR, RFLAGS_AC, RFLAGS_DF,
+                RFLAGS_IF, RFLAGS_TF,
             },
             gdt::{KERNEL_CS, USER_CS, USER_DS},
         },
@@ -193,8 +193,9 @@ pub fn init_for_current_cpu() {
         let lstar = (__x86_64_syscall_entry as *const ()).addr() as u64;
         cpu_ops::wrmsr(IA32_LSTAR, lstar);
 
-        // Mask IF, DF, and TF on SYSCALL entry so the stub runs with interrupts disabled.
-        cpu_ops::wrmsr(IA32_FMASK, RFLAGS_IF | RFLAGS_DF | RFLAGS_TF);
+        // Mask IF, DF, TF, and AC on SYSCALL entry so the stub runs with interrupts
+        // disabled and user code cannot enter Ring 0 with the SMAP override set.
+        cpu_ops::wrmsr(IA32_FMASK, RFLAGS_IF | RFLAGS_DF | RFLAGS_TF | RFLAGS_AC);
     }
 }
 

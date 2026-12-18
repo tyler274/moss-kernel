@@ -171,6 +171,12 @@ __x86_64_exception_common:
     movq %rsp, %rbx
     andq $-16, %rsp
     cld
+    /* Hardware keeps RFLAGS.AC on exception entry; drop any uaccess SMAP
+       override for the handler. `iretq` restores the interrupted AC. */
+    cmpb $0, __x86_64_uaccess_smap(%rip)
+    je   3f
+    clac
+3:
     call x86_64_exception_handler
     movq %rbx, %rsp
 

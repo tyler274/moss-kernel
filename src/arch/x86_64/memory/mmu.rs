@@ -42,7 +42,7 @@ impl PageTableAllocator<'_> {
 
 impl PageAllocator for PageTableAllocator<'_> {
     fn allocate_page_table<T: PgTable>(&mut self) -> Result<TPA<PgTableArray<T>>> {
-        let pg = ClaimedPage::alloc_zeroed()?;
+        let pg = ClaimedPage::alloc_zeroed_with(crate::arch::x86_64::cpu_ops::zero_lines)?;
         Ok(pg.leak().pa().cast())
     }
 }

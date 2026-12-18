@@ -110,9 +110,11 @@ fn do_copy_from_user(
             inout("rdi") src.value() => work_ptr,
             inout("rsi") dst.addr() => work_vtable,
             inout("rdx") bytes_copied,
-            in("rcx") len,
+            inout("rcx") len => _,
             lateout("rax") status,
             out("r8") _,
+            out("r9") _,
+            out("r10") _,
         );
     }
 
@@ -226,9 +228,11 @@ impl Future for X86_64CopyStrnFromUser {
                         inout("rdi") this.src.value() => work_ptr,
                         inout("rsi") this.dst.addr() => work_vtable,
                         inout("rdx") bytes_copied,
-                        in("rcx") max_len,
+                        inout("rcx") max_len => _,
                         lateout("rax") status,
                         out("r8") _,
+                        out("r9") _,
+                        out("r10") _,
                     );
                 }
 
@@ -291,9 +295,11 @@ impl Future for X86_64CopyToUser {
                         inout("rdi") this.src.addr() => work_ptr,
                         inout("rsi") this.dst.value() => work_vtable,
                         inout("rdx") bytes_copied,
-                        in("rcx") this.len,
+                        inout("rcx") this.len => _,
                         lateout("rax") status,
                         out("r8") _,
+                        out("r9") _,
+                        out("r10") _,
                     );
                 }
 

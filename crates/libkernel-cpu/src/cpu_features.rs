@@ -35,6 +35,21 @@ pub const MAX_XSAVE_SIZE: usize = 3072;
 /// Legacy 512-byte `FXSAVE64` area size.
 pub const FXSAVE_SIZE: usize = 512;
 
+/// `CR4` bit 11: User-Mode Instruction Prevention.
+pub const CR4_UMIP: u64 = 1 << 11;
+/// `CR4` bit 16: `RDFSBASE`/`WRFSBASE`/`RDGSBASE`/`WRGSBASE` enable.
+pub const CR4_FSGSBASE: u64 = 1 << 16;
+/// `CR4` bit 17: Process-Context Identifiers enable.
+pub const CR4_PCIDE: u64 = 1 << 17;
+/// `CR4` bit 20: Supervisor-Mode Execution Prevention.
+pub const CR4_SMEP: u64 = 1 << 20;
+/// `CR4` bit 21: Supervisor-Mode Access Prevention.
+pub const CR4_SMAP: u64 = 1 << 21;
+
+/// Shortest user copy for which `REP MOVSB` beats the byte loop on CPUs with
+/// `ERMS` but without `FSRM`.
+pub const ERMS_REP_MOVSB_MIN_LEN: usize = 64;
+
 /// Decoded x86_64 ISA & hardware capability flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuFeatureFlags(u64);
@@ -84,8 +99,10 @@ impl CpuFeatureFlags {
     pub const CAT_L3: Self = Self(1 << 37);
     /// Memory Bandwidth Allocation (`PQE` + `CPUID.10H.0:EBX[3]`).
     pub const MBA: Self = Self(1 << 38);
+    /// Process-Context Identifiers (`CPUID.01H:ECX[17]`, `CR4.PCIDE`).
+    pub const PCID: Self = Self(1 << 39);
 
-    const ALL_BITS: u64 = (1u64 << 39) - 1;
+    const ALL_BITS: u64 = (1u64 << 40) - 1;
 
     /// Returns the raw bitmask.
     #[inline]
@@ -273,6 +290,9 @@ impl CpuFeatures {
         if raw.max_leaf >= 1 {
             if (raw.leaf1_edx & (1 << 26)) != 0 {
                 bits |= CpuFeatureFlags::SSE2.bits();
+            }
+            if (raw.leaf1_ecx & (1 << 17)) != 0 {
+                bits |= CpuFeatureFlags::PCID.bits();
             }
             if (raw.leaf1_ecx & (1 << 24)) != 0 {
                 bits |= CpuFeatureFlags::TSC_DEADLINE.bits();
@@ -588,6 +608,49 @@ impl CpuFeatures {
         }
     }
 
+    /// Returns the `CR4` protection and ISA bits to set (`M6.5b`), each gated
+    /// on its `CPUID` bit. `PCIDE` additionally requires `INVPCID`, so a
+    /// PCID-tagged TLB can always be flushed without reloading `CR3`.
+    pub const fn supervisor_cr4_bits(&self) -> u64 {
+        let f = self.flags;
+        let mut cr4 = 0;
+        if f.contains(CpuFeatureFlags::UMIP) {
+            cr4 |= CR4_UMIP;
+        }
+        if f.contains(CpuFeatureFlags::FSGSBASE) {
+            cr4 |= CR4_FSGSBASE;
+        }
+        if f.contains(CpuFeatureFlags::SMEP) {
+            cr4 |= CR4_SMEP;
+        }
+        if f.contains(CpuFeatureFlags::SMAP) {
+            cr4 |= CR4_SMAP;
+        }
+        if self.pcid_usable() {
+            cr4 |= CR4_PCIDE;
+        }
+        cr4
+    }
+
+    /// Returns `true` when both `PCID` and `INVPCID` are advertised.
+    #[inline]
+    pub const fn pcid_usable(&self) -> bool {
+        self.flags.contains(CpuFeatureFlags::PCID) && self.flags.contains(CpuFeatureFlags::INVPCID)
+    }
+
+    /// Returns the shortest remaining length for which `copy_user` uses
+    /// `REP MOVSB`: `0` with `FSRM`, [`ERMS_REP_MOVSB_MIN_LEN`] with `ERMS`
+    /// only, or `None` to always use the byte loop.
+    pub const fn rep_movsb_min_len(&self) -> Option<usize> {
+        if self.flags.contains(CpuFeatureFlags::FSRM) {
+            Some(0)
+        } else if self.flags.contains(CpuFeatureFlags::ERMS) {
+            Some(ERMS_REP_MOVSB_MIN_LEN)
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` when `IA32_PQR_ASSOC` (`0x0C8F`) enforcement (`PQE`) is
     /// backed by hardware `CAT_L3` or `MBA`.
     #[inline]
@@ -778,6 +841,56 @@ mod tests {
     }
 
     #[test]
+    fn zen5_supervisor_cr4_and_copy_policy() {
+        let mut raw = zen5_raw();
+        raw.leaf1_ecx |= 1 << 17; // PCID
+        let f = CpuFeatures::from_cpuid_raw(raw);
+        for flag in [
+            CpuFeatureFlags::PCID,
+            CpuFeatureFlags::INVPCID,
+            CpuFeatureFlags::SMAP,
+            CpuFeatureFlags::ERMS,
+            CpuFeatureFlags::FSRM,
+            CpuFeatureFlags::RDSEED,
+            CpuFeatureFlags::FSGSBASE,
+        ] {
+            assert!(f.flags.contains(flag), "{flag:?}");
+        }
+        assert_eq!(
+            f.supervisor_cr4_bits(),
+            CR4_UMIP | CR4_FSGSBASE | CR4_SMEP | CR4_SMAP | CR4_PCIDE
+        );
+        assert_eq!(f.rep_movsb_min_len(), Some(0));
+
+        // ERMS without FSRM uses REP MOVSB only for longer copies.
+        raw.leaf7_0_edx &= !(1 << 4);
+        let f = CpuFeatures::from_cpuid_raw(raw);
+        assert_eq!(f.rep_movsb_min_len(), Some(ERMS_REP_MOVSB_MIN_LEN));
+        raw.leaf7_0_ebx &= !(1 << 9);
+        let f = CpuFeatures::from_cpuid_raw(raw);
+        assert_eq!(f.rep_movsb_min_len(), None);
+    }
+
+    #[test]
+    fn cr4_bits_fall_back_when_cpuid_bits_absent() {
+        // PCID without INVPCID leaves PCIDE clear.
+        let mut raw = zen5_raw();
+        raw.leaf1_ecx |= 1 << 17;
+        raw.leaf7_0_ebx &= !(1 << 10);
+        let f = CpuFeatures::from_cpuid_raw(raw);
+        assert!(!f.pcid_usable());
+        assert_eq!(f.supervisor_cr4_bits() & CR4_PCIDE, 0);
+
+        // No leaf 7 (e.g. `-cpu qemu64`): no SMAP/SMEP/FSGSBASE/UMIP/PCIDE.
+        let mut raw = zen5_raw();
+        raw.max_leaf = 1;
+        raw.leaf1_ecx |= 1 << 17;
+        let f = CpuFeatures::from_cpuid_raw(raw);
+        assert_eq!(f.supervisor_cr4_bits(), 0);
+        assert_eq!(f.rep_movsb_min_len(), None);
+    }
+
+    #[test]
     fn clzero_rejected_without_64b_cacheline() {
         let mut raw = zen5_raw();
         raw.leaf1_ebx = 4 << 8; // 32-byte cacheline
@@ -900,6 +1013,37 @@ mod kani_proofs {
             assert!(f.clflush_size == 64);
             assert!(raw.max_ext_leaf >= 0x8000_0008);
             assert!((raw.ext8000_0008_ebx & 1) != 0);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_cpu_features_cr4_bits_gated_on_cpuid() {
+        let raw = any_cpuid_raw();
+        let f = CpuFeatures::from_cpuid_raw(raw);
+        let cr4 = f.supervisor_cr4_bits();
+        assert_eq!(
+            cr4 & !(CR4_UMIP | CR4_FSGSBASE | CR4_PCIDE | CR4_SMEP | CR4_SMAP),
+            0
+        );
+        if (cr4 & (CR4_UMIP | CR4_FSGSBASE | CR4_SMEP | CR4_SMAP)) != 0 {
+            assert!(raw.max_leaf >= 7);
+        }
+        if (cr4 & CR4_SMAP) != 0 {
+            assert!((raw.leaf7_0_ebx & (1 << 20)) != 0);
+        }
+        if (cr4 & CR4_PCIDE) != 0 {
+            assert!(raw.max_leaf >= 7);
+            assert!((raw.leaf1_ecx & (1 << 17)) != 0);
+            assert!((raw.leaf7_0_ebx & (1 << 10)) != 0);
+        }
+        if let Some(min) = f.rep_movsb_min_len() {
+            assert!(raw.max_leaf >= 7);
+            assert!(min == 0 || min == ERMS_REP_MOVSB_MIN_LEN);
+            if min == 0 {
+                assert!((raw.leaf7_0_edx & (1 << 4)) != 0);
+            } else {
+                assert!((raw.leaf7_0_ebx & (1 << 9)) != 0);
+            }
         }
     }
 

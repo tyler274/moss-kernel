@@ -35,8 +35,15 @@ impl<A: CpuOps, G: PageAllocGetter<A>, T: AddressTranslator<()>> ClaimedPage<A, 
 
     /// Allocates a single physical page and zeroes its contents.
     pub fn alloc_zeroed() -> Result<Self> {
+        Self::alloc_zeroed_with(|bytes| bytes.fill(0))
+    }
+
+    /// Allocates a single physical page and zeroes it with `zero`, which
+    /// must set every byte of the page-sized slice to zero (for example an
+    /// architecture cache-line zeroing instruction).
+    pub fn alloc_zeroed_with(zero: impl FnOnce(&mut [u8])) -> Result<Self> {
         let mut page = Self::alloc()?;
-        page.as_slice_mut().fill(0);
+        zero(page.as_slice_mut());
         Ok(page)
     }
 

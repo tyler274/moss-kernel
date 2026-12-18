@@ -1,7 +1,7 @@
 //! Low-level x86_64 CPU interrupt, MSR, CPUID, TSC, and I/O port primitives.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use libkernel::{
     arch::x86_64::xsave::{
@@ -10,7 +10,8 @@ use libkernel::{
         prepare_user_restore_frame, sanitize_mxcsr,
     },
     cpu_features::{
-        CpuFeatureFlags, CpuFeatures, CpuidRaw, MAX_XSAVE_SIZE, XCR0_SSE, XCR0_X87, XsaveMode,
+        CR4_FSGSBASE, CR4_PCIDE, CR4_SMAP, CR4_SMEP, CR4_UMIP, CpuFeatureFlags, CpuFeatures,
+        CpuidRaw, MAX_XSAVE_SIZE, XCR0_SSE, XCR0_X87, XsaveMode,
     },
 };
 
@@ -22,6 +23,8 @@ pub const RFLAGS_TF: u64 = 1 << 8;
 pub const RFLAGS_IF: u64 = 1 << 9;
 /// RFLAGS bit 10: Direction Flag (DF).
 pub const RFLAGS_DF: u64 = 1 << 10;
+/// RFLAGS bit 18: Alignment Check / SMAP access override (AC).
+pub const RFLAGS_AC: u64 = 1 << 18;
 
 /// IA32_APIC_BASE MSR.
 pub const IA32_APIC_BASE: u32 = 0x0000_001B;
@@ -182,6 +185,33 @@ pub fn rdrand64() -> Option<u64> {
     None
 }
 
+/// Reads a 64-bit conditioned seed via `RDSEED` (up to 32 retries, as the
+/// seed source drains faster than `RDRAND`). Returns `None` if `RDSEED` is
+/// unsupported or every retry fails.
+pub fn rdseed64() -> Option<u64> {
+    if !cpu_features().flags.contains(CpuFeatureFlags::RDSEED) {
+        return None;
+    }
+    for _ in 0..32 {
+        let val: u64;
+        let ok: u8;
+        unsafe {
+            asm!(
+                "rdseed {val}",
+                "setc {ok}",
+                val = out(reg) val,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack),
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
+        pause();
+    }
+    None
+}
+
 /// Reads a 64-bit Model-Specific Register (`rdmsr`).
 ///
 /// # Safety
@@ -336,16 +366,187 @@ pub unsafe fn outb(port: u16, value: u8) {
     }
 }
 
-/// Reads the current `IA32_FS_BASE` MSR (user TLS pointer).
+/// Reads the user TLS `FS` base, with `RDFSBASE` once `CR4.FSGSBASE` is set
+/// and the `IA32_FS_BASE` MSR otherwise.
 #[inline]
 pub fn read_fs_base() -> u64 {
-    unsafe { rdmsr(IA32_FS_BASE) }
+    if (active_cr4_features() & CR4_FSGSBASE) != 0 {
+        let val: u64;
+        unsafe {
+            asm!("rdfsbase {}", out(reg) val, options(nomem, nostack, preserves_flags));
+        }
+        val
+    } else {
+        unsafe { rdmsr(IA32_FS_BASE) }
+    }
 }
 
-/// Writes `IA32_FS_BASE` MSR (user TLS pointer).
+/// Writes the user TLS `FS` base, with `WRFSBASE` once `CR4.FSGSBASE` is set
+/// and the `IA32_FS_BASE` MSR otherwise. `val` must be canonical.
 #[inline]
 pub fn write_fs_base(val: u64) {
-    unsafe { wrmsr(IA32_FS_BASE, val) }
+    if (active_cr4_features() & CR4_FSGSBASE) != 0 {
+        unsafe {
+            asm!("wrfsbase {}", in(reg) val, options(nomem, nostack, preserves_flags));
+        }
+    } else {
+        unsafe { wrmsr(IA32_FS_BASE, val) }
+    }
+}
+
+/// Returns the CPUID-gated `CR4` feature bits (`UMIP`, `FSGSBASE`, `PCIDE`,
+/// `SMEP`, `SMAP`) programmed on every CPU, or `0` before bring-up.
+#[inline]
+pub fn active_cr4_features() -> u64 {
+    ACTIVE_CR4_FEATURES.load(Ordering::Relaxed)
+}
+
+/// Returns `true` once `CLZERO` page zeroing is enabled.
+#[inline]
+pub fn clzero_active() -> bool {
+    CLZERO_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Zeroes `buf` with one `CLZERO` per 64-byte line, then `SFENCE`s so the
+/// weakly ordered line writes are ordered before later stores.
+///
+/// Falls back to `fill(0)` when `CLZERO` is disabled or `buf` is not
+/// 64-byte aligned and sized.
+pub fn zero_lines(buf: &mut [u8]) {
+    const LINE: usize = 64;
+    if !clzero_active()
+        || !buf.as_ptr().addr().is_multiple_of(LINE)
+        || !buf.len().is_multiple_of(LINE)
+    {
+        buf.fill(0);
+        return;
+    }
+    for line in buf.as_chunks_mut::<LINE>().0 {
+        // SAFETY: `line` is an exclusively borrowed, 64-byte aligned 64-byte
+        // range, so `CLZERO` writes only memory this function owns.
+        unsafe {
+            asm!("clzero", in("rax") line.as_mut_ptr(), options(nostack, preserves_flags));
+        }
+    }
+    unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+}
+
+/// `INVPCID` type 3: invalidates all non-global translations for every PCID.
+/// Returns `false` (doing nothing) when `INVPCID` is unsupported.
+#[inline]
+pub fn invpcid_all_non_global() -> bool {
+    if !INVPCID_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let desc = [0u64; 2];
+    // SAFETY: `INVPCID` is supported; type 3 ignores the descriptor contents
+    // and is valid with `CR4.PCIDE` either clear or set.
+    unsafe {
+        asm!(
+            "invpcid {ty}, [{desc}]",
+            ty = in(reg) 3u64,
+            desc = in(reg) desc.as_ptr(),
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    true
+}
+
+/// Writes `val` to `dst` with a `MOVDIRI` direct store (no write-combining
+/// with other stores), as used for device doorbells.
+///
+/// # Safety
+/// `MOVDIRI` must be supported and `dst` must be valid for an aligned
+/// 8-byte write.
+#[inline]
+pub unsafe fn movdiri64(dst: *mut u64, val: u64) {
+    unsafe {
+        asm!("movdiri [{dst}], {val}", dst = in(reg) dst, val = in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Copies 64 bytes from `src` to `dst` with one `MOVDIR64B` atomic direct
+/// store, as used for 64-byte device work descriptors.
+///
+/// # Safety
+/// `MOVDIR64B` must be supported, `dst` must be 64-byte aligned and valid
+/// for a 64-byte write.
+#[inline]
+pub unsafe fn movdir64b(dst: *mut [u8; 64], src: &[u8; 64]) {
+    unsafe {
+        asm!("movdir64b {dst}, [{src}]", dst = in(reg) dst, src = in(reg) src.as_ptr(), options(nostack, preserves_flags));
+    }
+}
+
+/// Exercises the CPUID-gated Zen 5 primitives once on the BSP and logs which
+/// are active, so a boot log records what this CPU actually ran.
+pub fn self_test_cpu_features() {
+    #[repr(C, align(64))]
+    struct Line([u8; 64]);
+
+    let f = cpu_features();
+    let cr4 = active_cr4_features();
+    let on = |b: bool| if b { "on" } else { "off" };
+
+    let clzero = if clzero_active() {
+        let mut line = Line([0xA5; 64]);
+        zero_lines(&mut line.0);
+        if line.0.iter().all(|&b| b == 0) {
+            "ok"
+        } else {
+            "FAIL"
+        }
+    } else {
+        "off"
+    };
+    let rdseed = match (f.flags.contains(CpuFeatureFlags::RDSEED), rdseed64()) {
+        (false, _) => "off",
+        (true, Some(_)) => "ok",
+        (true, None) => "exhausted",
+    };
+    let movdiri = if f.flags.contains(CpuFeatureFlags::MOVDIRI) {
+        let mut word = 0u64;
+        unsafe { movdiri64(&raw mut word, 0x5A5A_1234_DEAD_BEEF) };
+        if unsafe { core::ptr::read_volatile(&raw const word) } == 0x5A5A_1234_DEAD_BEEF {
+            "ok"
+        } else {
+            "FAIL"
+        }
+    } else {
+        "off"
+    };
+    let movdir64b = if f.flags.contains(CpuFeatureFlags::MOVDIR64B) {
+        let src = core::array::from_fn::<u8, 64, _>(|i| i as u8);
+        let mut dst = Line([0; 64]);
+        unsafe { movdir64b(&raw mut dst.0, &src) };
+        unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+        if unsafe { core::ptr::read_volatile(&raw const dst.0) } == src {
+            "ok"
+        } else {
+            "FAIL"
+        }
+    } else {
+        "off"
+    };
+    let invpcid = if invpcid_all_non_global() {
+        "ok"
+    } else {
+        "off"
+    };
+
+    log::info!(
+        "x86_64 CPU features: SMEP={} SMAP={} UMIP={} FSGSBASE={} PCIDE={} INVPCID={invpcid} \
+         CLZERO={clzero} RDSEED={rdseed} MOVDIRI={movdiri} MOVDIR64B={movdir64b} \
+         copy_user rep-movsb-min={:?} CAT_L3={} MBA={}",
+        on((cr4 & CR4_SMEP) != 0),
+        on((cr4 & CR4_SMAP) != 0),
+        on((cr4 & CR4_UMIP) != 0),
+        on((cr4 & CR4_FSGSBASE) != 0),
+        on((cr4 & CR4_PCIDE) != 0),
+        f.rep_movsb_min_len(),
+        on(f.flags.contains(CpuFeatureFlags::CAT_L3)),
+        on(f.flags.contains(CpuFeatureFlags::MBA)),
+    );
 }
 
 const XSAVE_MODE_FXSAVE: u8 = 0;
@@ -357,6 +558,19 @@ static CPU_FEATURES: OnceLock<CpuFeatures> = OnceLock::new();
 static ACTIVE_XCR0: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_XSAVE_MODE: AtomicU8 = AtomicU8::new(XSAVE_MODE_FXSAVE);
 static ACTIVE_XSAVE_BYTES: AtomicUsize = AtomicUsize::new(512);
+static ACTIVE_CR4_FEATURES: AtomicU64 = AtomicU64::new(0);
+static CLZERO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static INVPCID_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Read by `uaccess.S`: non-zero once `CR4.SMAP` is set, so user accesses
+/// are bracketed by `STAC`/`CLAC` (which `#UD` on CPUs without SMAP).
+#[unsafe(no_mangle)]
+static __x86_64_uaccess_smap: AtomicU8 = AtomicU8::new(0);
+
+/// Read by `uaccess.S`: shortest remaining length copied with `REP MOVSB`
+/// (`u64::MAX` disables it, the default until `ERMS`/`FSRM` is probed).
+#[unsafe(no_mangle)]
+static __x86_64_uaccess_rep_movsb_min: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_PQR_ASSOC: [AtomicU64; crate::arch::x86_64::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; crate::arch::x86_64::percpu::MAX_CPUS];
 
@@ -489,8 +703,14 @@ pub fn active_xsave_bytes() -> usize {
 }
 
 /// Enables x87/SSE/AVX/AVX-512 (`CR0`/`CR4.OSXSAVE`/`XCR0`/`IA32_XSS`),
-/// `CR4.FSGSBASE`/`UMIP`/`SMEP` (gated by `CPUID`), and `IA32_TSC_AUX = cpu_id`
-/// on the current CPU.
+/// `CR4.FSGSBASE`/`UMIP`/`SMEP`/`SMAP`/`PCIDE` (each gated by `CPUID`), and
+/// `IA32_TSC_AUX = cpu_id` on the current CPU.
+///
+/// `SMAP` is safe to enable because Ring 0 only touches user virtual
+/// addresses inside `uaccess.S`, which brackets them with `STAC`/`CLAC`;
+/// other kernel accesses to user pages go through the physical direct map.
+/// `PCIDE` is set while `CR3[11:0]` is zero and every `CR3` load uses PCID 0,
+/// so TLB flushing behaviour is unchanged.
 pub fn enable_cpu_features(cpu_id: usize) {
     const CR0_MP: u64 = 1 << 1;
     const CR0_EM: u64 = 1 << 2;
@@ -498,13 +718,11 @@ pub fn enable_cpu_features(cpu_id: usize) {
     const CR0_NE: u64 = 1 << 5;
     const CR4_OSFXSR: u64 = 1 << 9;
     const CR4_OSXMMEXCPT: u64 = 1 << 10;
-    const CR4_UMIP: u64 = 1 << 11;
-    const CR4_FSGSBASE: u64 = 1 << 16;
     const CR4_OSXSAVE: u64 = 1 << 18;
-    const CR4_SMEP: u64 = 1 << 20;
     let default_mxcsr: u32 = sanitize_mxcsr(DEFAULT_MXCSR, DEFAULT_MXCSR_MASK);
 
     let features = cpu_features();
+    let cr4_features = features.supervisor_cr4_bits();
     let hw_desired = features.desired_xcr0();
     let desired_xcr0 = if hw_desired != 0 && cpuid(0, 0).eax >= 0x0D {
         let l0 = cpuid(0x0D, 0);
@@ -528,18 +746,23 @@ pub fn enable_cpu_features(cpu_id: usize) {
 
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
-        if features.flags.contains(CpuFeatureFlags::UMIP) {
-            cr4 |= CR4_UMIP;
-        }
-        if features.flags.contains(CpuFeatureFlags::FSGSBASE) {
-            cr4 |= CR4_FSGSBASE;
-        }
+        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT | cr4_features;
         if desired_xcr0 != 0 {
             cr4 |= CR4_OSXSAVE;
         }
-        if features.flags.contains(CpuFeatureFlags::SMEP) {
-            cr4 |= CR4_SMEP;
+        // Clear AC before SMAP takes effect so no stale override survives.
+        if (cr4_features & CR4_SMAP) != 0 {
+            asm!("clac", options(nomem, nostack));
+        }
+        // `CR4.PCIDE` may only be set while `CR3[11:0]` (the PCID) is zero.
+        if (cr4_features & CR4_PCIDE) != 0 {
+            let cr3: u64;
+            asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            assert_eq!(
+                cr3 & 0xFFF,
+                0,
+                "CR3 PCID must be 0 before setting CR4.PCIDE"
+            );
         }
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
 
@@ -577,6 +800,23 @@ pub fn enable_cpu_features(cpu_id: usize) {
     }
 
     if cpu_id == 0 {
+        // Every CPU programs the same BSP-probed bits, so the BSP publishes
+        // them once for the runtime fast paths.
+        ACTIVE_CR4_FEATURES.store(cr4_features, Ordering::Relaxed);
+        CLZERO_ACTIVE.store(
+            features.flags.contains(CpuFeatureFlags::CLZERO),
+            Ordering::Relaxed,
+        );
+        INVPCID_ACTIVE.store(
+            features.flags.contains(CpuFeatureFlags::INVPCID),
+            Ordering::Relaxed,
+        );
+        __x86_64_uaccess_smap.store(u8::from((cr4_features & CR4_SMAP) != 0), Ordering::Relaxed);
+        __x86_64_uaccess_rep_movsb_min.store(
+            features.rep_movsb_min_len().map_or(u64::MAX, |n| n as u64),
+            Ordering::Relaxed,
+        );
+
         let live_xcr0 = if desired_xcr0 != 0 {
             unsafe { xgetbv(0) }
         } else {

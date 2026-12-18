@@ -146,6 +146,7 @@ pub extern "C" fn x86_64_boot_main(pvh_start_info_pa: usize) -> ! {
         mem_summary.kernel_pml4.value(),
         X86_64::cpu_count(),
     );
+    cpu_ops::self_test_cpu_features();
 
     // 7. Pre-populate the shared MMIO PML4 root BEFORE `setup_percpu` creates idle
     //    task address spaces, initialize per-CPU storage, run driver initcalls, and
@@ -181,7 +182,7 @@ pub extern "C" fn x86_64_boot_main(pvh_start_info_pa: usize) -> ! {
     unsafe { super::exceptions::enter_userspace(&raw mut boot_frame) }
 }
 
-/// Hardware `RDRAND` (with TSC fallback) entropy source feeding Moss's global `EntropyPool`.
+/// Hardware `RDSEED`, then `RDRAND` (with TSC fallback) entropy source feeding Moss's global `EntropyPool`.
 struct X86_64CpuEntropy;
 
 impl crate::kernel::rand::EntropySource for X86_64CpuEntropy {
@@ -189,7 +190,7 @@ impl crate::kernel::rand::EntropySource for X86_64CpuEntropy {
         let mut written = 0usize;
         let mut bits = 0usize;
         for chunk in buf.as_chunks_mut::<8>().0 {
-            if let Some(val) = super::cpu_ops::rdrand64() {
+            if let Some(val) = super::cpu_ops::rdseed64().or_else(super::cpu_ops::rdrand64) {
                 *chunk = val.to_le_bytes();
                 bits += 64;
             } else {
