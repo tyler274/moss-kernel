@@ -18,9 +18,20 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_arch = "x86_64")]
 use libkernel::pci::{
-    PciBar, gsp_rm,
-    nvidia::{NVIDIA_VENDOR_ID, NvArch, PCI_CLASS_DISPLAY, lookup_pci_device},
+    PciBar,
+    gsp_r620::lifecycle::{SystemInfo, si},
+    nvidia::{
+        NV_PCFG_BASE, NV_PCFG_SIZE, NVIDIA_VENDOR_ID, NvArch, PCI_CLASS_DISPLAY, lookup_pci_device,
+    },
 };
+
+/// PCI config space offsets read for `GSP_INIT`.
+#[cfg(target_arch = "x86_64")]
+const PCI_REVISION_ID: u16 = 0x08;
+#[cfg(target_arch = "x86_64")]
+const PCI_SUBSYSTEM_VENDOR_ID: u16 = 0x2c;
+#[cfg(target_arch = "x86_64")]
+const PCI_SUBSYSTEM_ID: u16 = 0x2e;
 #[cfg(target_arch = "x86_64")]
 use log::{debug, info, warn};
 
@@ -152,28 +163,34 @@ pub fn probe_pci_nvidia() -> usize {
             gsp.statq_phys(),
         );
 
-        // Only a probed GSP-RM capable GPU gets commands staged. Until the
-        // booter is launched this writes DMA memory only and never waits.
+        // Only a probed GSP-RM capable GPU is brought up. Until the booter
+        // is launched this returns at once and touches no registers.
         if summary.gsp_rm_supported {
-            let sys = gsp_rm::SystemInfo {
+            let sys = SystemInfo {
+                vendor_id: dev.vendor_id,
+                device_id: dev.device_id,
+                subsystem_vendor_id: pci::config_read16(dev.bdf, PCI_SUBSYSTEM_VENDOR_ID),
+                subsystem_id: pci::config_read16(dev.bdf, PCI_SUBSYSTEM_ID),
+                revision_id: pci::config_read8(dev.bdf, PCI_REVISION_ID),
+                domain: dev.bdf.segment,
+                bus: dev.bdf.bus,
+                device: dev.bdf.device,
                 bar0_phys: layout.bar0_phys,
                 fb_phys: layout.bar1_phys,
                 inst_phys: match dev.bars[3] {
                     Some(PciBar::Memory { base, .. }) => base,
                     _ => 0,
                 },
-                pci_dev_id: u16::from(dev.bdf.bus) << 8
-                    | u16::from(dev.bdf.device) << 3
-                    | u16::from(dev.bdf.function),
                 max_user_va: USER_VA_LIMIT as u64,
+                host_arch: si::HOST_ARCH_X86_64,
+                pci_config_mirror_base: NV_PCFG_BASE,
+                pci_config_mirror_size: NV_PCFG_SIZE,
             };
-            match gsp.bring_up(&sys) {
+            match gsp.bring_up(&mmio, &sys) {
                 Ok(Some(objs)) => info!("nvidia: GSP-RM ready: {objs:?}"),
-                Ok(None) => debug!(
-                    "nvidia: GSP-RM pre-boot RPCs staged; firmware launch not wired, no INIT_DONE"
-                ),
+                Ok(None) => debug!("nvidia: GSP-RM firmware launch not wired; GSP_INIT not sent"),
                 Err(e) => {
-                    warn!("nvidia: GSP-RM staging failed: {e}");
+                    warn!("nvidia: GSP-RM bring-up failed: {e}");
                     continue;
                 }
             }

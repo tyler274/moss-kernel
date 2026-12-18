@@ -7,13 +7,16 @@ use libkernel::{
     error::{KernelError, Result},
     pci::{
         PciBar,
+        gsp_r620::QueueRegs,
         nvidia::{
             NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO, NV_PGSP_FALCON_MAILBOX0,
-            NV_PGSP_FALCON_MAILBOX1, NV_PGSP_QUEUE_HEAD0, NV_PGSP_QUEUE_TAIL0, NV_PMC_BOOT_0,
-            NV_PMC_BOOT_42, NV_PMC_INTR_0, NV_PMC_INTR_EN_0, NvBarLayout, NvChipInfo, Wpr2Bounds,
+            NV_PGSP_FALCON_MAILBOX1, NV_PGSP_MSGQ_HEAD0, NV_PGSP_MSGQ_TAIL0, NV_PGSP_QUEUE_HEAD0,
+            NV_PGSP_QUEUE_TAIL0, NV_PMC_BOOT_0, NV_PMC_BOOT_42, NV_PMC_INTR_0, NV_PMC_INTR_EN_0,
+            NvBarLayout, NvChipInfo, Wpr2Bounds,
         },
     },
 };
+use log::warn;
 
 use crate::drivers::{
     mmio::MmioRegion,
@@ -93,15 +96,9 @@ impl NvidiaMmio {
         self.read32_bar0(NV_PMC_INTR_0)
     }
 
-    /// Orders preceding DMA descriptor writes and rings `NV_PGSP_QUEUE_TAIL(0)`.
-    pub fn ring_gsp_queue_tail0(&self, tail: u32) -> Result<()> {
-        fence(Ordering::SeqCst);
-        self.write32_bar0(NV_PGSP_QUEUE_TAIL0, tail)
-    }
-
-    /// Reads `NV_PGSP_QUEUE_HEAD(0)`.
-    pub fn read_gsp_queue_head0(&self) -> Result<u32> {
-        self.read32_bar0(NV_PGSP_QUEUE_HEAD0)
+    /// The four GSP queue 0 ring pointer registers.
+    pub fn gsp_queue_regs(&self) -> GspQueueRegs<'_> {
+        GspQueueRegs { mmio: self }
     }
 
     /// Reads GSP Falcon `MAILBOX0` / `MAILBOX1`.
@@ -116,5 +113,46 @@ impl NvidiaMmio {
     #[inline]
     pub fn bar1(&self) -> &MmioRegion {
         &self.bar1
+    }
+}
+
+/// `NV_PGSP_{QUEUE,MSGQ}_{HEAD,TAIL}(0)` over `BAR0`. The offsets are fixed
+/// in-bounds registers of a validated `BAR0`, so a failed access only logs.
+pub struct GspQueueRegs<'a> {
+    mmio: &'a NvidiaMmio,
+}
+
+impl GspQueueRegs<'_> {
+    fn read(&self, offset: usize) -> u32 {
+        self.mmio.read32_bar0(offset).unwrap_or_else(|e| {
+            warn!("nvidia: BAR0 read 0x{offset:x} failed: {e}");
+            0
+        })
+    }
+
+    fn write(&self, offset: usize, val: u32) {
+        // Queue memory writes must reach memory before the pointer.
+        fence(Ordering::SeqCst);
+        if let Err(e) = self.mmio.write32_bar0(offset, val) {
+            warn!("nvidia: BAR0 write 0x{offset:x} failed: {e}");
+        }
+    }
+}
+
+impl QueueRegs for GspQueueRegs<'_> {
+    fn write_cmd_head(&mut self, ptr: u32) {
+        self.write(NV_PGSP_QUEUE_HEAD0, ptr);
+    }
+
+    fn read_cmd_tail(&mut self) -> u32 {
+        self.read(NV_PGSP_QUEUE_TAIL0)
+    }
+
+    fn read_msg_head(&mut self) -> u32 {
+        self.read(NV_PGSP_MSGQ_HEAD0)
+    }
+
+    fn write_msg_tail(&mut self, ptr: u32) {
+        self.write(NV_PGSP_MSGQ_TAIL0, ptr);
     }
 }

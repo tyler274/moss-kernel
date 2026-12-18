@@ -43,10 +43,19 @@ pub const NV_PGSP_FALCON_IRQMCLR: usize = NV_PGSP_BASE + 0x0014;
 pub const NV_PGSP_FALCON_MAILBOX0: usize = NV_PGSP_BASE + 0x0040;
 /// `NV_PGSP_FALCON_MAILBOX1`.
 pub const NV_PGSP_FALCON_MAILBOX1: usize = NV_PGSP_BASE + 0x0044;
-/// `NV_PGSP_QUEUE_HEAD(0)` doorbell register.
+/// `NV_PCFG`: `BAR0` mirror of PCI config space on Turing to Ada
+/// (`kbifGetPciConfigSpacePriMirror_GM107`).
+pub const NV_PCFG_BASE: u32 = 0x0008_8000;
+/// Size of [`NV_PCFG_BASE`].
+pub const NV_PCFG_SIZE: u32 = 0x1000;
+/// `NV_PGSP_QUEUE_HEAD(0)`: command queue write pointer, written by the CPU.
 pub const NV_PGSP_QUEUE_HEAD0: usize = NV_PGSP_BASE + 0x0C00;
-/// `NV_PGSP_QUEUE_TAIL(0)` doorbell register.
-pub const NV_PGSP_QUEUE_TAIL0: usize = NV_PGSP_BASE + 0x0C80;
+/// `NV_PGSP_QUEUE_TAIL(0)`: command queue read pointer, written by GSP.
+pub const NV_PGSP_QUEUE_TAIL0: usize = NV_PGSP_BASE + 0x0C04;
+/// `NV_PGSP_MSGQ_HEAD(0)`: status queue write pointer, written by GSP.
+pub const NV_PGSP_MSGQ_HEAD0: usize = NV_PGSP_BASE + 0x0C80;
+/// `NV_PGSP_MSGQ_TAIL(0)`: status queue read pointer, written by the CPU.
+pub const NV_PGSP_MSGQ_TAIL0: usize = NV_PGSP_BASE + 0x0C84;
 /// `NV_PGSP_RISCV_CPUCTL` (`PFalcon2Base + 0x388`, `NV_PGSP_BASE + 0x1388`).
 pub const NV_PGSP_RISCV_CPUCTL: usize = NV_PGSP_BASE + 0x1388;
 /// `NV_PGSP_RISCV_BR_RET` (`PFalcon2Base + 0x65C`, `NV_PGSP_BASE + 0x165C`).

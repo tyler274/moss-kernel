@@ -11,6 +11,7 @@
 pub mod amd_vi;
 pub mod amd_vi_domain;
 pub mod gsp_msgq;
+pub mod gsp_r620;
 pub mod gsp_rm;
 pub mod nvidia;
 
