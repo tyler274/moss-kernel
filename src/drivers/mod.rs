@@ -31,6 +31,7 @@ pub mod init;
 pub mod interrupts;
 #[cfg(target_arch = "x86_64")]
 pub mod iommu;
+pub mod mmio;
 #[cfg(target_arch = "x86_64")]
 pub mod nvme;
 #[cfg(target_arch = "x86_64")]

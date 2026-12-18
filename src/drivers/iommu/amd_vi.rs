@@ -7,19 +7,11 @@
 //! invalidation/completion synchronization.
 
 use alloc::{collections::BTreeMap, vec, vec::Vec};
-use core::{
-    ptr,
-    sync::atomic::{AtomicBool, AtomicU16, Ordering, fence},
-};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering, fence};
 
 use libkernel::{
     error::{KernelError, Result},
-    memory::{
-        PAGE_SIZE,
-        address::{PA, VA},
-        address_space::{KernAddressSpace, VirtualMemory},
-        region::PhysMemoryRegion,
-    },
+    memory::{PAGE_SIZE, address::PA},
     pci::{
         PciBdf,
         amd_vi::{
@@ -41,8 +33,12 @@ use libkernel::{
 use log::{debug, info, warn};
 
 use crate::{
-    arch::x86_64::{X86_64, acpi},
-    drivers::{dma::DmaBuffer, pci},
+    arch::x86_64::acpi,
+    drivers::{
+        dma::DmaBuffer,
+        mmio::{MmioRegion, map_mmio_region},
+        pci,
+    },
     sync::SpinLock,
 };
 
@@ -191,7 +187,7 @@ impl AmdViDomain {
 struct AmdViController {
     iommu_devid: u16,
     pci_segment: u16,
-    mmio_va: VA,
+    mmio: MmioRegion,
     efr: u64,
     dev_table: DmaBuffer,
     dev_table_entries: usize,
@@ -206,29 +202,25 @@ struct AmdViController {
 }
 
 impl AmdViController {
+    /// Reads a 64-bit IOMMU control register. Every caller passes one of
+    /// the fixed `MMIO_*` offsets, all inside the `MMIO_REGION_LEN` window.
     #[inline]
     fn read_mmio64(&self, offset: usize) -> u64 {
-        let addr = (self.mmio_va.value() + offset) as *const u64;
-        // SAFETY: `offset < MMIO_REGION_LEN` and `mmio_va` is UC-mapped for `MMIO_REGION_LEN`.
-        unsafe { ptr::read_volatile(addr) }
+        self.mmio
+            .read::<u64>(offset)
+            .expect("AMD-Vi register offset is inside the MMIO window")
     }
 
     #[inline]
     fn write_mmio64(&self, offset: usize, val: u64) {
-        let addr = (self.mmio_va.value() + offset) as *mut u64;
-        // SAFETY: `offset < MMIO_REGION_LEN` and `mmio_va` is UC-mapped for `MMIO_REGION_LEN`.
-        unsafe { ptr::write_volatile(addr, val) }
+        self.mmio
+            .write::<u64>(offset, val)
+            .expect("AMD-Vi register offset is inside the MMIO window");
     }
 
     fn init_from_ivhd(unit: &IvhdUnit<'_>) -> Result<Self> {
         let mmio_phys = resolve_mmio_base(unit).ok_or(KernelError::NotSupported)?;
-        let mmio_va =
-            X86_64::kern_address_space()
-                .lock_save_irq()
-                .map_mmio(PhysMemoryRegion::new(
-                    PA::from_value(mmio_phys as usize),
-                    MMIO_REGION_LEN,
-                ))?;
+        let mmio = map_mmio_region(PA::from_value(mmio_phys as usize), MMIO_REGION_LEN)?;
 
         let (mut dev_table, dev_table_entries) =
             match DmaBuffer::alloc_zeroed(DEV_TABLE_MAX_ENTRIES * DTE_SIZE) {
@@ -255,7 +247,7 @@ impl AmdViController {
         let mut ctrl = Self {
             iommu_devid: unit.iommu_devid,
             pci_segment: unit.pci_segment,
-            mmio_va,
+            mmio,
             efr: unit.efr_image.unwrap_or(0),
             dev_table,
             dev_table_entries,

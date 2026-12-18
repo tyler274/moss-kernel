@@ -39,12 +39,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arm_pl031"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13696b1c2b59992f4223e0ae5bb173c81c63039367ca90eee845346ad2a13421"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1001,7 +995,6 @@ version = "0.1.0"
 dependencies = [
  "aarch64-cpu",
  "arm-pl011-uart",
- "arm_pl031",
  "async-trait",
  "atomic_enum",
  "bitflags 2.11.1",

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use libkernel::{
     error::{IoError, KernelError, Result},
     fs::BlockDevice,
-    memory::{PAGE_SIZE, address::VA},
+    memory::PAGE_SIZE,
     pci::{NvmeQueueRing, PciBar},
 };
 use log::{info, warn};
@@ -24,6 +24,7 @@ use crate::{
     drivers::{
         DM, Driver,
         dma::DmaBuffer,
+        mmio::MmioRegion,
         pci::{self, PciDevice, PciInterruptMode},
     },
     sync::SpinLock,
@@ -142,7 +143,7 @@ impl NvmeQueuePair {
 }
 
 struct NvmeController {
-    bar0_va: VA,
+    bar0: MmioRegion,
     db_stride_bytes: usize,
     admin_q: NvmeQueuePair,
     io_q: NvmeQueuePair,
@@ -151,52 +152,50 @@ struct NvmeController {
 
 impl NvmeController {
     #[inline]
-    fn read32(&self, off: usize) -> u32 {
-        // SAFETY: `bar0_va` maps the controller's UC MMIO BAR0.
-        unsafe {
-            core::ptr::with_exposed_provenance::<u32>(self.bar0_va.value() + off).read_volatile()
-        }
+    fn read32(&self, off: usize) -> Result<u32> {
+        self.bar0.read::<u32>(off)
     }
 
     #[inline]
-    fn write32(&self, off: usize, val: u32) {
-        // SAFETY: `bar0_va` maps the controller's UC MMIO BAR0.
-        unsafe {
-            core::ptr::with_exposed_provenance_mut::<u32>(self.bar0_va.value() + off)
-                .write_volatile(val);
-        }
+    fn write32(&self, off: usize, val: u32) -> Result<()> {
+        self.bar0.write::<u32>(off, val)
     }
 
     #[inline]
-    fn read64(&self, off: usize) -> u64 {
-        let lo = self.read32(off) as u64;
-        let hi = self.read32(off + 4) as u64;
-        lo | (hi << 32)
+    fn read64(&self, off: usize) -> Result<u64> {
+        let lo = self.read32(off)? as u64;
+        let hi = self.read32(off + 4)? as u64;
+        Ok(lo | (hi << 32))
     }
 
     #[inline]
-    fn write64(&self, off: usize, val: u64) {
-        self.write32(off, val as u32);
-        self.write32(off + 4, (val >> 32) as u32);
+    fn write64(&self, off: usize, val: u64) -> Result<()> {
+        self.write32(off, val as u32)?;
+        self.write32(off + 4, (val >> 32) as u32)
+    }
+
+    /// Byte offset of the submission (`cq == false`) or completion queue
+    /// doorbell for queue `qid`.
+    #[inline]
+    fn doorbell_offset(qid: u16, cq: bool, db_stride_bytes: usize) -> usize {
+        NVME_REG_DBS + (2 * qid as usize + cq as usize) * db_stride_bytes
     }
 
     #[inline]
-    fn ring_sq_doorbell(&self, qid: u16, tail: u16) {
-        let off = NVME_REG_DBS + (2 * qid as usize) * self.db_stride_bytes;
+    fn ring_doorbell(
+        bar0: &MmioRegion,
+        db_stride_bytes: usize,
+        qid: u16,
+        cq: bool,
+        val: u16,
+    ) -> Result<()> {
         fence(Ordering::SeqCst);
-        self.write32(off, tail as u32);
-    }
-
-    #[inline]
-    fn ring_cq_doorbell(&self, qid: u16, head: u16) {
-        let off = NVME_REG_DBS + (2 * qid as usize + 1) * self.db_stride_bytes;
-        fence(Ordering::SeqCst);
-        self.write32(off, head as u32);
+        bar0.write::<u32>(Self::doorbell_offset(qid, cq, db_stride_bytes), val as u32)
     }
 
     fn wait_ready(&self, expect_ready: bool) -> Result<()> {
         for _ in 0..2_000_000u32 {
-            let csts = self.read32(NVME_REG_CSTS);
+            let csts = self.read32(NVME_REG_CSTS)?;
             let rdy = (csts & 1) != 0;
             if (csts & (1 << 1)) != 0 {
                 return Err(KernelError::Io(IoError::OutOfBounds));
@@ -211,7 +210,7 @@ impl NvmeController {
 
     fn submit_sync(
         q: &mut NvmeQueuePair,
-        bar0_va: VA,
+        bar0: &MmioRegion,
         db_stride_bytes: usize,
         mut sqe: NvmeSqe,
     ) -> Result<NvmeCqe> {
@@ -219,12 +218,7 @@ impl NvmeController {
         sqe.cdw0 = (sqe.cdw0 & 0xFFFF) | ((cid as u32) << 16);
         q.write_sqe(slot, sqe)?;
 
-        fence(Ordering::SeqCst);
-        let sq_db_off = NVME_REG_DBS + (2 * q.qid as usize) * db_stride_bytes;
-        unsafe {
-            core::ptr::with_exposed_provenance_mut::<u32>(bar0_va.value() + sq_db_off)
-                .write_volatile(q.ring.sq_tail as u32);
-        }
+        Self::ring_doorbell(bar0, db_stride_bytes, q.qid, false, q.ring.sq_tail)?;
 
         for _ in 0..5_000_000u32 {
             fence(Ordering::SeqCst);
@@ -233,11 +227,7 @@ impl NvmeController {
             if phase == q.ring.cq_phase {
                 let cqe_cid = (cqe.cid_status & 0xFFFF) as u16;
                 let next_head = q.ring.advance_cq_head();
-                let cq_db_off = NVME_REG_DBS + (2 * q.qid as usize + 1) * db_stride_bytes;
-                unsafe {
-                    core::ptr::with_exposed_provenance_mut::<u32>(bar0_va.value() + cq_db_off)
-                        .write_volatile(next_head as u32);
-                }
+                Self::ring_doorbell(bar0, db_stride_bytes, q.qid, true, next_head)?;
                 if cqe_cid != cid {
                     continue;
                 }
@@ -254,11 +244,11 @@ impl NvmeController {
     }
 
     fn admin_cmd(&mut self, sqe: NvmeSqe) -> Result<NvmeCqe> {
-        Self::submit_sync(&mut self.admin_q, self.bar0_va, self.db_stride_bytes, sqe)
+        Self::submit_sync(&mut self.admin_q, &self.bar0, self.db_stride_bytes, sqe)
     }
 
     fn io_cmd(&mut self, sqe: NvmeSqe) -> Result<NvmeCqe> {
-        Self::submit_sync(&mut self.io_q, self.bar0_va, self.db_stride_bytes, sqe)
+        Self::submit_sync(&mut self.io_q, &self.bar0, self.db_stride_bytes, sqe)
     }
 
     fn encode_prps(&mut self, dma_phys: u64, byte_len: usize) -> Result<(u64, u64)> {
@@ -340,39 +330,40 @@ impl NvmeDevice {
         let Some(bar0 @ PciBar::Memory { .. }) = pci_dev.bars[0] else {
             return Err(KernelError::NoMemRegion);
         };
-        let (bar0_va, _bar0_sz) = pci::map_bar(bar0)?;
+        let bar0 = pci::map_bar_region(bar0)?;
         let interrupt_mode = pci::configure_msi_or_msix(pci_dev, Some(on_nvme_msi));
 
         let mut ctrl = NvmeController {
-            bar0_va,
+            bar0,
             db_stride_bytes: 4,
             admin_q: NvmeQueuePair::new(0)?,
             io_q: NvmeQueuePair::new(1)?,
             prp_list_buf: DmaBuffer::alloc_zeroed(PAGE_SIZE)?,
         };
 
-        let cap = ctrl.read64(NVME_REG_CAP);
+        let cap = ctrl.read64(NVME_REG_CAP)?;
         let dstrd = ((cap >> 32) & 0xF) as usize;
         ctrl.db_stride_bytes = 4usize << dstrd;
 
         // Disable controller and wait until CSTS.RDY == 0.
-        let cc = ctrl.read32(NVME_REG_CC);
+        let cc = ctrl.read32(NVME_REG_CC)?;
         if (cc & 1) != 0 {
-            ctrl.write32(NVME_REG_CC, cc & !1);
+            ctrl.write32(NVME_REG_CC, cc & !1)?;
         }
         ctrl.wait_ready(false)?;
 
         // Program Admin Queue Attributes, Submission Queue, and Completion Queue.
         let q_bits = (QUEUE_DEPTH as u32) - 1;
-        ctrl.write32(NVME_REG_AQA, (q_bits << 16) | q_bits);
-        ctrl.write64(NVME_REG_ASQ, ctrl.admin_q.sq_buf.phys_addr());
-        ctrl.write64(NVME_REG_ACQ, ctrl.admin_q.cq_buf.phys_addr());
+        ctrl.write32(NVME_REG_AQA, (q_bits << 16) | q_bits)?;
+        ctrl.write64(NVME_REG_ASQ, ctrl.admin_q.sq_buf.phys_addr())?;
+        ctrl.write64(NVME_REG_ACQ, ctrl.admin_q.cq_buf.phys_addr())?;
 
         // Enable controller: EN=1, CSS=0 (NVM), MPS=0 (4KiB), IOSQES=6 (64B), IOCQES=4 (16B).
         let cc_enable = 1u32 | (6u32 << 16) | (4u32 << 20);
-        ctrl.write32(NVME_REG_CC, cc_enable);
+        ctrl.write32(NVME_REG_CC, cc_enable)?;
         ctrl.wait_ready(true)?;
-        let _ = (ctrl.ring_sq_doorbell(0, 0), ctrl.ring_cq_doorbell(0, 0));
+        NvmeController::ring_doorbell(&ctrl.bar0, ctrl.db_stride_bytes, 0, false, 0)?;
+        NvmeController::ring_doorbell(&ctrl.bar0, ctrl.db_stride_bytes, 0, true, 0)?;
 
         let mut id_buf = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
 

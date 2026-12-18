@@ -18,6 +18,7 @@ use log::{debug, info, warn};
 
 use crate::{
     arch::x86_64::{X86_64, acpi, apic, boot::pvh, cpu_ops},
+    drivers::mmio::{MmioRegion, map_mmio_region},
     sync::SpinLock,
 };
 
@@ -34,7 +35,7 @@ const PCI_CAP_ID_MSIX: u8 = 0x11;
 
 struct MappedEcam {
     segment: EcamSegment,
-    virt_base: usize,
+    window: MmioRegion,
 }
 
 static ECAM_WINDOWS: SpinLock<Vec<MappedEcam>> = SpinLock::new(Vec::new());
@@ -111,9 +112,7 @@ pub fn config_read32(bdf: PciBdf, offset: u16) -> u32 {
         for w in windows.iter() {
             if let Some(pa) = w.segment.config_phys_addr(bdf, offset) {
                 let delta = (pa - w.segment.base_phys) as usize;
-                let va = w.virt_base + delta;
-                // SAFETY: `ECAM_WINDOWS` maps the full MCFG ECAM span UC RW.
-                return unsafe { core::ptr::with_exposed_provenance::<u32>(va).read_volatile() };
+                return w.window.read::<u32>(delta).unwrap_or(u32::MAX);
             }
         }
     }
@@ -144,11 +143,7 @@ pub fn config_write32(bdf: PciBdf, offset: u16, val: u32) {
         for w in windows.iter() {
             if let Some(pa) = w.segment.config_phys_addr(bdf, offset) {
                 let delta = (pa - w.segment.base_phys) as usize;
-                let va = w.virt_base + delta;
-                // SAFETY: `ECAM_WINDOWS` maps the full MCFG ECAM span UC RW.
-                unsafe {
-                    core::ptr::with_exposed_provenance_mut::<u32>(va).write_volatile(val);
-                }
+                let _ = w.window.write::<u32>(delta, val);
                 return;
             }
         }
@@ -201,13 +196,8 @@ fn map_ecam_segments() {
         // to keep early MMIO page-table usage compact while covering all root ports.
         let map_buses = bus_span.min(16);
         let map_bytes = map_buses * 256 * 4096;
-        match X86_64::kern_address_space()
-            .lock_save_irq()
-            .map_mmio(PhysMemoryRegion::new(
-                PA::from_value(seg.base_phys as usize),
-                map_bytes,
-            )) {
-            Ok(va) => {
+        match map_mmio_region(PA::from_value(seg.base_phys as usize), map_bytes) {
+            Ok(window) => {
                 let clamped = EcamSegment {
                     end_bus: seg.start_bus + (map_buses as u8) - 1,
                     ..seg
@@ -218,11 +208,11 @@ fn map_ecam_segments() {
                     clamped.start_bus,
                     clamped.end_bus,
                     clamped.base_phys,
-                    va.value()
+                    window.base().value()
                 );
                 mapped.push(MappedEcam {
                     segment: clamped,
-                    virt_base: va.value(),
+                    window,
                 });
             }
             Err(e) => {
@@ -536,6 +526,16 @@ pub fn map_bar(bar: PciBar) -> Result<(VA, usize)> {
     Ok((va, size as usize))
 }
 
+/// Maps a PCIe memory BAR like [`map_bar`] and returns it as a bounds-checked
+/// [`MmioRegion`] covering the whole BAR.
+pub fn map_bar_region(bar: PciBar) -> Result<MmioRegion> {
+    let (va, size) = map_bar(bar)?;
+    // SAFETY: `map_bar` just mapped the `size`-byte BAR as read/write device
+    // memory (UC, or WC when prefetchable) at `va`, from the kernel's
+    // bump-allocated MMIO window, which is never unmapped or reused.
+    Ok(unsafe { MmioRegion::new(va, size) })
+}
+
 /// Check that firmware enabled BAR access without granting a device DMA access.
 pub fn memory_space_enabled(bdf: PciBdf) -> bool {
     let cmd = config_read16(bdf, PCI_COMMAND_OFFSET);
@@ -579,23 +579,20 @@ pub fn configure_msi_or_msix(dev: &PciDevice, handler: Option<fn(u8)>) -> PciInt
             ..
         })) = dev.bars.get(bir).copied()
             && (table_off as u64) + 16 <= size
-            && let Ok((bar_va, _)) = map_bar(PciBar::Memory {
+            && let Ok(bar_regs) = map_bar_region(PciBar::Memory {
                 base,
                 size,
                 is_64bit,
                 prefetchable: false,
             })
+            && let Ok(entry0) = bar_regs.subregion(table_off, 16)
         {
-            let _ = base;
-            let entry0 = (bar_va.value() + table_off) as *mut u32;
-            // SAFETY: MSI-X table entry 0 is 16 bytes inside `bir` BAR mapped UC RW.
-            unsafe {
-                entry0.add(0).write_volatile(msg_addr as u32);
-                entry0.add(1).write_volatile((msg_addr >> 32) as u32);
-                entry0.add(2).write_volatile(msg_data);
-                // Clear vector mask bit (bit 0).
-                entry0.add(3).write_volatile(0);
-            }
+            // Bounds were checked above, so these stores cannot fail.
+            let _ = entry0.write::<u32>(0, msg_addr as u32);
+            let _ = entry0.write::<u32>(4, (msg_addr >> 32) as u32);
+            let _ = entry0.write::<u32>(8, msg_data);
+            // Clear vector mask bit (bit 0).
+            let _ = entry0.write::<u32>(12, 0);
             // Set MSI-X Enable (bit 15), clear Function Mask (bit 14).
             let new_ctl = (ctl | (1 << 15)) & !(1 << 14);
             config_write16(dev.bdf, cap_off as u16 + 2, new_ctl);

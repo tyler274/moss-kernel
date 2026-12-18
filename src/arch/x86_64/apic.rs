@@ -10,7 +10,7 @@ use libkernel::{
     error::{KernelError, Result},
     memory::{
         PAGE_SIZE,
-        address::{PA, VA},
+        address::PA,
         address_space::{KernAddressSpace, VirtualMemory},
         region::PhysMemoryRegion,
     },
@@ -18,6 +18,7 @@ use libkernel::{
 use log::info;
 
 use crate::{
+    drivers::mmio::{MmioRegion, map_mmio_region},
     interrupts::{
         InterruptConfig, InterruptContext, InterruptController, InterruptDescriptor,
         InterruptManager, TriggerMode, get_interrupt_root, set_interrupt_root,
@@ -294,15 +295,15 @@ pub fn read_timer_current_count() -> u32 {
 }
 
 struct IoApic {
-    mmio_va: VA,
+    mmio: MmioRegion,
     gsi_base: u32,
     max_redirs: u32,
 }
 
 impl IoApic {
-    fn new(mmio_va: VA, gsi_base: u32) -> Self {
+    fn new(mmio: MmioRegion, gsi_base: u32) -> Self {
         let mut ioapic = Self {
-            mmio_va,
+            mmio,
             gsi_base,
             max_redirs: 0,
         };
@@ -314,22 +315,20 @@ impl IoApic {
         ioapic
     }
 
+    // IOREGSEL and IOWIN are fixed, aligned offsets inside the one-page
+    // window `init_bsp` maps, so these accesses cannot fail.
     fn read_reg(&self, reg: u32) -> u32 {
-        let sel = ptr::with_exposed_provenance_mut::<u32>(self.mmio_va.value() + IOAPIC_IOREGSEL);
-        let win = ptr::with_exposed_provenance::<u32>(self.mmio_va.value() + IOAPIC_IOWIN);
-        unsafe {
-            sel.write_volatile(reg);
-            win.read_volatile()
-        }
+        self.mmio
+            .write::<u32>(IOAPIC_IOREGSEL, reg)
+            .and_then(|()| self.mmio.read::<u32>(IOAPIC_IOWIN))
+            .expect("IOAPIC registers lie inside the mapped page")
     }
 
     fn write_reg(&self, reg: u32, val: u32) {
-        let sel = ptr::with_exposed_provenance_mut::<u32>(self.mmio_va.value() + IOAPIC_IOREGSEL);
-        let win = ptr::with_exposed_provenance_mut::<u32>(self.mmio_va.value() + IOAPIC_IOWIN);
-        unsafe {
-            sel.write_volatile(reg);
-            win.write_volatile(val);
-        }
+        self.mmio
+            .write::<u32>(IOAPIC_IOREGSEL, reg)
+            .and_then(|()| self.mmio.write::<u32>(IOAPIC_IOWIN, val))
+            .expect("IOAPIC registers lie inside the mapped page");
     }
 
     fn mask_pin(&self, pin: u32) {
@@ -496,14 +495,8 @@ pub fn init_bsp() -> Result<()> {
     enable_local_apic_on_current_cpu();
 
     let ioapic = if topo.ioapic_phys != 0 {
-        let ioapic_va =
-            X86_64::kern_address_space()
-                .lock_save_irq()
-                .map_mmio(PhysMemoryRegion::new(
-                    PA::from_value(topo.ioapic_phys as usize),
-                    PAGE_SIZE,
-                ))?;
-        Some(IoApic::new(ioapic_va, topo.ioapic_gsi_base))
+        let ioapic_regs = map_mmio_region(PA::from_value(topo.ioapic_phys as usize), PAGE_SIZE)?;
+        Some(IoApic::new(ioapic_regs, topo.ioapic_gsi_base))
     } else {
         None
     };

@@ -2,6 +2,7 @@
 """Run after cargo build --release (requires aarch64-unknown-linux-musl std)."""
 
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -21,7 +22,7 @@ def boot(tmp, virtualization, cpus, init):
         "--automount=/tmp,tmpfs --automount=/proc,procfs --automount=/sys,sysfs",
     ]
     if init == "success" and virtualization == "on":
-        cmd += ["-d", "int", "-D", trace]
+        cmd += ["-d", "int", "-D", trace, "-trace", "pl031_read"]
     # PSCI shuts QEMU down on panic too, so require serial evidence in both cases.
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             timeout=10, check=True)
@@ -36,9 +37,14 @@ def boot(tmp, virtualization, cpus, init):
     elif CLEAN not in output or "panic" in output.lower():
         raise RuntimeError("expected clean init shutdown")
     elif virtualization == "on":
-        with trace.open() as log:
-            if not any("EL2 to AArch64 EL1" in line for line in log):
-                raise RuntimeError("no EL2 to EL1 exception return")
+        log = trace.read_text()
+        if "EL2 to AArch64 EL1" not in log:
+            raise RuntimeError("no EL2 to EL1 exception return")
+        # The PL031 driver reads its data register through `MmioRegion`.
+        rtc = re.search(r"pl031_read addr 0x0+ value 0x([0-9a-f]+)", log)
+        if not rtc or int(rtc.group(1), 16) == 0:
+            raise RuntimeError("no PL031 RTC data register read")
+        print(f"PL031 DR read: {int(rtc.group(1), 16)}", flush=True)
 
 
 with tempfile.TemporaryDirectory() as directory:

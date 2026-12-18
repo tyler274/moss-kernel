@@ -1,5 +1,5 @@
-use crate::arch::ArchImpl;
 use crate::drivers::init::PlatformBus;
+use crate::drivers::mmio::{MmioRegion, map_mmio_region};
 use crate::drivers::probe::{DeviceDescriptor, DeviceMatchType};
 use crate::drivers::rtc::{Rtc, set_rtc_driver};
 use crate::drivers::{Driver, DriverManager};
@@ -8,32 +8,34 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::time::Duration;
 use libkernel::error::{ProbeError, Result};
-use libkernel::memory::address::{PA, VA};
-use libkernel::memory::address_space::{KernAddressSpace, VirtualMemory};
-use libkernel::memory::region::PhysMemoryRegion;
+use libkernel::memory::address::PA;
+
+/// Data register: current time in seconds (read-only).
+const PL031_DR: usize = 0x00;
+/// Load register: writing sets the current time in seconds.
+const PL031_LR: usize = 0x08;
 
 /// Driver for a PL031 real-time clock.
 pub struct PL031 {
-    inner: arm_pl031::Rtc,
+    regs: MmioRegion,
 }
 
 impl PL031 {
-    /// Constructs a new instance of the RTC driver for a PL031 device with the
-    /// given base address.
-    pub fn new(base_addr: VA) -> Self {
-        let rtc = unsafe { arm_pl031::Rtc::new(base_addr.as_ptr_mut() as _) };
-        Self { inner: rtc }
+    /// Constructs a new instance of the RTC driver for a PL031 device whose
+    /// registers are mapped at `regs`.
+    pub fn new(regs: MmioRegion) -> Self {
+        Self { regs }
     }
 }
 
 impl Rtc for PL031 {
     fn time(&self) -> Option<Duration> {
-        Some(Duration::new(self.inner.get_unix_timestamp() as u64, 0))
+        let secs = self.regs.read::<u32>(PL031_DR).ok()?;
+        Some(Duration::new(secs as u64, 0))
     }
 
     fn set_time(&mut self, time: Duration) -> libkernel::error::Result<()> {
-        self.inner.set_unix_timestamp(time.as_secs() as _);
-        Ok(())
+        self.regs.write::<u32>(PL031_LR, time.as_secs() as u32)
     }
 }
 
@@ -54,13 +56,7 @@ pub fn pl031_probe(_dm: &mut DriverManager, d: DeviceDescriptor) -> Result<Arc<d
 
             let size = region.size.ok_or(ProbeError::NoRegSize)?;
 
-            let mem =
-                ArchImpl::kern_address_space()
-                    .lock_save_irq()
-                    .map_mmio(PhysMemoryRegion::new(
-                        PA::from_value(region.address as usize),
-                        size,
-                    ))?;
+            let mem = map_mmio_region(PA::from_value(region.address as usize), size)?;
 
             let dev = Arc::new(PL031::new(mem));
             set_rtc_driver(dev.clone());

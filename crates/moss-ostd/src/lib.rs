@@ -8,6 +8,8 @@
 //!
 //! - [`dma`] — physically contiguous, zeroed DMA buffers backed by the buddy
 //!   frame allocator and reached through the kernel direct map.
+//! - [`mmio`] — bounds- and alignment-checked windows of memory-mapped device
+//!   registers.
 //!
 //! Every `unsafe` block in this crate carries a `SAFETY:` comment, enforced by
 //! `clippy::undocumented_unsafe_blocks` and `scripts/tcb-unsafe-audit.sh`.
@@ -20,3 +22,4 @@
 extern crate alloc;
 
 pub mod dma;
+pub mod mmio;

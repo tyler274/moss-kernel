@@ -172,6 +172,15 @@ jobs:
           ./scripts/run_firecracker_x86_64.sh --timeout 45
           echo '**Live Firecracker passed:** 4-vCPU smoke and rootfs usertests.' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Install QEMU (x86_64)
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86
+
+      - name: Run QEMU q35 PCIe, NVMe and AMD-Vi smoke
+        shell: bash
+        run: |
+          ./scripts/test_x86_64_pcie_smoke.sh | tee x86_64-pcie-smoke.log
+          echo '**x86_64 QEMU q35 smoke passed:** ECAM config space, MSI-X, AMD-Vi enable, IOAPIC and NVMe PRP read-back through `MmioRegion`.' >> "$GITHUB_STEP_SUMMARY"
+
   tier1-arm64-qemu-el2:
     name: Tier 1 — arm64 QEMU virt EL2→EL1 boot, 4-CPU SMP, PID 1 userspace
     needs: tier0-lint-and-unit
@@ -199,7 +208,7 @@ jobs:
           export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
           qemu-system-aarch64 --version | head -1
           python3 scripts/test_arm64_init.py | tee arm64-qemu.log
-          echo '**arm64 QEMU passed:** EL2→EL1 eret observed, 4/4 CPUs online, PID 1 userspace ran, clean PSCI power-off, and a non-zero init exit panicked.' >> "$GITHUB_STEP_SUMMARY"
+          echo '**arm64 QEMU passed:** EL2→EL1 eret observed, 4/4 CPUs online, PID 1 userspace ran, the PL031 RTC was read through `MmioRegion`, clean PSCI power-off, and a non-zero init exit panicked.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload arm64 QEMU log
         if: always()
