@@ -959,6 +959,36 @@ pub fn send_rpc(
     Ok(seq)
 }
 
+/// GSP-side producer for host fakes: like [`send_rpc`], but stamps
+/// `rpc_result` with `status` the way firmware does on a reply or event.
+#[cfg(test)]
+pub(crate) fn send_with_status(
+    queue: &mut QueueView<'_>,
+    cursor: &mut MsgqCursor,
+    peer_rx: Option<&QueueView<'_>>,
+    scratch: &mut [u8],
+    function: u32,
+    status: u32,
+    payload: &[u8],
+) -> Result<u32, MsgqError> {
+    queue.check_cursor(cursor)?;
+    if let Some(peer) = peer_rx {
+        cursor.observe_read_ptr(peer.rx_read_ptr()?)?;
+    }
+    let entries = element_entries(RPC_HEADER_SIZE + payload.len()) as u32;
+    let (start, seq) = cursor.reserve_tx(entries)?;
+    let n = encode_element(scratch, seq, function, payload)?;
+    let elem = &mut scratch[..n as usize * GSP_MSG_ENTRY_SIZE];
+    wr32(elem, GSP_MSG_ELEMENT_HDR_SIZE + 16, status)?;
+    wr32(elem, 0x20, 0)?;
+    let csum = xor_fold_checksum(elem);
+    wr32(elem, 0x20, csum)?;
+    queue.write_element(cursor, start, elem)?;
+    cursor.commit_tx(n);
+    queue.set_write_ptr(cursor.write_ptr)?;
+    Ok(seq)
+}
+
 /// `NV_OK`. Any other `rpc_result` is a failed command, including on events.
 pub const NV_STATUS_OK: u32 = 0;
 

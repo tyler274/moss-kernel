@@ -1,14 +1,10 @@
 //! Safe volatile `BAR0` (UC MMIO) and `BAR1` (WC VRAM aperture) accessors
 //! for NVIDIA GPUs (`AD102` / Ada / Ampere / Turing).
 
-use core::{
-    ptr,
-    sync::atomic::{Ordering, fence},
-};
+use core::sync::atomic::{Ordering, fence};
 
 use libkernel::{
     error::{KernelError, Result},
-    memory::address::VA,
     pci::{
         PciBar,
         nvidia::{
@@ -19,14 +15,15 @@ use libkernel::{
     },
 };
 
-use crate::drivers::pci::{self, PciDevice};
+use crate::drivers::{
+    mmio::MmioRegion,
+    pci::{self, PciDevice},
+};
 
 /// Mapped `BAR0` (UC register space) and `BAR1` (WC VRAM aperture) handles.
 pub struct NvidiaMmio {
-    bar0_va: VA,
-    bar0_size: usize,
-    bar1_va: VA,
-    bar1_size: usize,
+    bar0: MmioRegion,
+    bar1: MmioRegion,
 }
 
 impl NvidiaMmio {
@@ -56,39 +53,20 @@ impl NvidiaMmio {
         )
         .ok_or(KernelError::InvalidValue)?;
 
-        let (bar0_va, bar0_mapped) = pci::map_bar(dev.bars[0].ok_or(KernelError::InvalidValue)?)?;
-        let (bar1_va, bar1_mapped) = pci::map_bar(dev.bars[1].ok_or(KernelError::InvalidValue)?)?;
+        let bar0 = pci::map_bar_region(dev.bars[0].ok_or(KernelError::InvalidValue)?)?;
+        let bar1 = pci::map_bar_region(dev.bars[1].ok_or(KernelError::InvalidValue)?)?;
 
-        Ok((
-            Self {
-                bar0_va,
-                bar0_size: bar0_mapped,
-                bar1_va,
-                bar1_size: bar1_mapped,
-            },
-            layout,
-        ))
+        Ok((Self { bar0, bar1 }, layout))
     }
 
     #[inline]
     pub fn read32_bar0(&self, offset: usize) -> Result<u32> {
-        if (offset & 0x3) != 0 || offset.checked_add(4).is_none_or(|e| e > self.bar0_size) {
-            return Err(KernelError::InvalidValue);
-        }
-        let addr = (self.bar0_va.value() + offset) as *const u32;
-        // SAFETY: `offset + 4 <= self.bar0_size` and `bar0_va` is UC-mapped MMIO.
-        Ok(unsafe { ptr::read_volatile(addr) })
+        self.bar0.read(offset)
     }
 
     #[inline]
     pub fn write32_bar0(&self, offset: usize, val: u32) -> Result<()> {
-        if (offset & 0x3) != 0 || offset.checked_add(4).is_none_or(|e| e > self.bar0_size) {
-            return Err(KernelError::InvalidValue);
-        }
-        let addr = (self.bar0_va.value() + offset) as *mut u32;
-        // SAFETY: `offset + 4 <= self.bar0_size` and `bar0_va` is UC-mapped MMIO.
-        unsafe { ptr::write_volatile(addr, val) };
-        Ok(())
+        self.bar0.write(offset, val)
     }
 
     /// Reads `NV_PMC_BOOT_0` and `NV_PMC_BOOT_42` to decode GPU silicon identity.
@@ -134,13 +112,9 @@ impl NvidiaMmio {
         ))
     }
 
+    /// Write-combined `BAR1` VRAM aperture.
     #[inline]
-    pub fn bar1_va(&self) -> VA {
-        self.bar1_va
-    }
-
-    #[inline]
-    pub fn bar1_size(&self) -> usize {
-        self.bar1_size
+    pub fn bar1(&self) -> &MmioRegion {
+        &self.bar1
     }
 }

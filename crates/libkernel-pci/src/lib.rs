@@ -11,6 +11,7 @@
 pub mod amd_vi;
 pub mod amd_vi_domain;
 pub mod gsp_msgq;
+pub mod gsp_rm;
 pub mod nvidia;
 
 use libkernel_core::PAGE_SIZE;

@@ -17,12 +17,15 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_arch = "x86_64")]
-use libkernel::pci::nvidia::{NVIDIA_VENDOR_ID, NvArch, PCI_CLASS_DISPLAY, lookup_pci_device};
+use libkernel::pci::{
+    PciBar, gsp_rm,
+    nvidia::{NVIDIA_VENDOR_ID, NvArch, PCI_CLASS_DISPLAY, lookup_pci_device},
+};
 #[cfg(target_arch = "x86_64")]
 use log::{debug, info, warn};
 
 #[cfg(target_arch = "x86_64")]
-use crate::{drivers::pci, sync::SpinLock};
+use crate::{arch::x86_64::memory::uaccess::USER_VA_LIMIT, drivers::pci, sync::SpinLock};
 
 #[cfg(target_arch = "x86_64")]
 struct AttachedNvidiaGpu {
@@ -143,12 +146,38 @@ pub fn probe_pci_nvidia() -> usize {
         );
 
         let _ = (
-            mmio.bar1_va(),
-            mmio.bar1_size(),
+            mmio.bar1(),
             gsp.libos_args_phys(),
             gsp.cmdq_phys(),
             gsp.statq_phys(),
         );
+
+        // Only a probed GSP-RM capable GPU gets commands staged. Until the
+        // booter is launched this writes DMA memory only and never waits.
+        if summary.gsp_rm_supported {
+            let sys = gsp_rm::SystemInfo {
+                bar0_phys: layout.bar0_phys,
+                fb_phys: layout.bar1_phys,
+                inst_phys: match dev.bars[3] {
+                    Some(PciBar::Memory { base, .. }) => base,
+                    _ => 0,
+                },
+                pci_dev_id: u16::from(dev.bdf.bus) << 8
+                    | u16::from(dev.bdf.device) << 3
+                    | u16::from(dev.bdf.function),
+                max_user_va: USER_VA_LIMIT as u64,
+            };
+            match gsp.bring_up(&sys) {
+                Ok(Some(objs)) => info!("nvidia: GSP-RM ready: {objs:?}"),
+                Ok(None) => debug!(
+                    "nvidia: GSP-RM pre-boot RPCs staged; firmware launch not wired, no INIT_DONE"
+                ),
+                Err(e) => {
+                    warn!("nvidia: GSP-RM staging failed: {e}");
+                    continue;
+                }
+            }
+        }
         summaries.push(summary.clone());
         attached.push(AttachedNvidiaGpu { summary, mmio, gsp });
     }
