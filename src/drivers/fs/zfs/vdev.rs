@@ -1,17 +1,36 @@
-//! Shared leaf or read-only multi-disk vdev for the VFS and `/dev/zfs`.
+//! Shared leaf or multi-disk vdev for the VFS and `/dev/zfs`.
+//!
+//! A RAIDZ vdev is shared by the read path and the TXG writer, so it sits
+//! behind a mutex. The kernel uses its IRQ-safe spinlock. Host tests compile
+//! this file on its own (`cfg(moss_zfs_host)`) and use `std::sync::Mutex`.
 
 extern crate alloc;
 
 use alloc::{sync::Arc, vec::Vec};
-use moss_zfs::{BlockDevice, Dva, RaidzVdev, ZfsError, ZfsPool};
+use moss_zfs::{BlockDevice, BlockDeviceMut, Dva, RaidzVdev, ZfsError, ZfsPool};
+
+/// Leaf disks are shared through `Arc`, so writes go through interior mutability
+/// rather than `BlockDeviceMut` on the arc itself.
+pub(super) trait ZfsBlockDeviceMut: BlockDevice {
+    fn write_at_inner(&self, offset: u64, data: &[u8]) -> Result<(), ZfsError>;
+    fn flush_inner(&self) -> Result<(), ZfsError>;
+    fn write_uberblock_inner(&self, slot_off: u64, data: &[u8]) -> Result<(), ZfsError> {
+        self.write_at_inner(slot_off, data)
+    }
+}
 use moss_zfs_ioctl::{ReplyStatus, ScanMode};
+
+#[cfg(moss_zfs_host)]
+type RaidzLock<D> = std::sync::Mutex<RaidzVdev<D>>;
+#[cfg(not(moss_zfs_host))]
+type RaidzLock<D> = crate::sync::SpinLock<RaidzVdev<D>>;
 
 type ScanReply = (ReplyStatus, u64, u64, u64);
 
 pub(super) enum SharedDev<D: BlockDevice> {
     Leaf(Arc<D>),
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    Raidz(Arc<RaidzVdev<D>>),
+    Raidz(Arc<RaidzLock<D>>),
 }
 
 impl<D: BlockDevice> Clone for SharedDev<D> {
@@ -44,7 +63,7 @@ impl<D: BlockDevice> SharedDev<D> {
                 _ => Some(resolve(name).ok_or(ZfsError::InvalidRaidz("unknown RAIDZ member"))?),
             });
         }
-        RaidzVdev::open(disks).map(|v| Self::Raidz(Arc::new(v)))
+        RaidzVdev::open(disks).map(|v| Self::Raidz(Arc::new(RaidzLock::new(v))))
     }
 
     /// Scans are synchronous. Neither backend has a live scan to cancel or pause.
@@ -59,11 +78,12 @@ impl<D: BlockDevice> SharedDev<D> {
             (Self::Leaf(_), ScanMode::ScrubRepair) => scrub_leaf(true),
             (Self::Raidz(v), ScanMode::ScrubRepair) => (
                 ReplyStatus::ReadOnly,
-                v.leaf_probe().active_uberblock.uberblock.txg,
+                lock_raidz(v).leaf_probe().active_uberblock.uberblock.txg,
                 0,
                 0,
             ),
             (Self::Raidz(v), ScanMode::ScrubVerify) => {
+                let v = lock_raidz(v);
                 let txg = v.leaf_probe().active_uberblock.uberblock.txg;
                 match v.verify_all_leaves_parity() {
                     Ok(rep) => {
@@ -84,7 +104,11 @@ impl<D: BlockDevice> SharedDev<D> {
     pub(super) fn open_pool(&self) -> Result<ZfsPool<Self>, ZfsError> {
         match self {
             Self::Leaf(_) => ZfsPool::open(self.clone()),
-            Self::Raidz(v) => ZfsPool::open_with_probe(self.clone(), v.leaf_probe().clone()),
+            Self::Raidz(v) => {
+                // Release the guard before the pool reads back through `self`.
+                let probe = lock_raidz(v).leaf_probe().clone();
+                ZfsPool::open_with_probe(self.clone(), probe)
+            }
         }
     }
 }
@@ -93,14 +117,14 @@ impl<D: BlockDevice> BlockDevice for SharedDev<D> {
     fn size(&self) -> u64 {
         match self {
             Self::Leaf(d) => d.size(),
-            Self::Raidz(v) => v.size(),
+            Self::Raidz(v) => lock_raidz(v).size(),
         }
     }
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), ZfsError> {
         match self {
             Self::Leaf(d) => d.read_at(offset, out),
-            Self::Raidz(v) => v.read_at(offset, out),
+            Self::Raidz(v) => lock_raidz(v).read_at(offset, out),
         }
     }
 
@@ -112,7 +136,75 @@ impl<D: BlockDevice> BlockDevice for SharedDev<D> {
     ) -> Option<Result<Vec<u8>, ZfsError>> {
         match self {
             Self::Leaf(d) => d.read_dva_validated(dva, psize, verify),
-            Self::Raidz(v) => v.read_dva_validated(dva, psize, verify),
+            Self::Raidz(v) => lock_raidz(v).read_dva_validated(dva, psize, verify),
         }
     }
+}
+
+impl<D: ZfsBlockDeviceMut + BlockDeviceMut> BlockDeviceMut for SharedDev<D> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+        match self {
+            Self::Leaf(d) => d.write_at_inner(offset, data),
+            Self::Raidz(v) => lock_raidz_mut(v).write_at(offset, data),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), ZfsError> {
+        match self {
+            Self::Leaf(d) => d.flush_inner(),
+            Self::Raidz(v) => lock_raidz_mut(v).flush(),
+        }
+    }
+
+    fn is_raidz(&self) -> bool {
+        matches!(self, Self::Raidz(_))
+    }
+
+    fn write_uberblock(&mut self, slot_off: u64, data: &[u8]) -> Result<(), ZfsError> {
+        match self {
+            Self::Leaf(d) => d.write_uberblock_inner(slot_off, data),
+            Self::Raidz(v) => lock_raidz_mut(v).write_uberblock(slot_off, data),
+        }
+    }
+
+    fn scrub_dva_bytes(
+        &mut self,
+        dva: &Dva,
+        psize: usize,
+        repair: bool,
+        verify: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<Result<moss_zfs::DvaScrubOutcome, ZfsError>> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Raidz(v) => lock_raidz_mut(v).scrub_dva_bytes(dva, psize, repair, verify),
+        }
+    }
+}
+
+#[cfg(moss_zfs_host)]
+fn lock_raidz<D: BlockDevice>(
+    v: &std::sync::Mutex<RaidzVdev<D>>,
+) -> std::sync::MutexGuard<'_, RaidzVdev<D>> {
+    v.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(moss_zfs_host)]
+fn lock_raidz_mut<D: BlockDeviceMut>(
+    v: &std::sync::Mutex<RaidzVdev<D>>,
+) -> std::sync::MutexGuard<'_, RaidzVdev<D>> {
+    v.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(not(moss_zfs_host))]
+fn lock_raidz<D: BlockDevice>(
+    v: &crate::sync::SpinLock<RaidzVdev<D>>,
+) -> libkernel::sync::spinlock::SpinLockIrqGuard<'_, RaidzVdev<D>, crate::arch::ArchImpl> {
+    v.lock_save_irq()
+}
+
+#[cfg(not(moss_zfs_host))]
+fn lock_raidz_mut<D: BlockDeviceMut>(
+    v: &crate::sync::SpinLock<RaidzVdev<D>>,
+) -> libkernel::sync::spinlock::SpinLockIrqGuard<'_, RaidzVdev<D>, crate::arch::ArchImpl> {
+    v.lock_save_irq()
 }

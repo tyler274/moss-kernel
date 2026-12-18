@@ -2484,6 +2484,106 @@ fn oracle_m5f_raidz1_and_raidz2_rw_cow_txg_and_telemetry() {
     );
 }
 
+/// A RAIDZ writer that cannot publish a TXG is retired, the same way a leaf
+/// writer is. Later mutations stay refused and the last committed bytes remain.
+///
+/// The writer owns its vdev, so the failure is injected through a leaf flush
+/// flag rather than by reaching into the disks. RAIDZ `flush` fails the TXG
+/// when any healthy leaf flush fails, matching the VFS path that drops the
+/// writer and keeps the last committed file.
+#[test]
+fn raidz_failed_writer_stays_retired_until_reopen() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use moss_zfs::{
+        BlockDevice, BlockDeviceMut, DatasetKey, RaidzParity, RaidzVdev, VecDevice,
+        ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem,
+    };
+
+    struct FaultInjectingLeaf {
+        inner: VecDevice,
+        fail_flush: Arc<AtomicBool>,
+    }
+
+    impl BlockDevice for FaultInjectingLeaf {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ZfsError> {
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    impl BlockDeviceMut for FaultInjectingLeaf {
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), ZfsError> {
+            self.inner.write_at(offset, data)
+        }
+
+        fn flush(&mut self) -> Result<(), ZfsError> {
+            if self.fail_flush.load(Ordering::Relaxed) {
+                return Err(ZfsError::IoError(-5));
+            }
+            self.inner.flush()
+        }
+    }
+
+    for (parity, width) in [(RaidzParity::Raidz1, 3usize), (RaidzParity::Raidz2, 4usize)] {
+        let disks = common::build_minimal_synthetic_raidz_pool(parity, width);
+        let fail_flush = Arc::new(AtomicBool::new(false));
+        let rz = RaidzVdev::open(
+            disks
+                .into_iter()
+                .map(|b| {
+                    Some(FaultInjectingLeaf {
+                        inner: VecDevice::new(b),
+                        fail_flush: Arc::clone(&fail_flush),
+                    })
+                })
+                .collect(),
+        )
+        .expect("open synthetic RAIDZ");
+        let mut writer = ZfsDatasetWriter::open(rz, "testpool").expect("open RAIDZ writer");
+        let root = writer.root_ino();
+        let ino = writer
+            .create_file(root, "kept.txt", 0o644, 0, 0, b"committed\n")
+            .unwrap();
+        writer.commit_and_reopen().expect("first publication");
+
+        fail_flush.store(true, Ordering::Relaxed);
+        writer
+            .write_file(ino, 0, b"lost-on-failed-publish")
+            .unwrap();
+        let Err(err) = writer.commit_and_reopen() else {
+            panic!("a failed leaf flush cannot publish");
+        };
+        assert!(
+            matches!(err, ZfsError::IoError(-5)),
+            "{parity:?}: unexpected publish error {err:?}"
+        );
+
+        fail_flush.store(false, Ordering::Relaxed);
+        let dev = writer.into_device();
+        let probe = dev.leaf_probe().clone();
+        let kept = {
+            let pool = ZfsPool::open_with_probe(&dev, probe).expect("import last published pool");
+            let ds = pool.open_dataset("testpool", DatasetKey::None).unwrap();
+            let fs = ZplFilesystem::open(pool.device(), &ds).unwrap();
+            fs.read_file_all(fs.resolve_path("/kept.txt", true).unwrap())
+                .unwrap()
+        };
+        assert_eq!(kept, b"committed\n");
+        let mut reopened = ZfsDatasetWriter::open(dev, "testpool").expect("reopen after failure");
+        reopened
+            .write_file(ino, 0, b"after remount\n")
+            .expect("a fresh writer is not sticky");
+        reopened
+            .commit_and_reopen()
+            .expect("a cleared leaf flush publishes again");
+    }
+}
+
 #[test]
 fn encrypted_raidz_scrub_checks_dataset_and_snapshot_keys() {
     use moss_zfs::{

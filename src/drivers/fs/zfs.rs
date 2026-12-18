@@ -495,7 +495,31 @@ impl MossZfsBlockAdapter {
 
         poll_sync_block(self.buf.read_at(offset, out)).map_err(|_| ZfsError::IoError(-5))
     }
+}
 
+type SharedZfsDev = vdev::SharedDev<MossZfsBlockAdapter>;
+
+impl ZfsBlockDevice for MossZfsBlockAdapter {
+    fn size(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), ZfsError> {
+        self.read_at_inner(offset, out)
+    }
+}
+
+impl ZfsBlockDeviceMut for MossZfsBlockAdapter {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> core::result::Result<(), ZfsError> {
+        vdev::ZfsBlockDeviceMut::write_at_inner(self, offset, data)
+    }
+
+    fn flush(&mut self) -> core::result::Result<(), ZfsError> {
+        vdev::ZfsBlockDeviceMut::flush_inner(self)
+    }
+}
+
+impl vdev::ZfsBlockDeviceMut for MossZfsBlockAdapter {
     fn write_at_inner(&self, offset: u64, data: &[u8]) -> core::result::Result<(), ZfsError> {
         let end = offset
             .checked_add(data.len() as u64)
@@ -523,34 +547,6 @@ impl MossZfsBlockAdapter {
 
     fn flush_inner(&self) -> core::result::Result<(), ZfsError> {
         poll_sync_block(self.buf.sync()).map_err(|_| ZfsError::IoError(-5))
-    }
-}
-
-type SharedZfsDev = vdev::SharedDev<MossZfsBlockAdapter>;
-
-impl ZfsBlockDevice for MossZfsBlockAdapter {
-    fn size(&self) -> u64 {
-        self.size_bytes
-    }
-
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), ZfsError> {
-        self.read_at_inner(offset, out)
-    }
-}
-
-impl ZfsBlockDeviceMut for SharedZfsDev {
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> core::result::Result<(), ZfsError> {
-        match self {
-            Self::Leaf(d) => d.write_at_inner(offset, data),
-            Self::Raidz(_) => Err(ZfsError::ReadOnlyDataset),
-        }
-    }
-
-    fn flush(&mut self) -> core::result::Result<(), ZfsError> {
-        match self {
-            Self::Leaf(d) => d.flush_inner(),
-            Self::Raidz(_) => Ok(()),
-        }
     }
 }
 
@@ -688,24 +684,22 @@ impl MossZfsFilesystem {
             let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
             zpl.root_ino()
         };
-        let writer = match &adapter {
-            SharedZfsDev::Raidz(v) => {
-                info!(
-                    "zfs: {:?} width={} degraded_mask={:#x}",
-                    v.parity(),
-                    v.dcols(),
-                    v.degraded_mask()
-                );
+        if let SharedZfsDev::Raidz(v) = &adapter {
+            let v = v.lock_save_irq();
+            info!(
+                "zfs: {:?} width={} degraded_mask={:#x}",
+                v.parity(),
+                v.dcols(),
+                v.degraded_mask()
+            );
+        }
+        // Leaf and RAIDZ share the writer. A failed open stays read-only; a
+        // later failed publication retires the writer until remount.
+        let writer = match ZfsDatasetWriter::open_with_key(adapter.clone(), &dataset_name, key) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                info!("zfs: dataset \"{dataset_name}\" mounted read-only ({err})");
                 None
-            }
-            SharedZfsDev::Leaf(_) => {
-                match ZfsDatasetWriter::open_with_key(adapter.clone(), &dataset_name, key) {
-                    Ok(w) => Some(w),
-                    Err(err) => {
-                        info!("zfs: dataset \"{dataset_name}\" mounted read-only ({err})");
-                        None
-                    }
-                }
             }
         };
         drop(wrapping_key);
