@@ -98,6 +98,8 @@ proptest! {
             for (i, s) in all.iter().enumerate() {
                 prop_assert!(s.vaddr >= LO && s.vaddr + s.mem_len <= HI);
                 prop_assert!(!(s.perms.write && s.perms.exec));
+                prop_assert!(s.perms.read || s.perms.exec);
+                prop_assert!(!s.perms.write || s.perms.read);
                 prop_assert!(s.file_len as u64 <= s.mem_len);
                 prop_assert!(s.file_offset + s.file_len <= img.len());
                 for t in &all[i + 1..] {

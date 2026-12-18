@@ -93,10 +93,15 @@ pub enum ElfError {
     OutsideUserWindow,
     /// A segment is both writable and executable.
     WritableAndExecutable,
+    /// A segment is neither readable nor executable, or is writable without
+    /// being readable; neither has a valid Sv39 leaf encoding.
+    UnmappablePerms,
     /// Two segments share a page.
     OverlappingSegments,
     /// `e_entry` is not inside an executable segment.
     BadEntry,
+    /// The user window is empty or not page-aligned.
+    BadWindow,
 }
 
 fn bytes<const N: usize>(image: &[u8], off: usize) -> Result<[u8; N], ElfError> {
@@ -126,6 +131,9 @@ fn usize_of(v: u64) -> Result<usize, ElfError> {
 /// Parses and validates a static RISC-V executable whose segments must lie
 /// within `user_lo..user_hi` (both page-aligned).
 pub fn parse_exec(image: &[u8], user_lo: u64, user_hi: u64) -> Result<ExecImage, ElfError> {
+    if user_lo >= user_hi || !user_lo.is_multiple_of(PAGE) || !user_hi.is_multiple_of(PAGE) {
+        return Err(ElfError::BadWindow);
+    }
     let ident: [u8; 8] = bytes(image, 0)?;
     // ELFCLASS64, ELFDATA2LSB, EV_CURRENT.
     if ident[..4] != *b"\x7fELF" || ident[4] != 2 || ident[5] != 1 || ident[6] != 1 {
@@ -190,6 +198,9 @@ pub fn parse_exec(image: &[u8], user_lo: u64, user_hi: u64) -> Result<ExecImage,
         };
         if perms.write && perms.exec {
             return Err(ElfError::WritableAndExecutable);
+        }
+        if !(perms.read || perms.exec) || (perms.write && !perms.read) {
+            return Err(ElfError::UnmappablePerms);
         }
         let seg = Segment {
             vaddr,
@@ -277,7 +288,7 @@ pub(crate) mod tests {
     #[test]
     fn rejects_bad_images() {
         let text = (PF_R | PF_X, 0x1_0000, 0x40, 0x40);
-        let cases: [(Vec<u8>, ElfError); 7] = [
+        let cases: [(Vec<u8>, ElfError); 9] = [
             (
                 build(0x1_0000, &[(PF_R | PF_W | PF_X, 0x1_0000, 4, 4)]),
                 ElfError::WritableAndExecutable,
@@ -303,6 +314,14 @@ pub(crate) mod tests {
                 ElfError::BadEntry,
             ),
             (build(0x1_0000, &[]), ElfError::SegmentCount),
+            (
+                build(0x1_0000, &[text, (PF_W, 0x1_1000, 4, 4)]),
+                ElfError::UnmappablePerms,
+            ),
+            (
+                build(0x1_0000, &[text, (0, 0x1_1000, 4, 4)]),
+                ElfError::UnmappablePerms,
+            ),
         ];
         for (img, want) in cases {
             assert_eq!(parse_exec(&img, LO, HI), Err(want));
@@ -318,6 +337,13 @@ pub(crate) mod tests {
         let mut past_end = build(0x1_0000, &[text]);
         past_end.truncate(past_end.len() - 1);
         assert_eq!(parse_exec(&past_end, LO, HI), Err(ElfError::Truncated));
+
+        let ok = build(0x1_0000, &[text]);
+        for (lo, hi) in [(LO + 1, HI), (LO, HI - 1), (HI, LO), (LO, LO)] {
+            assert_eq!(parse_exec(&ok, lo, hi), Err(ElfError::BadWindow));
+        }
+        let x_only = build(0x1_0000, &[(PF_X, 0x1_0000, 4, 4)]);
+        assert!(parse_exec(&x_only, LO, HI).is_ok());
 
         let mut huge_phnum = build(0x1_0000, &[text]);
         huge_phnum[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
