@@ -934,6 +934,9 @@ dependencies = [
 [[package]]
 name = "libkernel-zswap"
 version = "0.2.2"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "linux-raw-sys"

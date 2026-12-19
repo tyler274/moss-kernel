@@ -5,5 +5,8 @@ edition = "2024"
 description = "Pure-safe no_std zswap pool: zsmalloc-style slab allocator, virtual swap slot table with same_filled dedup and large folios, split load/store accounting, batched free, and LRU writeback coalescing"
 license = "MIT"
 
+[dev-dependencies]
+proptest = "1.6"
+
 [lints]
 workspace = true
