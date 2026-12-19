@@ -1,6 +1,6 @@
 """Encrypted ZFS restart test: load a key over /dev/zfs, write an encrypted child, kill the VM.
 
-Usage: enc_run.py <fixture_dir> <pool> <dataset> <raw|pass> <key_file>
+Usage: enc_run.py <fixture_dir> <pool> <dataset> <raw|pass> <key_file> <out_dir> [wrong_key_file]
 Each phase boots a disposable Firecracker VM and is killed at its serial
 marker, before shutdown can sync ZFS. The key file is copied only into the
 temporary rootfs, which is deleted afterwards.
@@ -84,14 +84,21 @@ def make_rootfs(tmp, name, key_bytes):
     return image
 
 
-def run(tmp, fixture_dir, pool, dataset, fmt, key_file):
+def run(tmp, fixture_dir, pool, dataset, fmt, key_file, wrong_key_file=None):
     subprocess.run(["gcc", "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
                     "-fno-pie", "-no-pie", "-O2", "-o", tmp / "init", HERE / "enc_init.c"],
                    check=True)
     key = Path(key_file).read_bytes()
-    wrong = bytes(b ^ 0x5A for b in key[:32]) if fmt == "raw" else b"not-the-passphrase\n"
+    if wrong_key_file is not None:
+        wrong = Path(wrong_key_file).read_bytes()
+        if wrong == key:
+            raise ValueError("wrong key file must differ from active key")
+    else:
+        wrong = bytes(b ^ 0x5A for b in key[:32]) if fmt == "raw" else b"not-the-passphrase\n"
     good_root = make_rootfs(tmp, "good", key)
     wrong_root = make_rootfs(tmp, "wrong", wrong)
+    key = b""
+    wrong = b""
     leaf = tmp / "leaf"
     image = (Path(fixture_dir) / f"{pool}.img").read_bytes()
     leaf.write_bytes(image)
@@ -122,6 +129,7 @@ def run(tmp, fixture_dir, pool, dataset, fmt, key_file):
 
 if __name__ == "__main__":
     fixture_dir, pool, dataset, fmt, key_file, out_dir = sys.argv[1:7]
+    wrong_key_file = sys.argv[7] if len(sys.argv) > 7 else None
     with tempfile.TemporaryDirectory(prefix="moss-zfs-enc-") as directory:
-        leaf = run(Path(directory), fixture_dir, pool, dataset, fmt, key_file)
+        leaf = run(Path(directory), fixture_dir, pool, dataset, fmt, key_file, wrong_key_file)
         shutil.copy(leaf, Path(out_dir) / f"{pool}.img")
