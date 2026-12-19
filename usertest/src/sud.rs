@@ -11,7 +11,14 @@ const PR_SYS_DISPATCH_INCLUSIVE_ON: u64 = 2;
 const SYSCALL_DISPATCH_FILTER_ALLOW: u8 = 0;
 const SYSCALL_DISPATCH_FILTER_BLOCK: u8 = 1;
 const SYS_USER_DISPATCH: i32 = 2;
-const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: u32 = 0xC000_003E;
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH: u32 = 0xC000_00B7;
+#[cfg(target_arch = "x86_64")]
+const SYSCALL_INSN_LEN: u64 = 2;
+#[cfg(target_arch = "aarch64")]
+const SYSCALL_INSN_LEN: u64 = 4;
 
 static SELECTOR: AtomicU8 = AtomicU8::new(SYSCALL_DISPATCH_FILTER_ALLOW);
 static HITS: AtomicU32 = AtomicU32::new(0);
@@ -33,8 +40,9 @@ fn selector_addr() -> u64 {
     SELECTOR.as_ptr() as u64
 }
 
-/// Raw `getppid` (nr 110). Returns the raw `rax` and the address right after
-/// the `syscall` instruction, which is what `si_call_addr` must report.
+/// Raw `getppid`. Returns the raw result register and the address right after
+/// the syscall instruction, which is what `si_call_addr` must report.
+#[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn raw_getppid() -> (i64, u64) {
     let ret: i64;
@@ -51,6 +59,29 @@ fn raw_getppid() -> (i64, u64) {
             options(nostack),
         );
     }
+    (ret, ip)
+}
+
+/// Raw `getppid` via `svc #0`. `x8` must still hold the syscall number after a
+/// dispatch, matching Linux's rollback.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn raw_getppid() -> (i64, u64) {
+    let ret: i64;
+    let nr: i64;
+    let ip: u64;
+    unsafe {
+        core::arch::asm!(
+            "adr {ip}, 2f",
+            "svc #0",
+            "2:",
+            ip = out(reg) ip,
+            inlateout("x8") libc::SYS_getppid => nr,
+            inlateout("x0") libc::SYS_getppid => ret,
+            options(nostack),
+        );
+    }
+    assert_eq!(nr, libc::SYS_getppid, "x8 must preserve syscall number");
     (ret, ip)
 }
 
@@ -147,7 +178,7 @@ fn test_sud_dispatches_sigsys() {
         i64::from(SI_SYSCALL.load(Ordering::SeqCst)),
         libc::SYS_getppid
     );
-    assert_eq!(SI_ARCH.load(Ordering::SeqCst), AUDIT_ARCH_X86_64);
+    assert_eq!(SI_ARCH.load(Ordering::SeqCst), AUDIT_ARCH);
 
     sud_prctl(PR_SYS_DISPATCH_OFF, 0, 0, 0).unwrap();
 }
@@ -158,17 +189,29 @@ fn test_sud_range_bypasses_selector() {
     reset_observations();
     let (_, ip) = raw_getppid();
 
-    // Exclusive range covering the `syscall` site: always runs directly.
+    // Exclusive range covering the syscall site: always runs directly.
     SELECTOR.store(SYSCALL_DISPATCH_FILTER_ALLOW, Ordering::SeqCst);
-    sud_prctl(PR_SYS_DISPATCH_EXCLUSIVE_ON, ip - 2, 3, selector_addr()).unwrap();
+    sud_prctl(
+        PR_SYS_DISPATCH_EXCLUSIVE_ON,
+        ip - SYSCALL_INSN_LEN,
+        SYSCALL_INSN_LEN + 1,
+        selector_addr(),
+    )
+    .unwrap();
     SELECTOR.store(SYSCALL_DISPATCH_FILTER_BLOCK, Ordering::SeqCst);
     let (ret, _) = raw_getppid();
     SELECTOR.store(SYSCALL_DISPATCH_FILTER_ALLOW, Ordering::SeqCst);
     assert_eq!(HITS.load(Ordering::SeqCst), 0);
     assert_eq!(ret, i64::from(unsafe { libc::getppid() }));
 
-    // Inclusive range covering only the `syscall` site: dispatched there.
-    sud_prctl(PR_SYS_DISPATCH_INCLUSIVE_ON, ip - 2, 3, selector_addr()).unwrap();
+    // Inclusive range covering only the syscall site: dispatched there.
+    sud_prctl(
+        PR_SYS_DISPATCH_INCLUSIVE_ON,
+        ip - SYSCALL_INSN_LEN,
+        SYSCALL_INSN_LEN + 1,
+        selector_addr(),
+    )
+    .unwrap();
     SELECTOR.store(SYSCALL_DISPATCH_FILTER_BLOCK, Ordering::SeqCst);
     let (ret, _) = raw_getppid();
     assert_eq!(HITS.load(Ordering::SeqCst), 1);
@@ -271,6 +314,7 @@ fn test_sud_trampoline_sigreturn_bypasses() {
 register_test!(test_sud_trampoline_sigreturn_bypasses);
 
 /// Raw `execve`, kept in its own function so the bypass range can cover it.
+#[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn raw_execve(path: *const libc::c_char, argv: *const *const libc::c_char) -> i64 {
     let ret: i64;
@@ -284,6 +328,26 @@ fn raw_execve(path: *const libc::c_char, argv: *const *const libc::c_char) -> i6
             in("rdx") envp.as_ptr(),
             lateout("rcx") _,
             lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// Raw `execve` via `svc #0`, kept in its own function so the bypass range can
+/// cover it.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn raw_execve(path: *const libc::c_char, argv: *const *const libc::c_char) -> i64 {
+    let ret: i64;
+    let envp: [*const libc::c_char; 1] = [core::ptr::null()];
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") libc::SYS_execve,
+            inlateout("x0") path as usize => ret,
+            in("x1") argv,
+            in("x2") envp.as_ptr(),
             options(nostack),
         );
     }

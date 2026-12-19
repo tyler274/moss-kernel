@@ -134,13 +134,84 @@ use libkernel::{
     error::{KernelError, syscall_error::kern_err_to_syscall},
     memory::address::{TUA, UA, VA},
 };
+use libkernel_security::{
+    seccomp::AUDIT_ARCH_AARCH64,
+    sud::{SYS_USER_DISPATCH, SelectorVerdict, selector_verdict},
+};
 
-use crate::sched::syscall_ctx::ProcessCtx;
+use crate::{
+    memory::uaccess::copy_from_user, process::thread_group::signal::SigId,
+    sched::syscall_ctx::ProcessCtx,
+};
+
+/// Returns `true` when Syscall User Dispatch consumed this syscall.
+///
+/// Hardware `ELR_EL1` is the instruction after `svc`, matching x86_64's
+/// post-`syscall` RIP. That address is what `si_call_addr` reports and what
+/// the bypass range is checked against. `x8` is left holding the syscall
+/// number, matching Linux's rollback.
+async fn syscall_user_dispatch(ctx: &ProcessCtx) -> bool {
+    let Some(sud) = ctx.task().sud else {
+        return false;
+    };
+    let (nr, ip) = {
+        let state = ctx.task().ctx.user();
+        (state.x[8], state.elr_el1)
+    };
+    if sud.bypasses(ip) {
+        return false;
+    }
+    // The vDSO restorer always returns, like Linux's vDSO sigreturn.
+    // `sig_return` is `mov x8, #0x8b; svc #0`, so ELR is `VDSO_BASE + 8`.
+    const SYS_RT_SIGRETURN: u64 = 0x8b;
+    let sigtramp = crate::arch::arm64::proc::vdso::VDSO_BASE.value() as u64;
+    if nr == SYS_RT_SIGRETURN && (ip == sigtramp + 8 || ip == sigtramp + 4 || ip == sigtramp) {
+        return false;
+    }
+
+    let task = ctx.shared();
+    if let Some(selector) = sud.selector() {
+        let Ok(state) = copy_from_user(TUA::<u8>::from_value(selector as usize)).await else {
+            crate::process::exit::kernel_exit_with_signal(task.clone(), SigId::SIGSEGV, true);
+            return true;
+        };
+        match selector_verdict(state) {
+            SelectorVerdict::Run => return false,
+            SelectorVerdict::Dispatch => {}
+            SelectorVerdict::Kill => {
+                crate::process::exit::kernel_exit_with_signal(task.clone(), SigId::SIGSYS, true);
+                return true;
+            }
+        }
+    }
+
+    // The signal is forced: a blocked or ignored `SIGSYS` kills the process.
+    let blocked = task.sig_mask.load().contains(SigId::SIGSYS.into());
+    let ignored = task
+        .process
+        .signals
+        .lock_save_irq()
+        .is_ignored(SigId::SIGSYS);
+    if blocked || ignored {
+        crate::process::exit::kernel_exit_with_signal(task.clone(), SigId::SIGSYS, true);
+        return true;
+    }
+    let sigsys = (nr & 0xffff_ffff) | (u64::from(AUDIT_ARCH_AARCH64) << 32);
+    *task.last_fault_info.lock_save_irq() = Some((SigId::SIGSYS, SYS_USER_DISPATCH, ip, sigsys));
+    task.raise_task_signal(SigId::SIGSYS);
+    true
+}
 
 pub async fn handle_syscall(mut ctx: ProcessCtx) {
     let sc_start = crate::drivers::timer::uptime();
     ctx.task_mut().update_accounting(None);
     ctx.task_mut().in_syscall = true;
+    // Dispatched syscalls are invisible to ptrace and seccomp, as on Linux.
+    if syscall_user_dispatch(&ctx).await {
+        ctx.task_mut().update_accounting(None);
+        ctx.task_mut().in_syscall = false;
+        return;
+    }
     ptrace_stop(&ctx, TracePoint::SyscallEntry).await;
 
     let (raw_nr, nr, ip, arg1, arg2, arg3, arg4, arg5, arg6) = {
@@ -159,7 +230,6 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         )
     };
 
-    const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
     match evaluate_seccomp(
         &ctx,
         SeccompData {

@@ -7,7 +7,7 @@ use core::ffi::c_char;
 use libkernel::error::{KernelError, Result};
 use libkernel::memory::address::TUA;
 use libkernel::proc::caps::CapabilitiesFlags;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use libkernel_security::sud::{PR_SET_SYSCALL_USER_DISPATCH, SudConfig};
 
 const PR_SET_PDEATHSIG: i32 = 1;
@@ -250,9 +250,9 @@ pub async fn sys_prctl(
             crate::process::capsicum::cap_ioctls_limit(ctx, arg1, arg2, arg3).await
         }
         PR_MOSS_CAP_RIGHTS_GET => crate::process::capsicum::cap_rights_get(ctx, arg1),
-        // Only the x86_64 syscall path consults the configuration so far, so
-        // other architectures report the option as unsupported.
-        #[cfg(target_arch = "x86_64")]
+        // riscv64 has no dispatch hook yet, so it still reports the option as
+        // unsupported.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         PR_SET_SYSCALL_USER_DISPATCH => {
             ctx.task_mut().sud = SudConfig::configure(arg1, arg2, arg3, arg4)
                 .map_err(crate::memory::uaccess::map_sec_err)?;
