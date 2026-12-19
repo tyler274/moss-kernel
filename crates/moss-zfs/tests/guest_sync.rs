@@ -546,14 +546,38 @@ fn verify_command_args_never_embed_child_key() {
             .all(|a| !a.to_string_lossy().contains(&child_raw_hex))
     );
 
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp_dir = TempDirGuard(
+        std::env::temp_dir().join(format!("moss-zfs-verify-args-{}", std::process::id())),
+    );
+    fs::create_dir_all(&tmp_dir.0).unwrap();
+    let root_pass_file = TempKeyFile::create(
+        tmp_dir.0.join("encrypted-passphrase.txt"),
+        b"fixture-root-passphrase\n",
+    );
+
     let oracle_pass = verify_oracle_args(
         &dir.join("encpass.img"),
         "encpass",
         "pass",
-        Path::new("/tmp/curie-zfs-oracle-fixtures-v2/encrypted-passphrase.txt"),
+        root_pass_file.path(),
         "encpass/child",
         &dir.join("pass-child.key"),
         &dir.join("report.json"),
+    );
+    let pass_flag_idx = oracle_pass
+        .iter()
+        .position(|a| a == &OsString::from("--passphrase"))
+        .expect("oracle_pass must include --passphrase");
+    assert_eq!(
+        oracle_pass.get(pass_flag_idx + 1),
+        Some(&OsString::from("fixture-root-passphrase"))
     );
     assert!(
         oracle_pass
@@ -565,6 +589,8 @@ fn verify_command_args_never_embed_child_key() {
             .iter()
             .all(|a| !a.to_string_lossy().contains(child_pass_str))
     );
+    drop(root_pass_file);
+    drop(tmp_dir);
 }
 
 #[test]
