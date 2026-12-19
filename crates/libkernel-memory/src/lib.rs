@@ -26,6 +26,8 @@ pub mod allocators;
 pub mod claimed_page;
 #[cfg(feature = "kbuf")]
 pub mod kbuf;
+#[cfg(feature = "alloc")]
+pub mod kva_arena;
 pub mod page;
 #[cfg(feature = "paging")]
 pub mod paging;
