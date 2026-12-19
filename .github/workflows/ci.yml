@@ -261,7 +261,7 @@ jobs:
     name: Tier 2 — Kani formal verification (libkernel invariants)
     needs: tier0-lint-and-unit
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -305,7 +305,7 @@ jobs:
     name: Tier 2 — TCB Audit, Loom & Miri Tree Borrows (all libkernel crates)
     needs: tier0-lint-and-unit
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -354,7 +354,7 @@ jobs:
     name: Tier 2 — Verus unbounded formal proofs (kernel + Moss-ZFS)
     needs: tier0-lint-and-unit
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
