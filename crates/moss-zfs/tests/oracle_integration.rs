@@ -2702,7 +2702,7 @@ fn oracle_m5h_encrypted_raidz1_and_raidz2_rw_cow_txg_clones_self_heal() {
         .change_key(DatasetKey::Passphrase(b"raidz1-m5h-pass"))
         .unwrap();
     assert_eq!(kc1.key_epoch, 2);
-    assert_eq!(kc1.new_keyformat, 2);
+    assert_eq!(kc1.new_keyformat, 3);
     let kc2 = writer.change_key(DatasetKey::Raw(&key2)).unwrap();
     assert_eq!(kc2.key_epoch, 3);
     assert_eq!(kc2.new_keyformat, 1);

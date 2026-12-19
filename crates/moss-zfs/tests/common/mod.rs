@@ -333,7 +333,7 @@ fn build_pool_disks(
                 let it = 100_000u64;
                 (
                     WrappingKey::from_passphrase(pass, s, it).unwrap(),
-                    2u64,
+                    3u64,
                     Some(s),
                     Some(it),
                 )

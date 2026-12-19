@@ -598,7 +598,7 @@ pub struct KeyChangeSummary {
     pub dck_obj: u64,
     /// Monotonically incremented key-change epoch for this session.
     pub key_epoch: u64,
-    /// OpenZFS keyformat (`1` = raw, `2` = passphrase).
+    /// OpenZFS `zfs_keyformat_t` (`1` = raw, `2` = hex, `3` = passphrase).
     pub new_keyformat: u64,
     /// Fresh 96-bit AES-GCM wrapping IV stored in `DSL_CRYPTO_IV`.
     pub new_wrap_iv: [u8; ZIO_DATA_IV_LEN],
@@ -2111,7 +2111,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     .unwrap_or(100_000);
                 (
                     WrappingKey::from_passphrase(pass, pb_salt, pb_iters)?,
-                    2u64,
+                    3u64,
                     Some(pb_salt),
                     Some(pb_iters),
                 )
