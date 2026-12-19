@@ -11,6 +11,8 @@
 //!   [`BounceChannel`] outside `VTL1` private pages (TOCTOU / double-fetch immune).
 //! - [`pinned`]: [`PinnedRegGuard`] locking `CR0.WP`, `CR4.SMEP`, `CR4.SMAP`, `CR4.CET`,
 //!   `EFER.NXE`, `MSR_LSTAR`, and `MSR_CSTAR` against weakening writes.
+//! - [`hvci`]: pure-safe HVCI / KMCI policy engine, NPT `W^X`, AMD Zen 5 `GMET` model,
+//!   hugepage preservation, and Vulnerable Driver Blocklist (`M8.6b`).
 //! - [`zfs_vault`]: [`Vtl1ZfsKeyVault`] handle-only Moss-ZFS key vault and RPC policy
 //!   enforcing `VTL1`-private storage, PCR/dataset binding, lifetime/use bounds, and
 //!   ingress bounce scrubbing (`M8.6c.1`).
@@ -20,6 +22,7 @@
 #![warn(missing_docs)]
 
 pub mod backend;
+pub mod hvci;
 pub mod npt;
 pub mod pinned;
 pub mod vmcall;
@@ -29,6 +32,12 @@ pub mod zfs_vault;
 mod kani_proofs;
 
 pub use backend::{TrapReason, VbsError, VsmArch, VsmBackend, VtlId};
+pub use hvci::{
+    CodePageState, DEFAULT_MAX_BLOCKLIST_ENTRIES, DEFAULT_MAX_HVCI_REGIONS, DriverBlocklist,
+    ExecModeCaps, ExecPriv, HvciError, HvciPolicyEngine, HvciRegion, KeyringOrigin, PAGE_SIZE_1G,
+    PAGE_SIZE_2M, PageSize, RegionKind, SigStatus, SigVerification, SignatureVerifier,
+    Stage2ExecModel, Stage2ExecPerm, digests_equal,
+};
 pub use npt::{
     AccessKind, AccessPerm, NptEntry, PAGE_OFFSET_MASK, PAGE_SHIFT, PAGE_SIZE, PageOwner,
     VsmMemoryMap, Vtl0Npt, Vtl1Npt, is_page_aligned, ranges_overlap,

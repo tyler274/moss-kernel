@@ -2,7 +2,12 @@
 //!
 //! Zero `kani::assume` calls: every proof uses total domains or explicit early returns.
 
-use crate::backend::{TrapReason, VbsError, VtlId};
+use crate::backend::{TrapReason, VbsError, VsmArch, VtlId};
+use crate::hvci::{
+    CodePageState, DriverBlocklist, ExecModeCaps, ExecPriv, HvciError, HvciPolicyEngine,
+    KeyringOrigin, PageSize, SigStatus, SigVerification, SignatureVerifier, Stage2ExecModel,
+    Stage2ExecPerm,
+};
 use crate::npt::{AccessKind, AccessPerm, PAGE_SIZE, PageOwner, VsmMemoryMap};
 use crate::pinned::{
     CR0_WP, CR4_CET, CR4_SMAP, CR4_SMEP, EFER_NXE, PINNED_CR0_SECURITY_BITS,
@@ -620,4 +625,362 @@ fn kani_vault_seal_scrubs_bounce_and_returns_only_handle() {
         KeyHandle::from_bytes(&resp_raw[..KEY_HANDLE_WIRE_LEN]),
         Ok(handle)
     );
+}
+
+struct KaniStubVerifier {
+    verdict: SigVerification,
+}
+
+impl SignatureVerifier for KaniStubVerifier {
+    fn verify_image(
+        &self,
+        _image_sha256: &[u8; 32],
+        _signature: &[u8],
+        _trusted_pki_digest: &[u8; 32],
+    ) -> SigVerification {
+        self.verdict
+    }
+}
+
+fn any_arch() -> VsmArch {
+    match kani::any::<u8>() {
+        0 => VsmArch::AmdSvm,
+        1 => VsmArch::IntelEpt,
+        _ => VsmArch::Arm64El2,
+    }
+}
+
+fn any_page_size() -> PageSize {
+    match kani::any::<u8>() {
+        0 => PageSize::KiB4,
+        1 => PageSize::MiB2,
+        _ => PageSize::GiB1,
+    }
+}
+
+fn any_exec_priv() -> ExecPriv {
+    if kani::any() {
+        ExecPriv::Supervisor
+    } else {
+        ExecPriv::User
+    }
+}
+
+fn any_sig_status() -> SigStatus {
+    match kani::any::<u8>() {
+        0 => SigStatus::Valid,
+        1 => SigStatus::Missing,
+        2 => SigStatus::Invalid,
+        _ => SigStatus::WrongKeyring,
+    }
+}
+
+fn any_keyring() -> KeyringOrigin {
+    if kani::any() {
+        KeyringOrigin::SproutSbctl
+    } else {
+        KeyringOrigin::Unknown
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_hvci_immutable_text_never_writable() {
+    let pki = [0x11u8; 32];
+    let mut engine = HvciPolicyEngine::<2, 1>::new(
+        any_arch(),
+        ExecModeCaps {
+            amd_gmet: kani::any(),
+            intel_mbec: kani::any(),
+            arm64_stage2_xn: kani::any(),
+        },
+        pki,
+        DriverBlocklist::new(),
+    );
+
+    let page_size = any_page_size();
+    let text_gpa: u64 = 0x4000_0000; // 1 GiB aligned for all PageSize variants
+    assert!(engine.register_kernel_text(text_gpa, page_size).is_ok());
+
+    let guest_cr3: u64 = kani::any();
+    let offset: u64 = (kani::any::<u16>() as u64) & (PAGE_SIZE - 1);
+    let exec_priv = any_exec_priv();
+
+    assert_eq!(
+        engine.check_access(text_gpa + offset, AccessKind::Write, exec_priv, guest_cr3),
+        Err(TrapReason::Npf)
+    );
+
+    let v = KaniStubVerifier {
+        verdict: SigVerification {
+            status: SigStatus::Valid,
+            keyring: KeyringOrigin::SproutSbctl,
+            signer_digest: pki,
+            image_sha256: [0x22; 32],
+        },
+    };
+    let caller = any_vtl();
+    let seal_res = engine.seal_dynamic_code(caller, text_gpa, [0x22; 32], &[], &v);
+    if caller == VtlId::Vtl1 {
+        assert_eq!(seal_res, Err(HvciError::ImmutableKernelText));
+    } else {
+        assert_eq!(seal_res, Err(HvciError::UnauthorizedVtl));
+    }
+
+    let region = engine.region_for_gpa(text_gpa).unwrap();
+    assert_eq!(region.state, CodePageState::KernelTextRxImmutable);
+    assert!(!region.perm().write);
+    assert!(region.perm().is_wx_safe());
+    assert!(engine.invariants_hold());
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_hvci_data_nx_never_executable() {
+    let pki = [0x33u8; 32];
+    let mut engine = HvciPolicyEngine::<2, 1>::new(
+        any_arch(),
+        ExecModeCaps::amd_zen5_gmet(),
+        pki,
+        DriverBlocklist::new(),
+    );
+
+    let page_size = any_page_size();
+    let is_vram = kani::any::<bool>();
+    let data_gpa: u64 = 0x8000_0000; // 1 GiB aligned for all PageSize variants
+    if is_vram {
+        assert!(engine.register_vram_bar_nx(data_gpa, page_size).is_ok());
+    } else {
+        assert!(engine.register_data_nx(data_gpa, page_size).is_ok());
+    }
+
+    let guest_cr3: u64 = kani::any();
+    let offset: u64 = (kani::any::<u16>() as u64) & (PAGE_SIZE - 1);
+    let exec_priv = any_exec_priv();
+
+    assert_eq!(
+        engine.check_access(data_gpa + offset, AccessKind::Execute, exec_priv, guest_cr3),
+        Err(TrapReason::Npf)
+    );
+
+    let v = KaniStubVerifier {
+        verdict: SigVerification {
+            status: SigStatus::Valid,
+            keyring: KeyringOrigin::SproutSbctl,
+            signer_digest: pki,
+            image_sha256: [0x44; 32],
+        },
+    };
+    let caller = any_vtl();
+    let seal_res = engine.seal_dynamic_code(caller, data_gpa, [0x44; 32], &[], &v);
+    if caller == VtlId::Vtl1 {
+        assert_eq!(seal_res, Err(HvciError::InvalidStateTransition));
+    } else {
+        assert_eq!(seal_res, Err(HvciError::UnauthorizedVtl));
+    }
+
+    let region = engine.region_for_gpa(data_gpa).unwrap();
+    assert_eq!(region.state, CodePageState::DataNx);
+    assert!(!region.perm().exec);
+    assert!(region.perm().is_wx_safe());
+    assert!(engine.invariants_hold());
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_hvci_dynamic_staging_never_rwx() {
+    let pki = [0xAAu8; 32];
+    let img_tag: u8 = kani::any();
+    let img_hash = [img_tag; 32];
+    let blocked = kani::any::<bool>();
+    let mut blocklist = DriverBlocklist::<1>::new();
+    if blocked {
+        assert!(blocklist.insert(img_hash).is_ok());
+    }
+
+    let mut engine = HvciPolicyEngine::<2, 1>::new(
+        VsmArch::AmdSvm,
+        ExecModeCaps::amd_zen5_gmet(),
+        pki,
+        blocklist,
+    );
+    let dyn_gpa: u64 = 0x1000_0000;
+    assert!(engine.register_dynamic_staging(dyn_gpa).is_ok());
+
+    let before = engine.region_for_gpa(dyn_gpa).unwrap();
+    assert!(before.perm().is_wx_safe());
+    assert!(before.perm().write);
+    assert!(!before.perm().exec);
+
+    let signer_byte: u8 = kani::any();
+    let hash_byte: u8 = kani::any();
+    let v = KaniStubVerifier {
+        verdict: SigVerification {
+            status: any_sig_status(),
+            keyring: any_keyring(),
+            signer_digest: [signer_byte; 32],
+            image_sha256: [hash_byte; 32],
+        },
+    };
+    let _ = engine.seal_dynamic_code(any_vtl(), dyn_gpa, img_hash, &[], &v);
+
+    let after = engine.region_for_gpa(dyn_gpa).unwrap();
+    assert!(after.perm().is_wx_safe());
+    assert!(!(after.perm().write && after.perm().exec));
+    assert!(engine.invariants_hold());
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_hvci_unsigned_or_blocklisted_never_seals() {
+    let pki_byte: u8 = 0x42;
+    let pki = [pki_byte; 32];
+    let img_byte: u8 = 0x55;
+    let img_hash = [img_byte; 32];
+    let blocked = kani::any::<bool>();
+    let mut blocklist = DriverBlocklist::<1>::new();
+    if blocked {
+        assert!(blocklist.insert(img_hash).is_ok());
+    }
+
+    let mut engine = HvciPolicyEngine::<2, 1>::new(
+        VsmArch::AmdSvm,
+        ExecModeCaps::amd_zen5_gmet(),
+        pki,
+        blocklist,
+    );
+    let dyn_gpa: u64 = 0x1000_0000;
+    assert!(engine.register_dynamic_staging(dyn_gpa).is_ok());
+
+    let caller = any_vtl();
+    let status = any_sig_status();
+    let keyring = any_keyring();
+    let signer_byte: u8 = kani::any();
+    let verdict_hash_byte: u8 = kani::any();
+    let v = KaniStubVerifier {
+        verdict: SigVerification {
+            status,
+            keyring,
+            signer_digest: [signer_byte; 32],
+            image_sha256: [verdict_hash_byte; 32],
+        },
+    };
+
+    let res = engine.seal_dynamic_code(caller, dyn_gpa, img_hash, &[], &v);
+    let region = engine.region_for_gpa(dyn_gpa).unwrap();
+
+    if caller != VtlId::Vtl1 {
+        assert_eq!(res, Err(HvciError::UnauthorizedVtl));
+        assert_eq!(region.state, CodePageState::DynamicStagingRwNx);
+    } else if blocked {
+        assert_eq!(res, Err(HvciError::DriverBlocklisted));
+        assert_eq!(region.state, CodePageState::Quarantined);
+        assert_eq!(
+            engine.check_access(dyn_gpa, AccessKind::Execute, ExecPriv::Supervisor, 0),
+            Err(TrapReason::Npf)
+        );
+    } else if status != SigStatus::Valid
+        || keyring != KeyringOrigin::SproutSbctl
+        || signer_byte != pki_byte
+        || verdict_hash_byte != img_byte
+    {
+        assert_eq!(res, Err(HvciError::SignatureInvalid));
+        assert_eq!(region.state, CodePageState::Quarantined);
+        assert_eq!(
+            engine.check_access(dyn_gpa, AccessKind::Execute, ExecPriv::Supervisor, 0),
+            Err(TrapReason::Npf)
+        );
+    } else {
+        assert!(res.is_ok());
+        assert_eq!(region.state, CodePageState::DynamicSealedRx);
+        assert!(!region.perm().write);
+        assert!(region.perm().exec);
+    }
+    assert!(engine.invariants_hold());
+}
+
+#[kani::proof]
+fn kani_hvci_gmet_exec_mode_isolation() {
+    let arch = any_arch();
+    let caps = ExecModeCaps {
+        amd_gmet: kani::any(),
+        intel_mbec: kani::any(),
+        arm64_stage2_xn: kani::any(),
+    };
+    let model = caps.select_model(arch);
+    match arch {
+        VsmArch::AmdSvm if caps.amd_gmet => assert_eq!(model, Stage2ExecModel::AmdGmet),
+        VsmArch::IntelEpt if caps.intel_mbec => assert_eq!(model, Stage2ExecModel::IntelMbec),
+        VsmArch::Arm64El2 if caps.arm64_stage2_xn => {
+            assert_eq!(model, Stage2ExecModel::Arm64Stage2Xn)
+        }
+        _ => assert_eq!(model, Stage2ExecModel::SoftwareSplit),
+    }
+
+    let perm = Stage2ExecPerm {
+        supervisor_exec: kani::any(),
+        user_exec: kani::any(),
+    };
+    let mode = any_exec_priv();
+    let check = model.check_exec(perm, mode);
+    match mode {
+        ExecPriv::Supervisor => assert_eq!(check.is_ok(), perm.supervisor_exec),
+        ExecPriv::User => assert_eq!(check.is_ok(), perm.user_exec),
+    }
+    if !perm.allows(mode) {
+        assert_eq!(check, Err(TrapReason::Npf));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_hvci_hugepage_preserved_unless_split() {
+    let mut engine = HvciPolicyEngine::<2, 1>::new(
+        VsmArch::AmdSvm,
+        ExecModeCaps::amd_zen5_gmet(),
+        [0x77; 32],
+        DriverBlocklist::new(),
+    );
+    let page_size = if kani::any::<bool>() {
+        PageSize::MiB2
+    } else {
+        PageSize::GiB1
+    };
+    let is_vram = kani::any::<bool>();
+    let base_gpa: u64 = 0x4000_0000;
+    if is_vram {
+        assert!(engine.register_vram_bar_nx(base_gpa, page_size).is_ok());
+    } else {
+        assert!(engine.register_data_nx(base_gpa, page_size).is_ok());
+    }
+    assert!(
+        engine
+            .region_for_gpa(base_gpa)
+            .unwrap()
+            .hugepage_preserved()
+    );
+
+    let split_gpa = base_gpa + PAGE_SIZE;
+    let res = engine.split_hugepage_for_dynamic(split_gpa);
+    if is_vram {
+        assert_eq!(res, Err(HvciError::VramSplitForbidden));
+        assert!(
+            engine
+                .region_for_gpa(base_gpa)
+                .unwrap()
+                .hugepage_preserved()
+        );
+    } else {
+        assert!(res.is_ok());
+        assert_eq!(
+            engine.region_for_gpa(split_gpa).unwrap().state,
+            CodePageState::DynamicStagingRwNx
+        );
+        assert_eq!(
+            engine.region_for_gpa(base_gpa).unwrap().state,
+            CodePageState::DataNx
+        );
+        assert!(engine.region_for_gpa(base_gpa).unwrap().split_for_dynamic);
+    }
+    assert!(engine.invariants_hold());
 }
