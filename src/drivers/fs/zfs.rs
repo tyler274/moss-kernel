@@ -631,10 +631,16 @@ impl MossZfsFilesystem {
         dataset: Option<&str>,
     ) -> Result<Arc<Self>> {
         let adapter = SharedZfsDev::Leaf(Arc::new(MossZfsBlockAdapter::new(dev)?));
-        Self::mount_vdev(adapter, fs_id, dataset)
+        Self::mount_vdev(adapter, fs_id, dataset, false)
     }
 
-    fn mount_vdev(adapter: SharedZfsDev, fs_id: u64, dataset: Option<&str>) -> Result<Arc<Self>> {
+    /// With `read_only`, no writer is opened, so nothing writes to the pool.
+    fn mount_vdev(
+        adapter: SharedZfsDev,
+        fs_id: u64,
+        dataset: Option<&str>,
+        read_only: bool,
+    ) -> Result<Arc<Self>> {
         let pool = adapter.open_pool().map_err(zfs_err_to_kernel)?;
         let pool_name = String::from(pool.name());
         let txg = pool.txg();
@@ -695,11 +701,15 @@ impl MossZfsFilesystem {
         }
         // Leaf and RAIDZ share the writer. A failed open stays read-only; a
         // later failed publication retires the writer until remount.
-        let writer = match ZfsDatasetWriter::open_with_key(adapter.clone(), &dataset_name, key) {
-            Ok(w) => Some(w),
-            Err(err) => {
-                info!("zfs: dataset \"{dataset_name}\" mounted read-only ({err})");
-                None
+        let writer = if read_only {
+            None
+        } else {
+            match ZfsDatasetWriter::open_with_key(adapter.clone(), &dataset_name, key) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    info!("zfs: dataset \"{dataset_name}\" mounted read-only ({err})");
+                    None
+                }
             }
         };
         drop(wrapping_key);
@@ -1166,20 +1176,27 @@ impl Driver for ZfsDriver {
 
 #[async_trait]
 impl FilesystemDriver for ZfsDriver {
-    /// `options` is a comma-separated list: an optional leading `raidz:` source,
-    /// then `dataset=<pool/fs>`. Anything else is rejected rather than ignored.
+    /// `options` is a comma-separated list: an optional leading `raidz:` source
+    /// or `ro`, then `dataset=<pool/fs>`. Anything else is rejected rather than
+    /// ignored.
     async fn construct_with_options(
         &self,
         fs_id: u64,
         device: Option<Box<dyn VfsBlockDevice>>,
         options: Option<&str>,
     ) -> Result<Arc<dyn Filesystem>> {
-        let (source, dataset) = parse_zfs_mount_options(options.unwrap_or(""))?;
-        let Some(source) = source else {
+        let opts = parse_zfs_mount_options(options.unwrap_or(""))?;
+        let Some(source) = opts.source else {
             let dev = device.ok_or(KernelError::InvalidValue)?;
-            return Ok(MossZfsFilesystem::mount(dev, fs_id, dataset)?);
+            let adapter = SharedZfsDev::Leaf(Arc::new(MossZfsBlockAdapter::new(dev)?));
+            return Ok(MossZfsFilesystem::mount_vdev(
+                adapter,
+                fs_id,
+                opts.dataset,
+                opts.read_only,
+            )?);
         };
-        Self::construct_raidz(fs_id, source, dataset)
+        Self::construct_raidz(fs_id, source, opts.dataset)
     }
 
     async fn construct(
@@ -1197,26 +1214,38 @@ impl FilesystemDriver for ZfsDriver {
     }
 }
 
-/// Splits ZFS mount options into `(raidz_source, dataset)`.
-fn parse_zfs_mount_options(options: &str) -> Result<(Option<&str>, Option<&str>)> {
-    let mut source = None;
-    let mut dataset = None;
+struct ZfsMountOptions<'a> {
+    source: Option<&'a str>,
+    dataset: Option<&'a str>,
+    read_only: bool,
+}
+
+/// Parses ZFS mount options. `sys_mount` puts `raidz:` sources and `ro` (from
+/// `MS_RDONLY`) first, so both are accepted only there.
+fn parse_zfs_mount_options(options: &str) -> Result<ZfsMountOptions<'_>> {
+    let mut opts = ZfsMountOptions {
+        source: None,
+        dataset: None,
+        read_only: false,
+    };
     for (idx, opt) in options.split(',').enumerate() {
         if opt.is_empty() && options.is_empty() {
             break;
         }
         if idx == 0 && opt.starts_with("raidz:") {
-            source = Some(opt);
+            opts.source = Some(opt);
+        } else if idx == 0 && opt == "ro" {
+            opts.read_only = true;
         } else if let Some(name) = opt.strip_prefix("dataset=")
-            && dataset.is_none()
+            && opts.dataset.is_none()
             && !name.is_empty()
         {
-            dataset = Some(name);
+            opts.dataset = Some(name);
         } else {
             return Err(KernelError::OpNotSupported);
         }
     }
-    Ok((source, dataset))
+    Ok(opts)
 }
 
 impl ZfsDriver {
@@ -1234,7 +1263,9 @@ impl ZfsDriver {
             MossZfsBlockAdapter::new(dev).ok()
         })
         .map_err(zfs_err_to_kernel)?;
-        Ok(MossZfsFilesystem::mount_vdev(adapter, fs_id, dataset)?)
+        Ok(MossZfsFilesystem::mount_vdev(
+            adapter, fs_id, dataset, false,
+        )?)
     }
 
     /// RAIDZ sources name block devices that only the x86_64 build can look up,

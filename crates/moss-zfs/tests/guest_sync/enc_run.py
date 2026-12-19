@@ -19,7 +19,8 @@ HERE = Path(__file__).resolve().parent
 KERNEL = HERE.parents[3] / "target/x86_64-unknown-none/release/moss"
 
 
-def boot(tmp, arg, rootfs):
+def boot(tmp, arg, rootfs, expect=()):
+    """Boots until ZFS_SYNC_OK and checks each `expect` marker is on the serial console."""
     print(f"Booting {arg}", flush=True)
     config = {
         "boot-source": {
@@ -49,6 +50,11 @@ def boot(tmp, arg, rootfs):
                     break
                 serial.extend(chunk)
                 if b"ZFS_SYNC_OK" in serial:
+                    missing = [m for m in expect if m.encode() not in serial]
+                    if missing:
+                        break
+                    for marker in expect:
+                        print(f"{arg}: {marker}", flush=True)
                     print(f"{arg}: ZFS_SYNC_OK", flush=True)
                     return
                 if b"ZFS_SYNC_NO" in serial or time.monotonic() >= deadline:
@@ -57,6 +63,13 @@ def boot(tmp, arg, rootfs):
         finally:
             vm.kill()
             vm.wait()
+
+
+def child_digest(fixture_dir, pool):
+    """SHA-256 the fixture manifest records for the OpenZFS-written child file."""
+    manifest = json.loads((Path(fixture_dir) / "manifest.json").read_text())
+    entry = next(p for p in manifest["pools"] if p["name"] == pool)
+    return next(f["sha256"] for f in entry["files"] if f["path"] == "child/child_secret.bin")
 
 
 def make_rootfs(tmp, name, key_bytes):
@@ -87,6 +100,19 @@ def run(tmp, fixture_dir, pool, dataset, fmt, key_file):
         boot(tmp, f"{phase}:{dataset}:{fmt}", rootfs)
         if leaf.read_bytes() != image:
             raise RuntimeError(f"{phase} control modified the disk")
+    # Read-only (MS_RDONLY) phases: failed mounts publish nothing, and the
+    # keyed mount reads the OpenZFS-written child file without the pool-root
+    # decoy and rejects writes.
+    child_sha = child_digest(fixture_dir, pool)
+    for phase, rootfs, expect in (
+        ("ro-nokey", good_root, ()),
+        ("ro-wrongkey", wrong_root, ()),
+        ("ro-read", good_root, (f"ZFS_RO_SHA256={child_sha}", "ZFS_RO_DIRENT=child_secret.bin",
+                                "ZFS_RO_WRITES_REJECTED")),
+    ):
+        boot(tmp, f"{phase}:{dataset}:{fmt}", rootfs, expect)
+        if leaf.read_bytes() != image:
+            raise RuntimeError(f"{phase} modified the disk")
     boot(tmp, f"write:{dataset}:{fmt}", good_root)
     if leaf.read_bytes() == image:
         raise RuntimeError("fsync did not reach the disk")

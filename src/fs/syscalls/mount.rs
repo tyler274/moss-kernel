@@ -158,12 +158,17 @@ pub async fn sys_mount(
                 return Err(KernelError::InvalidValue);
             }
         }
-        if data.starts_with("raidz:") {
+        // Sources and `ro` are set from the arguments and flags, never from data.
+        if data.starts_with("raidz:") || data.split(',').next() == Some("ro") {
             return Err(KernelError::OpNotSupported);
         }
+        // `MS_RDONLY` reaches a leaf mount as a leading `ro`; the driver accepts
+        // `ro` only in that position. RAIDZ sources keep their own policy.
         zfs_options = match (source, data.is_empty()) {
             (Some(source), true) => alloc::string::String::from(source),
             (Some(source), false) => alloc::format!("{source},{data}"),
+            (None, true) if flags.contains(MountFlags::MS_RDONLY) => "ro".into(),
+            (None, false) if flags.contains(MountFlags::MS_RDONLY) => alloc::format!("ro,{data}"),
             (None, _) => alloc::string::String::from(data),
         };
         (!zfs_options.is_empty()).then_some(zfs_options.as_str())

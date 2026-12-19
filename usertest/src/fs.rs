@@ -53,6 +53,8 @@ fn test_zfs_mount_rejects_unsupported_data() {
             c"dataset=pool/child,dataset=pool/other",
             c"dataset=",
             c"dataset=pool/child,ro",
+            c"ro",
+            c"ro,dataset=pool/child",
             c"\xff",
             c"",
         ] {
