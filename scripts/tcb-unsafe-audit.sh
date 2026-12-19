@@ -24,6 +24,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-vmm"
     "crates/libkernel-perf"
     "crates/libkernel-rdma"
+    "crates/libkernel-zswap"
     "crates/moss-ttd"
     "crates/moss-zfs"
     "crates/moss-zfs-cli"
