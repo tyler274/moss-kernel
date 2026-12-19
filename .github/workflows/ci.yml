@@ -45,7 +45,7 @@ jobs:
       - name: Run clippy for libkernel workspace crates (all features & targets)
         run: >
           cargo clippy
-          -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc
+          -p libkernel-bpf -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc
           -p libkernel-sync -p libkernel-memory -p libkernel-arch
           -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32
           -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm
@@ -58,7 +58,7 @@ jobs:
           PROPTEST_CASES: "256"
         run: |
           cargo test \
-            -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc \
+            -p libkernel-bpf -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc \
             -p libkernel-sync -p libkernel-memory -p libkernel-arch \
             -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32 \
             -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-proc-vm \
@@ -96,7 +96,7 @@ jobs:
       - name: Verify no_std builds across libkernel-* subcrates
         run: |
           for pkg in \
-            libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
+            libkernel-bpf libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
             libkernel-sync libkernel-memory libkernel-arch \
             libkernel-vfs libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf libkernel-rdma \
@@ -117,7 +117,7 @@ jobs:
       - name: Verify standalone per-crate host tests
         run: |
           for pkg in \
-            libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
+            libkernel-bpf libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
             libkernel-sync libkernel-arch \
             libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-proc-vm libkernel-perf libkernel-rdma \
@@ -281,6 +281,7 @@ jobs:
         env:
           CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
         run: |
+          cargo kani --package libkernel-bpf
           cargo kani --package libkernel-cpu
           cargo kani --package libkernel-pci
           cargo kani --package libkernel-memory --all-features
@@ -340,7 +341,7 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
         run: |
-          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm -p libkernel-pci -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-perf -p libkernel-rdma
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-bpf -p libkernel-sync -p libkernel-cpu -p libkernel-proc-vm -p libkernel-pci -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-perf -p libkernel-rdma
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-vmm -- --skip proptest_tests
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-arch
           cargo miri test --target x86_64-unknown-linux-gnu -p moss-ostd

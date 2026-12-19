@@ -6,6 +6,7 @@ exclude = [
     "crates/moss-riscv64-virt",
 ]
 members = [
+    "crates/libkernel-bpf",
     "crates/libkernel-core",
     "crates/libkernel-cpu",
     "crates/libkernel-pci",
