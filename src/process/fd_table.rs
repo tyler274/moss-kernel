@@ -1,11 +1,14 @@
-use crate::{fs::open_file::OpenFile, memory::uaccess::UserCopyable};
+use crate::{fs::open_file::OpenFile, memory::uaccess::UserCopyable, sync::SpinLock};
 use alloc::{sync::Arc, vec::Vec};
 use libkernel::error::{FsError, KernelError, Result};
 use libkernel_security::capsicum::{FdRights, Rights};
 
 pub mod dup;
 pub mod fcntl;
+mod reservation;
 pub mod select;
+
+use reservation::{ReservationStore, ReservationToken, Reservations, ReservedGuard};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -59,28 +62,91 @@ pub struct FileDescriptorEntry {
 pub struct FileDescriptorTable {
     entries: Vec<Option<FileDescriptorEntry>>,
     /// Numbers taken by [`Self::reserve`] whose file is not installed yet, as
-    /// Linux `get_unused_fd_flags` before `fd_install`. Each is below
-    /// `entries.len()` and its entry is `None`.
-    reserved: Vec<usize>,
+    /// Linux `get_unused_fd_flags` before `fd_install`. Tagged with a unique
+    /// generation so stale reservations cannot cross an `execve` table swap.
+    reservations: Reservations,
     next_fd_hint: usize,
     nofile_limit: usize,
+}
+
+/// A descriptor number reserved in a specific [`FileDescriptorTable`] generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FdReservation(ReservationToken);
+
+impl FdReservation {
+    /// The reserved descriptor number.
+    #[inline]
+    pub const fn fd(self) -> Fd {
+        Fd(self.0.idx() as i32)
+    }
+
+    /// The table generation that issued this reservation.
+    #[inline]
+    pub const fn generation(self) -> u64 {
+        self.0.generation()
+    }
+}
+
+struct FdTableRef(Arc<SpinLock<FileDescriptorTable>>);
+
+impl ReservationStore for FdTableRef {
+    fn release_reservation(&self, token: ReservationToken) {
+        self.0.lock_save_irq().unreserve(FdReservation(token));
+    }
+}
+
+/// RAII guard for a descriptor number reserved in a [`FileDescriptorTable`].
+///
+/// Until [`Self::install`] consumes the guard, no lookup, `close`, or `dup2`
+/// sees the number. Dropping an uninstalled guard releases the reservation if
+/// the table still carries the same generation.
+pub struct ReservedFd(ReservedGuard<FdTableRef>);
+
+impl ReservedFd {
+    /// Reserves the lowest free descriptor number in `table`.
+    pub fn reserve(table: Arc<SpinLock<FileDescriptorTable>>) -> Result<Self> {
+        let reservation = table.lock_save_irq().reserve()?;
+        Ok(Self(ReservedGuard::new(FdTableRef(table), reservation.0)))
+    }
+
+    /// The reserved descriptor number.
+    #[inline]
+    pub const fn fd(&self) -> Fd {
+        Fd(self.0.token().idx() as i32)
+    }
+
+    /// Consumes the guard and installs `file` at the reserved number if the
+    /// table still matches the reservation's generation.
+    pub fn install(
+        self,
+        file: Arc<OpenFile>,
+        flags: FdFlags,
+    ) -> core::result::Result<(), Arc<OpenFile>> {
+        let Some((table, token)) = self.0.disarm() else {
+            return Err(file);
+        };
+        table
+            .0
+            .lock_save_irq()
+            .install_reserved(FdReservation(token), file, flags)
+    }
 }
 
 const DEFAULT_NOFILE_LIMIT: usize = 1024;
 const MAX_FDS: usize = 65536;
 
 impl Clone for FileDescriptorTable {
-    /// A copy does not inherit reservations: the thread holding one installs
-    /// into the table it reserved from, so the copy's numbers are free, as in
-    /// Linux `dup_fd`.
+    /// A copy gets a fresh generation and does not inherit reservations: the
+    /// thread holding one installs into the table generation it reserved from,
+    /// so the copy's numbers are free, as in Linux `dup_fd`.
     fn clone(&self) -> Self {
         Self {
             entries: self.entries.clone(),
-            reserved: Vec::new(),
             next_fd_hint: self
-                .reserved
-                .iter()
-                .fold(self.next_fd_hint, |hint, &idx| hint.min(idx)),
+                .reservations
+                .min_index()
+                .map_or(self.next_fd_hint, |idx| self.next_fd_hint.min(idx)),
+            reservations: Reservations::new(),
             nofile_limit: self.nofile_limit,
         }
     }
@@ -96,7 +162,7 @@ impl FileDescriptorTable {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
-            reserved: Vec::new(),
+            reservations: Reservations::new(),
             next_fd_hint: 0,
             nofile_limit: DEFAULT_NOFILE_LIMIT,
         }
@@ -205,7 +271,7 @@ impl FileDescriptorTable {
             return Err(KernelError::BadFd);
         }
         // Linux `do_dup2` refuses a number taken but not yet installed.
-        if self.reserved.contains(&fd_idx) {
+        if self.reservations.contains(fd_idx) {
             return Err(KernelError::InUse);
         }
 
@@ -349,36 +415,34 @@ impl FileDescriptorTable {
     }
 
     fn is_free(&self, idx: usize) -> bool {
-        self.entries[idx].is_none() && !self.reserved.contains(&idx)
+        self.entries[idx].is_none() && !self.reservations.contains(idx)
     }
 
     /// Takes the lowest free descriptor number without installing a file, as
     /// Linux `get_unused_fd_flags`. No lookup, `close` or `dup2` sees the
     /// number until [`Self::install_reserved`]; [`Self::unreserve`] gives it
-    /// back.
-    pub fn reserve(&mut self) -> Result<Fd> {
+    /// back. Prefer [`ReservedFd::reserve`] for async callers.
+    pub fn reserve(&mut self) -> Result<FdReservation> {
         let fd = self.find_free_fd()?;
         let idx = fd.0 as usize;
         if idx >= self.entries.len() {
             self.entries.resize_with(idx + 1, || None);
         }
-        self.reserved.push(idx);
-        Ok(fd)
+        Ok(FdReservation(self.reservations.insert(idx)))
     }
 
     /// Installs `file` at a number from [`Self::reserve`], as Linux
-    /// `fd_install`. Returns the file back if `fd` is not reserved here, which
-    /// happens only when the table was replaced since the reservation.
+    /// `fd_install`. Returns the file back if the table generation no longer
+    /// matches or `reservation` is not active here.
     pub fn install_reserved(
         &mut self,
-        fd: Fd,
+        reservation: FdReservation,
         file: Arc<OpenFile>,
         flags: FdFlags,
     ) -> core::result::Result<(), Arc<OpenFile>> {
-        let Some(pos) = self.reserved.iter().position(|&idx| idx == fd.0 as usize) else {
+        let Some(idx) = self.reservations.take(reservation.0) else {
             return Err(file);
         };
-        let idx = self.reserved.swap_remove(pos);
         self.entries[idx] = Some(FileDescriptorEntry {
             file,
             flags,
@@ -388,10 +452,9 @@ impl FileDescriptorTable {
     }
 
     /// Releases a number from [`Self::reserve`] without installing anything,
-    /// as Linux `put_unused_fd`.
-    pub fn unreserve(&mut self, fd: Fd) {
-        if let Some(pos) = self.reserved.iter().position(|&idx| idx == fd.0 as usize) {
-            let idx = self.reserved.swap_remove(pos);
+    /// as Linux `put_unused_fd`. Does nothing if the table generation changed.
+    pub fn unreserve(&mut self, reservation: FdReservation) {
+        if let Some(idx) = self.reservations.take(reservation.0) {
             self.next_fd_hint = self.next_fd_hint.min(idx);
         }
     }

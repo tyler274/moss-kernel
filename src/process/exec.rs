@@ -255,7 +255,10 @@ async fn exec_elf(
     // the shared address space, before any later async cleanup can block.
     ctx.shared().process.complete_vfork();
 
-    // Close all the CLOEXEC FDs.
+    // Close all the CLOEXEC FDs on a cloned table (which gets a new generation
+    // and drops inherited reservations), then swap it in. Stale pre-exec
+    // reservations carry the old generation and cannot install into or release
+    // a same-numbered slot in the replacement table.
     let mut fd_table = ctx.shared().fd_table.lock_save_irq().clone();
     fd_table.close_cloexec_entries().await;
     *ctx.shared().fd_table.lock_save_irq() = fd_table;

@@ -404,6 +404,40 @@ fn get_context_with_no_free_fd_undoes_the_context() {
     assert!(table.borrow().reserved.is_empty());
 }
 
+#[test]
+fn cancelled_get_context_copy_releases_fd_and_tears_down_context() {
+    let table = Rc::new(RefCell::new(FakeFdTable::default()));
+    for name in ["stdin", "stdout", "stderr"] {
+        table.borrow_mut().open(name);
+    }
+    let mut file = new_file();
+    let Outcome::Context { response, core_out } = get_context(&mut file).unwrap() else {
+        panic!("GET_CONTEXT must open a context");
+    };
+    let slot = FakeSlot {
+        table: Rc::clone(&table),
+        fd: None,
+    };
+    let soft = dev();
+    {
+        let fut = file.finish_context(&soft, response, core_out, slot, |_reply| {
+            core::future::pending::<Result<(), UverbsError>>()
+        });
+        let mut fut = pin!(fut);
+        let poll = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(poll, Poll::Pending);
+        assert_eq!(table.borrow().reserved, vec![3]);
+        assert_eq!(table.borrow().get(3), None);
+        // Dropping `fut` cancels GET_CONTEXT mid-copy.
+    }
+    assert!(table.borrow().reserved.is_empty(), "reservation released");
+    assert_eq!(table.borrow().get(3), None, "no async fd was installed");
+    assert!(!file.has_context(), "context torn down on cancellation");
+    assert_eq!(file.live_objects(), 1);
+    assert_eq!(finish(&mut file, &table, |_| Ok(())), Ok(()));
+    assert_eq!(table.borrow().get(3), Some("async"));
+}
+
 fn try_alloc(file: &mut UverbsFile) -> Result<Outcome, UverbsError> {
     run(file, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes()))
 }

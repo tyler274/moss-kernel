@@ -351,7 +351,7 @@ impl UverbsFile {
         dev: &SoftDevice,
         response: u64,
         core_out: usize,
-        mut slot: S,
+        slot: S,
         copy: C,
     ) -> Result<(), E>
     where
@@ -360,25 +360,31 @@ impl UverbsFile {
         C: FnOnce(Reply) -> F,
         F: Future<Output = Result<(), E>>,
     {
-        let fd = match slot.reserve() {
-            Ok(fd) => fd,
-            Err(err) => {
-                drop(slot);
-                self.abort_context();
-                return Err(err.into());
-            }
-        };
-        match copy(Self::context_reply(dev, fd, response, core_out)).await {
-            Ok(()) => {
-                slot.publish();
-                Ok(())
-            }
-            Err(err) => {
-                drop(slot);
-                self.abort_context();
-                Err(err)
+        struct ContextAbortGuard<'a> {
+            file: &'a mut UverbsFile,
+            armed: bool,
+        }
+
+        impl Drop for ContextAbortGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.file.abort_context();
+                }
             }
         }
+
+        // Declared before `slot` so reverse drop order releases the reserved
+        // fd before tearing down the context on error or mid-copy cancellation.
+        let mut guard = ContextAbortGuard {
+            file: self,
+            armed: true,
+        };
+        let mut slot = slot;
+        let fd = slot.reserve()?;
+        copy(Self::context_reply(dev, fd, response, core_out)).await?;
+        slot.publish();
+        guard.armed = false;
+        Ok(())
     }
 
     /// Undoes a context opened by this `GET_CONTEXT` whose fd or response failed.

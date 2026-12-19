@@ -36,7 +36,7 @@ use crate::{
     kernel_driver,
     memory::uaccess::{copy_from_user_slice, copy_to_user_slice, validate_user_buf},
     process::{
-        fd_table::{Fd, FdFlags, FileDescriptorTable},
+        fd_table::{FdFlags, FileDescriptorTable, ReservedFd},
         thread_group::signal::{InterruptResult, Interruptable},
     },
     sched::current_work,
@@ -116,40 +116,31 @@ struct UverbsFileOps {
 /// reuse the number; dropping an unpublished slot gives the number back.
 struct EventFdSlot {
     table: Arc<SpinLock<FileDescriptorTable>>,
-    fd: Option<Fd>,
+    reserved: Option<ReservedFd>,
 }
 
 impl AsyncFdSlot for EventFdSlot {
     type Error = KernelError;
 
     fn reserve(&mut self) -> Result<u32> {
-        let fd = self.table.lock_save_irq().reserve()?;
-        self.fd = Some(fd);
-        Ok(fd.as_raw() as u32)
+        let reserved = ReservedFd::reserve(Arc::clone(&self.table))?;
+        let fd = reserved.fd().as_raw() as u32;
+        self.reserved = Some(reserved);
+        Ok(fd)
     }
 
     fn publish(mut self) {
-        let Some(fd) = self.fd.take() else {
+        let Some(reserved) = self.reserved.take() else {
             return;
         };
         let event = Arc::new(OpenFile::new(
             Box::new(AsyncEventFile),
             OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
         ));
-        // Fails only if an exec replaced the table since `reserve`; the event file is then
-        // dropped, as Linux drops it when the reserving table is gone.
-        let _ = self
-            .table
-            .lock_save_irq()
-            .install_reserved(fd, event, FdFlags::CLOEXEC);
-    }
-}
-
-impl Drop for EventFdSlot {
-    fn drop(&mut self) {
-        if let Some(fd) = self.fd.take() {
-            self.table.lock_save_irq().unreserve(fd);
-        }
+        // Fails if an exec replaced the table since `reserve` (the reservation
+        // carries the old table's generation); the event file is then dropped,
+        // as Linux drops it when the reserving table is gone.
+        let _ = reserved.install(event, FdFlags::CLOEXEC);
     }
 }
 
@@ -157,7 +148,7 @@ impl UverbsFileOps {
     async fn get_context(&mut self, response: u64, core_out: usize) -> Result<()> {
         let slot = EventFdSlot {
             table: Arc::clone(&current_work().fd_table),
-            fd: None,
+            reserved: None,
         };
         self.file
             .finish_context(

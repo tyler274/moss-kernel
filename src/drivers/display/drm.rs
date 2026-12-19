@@ -21,7 +21,7 @@ use crate::memory::shared_anon::SharedAnon;
 use crate::memory::uaccess::{
     UserCopyable, copy_from_user, copy_to_user, copy_to_user_slice, validate_user_buf,
 };
-use crate::process::fd_table::{Fd, FdFlags};
+use crate::process::fd_table::{Fd, FdFlags, ReservedFd};
 use crate::sched::current_work;
 use crate::sync::SpinLock;
 use libkernel_security::{SecurityError, toctou::SingleFetchGuard};
@@ -423,16 +423,12 @@ impl FileOps for DrmFileOps {
                 };
                 let file = dma_buf::export(backing, size, open_flags);
                 // Reserve, copy, then install, as Linux `get_unused_fd_flags` and
-                // `fd_install`: a faulting copy must not close a number another thread
-                // may already have reused.
-                let table = current_work().fd_table.clone();
-                let fd = table.lock_save_irq().reserve()?;
-                req.fd = fd.as_raw();
-                if let Err(e) = copy_to_user(TUA::<DrmPrimeHandle>::from_value(argp), req).await {
-                    table.lock_save_irq().unreserve(fd);
-                    return Err(e);
-                }
-                let _ = table.lock_save_irq().install_reserved(fd, file, fd_flags);
+                // `fd_install`: a faulting or cancelled copy drops `reserved`,
+                // releasing the number without closing anything reused.
+                let reserved = ReservedFd::reserve(current_work().fd_table.clone())?;
+                req.fd = reserved.fd().as_raw();
+                copy_to_user(TUA::<DrmPrimeHandle>::from_value(argp), req).await?;
+                let _ = reserved.install(file, fd_flags);
                 Ok(0)
             }
             DRM_IOCTL_PRIME_FD_TO_HANDLE => {
