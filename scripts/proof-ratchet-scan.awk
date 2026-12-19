@@ -204,7 +204,7 @@ function split_cfg_attr(a,    s, i, n, c, d) {
 
 # Proof escapes in one normalized statement or attribute.
 function check_escapes(s,    v) {
-    if (!index(s, "assume") && !index(s, "admit") && !index(s, "extern") && !index(s, "kani")) return
+    if (!index(s, "assume") && !index(s, "admit") && !index(s, "extern") && !index(s, "kani") && !index(s, "stub") && !index(s, "any_where")) return
     v = s
     gsub(/kani::assume/, "", v)
     gsub(/fn (assume|admit)/, "", v)
@@ -224,29 +224,53 @@ function check_escapes(s,    v) {
         escape("kani::stub", s)
     if (s ~ /kani::any_where/)
         escape("kani::any_where", s)
+    check_macro_escapes(s)
+}
+
+# Escapes built from a macro metavariable path (such as `$p::assume(`,
+# `::$p::assume(`, `$crate::assume(`, `#[$p::stub]`, or `$($p)::+::stub`)
+# inside a `macro_rules!` definition.
+function check_macro_escapes(s,    m) {
+    if (!index(s, "$") || (!in_macro && s !~ /(^|[^A-Za-z0-9_])macro_rules ?!/)) return
+    if (!index(s, "assume") && !index(s, "admit") && !index(s, "stub") && !index(s, "any_where")) return
+    m = "(\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\([^)]*\\)(::)?[+*?]?)::([A-Za-z0-9_]+::)*"
+    if (s ~ m "admit([^A-Za-z0-9_]|$)" && s !~ /(builtin|vstd|prelude)::admit ?\(/)
+        escape("verus::admit", s)
+    if (s ~ m "assume([^A-Za-z0-9_]|$)" && s !~ /kani::assume([^A-Za-z0-9_]|$)/)
+        escape("kani::assume", s)
+    if (s ~ m "stub_verified([^A-Za-z0-9_]|$)" && s !~ /kani::stub_verified/)
+        escape("kani::stub_verified", s)
+    else if (s ~ m "stub([^A-Za-z0-9_]|$)" && s !~ /kani::stub([^A-Za-z0-9_]|$)/)
+        escape("kani::stub", s)
+    if (s ~ m "any_where([^A-Za-z0-9_]|$)" && s !~ /kani::any_where/)
+        escape("kani::any_where", s)
 }
 
 # Records the aliases a `use` or `extern crate` statement introduces for the
-# proof crates and for the kani and Verus items the scan looks for.
-function record_use(s,    body) {
+# proof crates and for the kani and Verus items the scan looks for. Any `use`
+# of an escape item (and any `pub use` of the kani crate or `kani::*`) is also
+# reported as an escape site at the `use` itself, so cross-file re-exports and
+# non-call uses cannot slip through.
+function record_use(s,    body, is_pub) {
+    use_stmt = s
     body = s
-    sub(/^(pub(\([^)]*\))? )?/, "", body)
+    is_pub = sub(/^pub( ?\([^)]*\))? /, "", body)
     if (body ~ /^extern crate /) {
         sub(/^extern crate /, "", body)
         sub(/ ?;$/, "", body)
-        add_use(body)
+        add_use(body, is_pub)
         return
     }
-    sub(/^use /, "", body)
+    sub(/^use ?/, "", body)
     sub(/ ?;$/, "", body)
     sub(/^::/, "", body)
-    expand_use("", body)
+    expand_use("", body, is_pub)
 }
 # Expands one level of `prefix::{a, b as c, d::{e}}` into single paths.
-function expand_use(prefix, body,    i, n, c, d, start, open, head, inner) {
+function expand_use(prefix, body, is_pub,    i, n, c, d, start, open, head, inner) {
     open = index(body, "{")
     if (!open) {
-        add_use(prefix body)
+        add_use(prefix body, is_pub)
         return
     }
     head = substr(body, 1, open - 1)
@@ -261,21 +285,22 @@ function expand_use(prefix, body,    i, n, c, d, start, open, head, inner) {
         else if (c == "}") d--
         else if (c == "," && d == 0) {
             if (trim(substr(inner, start, i - start)) != "")
-                expand_use(prefix head, trim(substr(inner, start, i - start)))
+                expand_use(prefix head, trim(substr(inner, start, i - start)), is_pub)
             start = i + 1
         }
     }
 }
-function add_use(path,    name, target, first, leaf, k) {
+function add_use(path, is_pub,    name, target, first, leaf, k) {
     path = trim(path)
     if (match(path, / as [A-Za-z0-9_]+$/)) {
         name = substr(path, RSTART + 4)
-        target = substr(path, 1, RSTART - 1)
+        target = trim(substr(path, 1, RSTART - 1))
     } else {
         target = path
         name = path
         sub(/^.*::/, "", name)
     }
+    sub(/^::/, "", target)
     sub(/::self$/, "", target)
     first = target
     sub(/::.*$/, "", first)
@@ -284,16 +309,21 @@ function add_use(path,    name, target, first, leaf, k) {
     sub(/::.*$/, "", first)
     if (first != "kani" && first != "vstd" && first != "builtin" && first != "verus_builtin") return
     if (target == first) {
+        if (is_pub && first == "kani") escape("kani::reexport", use_stmt)
         if (name != first) { crate_alias[name] = first; n_alias++ }
         return
     }
     leaf = target
     sub(/^.*::/, "", leaf)
     if (leaf == "*") {
-        if (first == "kani")
+        if (first == "kani") {
+            if (is_pub) escape("kani::reexport", use_stmt)
             for (k in kani_leaf) { item_alias[k] = "kani::" k; n_alias++ }
+        }
         return
     }
+    if (first == "kani" && (leaf in kani_escape)) escape("kani::" leaf, use_stmt)
+    else if (first != "kani" && (leaf in verus_escape)) escape("verus::" leaf, use_stmt)
     if (leaf in kani_leaf || leaf in verus_leaf) {
         item_alias[name] = target
         n_alias++
@@ -398,8 +428,9 @@ function handle_attr(a,    inner) {
 
 function handle_stmt(s, term,    depth_before, name, n, i, m, rest) {
     s = normalize(s)
-    if (s ~ /^(pub(\([^)]*\))? )?(use|extern crate) /) {
+    if (s ~ /^(pub( ?\([^)]*\))? )?(use( |\{)|extern crate )/) {
         record_use(s)
+        check_macro_escapes(s)
         reset_pending()
         return
     }
@@ -412,9 +443,9 @@ function handle_stmt(s, term,    depth_before, name, n, i, m, rest) {
 
     depth_before = depth
     if (term != "}") {
-        if (in_macro == 0 && s ~ /^(#\[macro_export\] )?macro_rules! ?[A-Za-z0-9_]+ ?\{$/ && term == "{") {
+        if (in_macro == 0 && s ~ /^(#\[macro_export\] )?macro_rules ?! ?[A-Za-z0-9_]+ ?\{$/ && term == "{") {
             macro_name = s
-            sub(/^.*macro_rules! ?/, "", macro_name)
+            sub(/^.*macro_rules ?! ?/, "", macro_name)
             sub(/ ?\{$/, "", macro_name)
             in_macro = 1
             macro_level = depth_before
@@ -483,7 +514,7 @@ function drain(    t, i, n, c, d, cut, term) {
             }
             if (!cut) return
             handle_attr(substr(buf, 1, cut))
-        } else if (buf ~ /^(pub(\([^)]*\))?[ \t]+)?(use|extern[ \t]+crate)[ \t]/) {
+        } else if (buf ~ /^(pub([ \t]*\([^)]*\))?[ \t]+)?(use([ \t]+|\{)|extern[ \t]+crate[ \t])/) {
             cut = index(buf, ";")
             if (!cut) return
             handle_stmt(substr(buf, 1, cut), ";")
@@ -513,6 +544,10 @@ function end_file() {
 
 BEGIN {
     while ((getline m < macros) > 0) if (m != "") { macro_names[m] = 1; n_macros++ }
+    split("assume stub stub_verified any_where", tmp, " ")
+    for (i in tmp) kani_escape[tmp[i]] = 1
+    split("assume admit assume_specification", tmp, " ")
+    for (i in tmp) verus_escape[tmp[i]] = 1
     split("assume stub stub_verified any_where proof proof_for_contract", tmp, " ")
     for (i in tmp) kani_leaf[tmp[i]] = 1
     split("assume admit assume_specification", tmp, " ")
