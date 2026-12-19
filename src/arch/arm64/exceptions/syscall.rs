@@ -165,7 +165,7 @@ async fn syscall_user_dispatch(ctx: &ProcessCtx) -> bool {
     // `sig_return` is `mov x8, #0x8b; svc #0`, so ELR is `VDSO_BASE + 8`.
     const SYS_RT_SIGRETURN: u64 = 0x8b;
     let sigtramp = crate::arch::arm64::proc::vdso::VDSO_BASE.value() as u64;
-    if nr == SYS_RT_SIGRETURN && (ip == sigtramp + 8 || ip == sigtramp + 4 || ip == sigtramp) {
+    if nr == SYS_RT_SIGRETURN && ip == sigtramp + 8 {
         return false;
     }
 
