@@ -165,11 +165,14 @@ fn kani_fault_policy_quarantine_is_monotone() {
 }
 
 mod rt_m8_1 {
+    use crate::RtError;
     use crate::cache_partition::{
         CatCapabilities, CatEnforcement, CatPlan, CatRequest, ClosMasks, ClosMember, ClosRequest,
         ColourPlan, ColourRequest, Criticality, LlcGeometry, WayMask,
     };
-    use crate::memguard::{CoreBudget, CoreRegulator, MemGuardConfig, Regulation};
+    use crate::memguard::{
+        CoreBudget, CoreMonitor, CoreRegulator, MemGuardConfig, PmuSupport, Regulation,
+    };
     use crate::multicore::{CoreBinding, CoreMask, CoreWindow, MultiCoreSchedule};
     use crate::partition::PartitionId;
 
@@ -427,5 +430,142 @@ mod rt_m8_1 {
             assert!(u128::from(pre) < span);
             assert_eq!(span - u128::from(pre), u128::from(r.remaining().max(1)));
         }
+    }
+
+    fn any_pmu() -> PmuSupport {
+        let counter_bits: u32 = kani::any();
+        match kani::any::<u8>() % 3 {
+            0 => PmuSupport::Unavailable,
+            1 => PmuSupport::CountOnly { counter_bits },
+            _ => PmuSupport::Overflow { counter_bits },
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn kani_memguard_monitor_arms_only_on_usable_pmu() {
+        let budget = CoreBudget {
+            budget: kani::any(),
+            regulated: kani::any(),
+        };
+        let pmu = any_pmu();
+        let Ok(cfg) = MemGuardConfig::new(kani::any(), u64::MAX, &[budget]) else {
+            return;
+        };
+        if let Ok(m) = CoreMonitor::arm(&cfg, 0, pmu, kani::any()) {
+            let bits = match pmu {
+                PmuSupport::Unavailable => panic!("armed without a counter"),
+                PmuSupport::CountOnly { counter_bits } => {
+                    assert!(!budget.regulated);
+                    counter_bits
+                }
+                PmuSupport::Overflow { counter_bits } => counter_bits,
+            };
+            assert!(bits >= 1 && bits <= 64);
+            assert!(m.may_dispatch_best_effort());
+            assert_eq!(m.stats().used, 0);
+        } else if pmu == PmuSupport::Unavailable {
+            assert_eq!(
+                CoreMonitor::arm(&cfg, 0, pmu, 0),
+                Err(RtError::MemGuardUnavailable)
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn kani_memguard_monitor_counts_across_a_wrap() {
+        let budget: u64 = kani::any();
+        let bits: u32 = kani::any();
+        let pmu = PmuSupport::Overflow { counter_bits: bits };
+        let regulated = CoreBudget {
+            budget,
+            regulated: true,
+        };
+        let Ok(cfg) = MemGuardConfig::new(1, u64::MAX, &[regulated]) else {
+            return;
+        };
+        let Ok(mut m) = CoreMonitor::arm(&cfg, 0, pmu, 0) else {
+            return;
+        };
+        let events: u64 = kani::any();
+        let span = 1u128 << bits;
+        if u128::from(events) >= span {
+            return;
+        }
+        // The counter advances by `events` from its preload and may wrap.
+        let raw = ((u128::from(m.programmed()) + u128::from(events)) & (span - 1)) as u64;
+        assert_eq!(m.delta(raw), events);
+        let res = m.read(raw);
+        assert_eq!(m.stats().used, events);
+        assert_eq!(res == Regulation::Throttled, events >= budget);
+        assert_eq!(m.may_dispatch_best_effort(), events < budget);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn kani_memguard_monitor_throttles_until_period_boundary() {
+        // Times are bounded to 8 bits so CBMC can solve the period division.
+        let budget: u64 = kani::any();
+        let period: u64 = kani::any::<u64>() & 0xff;
+        let start: u64 = kani::any::<u64>() & 0xff;
+        let regulated = CoreBudget {
+            budget,
+            regulated: true,
+        };
+        let Ok(cfg) = MemGuardConfig::new(period, u64::MAX, &[regulated]) else {
+            return;
+        };
+        let pmu = PmuSupport::Overflow { counter_bits: 64 };
+        let Ok(mut m) = CoreMonitor::arm(&cfg, 0, pmu, start) else {
+            return;
+        };
+        assert_eq!(m.overflow(kani::any()), Regulation::Throttled);
+        assert!(!m.may_dispatch_best_effort());
+
+        let now: u64 = kani::any::<u64>() & 0x3ff;
+        let raw: u64 = kani::any();
+        let boundary = u128::from(start) + u128::from(period);
+        match m.tick(now, raw) {
+            None => {
+                assert!(u128::from(now) < boundary);
+                assert!(!m.may_dispatch_best_effort());
+                assert_eq!(m.period_start_ns(), start);
+            }
+            Some(reload) => {
+                assert!(u128::from(now) >= boundary);
+                assert_eq!(reload, m.programmed());
+                assert!(m.may_dispatch_best_effort());
+                assert_eq!(m.stats().used, 0);
+                // The new period contains `now`, so a second tick at `now` is a no-op.
+                let s = m.period_start_ns();
+                assert!(s <= now && u128::from(now) < u128::from(s) + u128::from(period));
+                assert!(s > start && (s - start) % period == 0);
+                assert_eq!(m.tick(now, m.programmed()), None);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn kani_memguard_monitor_only_core_is_never_throttled() {
+        let budget: u64 = kani::any();
+        let monitor = CoreBudget {
+            budget,
+            regulated: false,
+        };
+        let Ok(cfg) = MemGuardConfig::new(1, u64::MAX, &[monitor]) else {
+            return;
+        };
+        let pmu = PmuSupport::CountOnly { counter_bits: 64 };
+        let Ok(mut m) = CoreMonitor::arm(&cfg, 0, pmu, 0) else {
+            return;
+        };
+        let a = m.overflow(kani::any());
+        let b = m.read(kani::any());
+        assert!(a != Regulation::Throttled && b != Regulation::Throttled);
+        assert!(m.may_dispatch_best_effort());
+        assert!(m.stats().overruns <= 1);
+        assert_eq!(m.stats().throttles, 0);
     }
 }

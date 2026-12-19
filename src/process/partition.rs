@@ -150,7 +150,9 @@ fn map_rt_err(err: RtError) -> KernelError {
         RtError::CrossPartitionDenied | RtError::Quarantined => KernelError::NotPermitted,
         RtError::BandwidthExceeded => KernelError::InUse,
         RtError::CacheIsolationViolated | RtError::ClosMaskConflict => KernelError::InUse,
-        RtError::CacheIsolationUnenforceable => KernelError::OpNotSupported,
+        RtError::CacheIsolationUnenforceable | RtError::MemGuardUnavailable => {
+            KernelError::OpNotSupported
+        }
         _ => KernelError::InvalidValue,
     }
 }

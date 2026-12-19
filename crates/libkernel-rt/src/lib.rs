@@ -64,6 +64,9 @@ pub enum RtError {
     ClosMaskConflict,
     /// The platform cannot enforce the requested cache allocation.
     CacheIsolationUnenforceable,
+    /// The core's PMU cannot count memory traffic, or cannot interrupt on
+    /// overflow for a regulated core, so MemGuard cannot be enforced.
+    MemGuardUnavailable,
 }
 
 #[cfg(test)]

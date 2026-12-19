@@ -123,7 +123,9 @@ mod rt_m8_1 {
         CatCapabilities, CatEnforcement, ClosMasks, ClosMember, ClosRequest, ColourPlan,
         ColourRequest, Criticality, LlcGeometry,
     };
-    use crate::memguard::{CoreBudget, CoreRegulator, MemGuardConfig, Regulation};
+    use crate::memguard::{
+        CoreBudget, CoreMonitor, CoreRegulator, MemGuardConfig, PmuSupport, Regulation,
+    };
     use crate::multicore::{
         BarrierArrival, CoreBinding, CoreMask, CoreWindow, MifBarrier, MultiCoreSchedule,
     };
@@ -253,6 +255,56 @@ mod rt_m8_1 {
                 r.replenish();
             }
             prop_assert_eq!(r.overruns(), expected);
+        }
+
+        /// Drives a regulated core's monitor with a narrow, wrapping counter
+        /// across ticks and checks it against a reference count of events.
+        #[test]
+        fn memguard_monitor_matches_reference_across_periods(
+            budget in 1u64..200,
+            steps in proptest::collection::vec((0u64..150, 0u64..400, any::<bool>()), 1..40),
+        ) {
+            let period = 100u64;
+            let cfg = MemGuardConfig::new(period, budget, &[CoreBudget { budget, regulated: true }]).unwrap();
+            let pmu = PmuSupport::Overflow { counter_bits: 8 };
+            let mut m = CoreMonitor::arm(&cfg, 0, pmu, 0).unwrap();
+            let mask = 0xffu64;
+            let mut raw = m.programmed();
+            let mut used = 0u64;
+            let mut throttled = false;
+            let mut now = 0u64;
+            let mut period_start = 0u64;
+            let mut periods = 0u64;
+            for (events, advance, overflow) in steps {
+                // At most one wrap between readings.
+                raw = (raw + events.min(mask)) & mask;
+                used += events.min(mask);
+                if overflow {
+                    prop_assert_eq!(m.overflow(raw), Regulation::Throttled);
+                    throttled = true;
+                } else {
+                    let res = m.read(raw);
+                    throttled |= used >= budget;
+                    prop_assert_eq!(res == Regulation::Throttled, throttled);
+                }
+                prop_assert_eq!(m.stats().used, used);
+                prop_assert_eq!(m.may_dispatch_best_effort(), !throttled);
+                now += advance;
+                let replenished = m.tick(now, raw);
+                if now - period_start >= period {
+                    prop_assert_eq!(replenished, Some(m.programmed()));
+                    period_start = now - (now - period_start) % period;
+                    periods += 1;
+                    used = 0;
+                    throttled = false;
+                    raw = m.programmed();
+                } else {
+                    prop_assert_eq!(replenished, None);
+                }
+                prop_assert_eq!(m.period_start_ns(), period_start);
+                prop_assert_eq!(m.stats().periods, periods);
+                prop_assert_eq!(m.may_dispatch_best_effort(), !throttled);
+            }
         }
 
         /// Replays random QoS calls through `ClosMasks` the way the kernel does

@@ -2,9 +2,9 @@
   "$comment": "Proof-hygiene ratchet. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Counts only go up; every approved escape needs a justification.",
   "counts": {
     "verus_proof_fns": 153,
-    "kani_harnesses": 191,
+    "kani_harnesses": 195,
     "loom_tests": 39,
-    "miri_tests": 706,
+    "miri_tests": 711,
     "miri_doctests": 21
   },
   "approved_escapes": [
