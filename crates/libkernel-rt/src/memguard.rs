@@ -18,10 +18,15 @@
 
 use crate::RtError;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 /// Maximum number of cores a [`MemGuardConfig`] covers.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_MEMGUARD_CORES: usize = 32;
 
 /// Per-core MemGuard budget.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CoreBudget {
     /// Memory transactions allowed per regulation period.
@@ -31,6 +36,7 @@ pub struct CoreBudget {
 }
 
 /// Validated MemGuard configuration.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemGuardConfig {
     period_ns: u64,
@@ -39,10 +45,68 @@ pub struct MemGuardConfig {
     num_cores: usize,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl MemGuardConfig {
+        pub closed spec fn spec_wf(self) -> bool {
+            self.num_cores <= MAX_MEMGUARD_CORES
+        }
+
+        pub closed spec fn spec_view(self) -> crate::SpecMemGuardConfig {
+            crate::SpecMemGuardConfig {
+                period_ns: self.period_ns,
+                guaranteed: self.guaranteed,
+                cores: self.cores@.take(self.num_cores as int),
+            }
+        }
+    }
+
+    pub open spec fn spec_sum_loop_inv(
+        period_ns: u64,
+        budgets: &[CoreBudget],
+        i: usize,
+        total: u64,
+    ) -> bool {
+        &&& period_ns > 0
+        &&& budgets.len() > 0
+        &&& i <= budgets.len()
+        &&& budgets.len() <= MAX_MEMGUARD_CORES
+        &&& total as nat == crate::spec_sum(crate::spec_budget_nats(budgets@.take(i as int)))
+        &&& crate::spec_budgets_prefix_ok(budgets@, i as int)
+    }
+
+    pub open spec fn spec_copy_loop_inv(
+        cores: &[CoreBudget; MAX_MEMGUARD_CORES],
+        budgets: &[CoreBudget],
+        j: usize,
+    ) -> bool {
+        &&& j <= budgets.len()
+        &&& budgets.len() <= MAX_MEMGUARD_CORES
+        &&& cores@.take(j as int) =~= budgets@.take(j as int)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl MemGuardConfig {
     /// Validates per-core budgets against `guaranteed` transactions per `period_ns`.
     ///
     /// Fails with `BandwidthExceeded` if the budgets sum above `guaranteed`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures
+            match ret {
+                Ok(cfg) => {
+                    &&& crate::spec_config_valid(period_ns, guaranteed, budgets@)
+                    &&& cfg.spec_wf()
+                    &&& cfg.spec_view().period_ns == period_ns
+                    &&& cfg.spec_view().guaranteed == guaranteed
+                    &&& cfg.spec_view().cores == budgets@
+                },
+                Err(e) => {
+                    &&& !crate::spec_config_valid(period_ns, guaranteed, budgets@)
+                    &&& e == crate::spec_config_error(period_ns, guaranteed, budgets@)
+                },
+            }
+    ))]
     pub fn new(period_ns: u64, guaranteed: u64, budgets: &[CoreBudget]) -> Result<Self, RtError> {
         if period_ns == 0 || budgets.is_empty() {
             return Err(RtError::InvalidSchedule);
@@ -51,19 +115,79 @@ impl MemGuardConfig {
             return Err(RtError::CapacityExceeded);
         }
         let mut total: u64 = 0;
-        for b in budgets {
+        let mut i: usize = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(budgets@.take(0int) =~= Seq::empty());
+        }
+        while i < budgets.len() {
+            #[cfg(verus_keep_ghost)]
+            invariant(spec_sum_loop_inv(period_ns, budgets, i, total));
+            #[cfg(verus_keep_ghost)]
+            decreases(budgets.len() - i);
+            let b = budgets[i];
             if b.regulated && b.budget == 0 {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    crate::lemma_prefix_sum_fits(budgets@, i as int);
+                    crate::lemma_config_error_at_skip(budgets@, 0, i as int);
+                }
                 return Err(RtError::InvalidSchedule);
             }
-            total = total
-                .checked_add(b.budget)
-                .ok_or(RtError::BandwidthExceeded)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                crate::lemma_budget_nats_take_snoc(budgets@, i as int);
+            }
+            total = match total.checked_add(b.budget) {
+                Some(t) => t,
+                None => {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        crate::lemma_prefix_sum_fits(budgets@, i as int);
+                        crate::lemma_config_error_at_skip(budgets@, 0, i as int);
+                        crate::lemma_sum_mono_take(budgets@, (i + 1) as int, budgets.len() as int);
+                        assert(budgets@.take(budgets.len() as int) =~= budgets@);
+                        assert(crate::spec_config_error_at(budgets@, i as int) == RtError::BandwidthExceeded);
+                    }
+                    return Err(RtError::BandwidthExceeded);
+                }
+            };
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(budgets@.take(budgets.len() as int) =~= budgets@);
         }
         if total > guaranteed {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                crate::lemma_prefix_sum_fits(budgets@, budgets.len() as int);
+                crate::lemma_config_error_at_skip(budgets@, 0, budgets.len() as int);
+            }
             return Err(RtError::BandwidthExceeded);
         }
         let mut cores = [CoreBudget::default(); MAX_MEMGUARD_CORES];
-        cores[..budgets.len()].copy_from_slice(budgets);
+        let mut j: usize = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(cores@.take(0int) =~= budgets@.take(0int));
+        }
+        while j < budgets.len() {
+            #[cfg(verus_keep_ghost)]
+            invariant(spec_copy_loop_inv(&cores, budgets, j));
+            #[cfg(verus_keep_ghost)]
+            decreases(budgets.len() - j);
+            cores[j] = budgets[j];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(cores@.take((j + 1) as int) =~= budgets@.take((j + 1) as int));
+            }
+            j += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(cores@.take(budgets.len() as int) =~= budgets@);
+        }
         Ok(Self {
             period_ns,
             guaranteed,
@@ -74,29 +198,52 @@ impl MemGuardConfig {
 
     /// Regulation period in nanoseconds.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == self.spec_view().period_ns))]
     pub const fn period_ns(&self) -> u64 {
         self.period_ns
     }
 
     /// Guaranteed transactions per period.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == self.spec_view().guaranteed))]
     pub const fn guaranteed(&self) -> u64 {
         self.guaranteed
     }
 
     /// Validated per-core budgets.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        requires self.spec_wf(),
+        ensures ret@ == self.spec_view().cores,
+    ))]
     pub fn budgets(&self) -> &[CoreBudget] {
         &self.cores[..self.num_cores]
     }
 
     /// Regulator for `core`, or `None` if out of range.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        requires self.spec_wf(),
+        ensures
+            match ret {
+                Some(r) => core < self.spec_view().cores.len()
+                    && r.spec_view() == crate::spec_mon_new(
+                        self.spec_view().cores[core as int].budget,
+                        self.spec_view().cores[core as int].regulated,
+                    ),
+                None => core >= self.spec_view().cores.len(),
+            }
+    ))]
     pub fn regulator(&self, core: usize) -> Option<CoreRegulator> {
-        self.budgets().get(core).map(|b| CoreRegulator::new(*b))
+        if core < self.num_cores {
+            Some(CoreRegulator::new(self.cores[core]))
+        } else {
+            None
+        }
     }
 }
 
 /// Regulation state reported after accounting.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Regulation {
     /// The core may keep running.
@@ -108,6 +255,7 @@ pub enum Regulation {
 }
 
 /// Per-core MemGuard state, owned by the core it regulates.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreRegulator {
     budget: CoreBudget,
@@ -117,8 +265,28 @@ pub struct CoreRegulator {
     overruns: u64,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl CoreRegulator {
+        pub closed spec fn spec_view(self) -> crate::SpecMonRegulator {
+            crate::SpecMonRegulator {
+                budget: self.budget.budget,
+                regulated: self.budget.regulated,
+                used: self.used,
+                throttled: self.throttled,
+                overrun_this_period: self.overrun_this_period,
+                overruns: self.overruns,
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CoreRegulator {
     /// Creates a regulator at the start of a period.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures ret.spec_view() == crate::spec_mon_new(budget.budget, budget.regulated)
+    ))]
     pub const fn new(budget: CoreBudget) -> Self {
         Self {
             budget,
@@ -131,24 +299,30 @@ impl CoreRegulator {
 
     /// Transactions counted so far this period.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == self.spec_view().used))]
     pub const fn used(&self) -> u64 {
         self.used
     }
 
     /// Whether the core is throttled.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == self.spec_view().throttled))]
     pub const fn is_throttled(&self) -> bool {
         self.throttled
     }
 
     /// Periods in which a monitor-only core exceeded its budget.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == self.spec_view().overruns))]
     pub const fn overruns(&self) -> u64 {
         self.overruns
     }
 
     /// Remaining transactions before throttling (or overrun reporting).
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures ret == crate::spec_mon_remaining(self.spec_view())
+    ))]
     pub const fn remaining(&self) -> u64 {
         self.budget.budget.saturating_sub(self.used)
     }
@@ -158,6 +332,11 @@ impl CoreRegulator {
     /// A regulated core is throttled once its usage reaches the budget. A
     /// monitor-only core is reported once usage exceeds the budget, counting at
     /// most one overrun per period.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures
+            final(self).spec_view() == crate::spec_mon_account_res(old(self).spec_view(), delta).0,
+            ret == crate::spec_mon_account_res(old(self).spec_view(), delta).1,
+    ))]
     pub fn account(&mut self, delta: u64) -> Regulation {
         self.used = self.used.saturating_add(delta);
         if self.budget.regulated {
@@ -181,6 +360,9 @@ impl CoreRegulator {
     }
 
     /// Starts a new period: clears usage and lifts throttling.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self).spec_view() == crate::spec_mon_replenish(old(self).spec_view())
+    ))]
     pub fn replenish(&mut self) {
         self.used = 0;
         self.throttled = false;
@@ -189,6 +371,9 @@ impl CoreRegulator {
 
     /// Throttles a regulated core regardless of counted usage; a monitor-only
     /// core is left running.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self).spec_view() == crate::spec_mon_force_throttle(old(self).spec_view())
+    ))]
     fn force_throttle(&mut self) {
         if self.budget.regulated {
             self.throttled = true;
@@ -199,6 +384,9 @@ impl CoreRegulator {
     ///
     /// Returns `None` for a zero or oversized counter width, or a remaining budget
     /// the counter cannot represent.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures ret == crate::spec_overflow_preload(self.spec_view(), counter_bits)
+    ))]
     pub fn overflow_preload(&self, counter_bits: u32) -> Option<u64> {
         if counter_bits == 0 || counter_bits > 64 {
             return None;
@@ -213,6 +401,7 @@ impl CoreRegulator {
 }
 
 /// What a core's PMU offers MemGuard.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PmuSupport {
     /// No counter can count a memory-access event.
@@ -230,6 +419,7 @@ pub enum PmuSupport {
 }
 
 /// Per-core MemGuard figures for reporting.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemGuardStats {
     /// Admitted budget and whether the core is regulated.
@@ -256,6 +446,7 @@ pub struct MemGuardStats {
 /// width, so one wrap between readings is counted correctly; more than one
 /// whole wrap between readings is not, so a monitor-only core must be read at
 /// least once per `2^counter_bits` events.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreMonitor {
     regulator: CoreRegulator,
@@ -269,6 +460,26 @@ pub struct CoreMonitor {
     missed_periods: u64,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl CoreMonitor {
+        pub closed spec fn spec_view(self) -> crate::SpecMonitor {
+            crate::SpecMonitor {
+                regulator: self.regulator.spec_view(),
+                counter_mask: self.counter_mask,
+                reload: self.reload,
+                last_raw: self.last_raw,
+                period_ns: self.period_ns,
+                period_start_ns: self.period_start_ns,
+                throttles: self.throttles,
+                periods: self.periods,
+                missed_periods: self.missed_periods,
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl CoreMonitor {
     /// Arms the monitor for `core` of `cfg`, with the first period starting at `now_ns`.
     ///
@@ -276,13 +487,28 @@ impl CoreMonitor {
     /// count, when a regulated core's PMU cannot interrupt on overflow, or when
     /// the counter is too narrow to hold the core's budget. Fails with
     /// [`RtError::InvalidCoreBinding`] for a core outside `cfg`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        requires
+            cfg.spec_wf(),
+            cfg.spec_view().period_ns > 0,
+        ensures
+            match ret {
+                Ok(m) => crate::spec_arm(cfg.spec_view(), core as int, pmu, now_ns)
+                    == Ok(m.spec_view())
+                    && crate::spec_monitor_wf(m.spec_view()),
+                Err(e) => crate::spec_arm(cfg.spec_view(), core as int, pmu, now_ns) == Err(e),
+            }
+    ))]
     pub fn arm(
         cfg: &MemGuardConfig,
         core: usize,
         pmu: PmuSupport,
         now_ns: u64,
     ) -> Result<Self, RtError> {
-        let regulator = cfg.regulator(core).ok_or(RtError::InvalidCoreBinding)?;
+        let regulator = match cfg.regulator(core) {
+            Some(r) => r,
+            None => return Err(RtError::InvalidCoreBinding),
+        };
         let counter_bits = match pmu {
             PmuSupport::Unavailable => return Err(RtError::MemGuardUnavailable),
             PmuSupport::CountOnly { .. } if regulator.budget.regulated => {
@@ -292,12 +518,18 @@ impl CoreMonitor {
                 counter_bits
             }
         };
-        let reload = regulator
-            .overflow_preload(counter_bits)
-            .ok_or(RtError::MemGuardUnavailable)?;
+        let reload = match regulator.overflow_preload(counter_bits) {
+            Some(pre) => pre,
+            None => return Err(RtError::MemGuardUnavailable),
+        };
+        let counter_mask = u64::MAX >> (64 - counter_bits);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            crate::lemma_preload_fits_mask(reload, regulator.spec_view(), counter_bits);
+        }
         Ok(Self {
             regulator,
-            counter_mask: u64::MAX >> (64 - counter_bits),
+            counter_mask,
             reload,
             last_raw: reload,
             period_ns: cfg.period_ns(),
@@ -310,31 +542,48 @@ impl CoreMonitor {
 
     /// Value the counter was last programmed with.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == self.spec_view().reload))]
     pub const fn programmed(&self) -> u64 {
         self.reload
     }
 
     /// Start of the current period.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == self.spec_view().period_start_ns))]
     pub const fn period_start_ns(&self) -> u64 {
         self.period_start_ns
     }
 
     /// Whether best-effort work may be dispatched on this core.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret => ensures ret == !self.spec_view().regulator.throttled))]
     pub const fn may_dispatch_best_effort(&self) -> bool {
         !self.regulator.is_throttled()
     }
 
     /// Transactions between the previous reading and `raw`, modulo the counter width.
     #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures ret == crate::spec_delta(raw, self.spec_view().last_raw, self.spec_view().counter_mask)
+    ))]
     pub const fn delta(&self, raw: u64) -> u64 {
         raw.wrapping_sub(self.last_raw) & self.counter_mask
     }
 
     /// Accounts a raw counter reading.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures
+            final(self).spec_view() == crate::spec_read_res(old(self).spec_view(), raw).0,
+            ret == crate::spec_read_res(old(self).spec_view(), raw).1,
+            crate::spec_monitor_wf(old(self).spec_view())
+                ==> crate::spec_monitor_wf(final(self).spec_view()),
+    ))]
     pub fn read(&mut self, raw: u64) -> Regulation {
         let delta = self.delta(raw);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            crate::lemma_and_idempotent(raw, self.counter_mask);
+        }
         self.last_raw = raw & self.counter_mask;
         let was_throttled = self.regulator.is_throttled();
         let res = self.regulator.account(delta);
@@ -347,6 +596,13 @@ impl CoreMonitor {
     /// The counter was preloaded to overflow once the budget is spent, so a
     /// regulated core is throttled even if `raw` under-counts. A monitor-only
     /// core only accounts the reading.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures
+            final(self).spec_view() == crate::spec_overflow_res(old(self).spec_view(), raw).0,
+            ret == crate::spec_overflow_res(old(self).spec_view(), raw).1,
+            crate::spec_monitor_wf(old(self).spec_view())
+                ==> crate::spec_monitor_wf(final(self).spec_view()),
+    ))]
     pub fn overflow(&mut self, raw: u64) -> Regulation {
         let res = self.read(raw);
         if !self.regulator.budget.regulated {
@@ -363,11 +619,23 @@ impl CoreMonitor {
     /// Replenishment skips any whole periods that passed unnoticed and returns
     /// the value to program into the counter. Before the boundary, or if the
     /// clock reads earlier than the period start, nothing is replenished.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        requires old(self).spec_view().period_ns > 0,
+        ensures
+            final(self).spec_view() == crate::spec_tick_res(old(self).spec_view(), now_ns, raw).0,
+            ret == crate::spec_tick_res(old(self).spec_view(), now_ns, raw).1,
+            crate::spec_monitor_wf(old(self).spec_view())
+                ==> crate::spec_monitor_wf(final(self).spec_view()),
+    ))]
     pub fn tick(&mut self, now_ns: u64, raw: u64) -> Option<u64> {
         self.read(raw);
         let elapsed = now_ns.saturating_sub(self.period_start_ns) / self.period_ns;
         if elapsed == 0 {
             return None;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            crate::lemma_elapsed_mul_fits(now_ns, self.period_start_ns, self.period_ns);
         }
         // `elapsed * period_ns <= now_ns - period_start_ns`, so neither step overflows.
         self.period_start_ns += elapsed * self.period_ns;
@@ -379,6 +647,9 @@ impl CoreMonitor {
     }
 
     /// Current figures for reporting.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+        ensures ret == crate::spec_stats(self.spec_view())
+    ))]
     pub const fn stats(&self) -> MemGuardStats {
         MemGuardStats {
             budget: self.regulator.budget,
@@ -391,6 +662,22 @@ impl CoreMonitor {
         }
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures
+            final(self).regulator == old(self).regulator,
+            final(self).counter_mask == old(self).counter_mask,
+            final(self).reload == old(self).reload,
+            final(self).last_raw == old(self).last_raw,
+            final(self).period_ns == old(self).period_ns,
+            final(self).period_start_ns == old(self).period_start_ns,
+            final(self).periods == old(self).periods,
+            final(self).missed_periods == old(self).missed_periods,
+            final(self).throttles == crate::spec_note_throttle(
+                old(self).throttles,
+                was_throttled,
+                old(self).regulator.spec_view().throttled,
+            ),
+    ))]
     fn note_throttle(&mut self, was_throttled: bool) {
         if !was_throttled && self.regulator.is_throttled() {
             self.throttles = self.throttles.saturating_add(1);

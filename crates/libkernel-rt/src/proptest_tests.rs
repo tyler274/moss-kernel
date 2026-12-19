@@ -307,6 +307,183 @@ mod rt_m8_1 {
             }
         }
 
+        /// Stateful refinement check mirroring `formal/verus/rt_multicore_isolation.rs`
+        /// (`SpecMonitor` / `spec_read_res` / `spec_overflow_res` / `spec_tick_res`)
+        /// across arbitrary command sequences for both regulated and monitor-only cores.
+        #[test]
+        fn memguard_monitor_refines_spec_model(
+            regulated: bool,
+            budget in 0u64..10_000,
+            period_ns in 1u64..1_000,
+            start_ns in any::<u64>(),
+            bits in 0u32..68,
+            count_only: bool,
+            cmds in proptest::collection::vec(
+                (0u8..3, any::<u64>(), any::<i64>()),
+                1..64,
+            ),
+        ) {
+            let budget = if regulated { budget.max(1) } else { budget };
+            let core_budget = CoreBudget { budget, regulated };
+            let cfg = MemGuardConfig::new(period_ns, budget, &[core_budget]).unwrap();
+            let pmu = if count_only {
+                PmuSupport::CountOnly { counter_bits: bits }
+            } else {
+                PmuSupport::Overflow { counter_bits: bits }
+            };
+            let reg_model = CoreRegulator::new(core_budget);
+            let expected_preload = if bits == 0 || bits > 64 {
+                None
+            } else {
+                let rem = u128::from(budget.max(1));
+                let span = 1u128 << bits;
+                if rem > span {
+                    None
+                } else {
+                    Some((span - rem) as u64)
+                }
+            };
+            prop_assert_eq!(reg_model.overflow_preload(bits), expected_preload);
+
+            let armed = CoreMonitor::arm(&cfg, 0, pmu, start_ns);
+            let should_arm = !(count_only && regulated) && expected_preload.is_some();
+            prop_assert_eq!(armed.is_ok(), should_arm);
+            let Ok(mut m) = armed else {
+                prop_assert_eq!(armed, Err(crate::RtError::MemGuardUnavailable));
+                return Ok(());
+            };
+
+            let mask = u64::MAX >> (64 - bits);
+            let reload = expected_preload.unwrap();
+            let mut s_used = 0u64;
+            let mut s_throttled = false;
+            let mut s_overrun_this_period = false;
+            let mut s_overruns = 0u64;
+            let mut s_throttles = 0u64;
+            let mut s_periods = 0u64;
+            let mut s_missed = 0u64;
+            let mut s_last_raw = reload;
+            let mut s_period_start = start_ns;
+            let mut now_cursor = start_ns;
+
+            let step_read = |raw: u64,
+                             s_used: &mut u64,
+                             s_throttled: &mut bool,
+                             s_overrun_this_period: &mut bool,
+                             s_overruns: &mut u64,
+                             s_throttles: &mut u64,
+                             s_last_raw: &mut u64| {
+                let delta = raw.wrapping_sub(*s_last_raw) & mask;
+                *s_last_raw = raw & mask;
+                let was_throttled = *s_throttled;
+                *s_used = s_used.saturating_add(delta);
+                let res = if regulated {
+                    if *s_used >= budget {
+                        *s_throttled = true;
+                    }
+                    if *s_throttled { Regulation::Throttled } else { Regulation::Running }
+                } else if *s_used <= budget {
+                    Regulation::Running
+                } else {
+                    if !*s_overrun_this_period {
+                        *s_overrun_this_period = true;
+                        *s_overruns = s_overruns.saturating_add(1);
+                    }
+                    Regulation::Overrun
+                };
+                if !was_throttled && *s_throttled {
+                    *s_throttles = s_throttles.saturating_add(1);
+                }
+                res
+            };
+
+            for (op, raw, dt) in cmds {
+                prop_assert_eq!(m.delta(raw), raw.wrapping_sub(s_last_raw) & mask);
+                match op {
+                    0 => {
+                        let expected = step_read(
+                            raw,
+                            &mut s_used,
+                            &mut s_throttled,
+                            &mut s_overrun_this_period,
+                            &mut s_overruns,
+                            &mut s_throttles,
+                            &mut s_last_raw,
+                        );
+                        prop_assert_eq!(m.read(raw), expected);
+                    }
+                    1 => {
+                        let res = step_read(
+                            raw,
+                            &mut s_used,
+                            &mut s_throttled,
+                            &mut s_overrun_this_period,
+                            &mut s_overruns,
+                            &mut s_throttles,
+                            &mut s_last_raw,
+                        );
+                        let expected = if !regulated {
+                            res
+                        } else {
+                            let was_throttled = s_throttled;
+                            s_throttled = true;
+                            if !was_throttled {
+                                s_throttles = s_throttles.saturating_add(1);
+                            }
+                            Regulation::Throttled
+                        };
+                        prop_assert_eq!(m.overflow(raw), expected);
+                    }
+                    _ => {
+                        let now = if dt >= 0 {
+                            now_cursor.saturating_add(dt as u64)
+                        } else {
+                            now_cursor.saturating_sub(dt.unsigned_abs())
+                        };
+                        now_cursor = now;
+                        let _ = step_read(
+                            raw,
+                            &mut s_used,
+                            &mut s_throttled,
+                            &mut s_overrun_this_period,
+                            &mut s_overruns,
+                            &mut s_throttles,
+                            &mut s_last_raw,
+                        );
+                        let elapsed = now.saturating_sub(s_period_start) / period_ns;
+                        let expected = if elapsed == 0 {
+                            None
+                        } else {
+                            s_period_start += elapsed * period_ns;
+                            s_missed = s_missed.saturating_add(elapsed - 1);
+                            s_periods = s_periods.saturating_add(1);
+                            s_used = 0;
+                            s_throttled = false;
+                            s_overrun_this_period = false;
+                            s_last_raw = reload;
+                            Some(reload)
+                        };
+                        prop_assert_eq!(m.tick(now, raw), expected);
+                    }
+                }
+                prop_assert_eq!(m.programmed(), reload);
+                prop_assert_eq!(m.period_start_ns(), s_period_start);
+                prop_assert_eq!(m.may_dispatch_best_effort(), !s_throttled);
+                if !regulated {
+                    prop_assert!(!s_throttled);
+                    prop_assert_eq!(s_throttles, 0);
+                }
+                let st = m.stats();
+                prop_assert_eq!(st.budget, core_budget);
+                prop_assert_eq!(st.used, s_used);
+                prop_assert_eq!(st.throttled, s_throttled);
+                prop_assert_eq!(st.throttles, s_throttles);
+                prop_assert_eq!(st.overruns, s_overruns);
+                prop_assert_eq!(st.periods, s_periods);
+                prop_assert_eq!(st.missed_periods, s_missed);
+            }
+        }
+
         /// Replays random QoS calls through `ClosMasks` the way the kernel does
         /// (admit, then record what was programmed) and checks after every step
         /// that no safety CLOS shares a way with CLOS 0 or any other used CLOS.

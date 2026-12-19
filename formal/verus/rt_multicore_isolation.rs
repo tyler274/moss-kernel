@@ -1,5 +1,18 @@
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtError {
+    InvalidSchedule,
+    CapacityExceeded,
+    BandwidthExceeded,
+    InvalidCoreBinding,
+    MemGuardUnavailable,
+}
+
+#[path = "../../crates/libkernel-rt/src/memguard.rs"]
+pub mod memguard;
+
 verus! {
 
 // RT-M8.1 (AMC 20-193) multi-core isolation model mirroring
@@ -232,12 +245,11 @@ pub proof fn lemma_throttled_iff_budget_consumed(r: SpecRegulator, deltas: Seq<n
     }
 }
 
-// Faithful 64-bit spec of `CoreRegulator::{account,replenish,force_throttle}`
-// and `CoreMonitor::{delta,read,overflow,tick}` in
-// `crates/libkernel-rt/src/memguard.rs`. The functions below copy those
-// operations, including saturating usage, wrapping counter arithmetic and
-// the period-boundary refill. They are not a Verus refinement of the exec
-// methods; `memguard.rs` is unchanged.
+// Machine-checked 64-bit specification and refinement for
+// `crates/libkernel-rt/src/memguard.rs` (`MemGuardConfig`, `CoreRegulator`,
+// and `CoreMonitor`). The production module above is verified directly via
+// `#[path = "../../crates/libkernel-rt/src/memguard.rs"]` and `verus_spec`
+// contracts against the pure specification functions below.
 
 pub open spec fn spec_u64_max() -> nat {
     0xffff_ffff_ffff_ffffnat
@@ -265,32 +277,249 @@ pub open spec fn spec_advance(last_raw: u64, events: u64, mask: u64) -> u64 {
     last_raw.wrapping_add(events) & mask
 }
 
+pub struct SpecMemGuardConfig {
+    pub period_ns: u64,
+    pub guaranteed: u64,
+    pub cores: Seq<memguard::CoreBudget>,
+}
+
+pub open spec fn spec_budget_nats(budgets: Seq<memguard::CoreBudget>) -> Seq<nat> {
+    Seq::new(budgets.len(), |i: int| budgets[i].budget as nat)
+}
+
+pub open spec fn spec_budgets_prefix_ok(budgets: Seq<memguard::CoreBudget>, n: int) -> bool {
+    forall|i: int| 0 <= i < n ==> (#[trigger] budgets[i]).regulated ==> budgets[i].budget > 0
+}
+
+pub proof fn lemma_budget_nats_take_snoc(budgets: Seq<memguard::CoreBudget>, i: int)
+    requires
+        0 <= i < budgets.len(),
+    ensures
+        spec_sum(spec_budget_nats(budgets.take(i + 1)))
+            == budgets[i].budget as nat + spec_sum(spec_budget_nats(budgets.take(i))),
+{
+    let n1 = spec_budget_nats(budgets.take(i + 1));
+    let n0 = spec_budget_nats(budgets.take(i));
+    assert(n1.len() == i + 1);
+    assert(n1.last() == budgets[i].budget as nat);
+    assert(n1.drop_last() =~= n0);
+}
+
+pub proof fn lemma_config_error_at_skip(
+    budgets: Seq<memguard::CoreBudget>,
+    start: int,
+    i: int,
+)
+    requires
+        0 <= start <= i <= budgets.len(),
+        forall|k: int| start <= k < i ==> !(#[trigger] budgets[k]).regulated || budgets[k].budget > 0,
+        forall|k: int| start <= k < i ==> spec_sum(spec_budget_nats(#[trigger] budgets.take(k + 1))) <= u64::MAX as nat,
+    ensures
+        spec_config_error_at(budgets, start) == spec_config_error_at(budgets, i),
+    decreases i - start,
+{
+    if start < i {
+        assert(budgets.take(start + 1) == budgets.take(start + 1));
+        lemma_config_error_at_skip(budgets, start + 1, i);
+    }
+}
+
+pub proof fn lemma_sum_mono_take(budgets: Seq<memguard::CoreBudget>, k: int, n: int)
+    requires
+        0 <= k <= n <= budgets.len(),
+    ensures
+        spec_sum(spec_budget_nats(budgets.take(k))) <= spec_sum(spec_budget_nats(budgets.take(n))),
+    decreases n - k,
+{
+    if k < n {
+        lemma_budget_nats_take_snoc(budgets, n - 1);
+        lemma_sum_mono_take(budgets, k, n - 1);
+    }
+}
+
+pub proof fn lemma_prefix_sum_fits(budgets: Seq<memguard::CoreBudget>, n: int)
+    requires
+        0 <= n <= budgets.len(),
+        spec_sum(spec_budget_nats(budgets.take(n))) <= u64::MAX as nat,
+    ensures
+        forall|k: int| 0 <= k < n ==> spec_sum(spec_budget_nats(#[trigger] budgets.take(k + 1))) <= u64::MAX as nat,
+{
+    assert forall|k: int| 0 <= k < n implies spec_sum(spec_budget_nats(#[trigger] budgets.take(k + 1))) <= u64::MAX as nat by {
+        lemma_sum_mono_take(budgets, k + 1, n);
+    };
+}
+
+pub proof fn lemma_and_idempotent(v: u64, mask: u64)
+    ensures
+        (v & mask) & mask == (v & mask),
+{
+    assert((v & mask) & mask == (v & mask)) by (bit_vector);
+}
+
+pub open spec fn spec_config_valid(
+    period_ns: u64,
+    guaranteed: u64,
+    budgets: Seq<memguard::CoreBudget>,
+) -> bool {
+    &&& period_ns > 0
+    &&& budgets.len() > 0
+    &&& budgets.len() <= memguard::MAX_MEMGUARD_CORES
+    &&& spec_budgets_prefix_ok(budgets, budgets.len() as int)
+    &&& spec_sum(spec_budget_nats(budgets)) <= u64::MAX as nat
+    &&& spec_sum(spec_budget_nats(budgets)) <= guaranteed as nat
+}
+
+pub open spec fn spec_config_error_at(
+    budgets: Seq<memguard::CoreBudget>,
+    i: int,
+) -> RtError
+    decreases budgets.len() - i,
+{
+    if i >= budgets.len() {
+        RtError::BandwidthExceeded
+    } else if budgets[i].regulated && budgets[i].budget == 0 {
+        RtError::InvalidSchedule
+    } else if spec_sum(spec_budget_nats(budgets.take(i + 1))) > u64::MAX as nat {
+        RtError::BandwidthExceeded
+    } else {
+        spec_config_error_at(budgets, i + 1)
+    }
+}
+
+pub open spec fn spec_config_error(
+    period_ns: u64,
+    guaranteed: u64,
+    budgets: Seq<memguard::CoreBudget>,
+) -> RtError {
+    if period_ns == 0 || budgets.len() == 0 {
+        RtError::InvalidSchedule
+    } else if budgets.len() > memguard::MAX_MEMGUARD_CORES {
+        RtError::CapacityExceeded
+    } else {
+        spec_config_error_at(budgets, 0)
+    }
+}
+
 pub struct SpecMonRegulator {
     pub budget: u64,
     pub regulated: bool,
     pub used: u64,
     pub throttled: bool,
+    pub overrun_this_period: bool,
+    pub overruns: u64,
+}
+
+pub open spec fn spec_mon_new(budget: u64, regulated: bool) -> SpecMonRegulator {
+    SpecMonRegulator {
+        budget,
+        regulated,
+        used: 0,
+        throttled: false,
+        overrun_this_period: false,
+        overruns: 0,
+    }
+}
+
+pub open spec fn spec_mon_remaining(r: SpecMonRegulator) -> u64 {
+    r.budget.saturating_sub(r.used)
+}
+
+pub open spec fn spec_mon_account_res(
+    r: SpecMonRegulator,
+    delta: u64,
+) -> (SpecMonRegulator, memguard::Regulation) {
+    let used = spec_sat_add(r.used, delta);
+    if r.regulated {
+        let throttled = r.throttled || used >= r.budget;
+        let next = SpecMonRegulator {
+            budget: r.budget,
+            regulated: r.regulated,
+            used,
+            throttled,
+            overrun_this_period: r.overrun_this_period,
+            overruns: r.overruns,
+        };
+        let res = if throttled {
+            memguard::Regulation::Throttled
+        } else {
+            memguard::Regulation::Running
+        };
+        (next, res)
+    } else if used <= r.budget {
+        let next = SpecMonRegulator {
+            budget: r.budget,
+            regulated: r.regulated,
+            used,
+            throttled: r.throttled,
+            overrun_this_period: r.overrun_this_period,
+            overruns: r.overruns,
+        };
+        (next, memguard::Regulation::Running)
+    } else if !r.overrun_this_period {
+        let next = SpecMonRegulator {
+            budget: r.budget,
+            regulated: r.regulated,
+            used,
+            throttled: r.throttled,
+            overrun_this_period: true,
+            overruns: spec_sat_add(r.overruns, 1),
+        };
+        (next, memguard::Regulation::Overrun)
+    } else {
+        let next = SpecMonRegulator {
+            budget: r.budget,
+            regulated: r.regulated,
+            used,
+            throttled: r.throttled,
+            overrun_this_period: r.overrun_this_period,
+            overruns: r.overruns,
+        };
+        (next, memguard::Regulation::Overrun)
+    }
 }
 
 pub open spec fn spec_mon_account(r: SpecMonRegulator, delta: u64) -> SpecMonRegulator {
-    let used = spec_sat_add(r.used, delta);
-    let throttled = if r.regulated {
-        r.throttled || used >= r.budget
-    } else {
-        r.throttled
-    };
-    SpecMonRegulator { budget: r.budget, regulated: r.regulated, used, throttled }
+    spec_mon_account_res(r, delta).0
 }
 
 pub open spec fn spec_mon_replenish(r: SpecMonRegulator) -> SpecMonRegulator {
-    SpecMonRegulator { budget: r.budget, regulated: r.regulated, used: 0, throttled: false }
+    SpecMonRegulator {
+        budget: r.budget,
+        regulated: r.regulated,
+        used: 0,
+        throttled: false,
+        overrun_this_period: false,
+        overruns: r.overruns,
+    }
 }
 
 pub open spec fn spec_mon_force_throttle(r: SpecMonRegulator) -> SpecMonRegulator {
     if r.regulated {
-        SpecMonRegulator { budget: r.budget, regulated: r.regulated, used: r.used, throttled: true }
+        SpecMonRegulator {
+            budget: r.budget,
+            regulated: r.regulated,
+            used: r.used,
+            throttled: true,
+            overrun_this_period: r.overrun_this_period,
+            overruns: r.overruns,
+        }
     } else {
         r
+    }
+}
+
+pub open spec fn spec_overflow_preload(r: SpecMonRegulator, counter_bits: u32) -> Option<u64> {
+    if counter_bits == 0 || counter_bits > 64 {
+        None
+    } else {
+        let rem = spec_mon_remaining(r);
+        let remaining = if rem == 0 { 1u64 } else { rem };
+        let span: u128 = 1u128 << (counter_bits as u128);
+        if (remaining as u128) > span {
+            None
+        } else {
+            Some((span - (remaining as u128)) as u64)
+        }
     }
 }
 
@@ -301,71 +530,197 @@ pub struct SpecMonitor {
     pub last_raw: u64,
     pub period_ns: u64,
     pub period_start_ns: u64,
+    pub throttles: u64,
     pub periods: u64,
     pub missed_periods: u64,
 }
 
-pub open spec fn spec_read(m: SpecMonitor, raw: u64) -> SpecMonitor {
+pub open spec fn spec_monitor_wf(m: SpecMonitor) -> bool {
+    &&& m.period_ns > 0
+    &&& m.reload == (m.reload & m.counter_mask)
+    &&& m.last_raw == (m.last_raw & m.counter_mask)
+    &&& (!m.regulator.regulated ==> !m.regulator.throttled)
+}
+
+pub open spec fn spec_note_throttle(
+    throttles: u64,
+    was_throttled: bool,
+    now_throttled: bool,
+) -> u64 {
+    if !was_throttled && now_throttled {
+        spec_sat_add(throttles, 1)
+    } else {
+        throttles
+    }
+}
+
+pub open spec fn spec_arm(
+    cfg: SpecMemGuardConfig,
+    core: int,
+    pmu: memguard::PmuSupport,
+    now_ns: u64,
+) -> Result<SpecMonitor, RtError> {
+    if core < 0 || core >= cfg.cores.len() {
+        Err(RtError::InvalidCoreBinding)
+    } else {
+        let b = cfg.cores[core];
+        let reg = spec_mon_new(b.budget, b.regulated);
+        match pmu {
+            memguard::PmuSupport::Unavailable => Err(RtError::MemGuardUnavailable),
+            memguard::PmuSupport::CountOnly { .. } if b.regulated => {
+                Err(RtError::MemGuardUnavailable)
+            },
+            memguard::PmuSupport::CountOnly { counter_bits }
+            | memguard::PmuSupport::Overflow { counter_bits } => {
+                match spec_overflow_preload(reg, counter_bits) {
+                    None => Err(RtError::MemGuardUnavailable),
+                    Some(reload) => Ok(SpecMonitor {
+                        regulator: reg,
+                        counter_mask: spec_counter_mask(counter_bits),
+                        reload,
+                        last_raw: reload,
+                        period_ns: cfg.period_ns,
+                        period_start_ns: now_ns,
+                        throttles: 0,
+                        periods: 0,
+                        missed_periods: 0,
+                    }),
+                }
+            },
+        }
+    }
+}
+
+pub open spec fn spec_read_res(m: SpecMonitor, raw: u64) -> (SpecMonitor, memguard::Regulation) {
     let delta = spec_delta(raw, m.last_raw, m.counter_mask);
-    SpecMonitor {
-        regulator: spec_mon_account(m.regulator, delta),
-        counter_mask: m.counter_mask,
-        reload: m.reload,
-        last_raw: raw & m.counter_mask,
-        period_ns: m.period_ns,
-        period_start_ns: m.period_start_ns,
-        periods: m.periods,
-        missed_periods: m.missed_periods,
+    let was_throttled = m.regulator.throttled;
+    let (reg, res) = spec_mon_account_res(m.regulator, delta);
+    let throttles = spec_note_throttle(m.throttles, was_throttled, reg.throttled);
+    (
+        SpecMonitor {
+            regulator: reg,
+            counter_mask: m.counter_mask,
+            reload: m.reload,
+            last_raw: raw & m.counter_mask,
+            period_ns: m.period_ns,
+            period_start_ns: m.period_start_ns,
+            throttles,
+            periods: m.periods,
+            missed_periods: m.missed_periods,
+        },
+        res,
+    )
+}
+
+pub open spec fn spec_read(m: SpecMonitor, raw: u64) -> SpecMonitor {
+    spec_read_res(m, raw).0
+}
+
+pub open spec fn spec_overflow_res(
+    m: SpecMonitor,
+    raw: u64,
+) -> (SpecMonitor, memguard::Regulation) {
+    let (after, res) = spec_read_res(m, raw);
+    if !after.regulator.regulated {
+        (after, res)
+    } else {
+        let was_throttled = after.regulator.throttled;
+        let reg = spec_mon_force_throttle(after.regulator);
+        let throttles = spec_note_throttle(after.throttles, was_throttled, reg.throttled);
+        (
+            SpecMonitor {
+                regulator: reg,
+                counter_mask: after.counter_mask,
+                reload: after.reload,
+                last_raw: after.last_raw,
+                period_ns: after.period_ns,
+                period_start_ns: after.period_start_ns,
+                throttles,
+                periods: after.periods,
+                missed_periods: after.missed_periods,
+            },
+            memguard::Regulation::Throttled,
+        )
     }
 }
 
 pub open spec fn spec_overflow(m: SpecMonitor, raw: u64) -> SpecMonitor {
-    let after = spec_read(m, raw);
-    if !after.regulator.regulated {
-        after
-    } else {
-        SpecMonitor {
-            regulator: spec_mon_force_throttle(after.regulator),
-            counter_mask: after.counter_mask,
-            reload: after.reload,
-            last_raw: after.last_raw,
-            period_ns: after.period_ns,
-            period_start_ns: after.period_start_ns,
-            periods: after.periods,
-            missed_periods: after.missed_periods,
-        }
-    }
+    spec_overflow_res(m, raw).0
 }
 
 pub open spec fn spec_elapsed(now_ns: u64, period_start_ns: u64, period_ns: u64) -> u64 {
     now_ns.saturating_sub(period_start_ns) / period_ns
 }
 
-pub open spec fn spec_tick(m: SpecMonitor, now_ns: u64, raw: u64) -> SpecMonitor {
+pub open spec fn spec_tick_res(m: SpecMonitor, now_ns: u64, raw: u64) -> (SpecMonitor, Option<u64>) {
     let after = spec_read(m, raw);
     let elapsed = spec_elapsed(now_ns, after.period_start_ns, after.period_ns);
     if elapsed == 0 {
-        after
+        (after, None)
     } else {
-        SpecMonitor {
-            regulator: spec_mon_replenish(after.regulator),
-            counter_mask: after.counter_mask,
-            reload: after.reload,
-            last_raw: after.reload,
-            period_ns: after.period_ns,
-            period_start_ns: (after.period_start_ns + elapsed * after.period_ns) as u64,
-            periods: spec_sat_add(after.periods, 1),
-            missed_periods: spec_sat_add(after.missed_periods, (elapsed - 1) as u64),
-        }
+        (
+            SpecMonitor {
+                regulator: spec_mon_replenish(after.regulator),
+                counter_mask: after.counter_mask,
+                reload: after.reload,
+                last_raw: after.reload,
+                period_ns: after.period_ns,
+                period_start_ns: (after.period_start_ns + elapsed * after.period_ns) as u64,
+                throttles: after.throttles,
+                periods: spec_sat_add(after.periods, 1),
+                missed_periods: spec_sat_add(after.missed_periods, (elapsed - 1) as u64),
+            },
+            Some(after.reload),
+        )
     }
 }
 
+pub open spec fn spec_tick(m: SpecMonitor, now_ns: u64, raw: u64) -> SpecMonitor {
+    spec_tick_res(m, now_ns, raw).0
+}
+
 pub open spec fn spec_tick_returns(m: SpecMonitor, now_ns: u64, raw: u64) -> Option<u64> {
-    let after = spec_read(m, raw);
-    if spec_elapsed(now_ns, after.period_start_ns, after.period_ns) == 0 {
-        None
+    spec_tick_res(m, now_ns, raw).1
+}
+
+pub open spec fn spec_stats(m: SpecMonitor) -> memguard::MemGuardStats {
+    memguard::MemGuardStats {
+        budget: memguard::CoreBudget {
+            budget: m.regulator.budget,
+            regulated: m.regulator.regulated,
+        },
+        used: m.regulator.used,
+        throttled: m.regulator.throttled,
+        throttles: m.throttles,
+        overruns: m.regulator.overruns,
+        periods: m.periods,
+        missed_periods: m.missed_periods,
+    }
+}
+
+pub proof fn lemma_preload_fits_mask(reload: u64, reg: SpecMonRegulator, bits: u32)
+    requires
+        1 <= bits <= 64,
+        spec_overflow_preload(reg, bits) == Some(reload),
+    ensures
+        reload == (reload & spec_counter_mask(bits)),
+{
+    if bits == 64 {
+        lemma_mask64();
+        assert(reload & u64::MAX == reload) by (bit_vector);
     } else {
-        Some(after.reload)
+        lemma_mask_lt64(bits);
+        assert(1 <= bits < 64 ==> (1u128 << (bits as u128)) == ((1u64 << (bits as u64)) as u128))
+            by (bit_vector);
+        let rem = spec_mon_remaining(reg);
+        let remaining = if rem == 0 { 1u64 } else { rem };
+        assert(remaining >= 1);
+        let span: u128 = 1u128 << (bits as u128);
+        assert(span == (1u64 << (bits as u64)) as u128);
+        assert((remaining as u128) <= span);
+        assert(reload == (span - (remaining as u128)) as u64);
+        assert(reload <= spec_counter_mask(bits));
+        lemma_low_mask_and(reload, bits);
     }
 }
 
@@ -744,6 +1099,181 @@ pub proof fn lemma_clock_before_start_does_not_refill(m: SpecMonitor, now_ns: u6
         spec_tick(m, now_ns, raw).period_start_ns == m.period_start_ns,
 {
     assert(now_ns.saturating_sub(m.period_start_ns) == 0);
+}
+
+/// A monitor-only core is never throttled by `read`, `overflow`, or `tick`,
+/// and its throttle counter never advances.
+pub proof fn lemma_monitor_only_never_throttled(m: SpecMonitor, now_ns: u64, raw: u64)
+    requires
+        spec_monitor_wf(m),
+        !m.regulator.regulated,
+    ensures
+        !spec_read(m, raw).regulator.throttled,
+        spec_read_res(m, raw).1 != memguard::Regulation::Throttled,
+        spec_read(m, raw).throttles == m.throttles,
+        !spec_overflow(m, raw).regulator.throttled,
+        spec_overflow_res(m, raw).1 != memguard::Regulation::Throttled,
+        spec_overflow(m, raw).throttles == m.throttles,
+        !spec_tick(m, now_ns, raw).regulator.throttled,
+        spec_tick(m, now_ns, raw).throttles == m.throttles,
+{
+}
+
+/// On a regulated core, an overflow interrupt increments `throttles` at most
+/// once, and never double-counts when `read` or an earlier event already
+/// latched the throttle flag.
+pub proof fn lemma_overflow_counts_throttle_at_most_once(m: SpecMonitor, raw: u64)
+    requires
+        m.regulator.regulated,
+    ensures
+        spec_overflow(m, raw).regulator.throttled,
+        spec_overflow_res(m, raw).1 == memguard::Regulation::Throttled,
+        m.regulator.throttled ==> spec_overflow(m, raw).throttles == m.throttles,
+        !m.regulator.throttled ==> spec_overflow(m, raw).throttles == spec_sat_add(m.throttles, 1),
+{
+}
+
+// Machine-checked refinement wrappers calling the production
+// `crates/libkernel-rt/src/memguard.rs` functions directly.
+
+pub fn refine_config_new(
+    period_ns: u64,
+    guaranteed: u64,
+    budgets: &[memguard::CoreBudget],
+) -> (ret: Result<memguard::MemGuardConfig, RtError>)
+    ensures
+        match ret {
+            Ok(cfg) => {
+                &&& spec_config_valid(period_ns, guaranteed, budgets@)
+                &&& cfg.spec_wf()
+                &&& cfg.spec_view().period_ns == period_ns
+                &&& cfg.spec_view().guaranteed == guaranteed
+                &&& cfg.spec_view().cores == budgets@
+            },
+            Err(e) => {
+                &&& !spec_config_valid(period_ns, guaranteed, budgets@)
+                &&& e == spec_config_error(period_ns, guaranteed, budgets@)
+            },
+        },
+{
+    memguard::MemGuardConfig::new(period_ns, guaranteed, budgets)
+}
+
+pub fn refine_regulator_new(budget: memguard::CoreBudget) -> (ret: memguard::CoreRegulator)
+    ensures
+        ret.spec_view() == spec_mon_new(budget.budget, budget.regulated),
+{
+    memguard::CoreRegulator::new(budget)
+}
+
+pub fn refine_regulator_account(
+    r: &mut memguard::CoreRegulator,
+    delta: u64,
+) -> (ret: memguard::Regulation)
+    ensures
+        final(r).spec_view() == spec_mon_account_res(old(r).spec_view(), delta).0,
+        ret == spec_mon_account_res(old(r).spec_view(), delta).1,
+{
+    r.account(delta)
+}
+
+pub fn refine_regulator_replenish(r: &mut memguard::CoreRegulator)
+    ensures
+        final(r).spec_view() == spec_mon_replenish(old(r).spec_view()),
+{
+    r.replenish();
+}
+
+pub fn refine_regulator_overflow_preload(
+    r: &memguard::CoreRegulator,
+    counter_bits: u32,
+) -> (ret: Option<u64>)
+    ensures
+        ret == spec_overflow_preload(r.spec_view(), counter_bits),
+{
+    r.overflow_preload(counter_bits)
+}
+
+pub fn refine_monitor_arm(
+    cfg: &memguard::MemGuardConfig,
+    core: usize,
+    pmu: memguard::PmuSupport,
+    now_ns: u64,
+) -> (ret: Result<memguard::CoreMonitor, RtError>)
+    requires
+        cfg.spec_wf(),
+        cfg.spec_view().period_ns > 0,
+    ensures
+        match ret {
+            Ok(m) => spec_arm(cfg.spec_view(), core as int, pmu, now_ns) == Ok(m.spec_view())
+                && spec_monitor_wf(m.spec_view()),
+            Err(e) => spec_arm(cfg.spec_view(), core as int, pmu, now_ns) == Err(e),
+        },
+{
+    memguard::CoreMonitor::arm(cfg, core, pmu, now_ns)
+}
+
+pub fn refine_monitor_read(m: &mut memguard::CoreMonitor, raw: u64) -> (ret: memguard::Regulation)
+    requires
+        spec_monitor_wf(old(m).spec_view()),
+    ensures
+        final(m).spec_view() == spec_read_res(old(m).spec_view(), raw).0,
+        ret == spec_read_res(old(m).spec_view(), raw).1,
+        spec_monitor_wf(final(m).spec_view()),
+{
+    m.read(raw)
+}
+
+pub fn refine_monitor_overflow(
+    m: &mut memguard::CoreMonitor,
+    raw: u64,
+) -> (ret: memguard::Regulation)
+    requires
+        spec_monitor_wf(old(m).spec_view()),
+    ensures
+        final(m).spec_view() == spec_overflow_res(old(m).spec_view(), raw).0,
+        ret == spec_overflow_res(old(m).spec_view(), raw).1,
+        spec_monitor_wf(final(m).spec_view()),
+{
+    m.overflow(raw)
+}
+
+pub fn refine_monitor_tick(
+    m: &mut memguard::CoreMonitor,
+    now_ns: u64,
+    raw: u64,
+) -> (ret: Option<u64>)
+    requires
+        spec_monitor_wf(old(m).spec_view()),
+    ensures
+        final(m).spec_view() == spec_tick_res(old(m).spec_view(), now_ns, raw).0,
+        ret == spec_tick_res(old(m).spec_view(), now_ns, raw).1,
+        spec_monitor_wf(final(m).spec_view()),
+{
+    m.tick(now_ns, raw)
+}
+
+pub fn refine_monitor_stats(m: &memguard::CoreMonitor) -> (ret: memguard::MemGuardStats)
+    ensures
+        ret == spec_stats(m.spec_view()),
+{
+    m.stats()
+}
+
+pub fn refine_monitor_delta(m: &memguard::CoreMonitor, raw: u64) -> (ret: u64)
+    ensures
+        ret == spec_delta(raw, m.spec_view().last_raw, m.spec_view().counter_mask),
+{
+    m.delta(raw)
+}
+
+pub fn refine_monitor_accessors(m: &memguard::CoreMonitor) -> (ret: (u64, u64, bool))
+    ensures
+        ret.0 == m.spec_view().reload,
+        ret.1 == m.spec_view().period_start_ns,
+        ret.2 == !m.spec_view().regulator.throttled,
+{
+    (m.programmed(), m.period_start_ns(), m.may_dispatch_best_effort())
 }
 
 } // verus!

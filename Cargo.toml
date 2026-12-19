@@ -70,7 +70,7 @@ libkernel-vmm = { path = "crates/libkernel-vmm" }
 moss-ostd = { path = "crates/moss-ostd" }
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(moss_zfs_host)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(moss_zfs_host)', 'cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
 semicolon_if_nothing_returned = "warn"
