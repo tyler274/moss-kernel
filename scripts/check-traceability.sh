@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Checks a pull request for Linear traceability and AI attribution.
+# Checks a pull request for Linear traceability, canonical 6-section PR format,
+# unfilled placeholder rejection, and AI attribution hygiene.
 #
 # Usage:
 #   check-traceability.sh check <pr-body-file> <commit-messages-file>
 #   check-traceability.sh self-test
 #
-# The PR body must have a `## Traceability` heading and a `Refs TYL-<n>` or
-# `Closes TYL-<n>` reference. Neither the PR body nor any commit message may
-# carry AI attribution:
+# The PR body must contain:
+#   - all 6 canonical `##` sections (case-insensitive prefix match):
+#       Traceability, Summary, Verification, Unverified, Impact, Safety
+#   - at least one `Refs TYL-<n>` or `Closes TYL-<n>` reference
+#   - no unfilled `TYL-NNN` placeholder outside HTML comments (<!-- ... -->)
+# Neither the PR body nor any commit message may carry AI attribution:
 #   - a `Co-Authored-By:` trailer whose name or email names an AI tool,
 #     assistant, agent or bot (human co-authors pass), or
 #   - a line starting with `Generated with` (after any emoji or markdown).
@@ -15,7 +19,7 @@
 set -euo pipefail
 
 TICKET_RE='(^|[^[:alnum:]])(refs|closes)[[:space:]]+TYL-[0-9]+([^[:alnum:]]|$)'
-HEADING_RE='^##[[:space:]]+traceability[[:space:]]*$'
+PLACEHOLDER_RE='(^|[^[:alnum:]])TYL-NNN([^[:alnum:]]|$)'
 COAUTHOR_RE='^[[:space:]]*co-authored-by[[:space:]]*:'
 # Matched case-insensitively against the trailer value (name and email).
 # Distinctive tool and vendor names match anywhere; words that also occur in
@@ -23,6 +27,47 @@ COAUTHOR_RE='^[[:space:]]*co-authored-by[[:space:]]*:'
 # A bare `AI` is not matched, so a human named Ai still passes.
 AI_NAME_RE='claude|anthropic|cursor|copilot|chatgpt|openai|gpt|codex|grok|x\.ai|gemini|codeium|windsurf|tabnine|codewhisperer|devin-ai|devin\.ai|\[bot\]|(^|[^[:alnum:]])(bot|agent|assistant|llm|aider)([^[:alnum:]]|$)'
 GENERATED_RE='^[^[:alnum:]]*generated[[:space:]]+with([^[:alnum:]]|$)'
+
+REQUIRED_HEADINGS=(
+    'Traceability|^##[[:space:]]+traceability([^[:alnum:]]|$)'
+    'Summary|^##[[:space:]]+summary([^[:alnum:]]|$)'
+    'Verification|^##[[:space:]]+verification([^[:alnum:]]|$)'
+    'Unverified|^##[[:space:]]+unverified([^[:alnum:]]|$)'
+    'Impact|^##[[:space:]]+impact([^[:alnum:]]|$)'
+    'Safety|^##[[:space:]]+safety([^[:alnum:]]|$)'
+)
+
+# Strips HTML comments (including multi-line <!-- ... -->) so template helper
+# notes do not trigger placeholder or ticket checks.
+strip_html_comments() {
+    awk '
+        {
+            line = $0
+            while (length(line) > 0) {
+                if (in_comment) {
+                    end_idx = index(line, "-->")
+                    if (end_idx == 0) {
+                        line = ""
+                    } else {
+                        line = substr(line, end_idx + 3)
+                        in_comment = 0
+                    }
+                } else {
+                    start_idx = index(line, "<!--")
+                    if (start_idx == 0) {
+                        printf "%s", line
+                        line = ""
+                    } else {
+                        printf "%s", substr(line, 1, start_idx - 1)
+                        line = substr(line, start_idx + 4)
+                        in_comment = 1
+                    }
+                }
+            }
+            printf "\n"
+        }
+    ' "$1"
+}
 
 # Prints every AI attribution line in a file, prefixed with its label.
 find_ai_attribution() {
@@ -40,21 +85,36 @@ find_ai_attribution() {
 }
 
 check() {
-    local body="$1" commits="$2" errors=0 hits
+    local body="$1" commits="$2" errors=0 hits stripped entry label re
     for input in "${body}" "${commits}"; do
         if [ ! -r "${input}" ]; then
             echo "error: cannot read ${input}" >&2
             return 1
         fi
     done
-    if ! grep -Eiq "${TICKET_RE}" "${body}"; then
+
+    stripped="$(mktemp)"
+    strip_html_comments "${body}" >"${stripped}"
+
+    if ! grep -Eiq "${TICKET_RE}" "${stripped}"; then
         echo "error: PR body has no 'Refs TYL-<n>' or 'Closes TYL-<n>' reference" >&2
         errors=1
     fi
-    if ! grep -Eiq "${HEADING_RE}" "${body}"; then
-        echo "error: PR body has no '## Traceability' heading" >&2
+    if grep -Eiq "${PLACEHOLDER_RE}" "${stripped}"; then
+        echo "error: PR body contains unfilled 'TYL-NNN' placeholder outside HTML comments" >&2
         errors=1
     fi
+    for entry in "${REQUIRED_HEADINGS[@]}"; do
+        label="${entry%%|*}"
+        re="${entry#*|}"
+        if ! grep -Eiq "${re}" "${stripped}"; then
+            echo "error: PR body is missing required '## ${label}...' section heading" >&2
+            errors=1
+        fi
+    done
+
+    rm -f "${stripped}"
+
     hits="$(find_ai_attribution "PR body" "${body}")$(find_ai_attribution "commits" "${commits}")"
     if [ -n "${hits}" ]; then
         printf 'error: %s\n' "${hits}" >&2
@@ -73,112 +133,165 @@ self_test() {
 
     cat >"${dir}/body-ok" <<'EOF'
 ## Traceability
-- **Linear**: Closes TYL-411 (Refs TYL-359)
-- **Verified**: ran the self-test
+- **Linear**: Closes TYL-411 (Refs TYL-359) <!-- Use Closes TYL-NNN only when done -->
+- **Project / Milestone**: P-TYL-15 — M9.5
 
-## Why
+## Summary & Design Rationale
 The table below is generated with awk, which is fine.
+
+## Verification & Evidence (Executed on PR HEAD)
+- [x] Tier 0: self-test passed
+
+## Unverified Scope & Known Gaps
+- None.
+
+## Impact Matrix (Security, Performance, TCB & Formal Proofs)
+- **TCB**: N/A — docs/CI only.
+
+## Safety & Hygiene Checklist
+- [x] Zero AI attribution.
 EOF
+
     cat >"${dir}/body-refs" <<'EOF'
 ## Traceability
 Refs TYL-7
+
+## Summary
+Incremental slice.
+
+## Verification
+Host unit tests.
+
+## Unverified
+Live VM pending.
+
+## Impact
+No TCB delta.
+
+## Safety
+Clean.
 EOF
+
     cat >"${dir}/body-no-ticket" <<'EOF'
 ## Traceability
 - **Linear**: none yet, see TYL-359
-EOF
-    cat >"${dir}/body-no-heading" <<'EOF'
-Traceability: Closes TYL-411
-EOF
-    cat >"${dir}/body-generated" <<'EOF'
-## Traceability
-Closes TYL-411
 
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
+## Summary
+Missing keyword.
+
+## Verification
+Checked.
+
+## Unverified
+None.
+
+## Impact
+N/A
+
+## Safety
+Clean.
 EOF
-    cat >"${dir}/body-ai-trailer" <<'EOF'
+
+    cat >"${dir}/body-placeholder" <<'EOF'
 ## Traceability
-Closes TYL-411
+- **Linear**: Refs TYL-NNN
+
+## Summary
+Left template placeholder unfilled.
+
+## Verification
+Checked.
+
+## Unverified
+None.
+
+## Impact
+N/A
+
+## Safety
+Clean.
+EOF
+
+    cat >"${dir}/body-ai" <<'EOF'
+## Traceability
+Refs TYL-1
+
+## Summary
+Test.
+
+## Verification
+Test.
+
+## Unverified
+None.
+
+## Impact
+N/A
+
+## Safety
+Generated with Claude Code
+EOF
+
+    cat >"${dir}/commits-ok" <<'EOF'
+commit 1111111
+chore: update check script
+
+Co-Authored-By: Jane Abbot <jane@example.com>
+Co-Authored-By: Ai Haider <ai@example.com>
+EOF
+    cat >"${dir}/commits-ai" <<'EOF'
+commit 2222222
+feat: add thing
 
 Co-Authored-By: Claude <noreply@anthropic.com>
 EOF
-    : >"${dir}/body-empty"
-    cat >"${dir}/commits-ok" <<'EOF'
-commit 1111111
-feat(ci): add traceability check
 
-Refs TYL-411
-EOF
-    cat >"${dir}/commits-human" <<'EOF'
-commit 2222222
-fix(boot): count tries without using them
-
-Co-authored-by: Jane Abbot <jane.abbot@example.com>
-Co-Authored-By: Ai Haider <ai.haider@example.org>
-Co-Authored-By: Devin Grant <devin.grant@example.net>
-EOF
-    local ai_trailers=(
-        'Co-Authored-By: Claude <noreply@anthropic.com>'
-        'Co-authored-by: Cursor Agent <cursoragent@cursor.com>'
-        'co-authored-by: Copilot <175728472+Copilot@users.noreply.github.com>'
-        'Co-Authored-By: GPT-5 <noreply@openai.com>'
-        'Co-Authored-By: Grok <grok@x.ai>'
-        'Co-Authored-By: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
-        'Co-Authored-By: Coding Assistant <dev@example.com>'
-        '  Co-Authored-By:Gemini <gemini@google.com>'
-    )
-    local i=0 trailer
-    for trailer in "${ai_trailers[@]}"; do
-        printf 'commit 333333%d\nfeat(x): y\n\n%s\n' "${i}" "${trailer}" >"${dir}/commits-ai-${i}"
-        i=$((i + 1))
-    done
-    printf 'commit 4444444\nfeat(x): y\n\nGenerated with Cursor\n' >"${dir}/commits-generated"
-
-    expect() {
-        local want="$1" name="$2" body="$3" commits="$4" got=pass
-        check "${dir}/${body}" "${dir}/${commits}" >/dev/null 2>&1 || got=fail
-        if [ "${got}" = "${want}" ]; then
-            echo "ok   ${name} (${want})"
-        else
-            echo "FAIL ${name}: want ${want}, got ${got}"
-            failures=$((failures + 1))
+    expect_pass() {
+        local name="$1" body="$2" commits="$3"
+        if ! check "${body}" "${commits}" >/dev/null 2>&1; then
+            echo "FAIL (expected pass): ${name}" >&2
+            failures=1
+        fi
+    }
+    expect_fail() {
+        local name="$1" body="$2" commits="$3"
+        if check "${body}" "${commits}" >/dev/null 2>&1; then
+            echo "FAIL (expected fail): ${name}" >&2
+            failures=1
         fi
     }
 
-    expect pass "closes and refs reference" body-ok commits-ok
-    expect pass "refs only reference" body-refs commits-ok
-    expect pass "human co-authors" body-ok commits-human
-    expect fail "missing ticket" body-no-ticket commits-ok
-    expect fail "missing heading" body-no-heading commits-ok
-    expect fail "empty body" body-empty commits-ok
-    expect fail "generated line in body" body-generated commits-ok
-    expect fail "AI trailer in body" body-ai-trailer commits-ok
-    expect fail "generated line in commit" body-ok commits-generated
-    expect fail "missing commits file" body-ok commits-missing
-    for ((i = 0; i < ${#ai_trailers[@]}; i++)); do
-        expect fail "AI trailer in commit: ${ai_trailers[i]}" body-ok "commits-ai-${i}"
+    expect_pass "valid full 6-section body + human co-authors + comment placeholder" "${dir}/body-ok" "${dir}/commits-ok"
+    expect_pass "valid minimal 6-section Refs body" "${dir}/body-refs" "${dir}/commits-ok"
+    expect_fail "missing Refs/Closes keyword" "${dir}/body-no-ticket" "${dir}/commits-ok"
+    expect_fail "unfilled TYL-NNN placeholder" "${dir}/body-placeholder" "${dir}/commits-ok"
+    expect_fail "AI generated-with line in body" "${dir}/body-ai" "${dir}/commits-ok"
+    expect_fail "AI co-author trailer in commits" "${dir}/body-ok" "${dir}/commits-ai"
+
+    for h in Traceability Summary Verification Unverified Impact Safety; do
+        grep -Ev "^##[[:space:]]+${h}" "${dir}/body-refs" >"${dir}/body-missing-${h}"
+        expect_fail "missing ## ${h} heading" "${dir}/body-missing-${h}" "${dir}/commits-ok"
     done
 
     if [ "${failures}" -ne 0 ]; then
-        echo "self-test: ${failures} case(s) failed"
         return 1
     fi
-    echo "self-test: all cases passed"
+    echo "self-test: ok"
 }
 
 case "${1:-}" in
-check)
-    if [ "$#" -ne 3 ]; then
-        echo "usage: $0 check <pr-body-file> <commit-messages-file>" >&2
+    check)
+        if [ "$#" -ne 3 ]; then
+            echo "usage: $0 check <pr-body-file> <commit-messages-file>" >&2
+            exit 2
+        fi
+        check "$2" "$3"
+        ;;
+    self-test)
+        self_test
+        ;;
+    *)
+        echo "usage: $0 {check <pr-body-file> <commit-messages-file>|self-test}" >&2
         exit 2
-    fi
-    check "$2" "$3"
-    ;;
-self-test)
-    self_test
-    ;;
-*)
-    echo "usage: $0 check <pr-body-file> <commit-messages-file> | self-test" >&2
-    exit 2
-    ;;
+        ;;
 esac

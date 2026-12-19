@@ -16,7 +16,7 @@ Because this skill discovers live state dynamically on Turn 0, it never goes sta
 1. **Mandatory `linear-pr-traceability`**:
    - Zero orphan PRs: every PR must map to a Linear issue or child subticket (`TYL-NNN`) under `P-TYL-15`, `P-TYL-16`, or `P-TYL-17`.
    - For an incremental slice of a larger pillar ticket, create a focused child subticket (`save_issue` with `parentId: "TYL-NNN"`) first.
-   - Include `tyl-<nnn>` in branch names (e.g. `tp/tyl-<nnn>-<slug>`) and open every PR body with a `## Traceability` block (`Refs TYL-NNN` for partial work; `Closes TYL-NNN` **only** when 100% of acceptance criteria are verified).
+   - Include `tyl-<nnn>` in branch names (e.g. `tp/tyl-<nnn>-<slug>`) and write every PR body using the canonical 6-section `.github/PULL_REQUEST_TEMPLATE.md` format (`Traceability`, `Summary & Design Rationale`, `Verification & Evidence`, `Unverified Scope & Known Gaps`, `Impact Matrix`, `Safety & Hygiene Checklist`) with zero unfilled `TYL-NNN` placeholders (`Refs TYL-<n>` for partial work; `Closes TYL-<n>` **only** when 100% of acceptance criteria are verified). Tier 0 `check-traceability.sh` rejects PRs missing any required heading.
    - Transition states faithfully: claim -> `In Progress`; PR opened (attach URL link) -> `In Review`; merged + CI green -> evidence `save_comment` + `Done`.
 2. **Zero AI attribution anywhere**: Never add `Co-Authored-By:` trailers, "Generated with …" lines, or agent attribution in commits, PR titles/bodies, docs, or code across any repository. Use Conventional Commits.
 3. **Strict merge & evidence gate**:
@@ -90,7 +90,7 @@ Keep parallel workers strictly non-overlapping on file ownership:
 | **`moss-rt-verus`** | `crates/libkernel-rt`, `crates/libkernel-ftmr`, `crates/libkernel-security`, `formal/verus/` | `P-TYL-17` (`RT-M3`–`RT-M8`: `ArenaQuota`, `Connection` IPC, `userfaultfd`/`MPK`/`RestartPartition`, **`AMC 20-193`** MemGuard/CAT, **`2oo3`/TMR/`COM-MON`/`BFT OM(1)`** voting, TSN/Bus Guardian), `M7.9` exploit mitigations (`mseal`, `pinsyscalls`, `XOM`, `KCFI`, `CET SHSTK`, `Rand-KVA`, `ASI`, ON/OFF profiles) |
 | **`moss-arch-ostd`** | `crates/moss-ostd`, `crates/libkernel-arch`, `crates/libkernel-riscv64`, `tyler274/sprout` | `M9.2`–`M9.4` Framekernel TCB push (`>=88%` `#![forbid(unsafe_code)]`), `M11` `AArch64` & `RISC-V64` boot/MMU/SMP, `M7.9b` `ElyLD` KARL/`Sprout` FG-KASLR, `M7.10c`/`d` Mach-O & bidirectional `x86_64 <-> ARM64` translation |
 | **`nixos-ci-oracles`** | Fresh worktrees under `/home/luluco/code/nixos-worktrees/` + `.github/workflows/` | `M9.5` 4-tier CI, automated `TYL-NNN` & proof-hygiene ratchets, `.#curie-assurance-gate`, `.#curie-rdma-oracle` (`M6.6f`), `.#curie-tmr-chaos` (`RT-M8.6`), `.#curie-compat-matrix` (`M7.10e`), `.#curie-perf-bench --mitigation-matrix` (`M7.9f.1`), `.#curie-nvidia-compat` (`M7.11e`), `.#curie-redteam` (`M7.8`) |
-| **`verifier`** | Read-only audit across all repos & PRs | Mandatory independent gate: check diff scope, `TYL-NNN` traceability & honest `Refs`/`Closes`, zero AI attribution, zero secrets, `tcb-unsafe-audit`, `fmt`, multi-target `clippy -D warnings`, Verus/Kani/Loom/Miri/proptest, and live VM oracle results on exact PR `HEAD` |
+| **`verifier`** | Read-only audit across all repos & PRs | Mandatory independent gate: check diff scope, all 6 canonical PR sections, `TYL-<n>` traceability & honest `Refs`/`Closes` (no unfilled `TYL-NNN` placeholders), zero AI attribution, zero secrets, `tcb-unsafe-audit`, `fmt`, multi-target `clippy -D warnings`, Verus/Kani/Loom/Miri/proptest, and live VM oracle results on exact PR `HEAD` |
 
 ---
 
@@ -99,7 +99,7 @@ Keep parallel workers strictly non-overlapping on file ownership:
 1. **Brief each worker with**:
    - Exact target **`TYL-NNN`** ticket (or instruction to open a child subticket under `TYL-NNN` first) and architecture doc URL.
    - Disjoint worktree path, base branch (`origin/master` or `origin/main` fetched over HTTPS), owned paths, and exact verification commands required.
-   - Reminder: Conventional Commits, **zero AI attribution**, `## Traceability` PR header.
+   - Reminder: Conventional Commits, **zero AI attribution**, and full 6-section `.github/PULL_REQUEST_TEMPLATE.md` PR body (enforced by Tier 0 `check-traceability.sh`).
 2. **Gate & merge**: Wait reactively for worker submissions (avoid busy polling). Route each ready branch to `verifier`. Fix blocking findings before opening/updating PRs. Merge only after **both** `verifier` PASS and **all** GitHub Actions CI checks pass.
 3. **Close & refill immediately**:
    - Delete merged temporary worktree + local branch.
