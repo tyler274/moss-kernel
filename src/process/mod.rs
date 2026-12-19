@@ -288,6 +288,10 @@ pub struct Task {
     pub qos_packed: core::sync::atomic::AtomicU32,
     /// Per-task `RT-M6.4` fault recovery policy, checkpoint, and budget.
     pub fault_recovery: SpinLock<partition::TaskFaultRecovery>,
+    /// Lock-free fast-path flag mirroring `sud.is_some()`.
+    pub sud_armed: AtomicBool,
+    /// Syscall User Dispatch configuration (per thread, cleared on clone/exec).
+    pub sud: SpinLock<Option<libkernel_security::sud::SudConfig>>,
 }
 
 /// Per-user-namespace UID/GID mapping and `setgroups` denial state (`M7.3`).
@@ -310,6 +314,23 @@ pub struct DeadlineState {
 }
 
 impl Task {
+    /// Updates this task's Syscall User Dispatch configuration and its
+    /// lock-free `sud_armed` fast-path flag.
+    pub fn set_sud(&self, config: Option<libkernel_security::sud::SudConfig>) {
+        let mut guard = self.sud.lock_save_irq();
+        *guard = config;
+        self.sud_armed.store(config.is_some(), Ordering::Release);
+    }
+
+    /// Reads this task's Syscall User Dispatch configuration without taking
+    /// the lock when disarmed.
+    pub fn sud(&self) -> Option<libkernel_security::sud::SudConfig> {
+        if !self.sud_armed.load(Ordering::Acquire) {
+            return None;
+        }
+        *self.sud.lock_save_irq()
+    }
+
     /// Returns this task's effective real-time priority (`0` for `SCHED_OTHER`,
     /// `1..=99` for `SCHED_FIFO`/`SCHED_RR` or PI boost, `100` for `SCHED_DEADLINE`).
     pub fn effective_rt_priority(&self) -> u8 {

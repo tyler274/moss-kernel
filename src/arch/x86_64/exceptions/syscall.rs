@@ -241,7 +241,7 @@ fn sys_dup2(ctx: &ProcessCtx, oldfd: Fd, newfd: Fd) -> Result<usize> {
 /// when the syscall must not run, because `SIGSYS` was raised or the process
 /// was killed.
 async fn syscall_user_dispatch(ctx: &ProcessCtx) -> bool {
-    let Some(sud) = ctx.task().sud else {
+    let Some(sud) = ctx.shared().sud() else {
         return false;
     };
     let (nr, ip) = {

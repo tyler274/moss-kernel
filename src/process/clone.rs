@@ -261,9 +261,10 @@ pub async fn sys_clone(
                         .dumpable
                         .load(core::sync::atomic::Ordering::Acquire),
                 ),
+                sud_armed: core::sync::atomic::AtomicBool::new(false),
+                sud: SpinLock::new(None),
             }),
             in_syscall: false,
-            sud: None,
         }
     };
 

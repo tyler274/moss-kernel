@@ -12,6 +12,10 @@ use crate::uaccess::validate_user_slice;
 
 /// `prctl` option number.
 pub const PR_SET_SYSCALL_USER_DISPATCH: i32 = 59;
+/// `ptrace` request to configure a stopped tracee's Syscall User Dispatch policy.
+pub const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: i32 = 0x4210;
+/// `ptrace` request to read a stopped tracee's Syscall User Dispatch policy.
+pub const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: i32 = 0x4211;
 /// Disarm dispatch; offset, length and selector must all be zero.
 pub const PR_SYS_DISPATCH_OFF: u64 = 0;
 /// Syscalls from inside `[offset, offset + len)` always run.
@@ -25,6 +29,22 @@ pub const SYSCALL_DISPATCH_FILTER_BLOCK: u8 = 1;
 /// `si_code` of a dispatch `SIGSYS`.
 pub const SYS_USER_DISPATCH: i32 = 2;
 
+/// Linux `struct ptrace_sud_config` payload for
+/// `PTRACE_GET/SET_SYSCALL_USER_DISPATCH_CONFIG`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PtraceSudConfig {
+    /// One of [`PR_SYS_DISPATCH_OFF`], [`PR_SYS_DISPATCH_EXCLUSIVE_ON`], or
+    /// [`PR_SYS_DISPATCH_INCLUSIVE_ON`].
+    pub mode: u64,
+    /// Tracee user virtual address of the selector byte, or `0` if unset.
+    pub selector: u64,
+    /// Start address of the exclusion/inclusion range.
+    pub offset: u64,
+    /// Length of the exclusion/inclusion range.
+    pub len: u64,
+}
+
 /// An armed dispatch configuration.
 ///
 /// The bypass range is stored the way Linux stores it: a syscall at `ip` runs
@@ -32,6 +52,7 @@ pub const SYS_USER_DISPATCH: i32 = 2;
 /// range is inverted at configure time so one check serves both modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SudConfig {
+    mode: u64,
     offset: u64,
     len: u64,
     selector: u64,
@@ -82,10 +103,47 @@ impl SudConfig {
             validate_user_slice(selector, 1)?;
         }
         Ok(Some(Self {
+            mode,
             offset,
             len,
             selector,
         }))
+    }
+
+    /// Exports this armed configuration as Linux `struct ptrace_sud_config`,
+    /// restoring the original un-inverted `(offset, len)` for inclusive mode.
+    pub const fn to_ptrace_config(self) -> PtraceSudConfig {
+        let (offset, len) = if self.mode == PR_SYS_DISPATCH_INCLUSIVE_ON {
+            let orig_len = self.len.wrapping_neg();
+            (self.offset.wrapping_sub(orig_len), orig_len)
+        } else {
+            (self.offset, self.len)
+        };
+        PtraceSudConfig {
+            mode: self.mode,
+            selector: self.selector,
+            offset,
+            len,
+        }
+    }
+
+    /// Validates a `struct ptrace_sud_config` using the same rules as `prctl`.
+    pub fn from_ptrace_config(cfg: PtraceSudConfig) -> Result<Option<Self>, SecurityError> {
+        Self::configure(cfg.mode, cfg.offset, cfg.len, cfg.selector)
+    }
+
+    /// Serializes an optional configuration as `struct ptrace_sud_config`,
+    /// returning all zeros (`PR_SYS_DISPATCH_OFF`) when disarmed.
+    pub const fn ptrace_config_of(config: Option<Self>) -> PtraceSudConfig {
+        match config {
+            Some(c) => c.to_ptrace_config(),
+            None => PtraceSudConfig {
+                mode: PR_SYS_DISPATCH_OFF,
+                selector: 0,
+                offset: 0,
+                len: 0,
+            },
+        }
     }
 
     /// Whether a syscall issued at `ip` runs without consulting the selector.
@@ -210,5 +268,92 @@ mod tests {
         for v in 2..=u8::MAX {
             assert_eq!(selector_verdict(v), SelectorVerdict::Kill);
         }
+    }
+
+    #[test]
+    fn ptrace_sud_config_layout() {
+        assert_eq!(core::mem::size_of::<PtraceSudConfig>(), 32);
+        assert_eq!(core::mem::offset_of!(PtraceSudConfig, mode), 0);
+        assert_eq!(core::mem::offset_of!(PtraceSudConfig, selector), 8);
+        assert_eq!(core::mem::offset_of!(PtraceSudConfig, offset), 16);
+        assert_eq!(core::mem::offset_of!(PtraceSudConfig, len), 24);
+    }
+
+    #[test]
+    fn ptrace_sud_config_round_trip() {
+        assert_eq!(
+            SudConfig::ptrace_config_of(None),
+            PtraceSudConfig {
+                mode: PR_SYS_DISPATCH_OFF,
+                selector: 0,
+                offset: 0,
+                len: 0,
+            }
+        );
+        assert_eq!(
+            SudConfig::from_ptrace_config(PtraceSudConfig::default()),
+            Ok(None)
+        );
+
+        for (mode, offset, len, selector) in [
+            (PR_SYS_DISPATCH_EXCLUSIVE_ON, 0, 0, 0),
+            (PR_SYS_DISPATCH_EXCLUSIVE_ON, 0x4000, 0x100, SEL),
+            (PR_SYS_DISPATCH_EXCLUSIVE_ON, 0x4000, 0x100, 0),
+            (PR_SYS_DISPATCH_INCLUSIVE_ON, 0x4000, 0x100, SEL),
+        ] {
+            let input = PtraceSudConfig {
+                mode,
+                selector,
+                offset,
+                len,
+            };
+            let cfg = SudConfig::from_ptrace_config(input).unwrap().unwrap();
+            assert_eq!(SudConfig::ptrace_config_of(Some(cfg)), input);
+            assert_eq!(cfg.to_ptrace_config(), input);
+            if mode == PR_SYS_DISPATCH_INCLUSIVE_ON {
+                assert!(!cfg.bypasses(0x4000));
+                assert!(cfg.bypasses(0x3fff));
+            }
+        }
+    }
+
+    #[test]
+    fn ptrace_sud_config_validates_like_prctl() {
+        assert_eq!(
+            SudConfig::from_ptrace_config(PtraceSudConfig {
+                mode: 99,
+                selector: 0,
+                offset: 0,
+                len: 0,
+            }),
+            Err(SecurityError::Einval)
+        );
+        assert_eq!(
+            SudConfig::from_ptrace_config(PtraceSudConfig {
+                mode: PR_SYS_DISPATCH_OFF,
+                selector: SEL,
+                offset: 0,
+                len: 0,
+            }),
+            Err(SecurityError::Einval)
+        );
+        assert_eq!(
+            SudConfig::from_ptrace_config(PtraceSudConfig {
+                mode: PR_SYS_DISPATCH_EXCLUSIVE_ON,
+                selector: 0xffff_8000_0000_0000,
+                offset: 0,
+                len: 0,
+            }),
+            Err(SecurityError::Efault)
+        );
+        assert_eq!(
+            SudConfig::from_ptrace_config(PtraceSudConfig {
+                mode: PR_SYS_DISPATCH_EXCLUSIVE_ON,
+                selector: 0,
+                offset: u64::MAX,
+                len: 2,
+            }),
+            Err(SecurityError::Einval)
+        );
     }
 }

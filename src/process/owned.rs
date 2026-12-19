@@ -38,9 +38,6 @@ pub struct OwnedTask {
     pub child_tid_ptr: Option<TUA<u32>>,
     pub t_shared: Arc<Task>,
     pub in_syscall: bool,
-    /// Syscall User Dispatch configuration. Per thread, cleared by clone and
-    /// exec.
-    pub sud: Option<libkernel_security::sud::SudConfig>,
 }
 
 unsafe impl Send for OwnedTask {}
@@ -105,6 +102,8 @@ impl OwnedTask {
             partition_handle: SpinLock::new(super::partition::root_partition()),
             qos_packed: core::sync::atomic::AtomicU32::new(0),
             fault_recovery: SpinLock::new(super::partition::TaskFaultRecovery::default()),
+            sud_armed: AtomicBool::new(false),
+            sud: SpinLock::new(None),
         };
 
         Self {
@@ -114,7 +113,6 @@ impl OwnedTask {
             child_tid_ptr: None,
             t_shared: Arc::new(task),
             in_syscall: false,
-            sud: None,
         }
     }
 
@@ -160,6 +158,8 @@ impl OwnedTask {
             partition_handle: SpinLock::new(super::partition::root_partition()),
             qos_packed: core::sync::atomic::AtomicU32::new(0),
             fault_recovery: SpinLock::new(super::partition::TaskFaultRecovery::default()),
+            sud_armed: AtomicBool::new(false),
+            sud: SpinLock::new(None),
         };
 
         Self {
@@ -172,7 +172,6 @@ impl OwnedTask {
             child_tid_ptr: None,
             t_shared: Arc::new(task),
             in_syscall: false,
-            sud: None,
         }
     }
 

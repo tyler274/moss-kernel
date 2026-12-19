@@ -151,7 +151,7 @@ use crate::{
 /// the bypass range is checked against. `x8` is left holding the syscall
 /// number, matching Linux's rollback.
 async fn syscall_user_dispatch(ctx: &ProcessCtx) -> bool {
-    let Some(sud) = ctx.task().sud else {
+    let Some(sud) = ctx.shared().sud() else {
         return false;
     };
     let (nr, ip) = {

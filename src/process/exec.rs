@@ -243,7 +243,7 @@ async fn exec_elf(
         }
 
         current_task.ctx = Context::from_user_ctx(user_ctx);
-        current_task.sud = None;
+        current_task.set_sud(None);
         current_task.vm.replace(vm);
         current_task.vm.activate();
         *current_task.process.signals.lock_save_irq() = SignalActionState::new_default();

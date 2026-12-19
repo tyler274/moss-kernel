@@ -396,3 +396,173 @@ fn test_sud_cleared_on_fork() {
     assert_eq!(libc::WEXITSTATUS(status), 0);
 }
 register_test!(test_sud_cleared_on_fork);
+
+const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: libc::c_long = 0x4210;
+const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: libc::c_long = 0x4211;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PtraceSudConfig {
+    mode: u64,
+    selector: u64,
+    offset: u64,
+    len: u64,
+}
+
+fn ptrace_raw(
+    req: libc::c_long,
+    pid: libc::pid_t,
+    addr: usize,
+    data: usize,
+) -> Result<libc::c_long, i32> {
+    let ret = unsafe { libc::syscall(libc::SYS_ptrace, req, pid, addr, data) };
+    if ret == 0 {
+        Ok(ret)
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    }
+}
+
+fn test_ptrace_sud_config_round_trip() {
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        if ptrace_raw(libc::PTRACE_TRACEME as libc::c_long, 0, 0, 0).is_err() {
+            unsafe { libc::_exit(2) };
+        }
+        unsafe { libc::raise(libc::SIGSTOP) };
+        unsafe { libc::_exit(0) };
+    }
+
+    let status = wait_child(pid);
+    assert!(libc::WIFSTOPPED(status), "status {status:#x}");
+
+    let sz = core::mem::size_of::<PtraceSudConfig>();
+    assert_eq!(sz, 32);
+
+    // Initially disarmed.
+    let mut got = PtraceSudConfig {
+        mode: 9,
+        selector: 9,
+        offset: 9,
+        len: 9,
+    };
+    assert_eq!(
+        ptrace_raw(
+            PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG,
+            pid,
+            sz,
+            (&mut got as *mut PtraceSudConfig) as usize
+        ),
+        Ok(0)
+    );
+    assert_eq!(got, PtraceSudConfig::default());
+
+    // Wrong size, bad mode, non-zero OFF, and kernel-space selector rejected.
+    let bad_mode = PtraceSudConfig {
+        mode: 3,
+        selector: 0,
+        offset: 0,
+        len: 0,
+    };
+    assert_eq!(
+        ptrace_raw(
+            PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG,
+            pid,
+            sz - 1,
+            (&mut got as *mut PtraceSudConfig) as usize
+        ),
+        Err(libc::EINVAL)
+    );
+    assert_eq!(
+        ptrace_raw(
+            PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG,
+            pid,
+            sz,
+            (&bad_mode as *const PtraceSudConfig) as usize
+        ),
+        Err(libc::EINVAL)
+    );
+    let bad_off = PtraceSudConfig {
+        mode: PR_SYS_DISPATCH_OFF,
+        selector: selector_addr(),
+        offset: 0,
+        len: 0,
+    };
+    assert_eq!(
+        ptrace_raw(
+            PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG,
+            pid,
+            sz,
+            (&bad_off as *const PtraceSudConfig) as usize
+        ),
+        Err(libc::EINVAL)
+    );
+    let bad_sel = PtraceSudConfig {
+        mode: PR_SYS_DISPATCH_EXCLUSIVE_ON,
+        selector: 0x8000_0000_0000_0000,
+        offset: 0,
+        len: 0,
+    };
+    assert_eq!(
+        ptrace_raw(
+            PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG,
+            pid,
+            sz,
+            (&bad_sel as *const PtraceSudConfig) as usize
+        ),
+        Err(libc::EFAULT)
+    );
+
+    // Round-trip EXCLUSIVE and INCLUSIVE configurations verbatim.
+    for want in [
+        PtraceSudConfig {
+            mode: PR_SYS_DISPATCH_EXCLUSIVE_ON,
+            selector: selector_addr(),
+            offset: 0x4000,
+            len: 0x100,
+        },
+        PtraceSudConfig {
+            mode: PR_SYS_DISPATCH_INCLUSIVE_ON,
+            selector: selector_addr(),
+            offset: 0x4000,
+            len: 0x100,
+        },
+        PtraceSudConfig::default(),
+    ] {
+        assert_eq!(
+            ptrace_raw(
+                PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG,
+                pid,
+                sz,
+                (&want as *const PtraceSudConfig) as usize
+            ),
+            Ok(0)
+        );
+        got = PtraceSudConfig {
+            mode: 9,
+            selector: 9,
+            offset: 9,
+            len: 9,
+        };
+        assert_eq!(
+            ptrace_raw(
+                PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG,
+                pid,
+                sz,
+                (&mut got as *mut PtraceSudConfig) as usize
+            ),
+            Ok(0)
+        );
+        assert_eq!(got, want);
+    }
+
+    assert_eq!(
+        ptrace_raw(libc::PTRACE_CONT as libc::c_long, pid, 0, 0),
+        Ok(0)
+    );
+    let done = wait_child(pid);
+    assert!(libc::WIFEXITED(done), "status {done:#x}");
+    assert_eq!(libc::WEXITSTATUS(done), 0);
+}
+register_test!(test_ptrace_sud_config_round_trip);

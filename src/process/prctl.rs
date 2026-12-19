@@ -254,8 +254,9 @@ pub async fn sys_prctl(
         // unsupported.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         PR_SET_SYSCALL_USER_DISPATCH => {
-            ctx.task_mut().sud = SudConfig::configure(arg1, arg2, arg3, arg4)
+            let config = SudConfig::configure(arg1, arg2, arg3, arg4)
                 .map_err(crate::memory::uaccess::map_sec_err)?;
+            ctx.shared().set_sud(config);
             Ok(0)
         }
         _ => {

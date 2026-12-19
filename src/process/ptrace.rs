@@ -213,6 +213,11 @@ impl PTrace {
             PTraceState::SignalTrap { reg_set, .. } => Some(*reg_set),
         }
     }
+
+    /// Returns `true` when the traced task is halted in a ptrace stop.
+    pub fn is_stopped(&self) -> bool {
+        self.regset().is_some()
+    }
 }
 
 #[repr(i32)]
@@ -238,6 +243,8 @@ enum PtraceOperation {
     Syscall = 24,
     SetOptions = 0x4200,
     GetRegSet = 0x4204,
+    SetSyscallUserDispatchConfig = libkernel_security::sud::PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG,
+    GetSyscallUserDispatchConfig = libkernel_security::sud::PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG,
 }
 
 impl TryFrom<i32> for PtraceOperation {
@@ -254,6 +261,12 @@ impl TryFrom<i32> for PtraceOperation {
             24 => Ok(PtraceOperation::Syscall),
             0x4200 => Ok(PtraceOperation::SetOptions),
             0x4204 => Ok(PtraceOperation::GetRegSet),
+            libkernel_security::sud::PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG => {
+                Ok(PtraceOperation::SetSyscallUserDispatchConfig)
+            }
+            libkernel_security::sud::PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG => {
+                Ok(PtraceOperation::GetSyscallUserDispatchConfig)
+            }
             // TODO: Should be EIO
             _ => Err(KernelError::InvalidValue),
         }
@@ -470,6 +483,45 @@ pub async fn sys_ptrace(ctx: &ProcessCtx, op: i32, pid: PidT, addr: UA, data: UA
                 waker.wake();
             }
 
+            Ok(0)
+        }
+        PtraceOperation::GetSyscallUserDispatchConfig => {
+            use libkernel_security::sud::{PtraceSudConfig, SudConfig};
+
+            if addr.value() != size_of::<PtraceSudConfig>() {
+                return Err(KernelError::InvalidValue);
+            }
+            if !target_task.ptrace.lock_save_irq().is_stopped() {
+                return Err(KernelError::NoProcess);
+            }
+            let cfg = SudConfig::ptrace_config_of(target_task.sud());
+            let words = [cfg.mode, cfg.selector, cfg.offset, cfg.len];
+            copy_to_user(data.cast::<[u64; 4]>(), words).await?;
+            Ok(0)
+        }
+        PtraceOperation::SetSyscallUserDispatchConfig => {
+            use libkernel_security::sud::{PtraceSudConfig, SudConfig};
+
+            if addr.value() != size_of::<PtraceSudConfig>() {
+                return Err(KernelError::InvalidValue);
+            }
+            if !target_task.ptrace.lock_save_irq().is_stopped() {
+                return Err(KernelError::NoProcess);
+            }
+            let [mode, selector, offset, len] = copy_from_user(data.cast::<[u64; 4]>()).await?;
+            let raw = PtraceSudConfig {
+                mode,
+                selector,
+                offset,
+                len,
+            };
+            let parsed =
+                SudConfig::from_ptrace_config(raw).map_err(crate::memory::uaccess::map_sec_err)?;
+            let ptrace = target_task.ptrace.lock_save_irq();
+            if !ptrace.is_stopped() {
+                return Err(KernelError::NoProcess);
+            }
+            target_task.set_sud(parsed);
             Ok(0)
         }
         // TODO: Wrong error
