@@ -11,6 +11,9 @@
 //!   [`BounceChannel`] outside `VTL1` private pages (TOCTOU / double-fetch immune).
 //! - [`pinned`]: [`PinnedRegGuard`] locking `CR0.WP`, `CR4.SMEP`, `CR4.SMAP`, `CR4.CET`,
 //!   `EFER.NXE`, `MSR_LSTAR`, and `MSR_CSTAR` against weakening writes.
+//! - [`zfs_vault`]: [`Vtl1ZfsKeyVault`] handle-only Moss-ZFS key vault and RPC policy
+//!   enforcing `VTL1`-private storage, PCR/dataset binding, lifetime/use bounds, and
+//!   ingress bounce scrubbing (`M8.6c.1`).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -20,6 +23,7 @@ pub mod backend;
 pub mod npt;
 pub mod pinned;
 pub mod vmcall;
+pub mod zfs_vault;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -36,7 +40,13 @@ pub use pinned::{
 };
 pub use vmcall::{
     BounceChannel, DEFAULT_BOUNCE_ALIGN, DEFAULT_MAX_BOUNCE_LEN, PhysRange, VmcallId,
-    VmcallRequestHeader, VmcallState,
+    VmcallRequestHeader, VmcallState, zeroize_bytes,
+};
+pub use zfs_vault::{
+    BoundedBytes, DEFAULT_MAX_BLOCK_LEN, DEFAULT_MAX_VAULT_SLOTS, KEY_HANDLE_WIRE_LEN, KeyHandle,
+    ModelTestCipher, PcrBinding, REVOKED_WIRE_LEN, SealParams, VAULT_KEY_LEN, VAULT_NONCE_LEN,
+    VAULT_TAG_LEN, VaultCallContext, VaultCipher, VaultError, VaultResponse, VaultRpc,
+    Vtl1ZfsKeyVault, WrappedKey, wrap_data_key,
 };
 
 #[cfg(test)]

@@ -11,6 +11,66 @@ use crate::pinned::{
 use crate::vmcall::{
     BounceChannel, DEFAULT_BOUNCE_ALIGN, PhysRange, VmcallId, VmcallRequestHeader, VmcallState,
 };
+use crate::zfs_vault::{
+    BoundedBytes, KEY_HANDLE_WIRE_LEN, KeyHandle, PcrBinding, SealParams, VAULT_KEY_LEN,
+    VAULT_NONCE_LEN, VAULT_TAG_LEN, VaultCallContext, VaultCipher, VaultError, VaultResponse,
+    VaultRpc, Vtl1ZfsKeyVault,
+};
+
+/// Lightweight `VaultCipher` strictly for Kani policy verification so CBMC verifies
+/// dataset isolation, expiry/use bounds, revocation, and bounce scrubbing without
+/// bit-blasting `ModelTestCipher`'s 64-bit SplitMix multiplications (tested on host).
+struct KaniPolicyCipher;
+
+impl VaultCipher for KaniPolicyCipher {
+    fn seal(
+        key: &[u8; VAULT_KEY_LEN],
+        nonce: &[u8; VAULT_NONCE_LEN],
+        aad: &[u8; 32],
+        plaintext: &[u8],
+        out_ct: &mut [u8],
+        out_tag: &mut [u8; VAULT_TAG_LEN],
+    ) -> Result<(), VaultError> {
+        if out_ct.len() < plaintext.len() {
+            return Err(VaultError::PayloadTooLarge);
+        }
+        let mut i = 0;
+        while i < plaintext.len() {
+            out_ct[i] = plaintext[i] ^ key[i & 31] ^ nonce[i % VAULT_NONCE_LEN] ^ aad[i & 31];
+            i += 1;
+        }
+        *out_tag = [0xA7; VAULT_TAG_LEN];
+        Ok(())
+    }
+
+    fn open(
+        key: &[u8; VAULT_KEY_LEN],
+        nonce: &[u8; VAULT_NONCE_LEN],
+        aad: &[u8; 32],
+        ciphertext: &[u8],
+        tag: &[u8; VAULT_TAG_LEN],
+        out_pt: &mut [u8],
+    ) -> Result<(), VaultError> {
+        if out_pt.len() < ciphertext.len() {
+            return Err(VaultError::PayloadTooLarge);
+        }
+        let mut diff = 0u8;
+        let mut j = 0;
+        while j < VAULT_TAG_LEN {
+            diff |= tag[j] ^ 0xA7;
+            j += 1;
+        }
+        if diff != 0 {
+            return Err(VaultError::AuthFailed);
+        }
+        let mut i = 0;
+        while i < ciphertext.len() {
+            out_pt[i] = ciphertext[i] ^ key[i & 31] ^ nonce[i % VAULT_NONCE_LEN] ^ aad[i & 31];
+            i += 1;
+        }
+        Ok(())
+    }
+}
 
 fn any_owner() -> PageOwner {
     match kani::any::<u8>() {
@@ -326,4 +386,238 @@ fn kani_pinned_cr_and_msr_cannot_be_weakened() {
     assert_eq!(guard.read_msr(PinnedMsr::Cstar), base_cstar);
 
     assert!(guard.security_bits_intact());
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_vault_cross_dataset_replay_always_rejected() {
+    let mut map = VsmMemoryMap::<4>::new();
+    let vault_hpa: u64 = 0x4000_0000;
+    assert!(
+        map.register_frame(vault_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+
+    let mut vault: Vtl1ZfsKeyVault<2, 24, KaniPolicyCipher> =
+        Vtl1ZfsKeyVault::new(vault_hpa, PAGE_SIZE, &map).unwrap();
+
+    let owner_tag: u8 = kani::any();
+    let caller_tag: u8 = kani::any();
+    let owner_dataset = [owner_tag; 32];
+    let caller_dataset = [caller_tag; 32];
+    let pcr = PcrBinding {
+        sprout_tpm2_digest: [0x11; 32],
+        skinit_pcr17_19_digest: Some([0x22; 32]),
+    };
+
+    let mut key_buf = [0xA5u8; VAULT_KEY_LEN];
+    let handle = vault
+        .seal_and_register(
+            SealParams {
+                dataset_hash: owner_dataset,
+                pcr_binding: pcr,
+                max_uses: 4,
+                expires_at_tick: 100,
+            },
+            VAULT_KEY_LEN,
+            &mut key_buf,
+            &map,
+        )
+        .unwrap();
+    // Ingress buffer is always scrubbed on return.
+    assert!(key_buf.iter().all(|&b| b == 0));
+
+    let pt = BoundedBytes::<24>::empty();
+    let nonce = [0x01; VAULT_NONCE_LEN];
+    let ctx = VaultCallContext {
+        dataset_hash: caller_dataset,
+        current_pcr: pcr,
+        now_tick: 10,
+    };
+    let enc_res = vault.encrypt_block(handle, ctx, nonce, pt, &map);
+    let rev_res = vault.revoke_handle(handle, caller_dataset, &map);
+
+    if caller_tag != owner_tag {
+        assert_eq!(enc_res, Err(VaultError::DatasetMismatch));
+        assert_eq!(rev_res, Err(VaultError::DatasetMismatch));
+        assert!(vault.slot_is_active(handle.slot));
+    } else {
+        assert!(enc_res.is_ok());
+        assert!(rev_res.is_ok());
+        assert!(!vault.slot_is_active(handle.slot));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_vault_expired_exhausted_or_revoked_always_rejected() {
+    let mut map = VsmMemoryMap::<4>::new();
+    let vault_hpa: u64 = 0x5000_0000;
+    assert!(
+        map.register_frame(vault_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+
+    let mut vault: Vtl1ZfsKeyVault<2, 24, KaniPolicyCipher> =
+        Vtl1ZfsKeyVault::new(vault_hpa, PAGE_SIZE, &map).unwrap();
+
+    let dataset = [0x33; 32];
+    let pcr = PcrBinding {
+        sprout_tpm2_digest: [0x12; 32],
+        skinit_pcr17_19_digest: None,
+    };
+    let expires_at: u64 = kani::any::<u8>() as u64;
+    let now_tick: u64 = kani::any::<u8>() as u64;
+    let do_revoke: bool = kani::any();
+
+    let mut key_buf = [0x77u8; VAULT_KEY_LEN];
+    let handle = vault
+        .seal_and_register(
+            SealParams {
+                dataset_hash: dataset,
+                pcr_binding: pcr,
+                max_uses: 1,
+                expires_at_tick: expires_at,
+            },
+            VAULT_KEY_LEN,
+            &mut key_buf,
+            &map,
+        )
+        .unwrap();
+    let ctx = VaultCallContext {
+        dataset_hash: dataset,
+        current_pcr: pcr,
+        now_tick,
+    };
+
+    if do_revoke {
+        let new_gen = vault.revoke_handle(handle, dataset, &map).unwrap();
+        assert!(new_gen > handle.generation);
+        assert!(
+            vault
+                .slot_key_raw(handle.slot)
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0)
+        );
+        let res = vault.encrypt_block(
+            handle,
+            ctx,
+            [0u8; VAULT_NONCE_LEN],
+            BoundedBytes::<24>::empty(),
+            &map,
+        );
+        assert_eq!(res, Err(VaultError::InvalidHandle));
+        return;
+    }
+
+    let first = vault.encrypt_block(
+        handle,
+        ctx,
+        [0u8; VAULT_NONCE_LEN],
+        BoundedBytes::<24>::empty(),
+        &map,
+    );
+    if now_tick > expires_at {
+        assert_eq!(first, Err(VaultError::HandleExpired));
+    } else {
+        assert!(first.is_ok());
+        // Second call exceeds max_uses == 1 and must always fail.
+        let second = vault.encrypt_block(
+            handle,
+            ctx,
+            [0u8; VAULT_NONCE_LEN],
+            BoundedBytes::<24>::empty(),
+            &map,
+        );
+        assert_eq!(second, Err(VaultError::UsesExhausted));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(100)]
+fn kani_vault_seal_scrubs_bounce_and_returns_only_handle() {
+    let mut map = VsmMemoryMap::<4>::new();
+    let vault_hpa: u64 = 0x6000_0000;
+    let bounce_hpa: u64 = 0x6000_1000;
+    let req_gpa: u64 = 0x6000_2000;
+    let resp_gpa: u64 = 0x6000_3000;
+    assert!(
+        map.register_frame(vault_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+    assert!(
+        map.register_frame(bounce_hpa, PageOwner::BounceShared)
+            .is_ok()
+    );
+    assert!(map.register_frame(req_gpa, PageOwner::Vtl0Ram).is_ok());
+    assert!(map.register_frame(resp_gpa, PageOwner::Vtl0Ram).is_ok());
+
+    let mut vault: Vtl1ZfsKeyVault<1, 24, KaniPolicyCipher> =
+        Vtl1ZfsKeyVault::new(vault_hpa, PAGE_SIZE, &map).unwrap();
+    let mut ch = BounceChannel::<96>::new(
+        96,
+        DEFAULT_BOUNCE_ALIGN,
+        PhysRange::new(bounce_hpa, 96).unwrap(),
+        &map,
+    )
+    .unwrap();
+
+    // Symbolic non-zero pattern repeated across 32 bytes so key material is distinct from handle.
+    let raw_key_byte: u8 = kani::any();
+    let raw_key = [raw_key_byte; VAULT_KEY_LEN];
+    let dataset = [0x01; 32];
+    let pcr = PcrBinding {
+        sprout_tpm2_digest: [0x02; 32],
+        skinit_pcr17_19_digest: Some([0x03; 32]),
+    };
+
+    let hdr = VmcallRequestHeader {
+        id: VmcallId::ZfsVaultRpc,
+        req_gpa,
+        req_len: VAULT_KEY_LEN,
+        resp_gpa,
+        resp_cap: KEY_HANDLE_WIRE_LEN,
+    };
+    ch.begin_vmcall(VtlId::Vtl0, hdr, &raw_key, &map).unwrap();
+
+    let resp = vault
+        .dispatch_bounce(
+            VaultRpc::SealAndRegister {
+                dataset_hash: dataset,
+                pcr_binding: pcr,
+                max_uses: 2,
+                expires_at_tick: 50,
+                key_len: VAULT_KEY_LEN,
+            },
+            &mut ch,
+            &map,
+        )
+        .unwrap();
+
+    let handle = match resp {
+        VaultResponse::Registered { handle } => handle,
+        _ => panic!("expected Registered handle response"),
+    };
+
+    // BounceChannel request buffer MUST be completely zeroized immediately after SealAndRegister.
+    let req_raw = ch.request_buf_raw();
+    let mut i = 0;
+    while i < req_raw.len() {
+        assert_eq!(req_raw[i], 0);
+        i += 1;
+    }
+
+    // BounceChannel response buffer contains ONLY the serialized opaque KeyHandle.
+    let expected_wire = handle.to_bytes();
+    let resp_raw = ch.response_buf_raw();
+    let mut j = 0;
+    while j < KEY_HANDLE_WIRE_LEN {
+        assert_eq!(resp_raw[j], expected_wire[j]);
+        j += 1;
+    }
+    assert_eq!(
+        KeyHandle::from_bytes(&resp_raw[..KEY_HANDLE_WIRE_LEN]),
+        Ok(handle)
+    );
 }

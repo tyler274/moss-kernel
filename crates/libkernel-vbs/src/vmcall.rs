@@ -6,8 +6,39 @@
 //! are copied back out to `VTL0` only after an explicit `VTL1` completion transition, and
 //! both internal buffers are zeroed when returning to `Idle`.
 
+#[cfg(not(kani))]
+use core::hint::black_box;
+use core::sync::atomic::{Ordering, compiler_fence};
+
 use crate::backend::{TrapReason, VbsError, VtlId};
 use crate::npt::{VsmMemoryMap, ranges_overlap};
+
+/// Zeroizes a byte slice with `core::hint::black_box` and a `SeqCst` compiler fence.
+///
+/// Uses pure safe Rust (`#![forbid(unsafe_code)]`) to discourage dead-store elimination
+/// when scrubbing bounce buffers or `VTL1` key slots.
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    #[cfg(not(kani))]
+    {
+        for byte in buf.iter_mut() {
+            *byte = black_box(0u8);
+            black_box(&*byte);
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+    #[cfg(kani)]
+    {
+        // Same exact byte-zeroing semantics without per-byte `black_box` pointer escapes
+        // that cause CBMC symex explosion on 96-byte bounce buffers.
+        let mut i = 0;
+        while i < buf.len() {
+            buf[i] = 0;
+            i += 1;
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
 
 /// Default required byte alignment for `VMCALL` request/response buffers.
 pub const DEFAULT_BOUNCE_ALIGN: u64 = 8;
@@ -58,6 +89,8 @@ pub enum VmcallId {
     SealPolicy = 0x0011,
     /// Request a `VTL1`-protected attestation quote.
     ReadTpmQuote = 0x0020,
+    /// Invoke a `VTL1` Moss-ZFS key-vault RPC (`M8.6c.1`).
+    ZfsVaultRpc = 0x0030,
 }
 
 impl VmcallId {
@@ -69,6 +102,7 @@ impl VmcallId {
             0x0010 => Ok(Self::VerifyModule),
             0x0011 => Ok(Self::SealPolicy),
             0x0020 => Ok(Self::ReadTpmQuote),
+            0x0030 => Ok(Self::ZfsVaultRpc),
             _ => Err(VbsError::InvalidVmcallId),
         }
     }
@@ -288,10 +322,31 @@ impl<const MAX_LEN: usize> BounceChannel<MAX_LEN> {
         Ok(written)
     }
 
+    /// Immediately zeroizes the captured request buffer inside the bounce channel.
+    ///
+    /// Used by sensitive `VTL1` handlers (such as `SealAndRegister`) to scrub ingress
+    /// key material before constructing or returning a response handle.
+    pub fn zeroize_request_buf(&mut self) {
+        zeroize_bytes(&mut self.req_buf);
+        self.req_len = 0;
+    }
+
+    /// Returns a read-only view of the internal request buffer for post-scrub verification.
+    #[cfg(any(test, kani))]
+    pub fn request_buf_raw(&self) -> &[u8] {
+        &self.req_buf
+    }
+
+    /// Returns a read-only view of the internal response buffer for leakage verification.
+    #[cfg(any(test, kani))]
+    pub fn response_buf_raw(&self) -> &[u8] {
+        &self.resp_buf
+    }
+
     /// Scrubs internal bounce buffers and resets the state machine to [`VmcallState::Idle`].
     pub fn abort(&mut self) {
-        self.req_buf = [0u8; MAX_LEN];
-        self.resp_buf = [0u8; MAX_LEN];
+        zeroize_bytes(&mut self.req_buf);
+        zeroize_bytes(&mut self.resp_buf);
         self.req_len = 0;
         self.resp_len = 0;
         self.resp_dest_gpa = 0;
