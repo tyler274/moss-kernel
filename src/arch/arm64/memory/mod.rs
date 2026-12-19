@@ -14,6 +14,8 @@ pub mod tlb;
 pub mod uaccess;
 
 pub const PAGE_OFFSET: usize = 0xffff_0000_0000_0000;
+/// Upper bound (exclusive) of the 48-bit TTBR0 user virtual address space (`T0SZ = 16`).
+pub const USER_VA_LIMIT: usize = 0x0001_0000_0000_0000;
 pub const IMAGE_BASE: VA = VA::from_value(0xffff_8000_0000_0000);
 pub const FIXMAP_BASE: VA = VA::from_value(0xffff_9000_0000_0000);
 pub const MMIO_BASE: VA = VA::from_value(0xffff_d000_0000_0000);

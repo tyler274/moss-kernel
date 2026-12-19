@@ -19,7 +19,7 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc};
 use libkernel::{
-    error::Result,
+    error::{KernelError, Result},
     memory::{
         address::VA,
         address_space::{AccessKind, UserAddressSpace},
@@ -70,8 +70,11 @@ fn run_mem_fault_handler(
 
                 handle_protection_fault(&mut vm, fault_addr, access_kind, pg_info)
             }
+            _ if from_user => Err(KernelError::Fault),
             _ => panic!("Unhandled memory fault"),
         }
+    } else if from_user {
+        Err(KernelError::Fault)
     } else {
         panic!("Instruction/Data abort with no valid Fault Address Register",);
     }
@@ -127,16 +130,41 @@ pub fn handle_kernel_mem_fault(exception: Exception, info: AbortIss, state: &mut
     }
 }
 
+// Linux `si_code` values for `SIGSEGV` and alignment `SIGBUS`.
+const SEGV_MAPERR: i32 = 1;
+const SEGV_ACCERR: i32 = 2;
+const BUS_ADRALN: i32 = 1;
+const IFSC_ALIGNMENT_FAULT: u8 = 0b10_0001;
+
+fn deliver_sync_sigsegv(ctx: &ProcessCtx, info: AbortIss, fault_va: VA) {
+    let task = ctx.shared();
+    let si_code = if info.ifsc.category() == IfscCategory::PermissionFault
+        || task
+            .vm
+            .shared_vm()
+            .lock_save_irq()
+            .mm()
+            .find_vma(fault_va)
+            .is_some()
+    {
+        SEGV_ACCERR
+    } else {
+        SEGV_MAPERR
+    };
+
+    deliver_sync_fault_signal(task, SigId::SIGSEGV, si_code, fault_va);
+}
+
 pub fn handle_mem_fault(ctx: &mut ProcessCtx, exception: Exception, info: AbortIss) {
+    let fault_va =
+        VA::from_value(info.far.unwrap_or_else(|| ctx.task().ctx.user().elr_el1) as usize);
     match run_mem_fault_handler(ctx.shared().vm.shared_vm(), exception, info, true) {
         Ok(FaultResolution::Resolved) => {}
         Ok(FaultResolution::Denied) => {
-            let fault_va = VA::from_value(info.far.unwrap_or(0) as usize);
-            deliver_sync_fault_signal(ctx.shared(), SigId::SIGSEGV, 1, fault_va);
+            deliver_sync_sigsegv(ctx, info, fault_va);
         }
         Ok(FaultResolution::Deferred(fut)) => {
             let task = ctx.shared().clone();
-            let fault_va = VA::from_value(info.far.unwrap_or(0) as usize);
             spawn_kernel_work(ctx, async move {
                 if Box::into_pin(fut).await.is_err() {
                     deliver_sync_fault_signal(&task, SigId::SIGBUS, BUS_ADRERR, fault_va);
@@ -144,9 +172,12 @@ pub fn handle_mem_fault(ctx: &mut ProcessCtx, exception: Exception, info: AbortI
             });
         }
         Err(_) => {
-            let task = ctx.shared();
-            let fault_va = VA::from_value(info.far.unwrap_or(0) as usize);
-            deliver_sync_fault_signal(task, SigId::SIGBUS, BUS_ADRERR, fault_va);
+            let si_code = if info.ifsc.0 == IFSC_ALIGNMENT_FAULT {
+                BUS_ADRALN
+            } else {
+                BUS_ADRERR
+            };
+            deliver_sync_fault_signal(ctx.shared(), SigId::SIGBUS, si_code, fault_va);
         }
     }
 }

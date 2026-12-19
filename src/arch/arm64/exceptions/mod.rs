@@ -6,7 +6,8 @@ use crate::{
     arch::{ArchImpl, arm64::boot::memory::KERNEL_STACK_PG_ORDER},
     interrupts::get_interrupt_root,
     ksym_pa,
-    memory::PAGE_ALLOC,
+    memory::{PAGE_ALLOC, fault::deliver_sync_fault_signal},
+    process::thread_group::signal::SigId,
     sched::{syscall_ctx::ProcessCtx, uspc_ret::dispatch_userspace_task},
     spawn_kernel_work,
 };
@@ -42,10 +43,10 @@ pub static EMERG_STACK_END: VA = VA::from_value(0xffff_c000_0000_0000);
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FpSimdState {
-    q: [[u64; 2]; 32],
-    fpcr: u32,
-    fpsr: u32,
-    reserved: u64,
+    pub(crate) q: [[u64; 2]; 32],
+    pub(crate) fpcr: u32,
+    pub(crate) fpsr: u32,
+    pub(crate) reserved: u64,
 }
 
 #[repr(C)]
@@ -189,6 +190,36 @@ extern "C" fn el1_serror_spx(state: &mut ExceptionState) {
     default_handler(state);
 }
 
+// Linux `si_code` values for synchronous EL0 faults.
+const ILL_ILLOPC: i32 = 1;
+const ILL_PRVOPC: i32 = 5;
+const FPE_FLTDIV: i32 = 3;
+const FPE_FLTOVF: i32 = 4;
+const FPE_FLTUND: i32 = 5;
+const FPE_FLTRES: i32 = 6;
+const FPE_FLTINV: i32 = 7;
+const BUS_ADRALN: i32 = 1;
+const BUS_ADRERR: i32 = 2;
+const TRAP_BRKPT: i32 = 1;
+const TRAP_TRACE: i32 = 2;
+const TRAP_HWBKPT: i32 = 4;
+
+fn fpsr_to_fpe_code(fpsr: u32) -> i32 {
+    if fpsr & (1 << 0) != 0 || fpsr & (1 << 7) != 0 {
+        FPE_FLTINV
+    } else if fpsr & (1 << 1) != 0 {
+        FPE_FLTDIV
+    } else if fpsr & (1 << 2) != 0 {
+        FPE_FLTOVF
+    } else if fpsr & (1 << 3) != 0 {
+        FPE_FLTUND
+    } else if fpsr & (1 << 4) != 0 {
+        FPE_FLTRES
+    } else {
+        FPE_FLTINV
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn el0_sync(state_ptr: *mut ExceptionState) -> *const ExceptionState {
     // SAFETY: Since we've just entered form EL0, there *cannot* be another
@@ -213,6 +244,90 @@ extern "C" fn el0_sync(state_ptr: *mut ExceptionState) -> *const ExceptionState 
             // gone out of scope.
             let mut ctx2 = unsafe { ctx.clone() };
             spawn_kernel_work(&mut ctx2, handle_syscall(ctx));
+        }
+        Exception::PCAlignmentFault(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGBUS,
+                BUS_ADRALN,
+                VA::from_value(state.elr_el1 as usize),
+            );
+        }
+        Exception::SPAlignmentFault(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGBUS,
+                BUS_ADRALN,
+                VA::from_value(state.sp_el0 as usize),
+            );
+        }
+        Exception::SError(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGBUS,
+                BUS_ADRERR,
+                VA::from_value(state.elr_el1 as usize),
+            );
+        }
+        Exception::TrappedFP(_) | Exception::TrappedFP32(_) | Exception::TrappedFP64(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGFPE,
+                fpsr_to_fpe_code(state.fpsimd.fpsr),
+                VA::from_value(state.elr_el1 as usize),
+            );
+        }
+        Exception::IllegalExecutionState(_)
+        | Exception::BranchTarget(_)
+        | Exception::PointerAuth(_)
+        | Exception::TrappedSve(_)
+        | Exception::Unknown(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGILL,
+                ILL_ILLOPC,
+                VA::from_value(state.elr_el1 as usize),
+            );
+        }
+        Exception::TrappedWFIorWFE(_)
+        | Exception::TrappedMsrMrs(_)
+        | Exception::TrappedMCRorMRC(_)
+        | Exception::TrappedMCRRorMRRC(_)
+        | Exception::TrappedMCRorMRC2(_)
+        | Exception::TrappedLDCorSTC(_)
+        | Exception::TrappedMRRC(_)
+        | Exception::HVC64(_)
+        | Exception::SMC64(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGILL,
+                ILL_PRVOPC,
+                VA::from_value(state.elr_el1 as usize),
+            );
+        }
+        Exception::Brk64(_) | Exception::Bkpt32(_) | Exception::BreakpointLowerEL(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGTRAP,
+                TRAP_BRKPT,
+                VA::from_value(state.elr_el1 as usize),
+            );
+        }
+        Exception::SoftwareStepLowerEL(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGTRAP,
+                TRAP_TRACE,
+                VA::from_value(state.elr_el1 as usize),
+            );
+        }
+        Exception::WatchpointLowerEL(_) => {
+            deliver_sync_fault_signal(
+                ctx.shared(),
+                SigId::SIGTRAP,
+                TRAP_HWBKPT,
+                VA::from_value(state.elr_el1 as usize),
+            );
         }
         _ => default_handler(state),
     }
