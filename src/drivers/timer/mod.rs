@@ -179,6 +179,7 @@ impl Driver for SysTimer {
 impl InterruptHandler for SysTimer {
     fn handle_irq(&self, _desc: InterruptDescriptor) {
         let now = self.driver.now();
+        let mg_next = crate::kernel::memguard::on_timer_tick(uptime().as_nanos() as u64);
         let mut due: Vec<WakeupKind> = Vec::new();
 
         {
@@ -199,10 +200,15 @@ impl InterruptHandler for SysTimer {
                 }
             }
 
-            let next_deadline = wake_q.earliest_deadline().or_else(|| {
-                // Fallback periodic preemption tick in 50 ms.
-                Some(self.driver.now() + Duration::from_millis(50))
-            });
+            // Fallback periodic preemption tick in 50 ms, clamped by any active
+            // MemGuard replenishment boundary on this core.
+            let fallback = self.driver.now() + Duration::from_millis(50);
+            let next_deadline = match (wake_q.earliest_deadline(), mg_next) {
+                (Some(a), Some(d)) => Some(a.min(now + d)),
+                (Some(a), None) => Some(a),
+                (None, Some(d)) => Some(fallback.min(now + d)),
+                (None, None) => Some(fallback),
+            };
             self.driver.schedule_interrupt(next_deadline);
         }
 

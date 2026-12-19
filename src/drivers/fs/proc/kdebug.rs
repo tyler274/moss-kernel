@@ -56,6 +56,7 @@ impl SimpleFile for ProcKdebugInode {
         }
 
         let _ = crate::process::partition::format_partition_health_report(&mut out);
+        let _ = crate::kernel::memguard::format_status(&mut out);
 
         Ok(out.into_bytes())
     }

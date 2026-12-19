@@ -3,6 +3,7 @@ pub mod getcpu;
 pub mod hostname;
 pub mod kmsg;
 pub mod kpipe;
+pub mod memguard;
 pub mod perf;
 pub mod power;
 pub mod rand;

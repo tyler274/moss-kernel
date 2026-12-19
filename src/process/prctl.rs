@@ -36,6 +36,7 @@ const PR_MOSS_CAP_GETMODE: i32 = 0x4d4f_5361;
 const PR_MOSS_CAP_RIGHTS_LIMIT: i32 = 0x4d4f_5362;
 const PR_MOSS_CAP_IOCTLS_LIMIT: i32 = 0x4d4f_5363;
 const PR_MOSS_CAP_RIGHTS_GET: i32 = 0x4d4f_5364;
+const PR_MOSS_SET_MEMGUARD: i32 = 0x4d4f_5365;
 
 #[derive(Debug)]
 enum AmbientCapOp {
@@ -250,6 +251,16 @@ pub async fn sys_prctl(
             crate::process::capsicum::cap_ioctls_limit(ctx, arg1, arg2, arg3).await
         }
         PR_MOSS_CAP_RIGHTS_GET => crate::process::capsicum::cap_rights_get(ctx, arg1),
+        PR_MOSS_SET_MEMGUARD => {
+            {
+                let creds = ctx.task().creds.lock_save_irq();
+                creds
+                    .caps()
+                    .check_capable(CapabilitiesFlags::CAP_SYS_ADMIN)?;
+            }
+            let core = usize::try_from(arg1).map_err(|_| KernelError::InvalidValue)?;
+            crate::kernel::memguard::configure_core(core, arg2, arg3, arg4)
+        }
         // riscv64 has no dispatch hook yet, so it still reports the option as
         // unsupported.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

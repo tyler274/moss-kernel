@@ -42,6 +42,8 @@ pub const IRQ_MSI_BASE_VECTOR: u8 = 0x40;
 pub const IRQ_MSI_COUNT: usize = 32;
 /// Local APIC one-shot timer interrupt vector (`InterruptDescriptor::Ppi(0)`).
 pub const APIC_TIMER_VECTOR: u8 = 0xEC;
+/// Local APIC performance-monitoring counter overflow vector (Fixed PMI).
+pub const APIC_PERF_VECTOR: u8 = 0xEE;
 /// Cross-CPU kernel IPI vector (`InterruptDescriptor::Ipi(0)` for `cpu_messenger`).
 pub const APIC_IPI_VECTOR: u8 = 0xF0;
 /// Fast lock-free cross-CPU TLB shootdown IPI vector (handled directly in IDT).
@@ -61,6 +63,7 @@ const LAPIC_REG_SVR: u32 = 0x0F0;
 const LAPIC_REG_ICR_LOW: u32 = 0x300;
 const LAPIC_REG_ICR_HIGH: u32 = 0x310;
 const LAPIC_REG_LVT_TIMER: u32 = 0x320;
+const LAPIC_REG_LVT_PERF: u32 = 0x340;
 const LAPIC_REG_LVT_LINT0: u32 = 0x350;
 const LAPIC_REG_LVT_LINT1: u32 = 0x360;
 const LAPIC_REG_LVT_ERROR: u32 = 0x370;
@@ -182,6 +185,7 @@ pub fn enable_local_apic_on_current_cpu() {
         lapic_write(LAPIC_REG_LVT_LINT1, LVT_MASKED);
         lapic_write(LAPIC_REG_LVT_ERROR, LVT_MASKED);
         lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED | (APIC_TIMER_VECTOR as u32));
+        lapic_write(LAPIC_REG_LVT_PERF, LVT_MASKED | (APIC_PERF_VECTOR as u32));
         lapic_write(LAPIC_REG_TIMER_DCR, APIC_TIMER_DIV_16);
         lapic_write(LAPIC_REG_TIMER_ICR, 0);
     }
@@ -276,6 +280,21 @@ pub fn mask_timer() {
     unsafe {
         lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED | (APIC_TIMER_VECTOR as u32));
         lapic_write(LAPIC_REG_TIMER_ICR, 0);
+    }
+}
+
+/// Unmasks the current CPU's Local APIC performance-monitoring overflow vector
+/// (`APIC_PERF_VECTOR`, Fixed delivery mode).
+pub fn unmask_perf_lvt() {
+    unsafe {
+        lapic_write(LAPIC_REG_LVT_PERF, APIC_PERF_VECTOR as u32);
+    }
+}
+
+/// Masks the current CPU's Local APIC performance-monitoring overflow vector.
+pub fn mask_perf_lvt() {
+    unsafe {
+        lapic_write(LAPIC_REG_LVT_PERF, LVT_MASKED | (APIC_PERF_VECTOR as u32));
     }
 }
 
@@ -571,6 +590,12 @@ pub fn msi_irq_count(vector: u8) -> u64 {
 pub fn dispatch_irq(vector: u8) {
     if vector == APIC_SPURIOUS_VECTOR {
         SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    if vector == APIC_PERF_VECTOR {
+        crate::kernel::memguard::on_overflow_irq();
+        send_eoi();
         return;
     }
 

@@ -137,6 +137,7 @@ EXC_NO_ERR   93
 EXC_NO_ERR   94
 EXC_NO_ERR   95
 EXC_NO_ERR   236 /* APIC Timer (0xEC) */
+EXC_NO_ERR   238 /* APIC PerfMon / PMU PMI (0xEE) */
 EXC_NO_ERR   240 /* Kernel IPI (0xF0) */
 EXC_NO_ERR   241 /* TLB Shootdown IPI (0xF1) */
 EXC_NO_ERR   255 /* APIC Spurious (0xFF) */
@@ -414,6 +415,7 @@ __x86_64_msi_stub_table:
 .global __x86_64_apic_stub_table
 __x86_64_apic_stub_table:
     .quad __exc_stub_236
+    .quad __exc_stub_238
     .quad __exc_stub_240
     .quad __exc_stub_241
     .quad __exc_stub_255

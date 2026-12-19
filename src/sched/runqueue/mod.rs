@@ -104,6 +104,7 @@ impl RunQueue {
     pub fn schedule(&mut self, now: Instant) -> Vec<RunnableTask> {
         self.v_clock.advance(now, self.weight());
         let yielding = core::mem::take(&mut self.yield_requested);
+        let cpu = ArchImpl::id();
 
         let mut prev_task = ptr::null();
         let mut next_task = None;
@@ -174,10 +175,21 @@ impl RunQueue {
                                 && top.0.dl_abs_deadline < cur_task.dl_abs_deadline)
                     });
                     let requeue = cur_task.tick(now) || higher_rt_waiting;
-                    match cbs {
-                        CbsDispatch::Throttled(delay) => self.throttle(cur_task, now + delay),
-                        CbsDispatch::Ready(_) if requeue => self.enqueue(cur_task),
-                        CbsDispatch::Ready(limit) => next_task = Some((cur_task, limit)),
+                    let mg_throttle = if cur_task.rt_priority == 0 {
+                        crate::kernel::memguard::best_effort_throttle_delay(cpu)
+                    } else {
+                        None
+                    };
+                    match (cbs, mg_throttle) {
+                        (CbsDispatch::Throttled(delay), Some(mg)) => {
+                            self.throttle(cur_task, now + delay.max(mg));
+                        }
+                        (CbsDispatch::Throttled(delay), None) => {
+                            self.throttle(cur_task, now + delay);
+                        }
+                        (CbsDispatch::Ready(_), Some(mg)) => self.throttle(cur_task, now + mg),
+                        (CbsDispatch::Ready(_), None) if requeue => self.enqueue(cur_task),
+                        (CbsDispatch::Ready(limit), None) => next_task = Some((cur_task, limit)),
                     }
                 }
                 TaskState::PendingSleep | TaskState::PendingStop => {
@@ -205,9 +217,18 @@ impl RunQueue {
             let Some(task) = self.find_next_task(&mut deferred_drops) else {
                 break;
             };
-            match charge_cbs_runtime(&task.work.task, 0) {
-                CbsDispatch::Throttled(delay) => self.throttle(task, now + delay),
-                CbsDispatch::Ready(limit) => next_task = Some((task, limit)),
+            let mg_throttle = if task.rt_priority == 0 {
+                crate::kernel::memguard::best_effort_throttle_delay(cpu)
+            } else {
+                None
+            };
+            match (charge_cbs_runtime(&task.work.task, 0), mg_throttle) {
+                (CbsDispatch::Throttled(delay), Some(mg)) => {
+                    self.throttle(task, now + delay.max(mg));
+                }
+                (CbsDispatch::Throttled(delay), None) => self.throttle(task, now + delay),
+                (CbsDispatch::Ready(_), Some(mg)) => self.throttle(task, now + mg),
+                (CbsDispatch::Ready(limit), None) => next_task = Some((task, limit)),
             }
         }
 
