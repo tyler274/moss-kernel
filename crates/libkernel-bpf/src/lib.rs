@@ -6,6 +6,12 @@
 //!   `bpf_throw` unwind safety, 32 KB+ private stacks, Linux 7.0 implicit kfunc args,
 //!   Linux 7.3 `KF_SPINLOCK_SAFE`, and `__arena` / `__arena__nullable` checks.
 //! - [`interp`]: bounded, fuel-limited RFC 9669 reference interpreter.
+//! - [`uapi`]: Linux 7.2 `common_attrs` extensible syscall envelope and `BpfCmd` validation.
+//! - [`maps`]: core BPF maps, `ArenaQuota`-compatible accounting, RCU epoch reclamation,
+//!   Linux 7.3 `.percpu` descriptors, and pure-safe atomic ring buffers.
+//! - [`arena`]: sparse file-backed `BPF_MAP_TYPE_ARENA` (4 GiB virtual span, quota-capped backing).
+//! - [`stream`]: `bpf_stream` (`stdout`/`stderr`) with capacity caps and `.mosstrace` hook.
+//! - [`bpffs`]: `/sys/fs/bpf` pin table for programs, maps, links, token mounts, and arenas.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -13,19 +19,53 @@
 
 extern crate alloc;
 
+pub mod arena;
+pub mod bpffs;
 pub mod btf;
 pub mod interp;
 pub mod isa;
+pub mod maps;
+pub mod stream;
 pub mod tnum;
+pub mod uapi;
 pub mod verifier;
 
 #[cfg(kani)]
 mod kani_proofs;
 
+#[cfg(all(test, not(loom)))]
+mod runtime_tests;
+
+#[cfg(all(test, loom))]
+mod loom_tests;
+
+pub use arena::{
+    ARENA_MAX_PAGES, ARENA_MAX_VIRTUAL_SIZE, ARENA_PAGE_SIZE, ArenaMap, arena_page_range,
+    validate_arena_access,
+};
+pub use bpffs::{
+    BPFFS_MAX_COMPONENT_LEN, BPFFS_MAX_PATH_LEN, BpffsObject, BpffsTable, validate_pin_path,
+};
 pub use btf::{Btf, BtfError, BtfHeader, BtfIndex, BtfKind, BtfTypeRef};
 pub use interp::{ExecContext, ExecResult, InterpError, KfuncDispatcher, NoopDispatcher, execute};
 pub use isa::{BpfInsn, IsaError, NUM_REGS, decode_program, encode_program};
+pub use maps::{
+    BPF_RINGBUF_BUSY_BIT, BPF_RINGBUF_DISCARD_BIT, BPF_RINGBUF_HDR_SZ, BpfMap, BpfQuota,
+    BpfRingBuf, PercpuDataDesc, PercpuDataStore, QuotaAccount, RcuEpoch, RcuRetiredList,
+    RingBufReservation, percpu_layout, percpu_resolve_offset, quota_can_charge,
+};
+pub use stream::{
+    BPF_STREAM_DEFAULT_CAP, BPF_STREAM_MAX_CAP, BpfStream, BpfStreamId, BpfStreamSet,
+    MOSSTRACE_KIND_BPF_STREAM, MOSSTRACE_RECORD_LEN, StreamReadResult, StreamTraceRecord,
+    StreamTraceSink,
+};
 pub use tnum::{RegBounds, Tnum};
+pub use uapi::{
+    BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_F_MMAPABLE, BPF_F_NO_PREALLOC,
+    BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG, BPF_MAP_CREATE_ATTR_SIZE_V1, BPF_NOEXIST,
+    BPF_OBJ_NAME_LEN, BpfCmd, BpfCommonAttr, BpfError, BpfMapCreateAttr, BpfMapType,
+    BpfSyscallRequest, MAX_BPF_ATTR_SIZE, MAX_BPF_LOG_SIZE, validate_extensible_attr,
+};
 pub use verifier::{
     HeldResource, KfuncArgKind, KfuncFlags, KfuncMeta, RegSnapshot, RegType, ResourceKind,
     VerifiedProgram, VerifierConfig, VerifyError, VerifyErrorKind, VerifyStats, verify,

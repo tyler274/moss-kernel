@@ -702,6 +702,9 @@ dependencies = [
 [[package]]
 name = "libkernel-bpf"
 version = "0.1.0"
+dependencies = [
+ "loom",
+]
 
 [[package]]
 name = "libkernel-bpf-jit"
@@ -1023,6 +1026,7 @@ dependencies = [
  "futures",
  "getargs",
  "libkernel",
+ "libkernel-bpf",
  "libkernel-ntsync",
  "libkernel-perf",
  "libkernel-rdma",

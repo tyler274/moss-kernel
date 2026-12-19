@@ -50,6 +50,7 @@ extern crate alloc;
 extern crate moss_macros;
 
 mod arch;
+mod bpf;
 mod clock;
 mod console;
 mod drivers;

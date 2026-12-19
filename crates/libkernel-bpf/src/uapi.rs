@@ -1,0 +1,522 @@
+//! Linux 7.2 `sys_bpf(2)` UAPI envelope (`common_attrs`), command decoding, map types,
+//! and shared error codes (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//!
+//! # Extensible attribute contract
+//! Follows Linux's `copy_struct_from_user` / extensible-`uattr` rule:
+//! - Callers passing a buffer shorter than the known struct size have trailing fields
+//!   zero-extended.
+//! - Callers passing a buffer larger than the known struct size are accepted **only** if
+//!   every trailing byte beyond the known size is zero; any non-zero extension byte is
+//!   rejected with [`BpfError::TooBig`] (`-E2BIG`).
+
+use core::fmt;
+
+/// Maximum accepted byte size for a single `bpf_attr` or `common_attrs` buffer.
+pub const MAX_BPF_ATTR_SIZE: usize = 4096;
+/// Maximum accepted `log_size` for verifier/stream diagnostic buffers (16 MiB).
+pub const MAX_BPF_LOG_SIZE: u32 = 16 * 1024 * 1024;
+/// Base v1 byte size of [`BpfCommonAttr`] (`log_buf`, `log_size`, `log_level`, `log_true_size`, `flags`).
+pub const BPF_COMMON_ATTR_SIZE_V1: usize = 24;
+/// Minimum byte length of `BPF_MAP_CREATE` attributes we parse.
+pub const BPF_MAP_CREATE_ATTR_SIZE_V1: usize = 72;
+/// Fixed object name length (`BPF_OBJ_NAME_LEN`).
+pub const BPF_OBJ_NAME_LEN: usize = 16;
+
+/// Log level bitmask accepted in [`BpfCommonAttr::log_level`].
+pub const BPF_LOG_LEVEL_MASK: u32 = 0x7;
+
+/// Update flags: create new element or update existing (`BPF_ANY`).
+pub const BPF_ANY: u64 = 0;
+/// Update flags: fail if element already exists (`BPF_NOEXIST`).
+pub const BPF_NOEXIST: u64 = 1;
+/// Update flags: fail if element does not exist (`BPF_EXIST`).
+pub const BPF_EXIST: u64 = 2;
+
+/// Map flag: disable preallocation (`BPF_F_NO_PREALLOC`).
+pub const BPF_F_NO_PREALLOC: u32 = 1 << 0;
+/// Map flag: read-only from BPF program (`BPF_F_RDONLY_PROG`).
+pub const BPF_F_RDONLY_PROG: u32 = 1 << 7;
+/// Map flag: write-only from BPF program (`BPF_F_WRONLY_PROG`).
+pub const BPF_F_WRONLY_PROG: u32 = 1 << 8;
+/// Map flag: map is `mmap`-able (`BPF_F_MMAPABLE`).
+pub const BPF_F_MMAPABLE: u32 = 1 << 10;
+
+/// Bitmask of map flags currently recognized by `libkernel-bpf`.
+pub const BPF_MAP_FLAGS_KNOWN_MASK: u32 =
+    BPF_F_NO_PREALLOC | BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG | BPF_F_MMAPABLE;
+
+/// Shared error type for `sys_bpf` UAPI, maps, arena, `bpffs`, and `bpf_stream`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BpfError {
+    /// Invalid argument or malformed attribute (`-EINVAL`).
+    InvalidArg,
+    /// Quota or physical backing memory exhausted (`-ENOMEM`).
+    NoMem,
+    /// Key, path, or object not found (`-ENOENT`).
+    NoEnt,
+    /// Key or pin path already exists (`-EEXIST`).
+    Exist,
+    /// Operation not supported for this map/object type (`-EOPNOTSUPP`).
+    NotSupp,
+    /// Syscall sub-command not yet implemented (`-ENOSYS`).
+    NoSys,
+    /// Extensible attribute has non-zero unknown tail bytes or exceeds limits (`-E2BIG`).
+    TooBig,
+    /// Resource currently busy or pinned/held (`-EBUSY`).
+    Busy,
+    /// Ring buffer temporarily empty or full (`-EAGAIN`).
+    Again,
+    /// Insufficient capacity or ring space (`-ENOSPC`).
+    NoSpace,
+    /// Bad file descriptor or object ID (`-EBADF`).
+    BadFd,
+    /// Operation not permitted (`-EPERM`).
+    Perm,
+    /// Out-of-bounds offset or invalid address access (`-EFAULT`).
+    Fault,
+    /// Pin path or object name exceeds limit (`-ENAMETOOLONG`).
+    NameTooLong,
+    /// Arithmetic overflow during sizing or accounting (`-EOVERFLOW`).
+    Overflow,
+}
+
+impl BpfError {
+    /// Convert this error into its negative Linux `errno` value.
+    #[inline]
+    pub const fn to_errno(self) -> i32 {
+        match self {
+            Self::InvalidArg => -22,
+            Self::NoMem => -12,
+            Self::NoEnt => -2,
+            Self::Exist => -17,
+            Self::NotSupp => -95,
+            Self::NoSys => -38,
+            Self::TooBig => -7,
+            Self::Busy => -16,
+            Self::Again => -11,
+            Self::NoSpace => -28,
+            Self::BadFd => -9,
+            Self::Perm => -1,
+            Self::Fault => -14,
+            Self::NameTooLong => -36,
+            Self::Overflow => -75,
+        }
+    }
+}
+
+impl fmt::Display for BpfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bpf error (errno {})", self.to_errno())
+    }
+}
+
+/// Core `sys_bpf(2)` command discriminants matching Linux `uapi/linux/bpf.h`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BpfCmd {
+    /// `BPF_MAP_CREATE` (0).
+    MapCreate = 0,
+    /// `BPF_MAP_LOOKUP_ELEM` (1).
+    MapLookupElem = 1,
+    /// `BPF_MAP_UPDATE_ELEM` (2).
+    MapUpdateElem = 2,
+    /// `BPF_MAP_DELETE_ELEM` (3).
+    MapDeleteElem = 3,
+    /// `BPF_MAP_GET_NEXT_KEY` (4).
+    MapGetNextKey = 4,
+    /// `BPF_PROG_LOAD` (5).
+    ProgLoad = 5,
+    /// `BPF_OBJ_PIN` (6).
+    ObjPin = 6,
+    /// `BPF_OBJ_GET` (7).
+    ObjGet = 7,
+    /// `BPF_PROG_RUN` / `BPF_PROG_TEST_RUN` (10).
+    ProgRun = 10,
+    /// `BPF_LINK_CREATE` (28).
+    LinkCreate = 28,
+    /// `BPF_TOKEN_CREATE` (36).
+    TokenCreate = 36,
+    /// `BPF_PROG_STREAM_READ_BY_FD` (39).
+    ProgStreamReadByFd = 39,
+}
+
+impl BpfCmd {
+    /// Decode a raw `cmd` integer passed to `sys_bpf(2)`.
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Result<Self, BpfError> {
+        match raw {
+            0 => Ok(Self::MapCreate),
+            1 => Ok(Self::MapLookupElem),
+            2 => Ok(Self::MapUpdateElem),
+            3 => Ok(Self::MapDeleteElem),
+            4 => Ok(Self::MapGetNextKey),
+            5 => Ok(Self::ProgLoad),
+            6 => Ok(Self::ObjPin),
+            7 => Ok(Self::ObjGet),
+            10 => Ok(Self::ProgRun),
+            28 => Ok(Self::LinkCreate),
+            36 => Ok(Self::TokenCreate),
+            39 => Ok(Self::ProgStreamReadByFd),
+            _ => Err(BpfError::InvalidArg),
+        }
+    }
+}
+
+/// Supported BPF map types matching Linux `uapi/linux/bpf.h` discriminants.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BpfMapType {
+    /// `BPF_MAP_TYPE_HASH` (1).
+    Hash = 1,
+    /// `BPF_MAP_TYPE_ARRAY` (2).
+    Array = 2,
+    /// `BPF_MAP_TYPE_PERCPU_HASH` (5).
+    PercpuHash = 5,
+    /// `BPF_MAP_TYPE_PERCPU_ARRAY` (6).
+    PercpuArray = 6,
+    /// `BPF_MAP_TYPE_LRU_HASH` (9).
+    LruHash = 9,
+    /// `BPF_MAP_TYPE_LRU_PERCPU_HASH` (10).
+    LruPercpuHash = 10,
+    /// `BPF_MAP_TYPE_LPM_TRIE` (11).
+    LpmTrie = 11,
+    /// `BPF_MAP_TYPE_DEVMAP` (14).
+    DevMap = 14,
+    /// `BPF_MAP_TYPE_SOCKMAP` (15).
+    SockMap = 15,
+    /// `BPF_MAP_TYPE_XSKMAP` (17).
+    XskMap = 17,
+    /// `BPF_MAP_TYPE_SK_STORAGE` (24).
+    SkStorage = 24,
+    /// `BPF_MAP_TYPE_RINGBUF` (27).
+    RingBuf = 27,
+    /// `BPF_MAP_TYPE_INODE_STORAGE` (28).
+    InodeStorage = 28,
+    /// `BPF_MAP_TYPE_TASK_STORAGE` (29).
+    TaskStorage = 29,
+    /// `BPF_MAP_TYPE_USER_RINGBUF` (30).
+    UserRingBuf = 30,
+    /// `BPF_MAP_TYPE_ARENA` (33).
+    Arena = 33,
+}
+
+impl BpfMapType {
+    /// Decode a raw `map_type` integer.
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Result<Self, BpfError> {
+        match raw {
+            1 => Ok(Self::Hash),
+            2 => Ok(Self::Array),
+            5 => Ok(Self::PercpuHash),
+            6 => Ok(Self::PercpuArray),
+            9 => Ok(Self::LruHash),
+            10 => Ok(Self::LruPercpuHash),
+            11 => Ok(Self::LpmTrie),
+            14 => Ok(Self::DevMap),
+            15 => Ok(Self::SockMap),
+            17 => Ok(Self::XskMap),
+            24 => Ok(Self::SkStorage),
+            27 => Ok(Self::RingBuf),
+            28 => Ok(Self::InodeStorage),
+            29 => Ok(Self::TaskStorage),
+            30 => Ok(Self::UserRingBuf),
+            33 => Ok(Self::Arena),
+            _ => Err(BpfError::InvalidArg),
+        }
+    }
+
+    /// True when this map stores an independent value slot per logical CPU.
+    #[inline]
+    pub const fn is_percpu(self) -> bool {
+        matches!(
+            self,
+            Self::PercpuHash | Self::PercpuArray | Self::LruPercpuHash
+        )
+    }
+
+    /// True when this map is a local-storage map keyed by a kernel object ID.
+    #[inline]
+    pub const fn is_local_storage(self) -> bool {
+        matches!(
+            self,
+            Self::TaskStorage | Self::InodeStorage | Self::SkStorage
+        )
+    }
+
+    /// True when this map is a ring buffer (`RINGBUF` or `USER_RINGBUF`).
+    #[inline]
+    pub const fn is_ringbuf(self) -> bool {
+        matches!(self, Self::RingBuf | Self::UserRingBuf)
+    }
+}
+
+/// Validates an extensible Linux `bpf_attr` / `common_attrs` byte buffer.
+///
+/// Rejects buffers larger than [`MAX_BPF_ATTR_SIZE`] with [`BpfError::InvalidArg`] and
+/// rejects any non-zero trailing byte past `known_size` with [`BpfError::TooBig`] (`-E2BIG`).
+/// Returns the active prefix `&raw[..raw.len().min(known_size)]`.
+#[inline]
+pub fn validate_extensible_attr(raw: &[u8], known_size: usize) -> Result<&[u8], BpfError> {
+    if raw.len() > MAX_BPF_ATTR_SIZE {
+        return Err(BpfError::InvalidArg);
+    }
+    if raw.len() > known_size && raw[known_size..].iter().any(|&b| b != 0) {
+        return Err(BpfError::TooBig);
+    }
+    let end = if raw.len() < known_size {
+        raw.len()
+    } else {
+        known_size
+    };
+    Ok(&raw[..end])
+}
+
+#[inline]
+fn read_u32_le_zero_ext(buf: &[u8], off: usize) -> u32 {
+    let mut b = [0u8; 4];
+    if off < buf.len() {
+        let avail = buf.len() - off;
+        let take = if avail < 4 { avail } else { 4 };
+        b[..take].copy_from_slice(&buf[off..off + take]);
+    }
+    u32::from_le_bytes(b)
+}
+
+#[inline]
+fn read_u64_le_zero_ext(buf: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    if off < buf.len() {
+        let avail = buf.len() - off;
+        let take = if avail < 8 { avail } else { 8 };
+        b[..take].copy_from_slice(&buf[off..off + take]);
+    }
+    u64::from_le_bytes(b)
+}
+
+/// Linux 7.2 `common_attrs` extensible syscall envelope (`struct bpf_common_attr`).
+///
+/// Carries cross-command diagnostic log parameters and reserved v1 flags.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BpfCommonAttr {
+    /// Userspace pointer to diagnostic log buffer (`0` when unused).
+    pub log_buf: u64,
+    /// Byte length of `log_buf` (`0` when `log_buf == 0`).
+    pub log_size: u32,
+    /// Requested log verbosity bitmask (must fit [`BPF_LOG_LEVEL_MASK`]).
+    pub log_level: u32,
+    /// Output field filled with full log byte length (must be `0` on syscall entry).
+    pub log_true_size: u32,
+    /// Reserved extension flags (must be `0` in v1).
+    pub flags: u32,
+}
+
+impl BpfCommonAttr {
+    /// Decode and validate a versioned `common_attrs` byte buffer.
+    ///
+    /// Shorter buffers are zero-extended; longer buffers must carry only zeros beyond
+    /// [`BPF_COMMON_ATTR_SIZE_V1`].
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_COMMON_ATTR_SIZE_V1)?;
+        let attr = Self {
+            log_buf: read_u64_le_zero_ext(prefix, 0),
+            log_size: read_u32_le_zero_ext(prefix, 8),
+            log_level: read_u32_le_zero_ext(prefix, 12),
+            log_true_size: read_u32_le_zero_ext(prefix, 16),
+            flags: read_u32_le_zero_ext(prefix, 20),
+        };
+        attr.validate()?;
+        Ok(attr)
+    }
+
+    /// Encode this envelope into its 24-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_COMMON_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_COMMON_ATTR_SIZE_V1];
+        let b0 = self.log_buf.to_le_bytes();
+        let b1 = self.log_size.to_le_bytes();
+        let b2 = self.log_level.to_le_bytes();
+        let b3 = self.log_true_size.to_le_bytes();
+        let b4 = self.flags.to_le_bytes();
+        let mut i = 0;
+        while i < 8 {
+            out[i] = b0[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 4 {
+            out[8 + i] = b1[i];
+            out[12 + i] = b2[i];
+            out[16 + i] = b3[i];
+            out[20 + i] = b4[i];
+            i += 1;
+        }
+        out
+    }
+
+    /// Validate v1 invariants on log buffer pairing, verbosity mask, and reserved fields.
+    pub const fn validate(&self) -> Result<(), BpfError> {
+        if self.flags != 0 || self.log_true_size != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        if (self.log_level & !BPF_LOG_LEVEL_MASK) != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        if self.log_size > MAX_BPF_LOG_SIZE {
+            return Err(BpfError::InvalidArg);
+        }
+        if (self.log_buf == 0) != (self.log_size == 0) {
+            return Err(BpfError::InvalidArg);
+        }
+        if self.log_level != 0 && self.log_buf == 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(())
+    }
+}
+
+/// Decoded `BPF_MAP_CREATE` attribute prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfMapCreateAttr {
+    /// Map kind discriminant.
+    pub map_type: BpfMapType,
+    /// Key size in bytes.
+    pub key_size: u32,
+    /// Value size in bytes.
+    pub value_size: u32,
+    /// Maximum entries (or ring capacity in bytes / arena pages depending on map type).
+    pub max_entries: u32,
+    /// Map creation flag bits (`BPF_F_*`).
+    pub map_flags: u32,
+    /// Optional NUMA node hint (0 when unset).
+    pub numa_node: u32,
+    /// Optional map-specific extra field (e.g. arena page count hint or flags).
+    pub map_extra: u64,
+    /// NUL-terminated map name (`BPF_OBJ_NAME_LEN` bytes).
+    pub map_name: [u8; BPF_OBJ_NAME_LEN],
+}
+
+impl BpfMapCreateAttr {
+    /// Decode and validate a `BPF_MAP_CREATE` attribute buffer.
+    ///
+    /// Wire offsets follow the Moss v1 ABI slice:
+    /// - `0..4`: `map_type` (`u32`)
+    /// - `4..8`: `key_size` (`u32`)
+    /// - `8..12`: `value_size` (`u32`)
+    /// - `12..16`: `max_entries` (`u32`)
+    /// - `16..20`: `map_flags` (`u32`)
+    /// - `20..24`: `inner_map_fd` (`u32`, must be 0)
+    /// - `24..28`: `numa_node` (`u32`)
+    /// - `28..44`: `map_name` (`[u8; 16]`)
+    /// - `44..48`: `map_ifindex` (`u32`, must be 0)
+    /// - `48..64`: reserved zeros (`16` bytes)
+    /// - `64..72`: `map_extra` (`u64`)
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_MAP_CREATE_ATTR_SIZE_V1)?;
+        let map_type = BpfMapType::from_raw(read_u32_le_zero_ext(prefix, 0))?;
+        let key_size = read_u32_le_zero_ext(prefix, 4);
+        let value_size = read_u32_le_zero_ext(prefix, 8);
+        let max_entries = read_u32_le_zero_ext(prefix, 12);
+        let map_flags = read_u32_le_zero_ext(prefix, 16);
+        let inner_map_fd = read_u32_le_zero_ext(prefix, 20);
+        let numa_node = read_u32_le_zero_ext(prefix, 24);
+        let mut map_name = [0u8; BPF_OBJ_NAME_LEN];
+        if prefix.len() > 28 {
+            let avail = prefix.len() - 28;
+            let take = if avail < BPF_OBJ_NAME_LEN {
+                avail
+            } else {
+                BPF_OBJ_NAME_LEN
+            };
+            map_name[..take].copy_from_slice(&prefix[28..28 + take]);
+        }
+        let map_ifindex = read_u32_le_zero_ext(prefix, 44);
+        let map_extra = read_u64_le_zero_ext(prefix, 64);
+
+        if inner_map_fd != 0 || map_ifindex != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        if (map_flags & !BPF_MAP_FLAGS_KNOWN_MASK) != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        if (map_flags & BPF_F_RDONLY_PROG) != 0 && (map_flags & BPF_F_WRONLY_PROG) != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        // Reserved bytes 48..64 must be zero.
+        let rsv_start = 48;
+        let rsv_end = 64.min(prefix.len());
+        if rsv_start < rsv_end && prefix[rsv_start..rsv_end].iter().any(|&b| b != 0) {
+            return Err(BpfError::InvalidArg);
+        }
+
+        Ok(Self {
+            map_type,
+            key_size,
+            value_size,
+            max_entries,
+            map_flags,
+            numa_node,
+            map_extra,
+            map_name,
+        })
+    }
+
+    /// Encode this attribute into a 72-byte little-endian buffer.
+    pub const fn encode_le(&self) -> [u8; BPF_MAP_CREATE_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_MAP_CREATE_ATTR_SIZE_V1];
+        let mt = (self.map_type as u32).to_le_bytes();
+        let ks = self.key_size.to_le_bytes();
+        let vs = self.value_size.to_le_bytes();
+        let me = self.max_entries.to_le_bytes();
+        let mf = self.map_flags.to_le_bytes();
+        let nn = self.numa_node.to_le_bytes();
+        let ex = self.map_extra.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = mt[i];
+            out[4 + i] = ks[i];
+            out[8 + i] = vs[i];
+            out[12 + i] = me[i];
+            out[16 + i] = mf[i];
+            out[24 + i] = nn[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < BPF_OBJ_NAME_LEN {
+            out[28 + i] = self.map_name[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 8 {
+            out[64 + i] = ex[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Validated `sys_bpf(2)` syscall request envelope pairing command and `common_attrs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfSyscallRequest {
+    /// Decoded command discriminant.
+    pub cmd: BpfCmd,
+    /// Validated `attr` byte length.
+    pub attr_size: usize,
+    /// Validated Linux 7.2 `common_attrs` envelope.
+    pub common: BpfCommonAttr,
+}
+
+impl BpfSyscallRequest {
+    /// Decode a raw `sys_bpf(cmd, attr, size)` call together with an optional `common_attrs` slice.
+    pub fn decode(cmd: u32, attr_size: usize, common_raw: &[u8]) -> Result<Self, BpfError> {
+        let cmd = BpfCmd::from_raw(cmd)?;
+        if attr_size > MAX_BPF_ATTR_SIZE {
+            return Err(BpfError::InvalidArg);
+        }
+        let common = BpfCommonAttr::decode(common_raw)?;
+        Ok(Self {
+            cmd,
+            attr_size,
+            common,
+        })
+    }
+}

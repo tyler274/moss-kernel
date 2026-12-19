@@ -1296,6 +1296,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         317 => sys_seccomp(&ctx, arg1 as _, arg2 as _, arg3 as _).await,
         318 => sys_getrandom(TUA::from_value(arg1 as _), arg2 as _, arg3 as _).await,
         319 => sys_memfd_create(&ctx, TUA::from_value(arg1 as _), arg2 as _).await,
+        321 => crate::bpf::sys_bpf(&ctx, arg1 as _, UA::from_value(arg2 as _), arg3 as _).await,
         323 => sys_userfaultfd(&ctx, arg1 as _),
         326 => {
             sys_copy_file_range(
