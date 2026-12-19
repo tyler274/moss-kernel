@@ -752,7 +752,7 @@ fn build_bounded_branch_prog(diamonds: usize) -> Vec<BpfInsn> {
 fn pcc_vs_full_verifier_latency_comparison() {
     let pcc_cfg = PccConfig::default();
     let ver_cfg = VerifierConfig::default();
-    let iters = 200u32;
+    let iters = if cfg!(miri) { 1u32 } else { 200u32 };
 
     for (name, prog) in [
         ("straight_line_64", build_straight_line_prog(62)),
@@ -761,9 +761,11 @@ fn pcc_vs_full_verifier_latency_comparison() {
         ("bounded_branch_12_diamonds", build_bounded_branch_prog(12)),
     ] {
         let cert = emit_pcc_certificate_for_linear_prog(&prog, &pcc_cfg).unwrap();
-        // Sanity check both paths accept.
-        check_pcc_certificate(&prog, &cert).unwrap();
-        verify(&prog, &ver_cfg).unwrap();
+        if !cfg!(miri) {
+            // Sanity check both paths accept before timing.
+            check_pcc_certificate(&prog, &cert).unwrap();
+            verify(&prog, &ver_cfg).unwrap();
+        }
 
         let t0 = Instant::now();
         for _ in 0..iters {
