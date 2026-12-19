@@ -24,6 +24,7 @@ extern crate std;
 
 pub mod accel;
 pub mod blkptr;
+pub mod boot_key;
 pub mod checksum;
 pub mod compress;
 pub mod concurrent;
@@ -52,6 +53,14 @@ pub mod zpl;
 
 pub use accel::{ScalarAccel, ZfsAccel};
 pub use blkptr::{Blkptr, CompressionAlgo, Dva, EmbeddedType, dmu_ot_is_encrypted};
+pub use boot_key::{
+    BOOT_KEY_FLAG_ERROR, BOOT_KEY_FLAG_SEALED_TPM, BOOT_KEY_MAGIC, BOOT_KEY_MAX_DATASET_LEN,
+    BOOT_KEY_RAW_LEN, BOOT_KEY_VERSION, BootKeyError, BootKeySource, RawBootKeyHandoff,
+    RootMountDecision, SealedRootKey, TPM2_PERSISTENT_MAX, TPM2_PERSISTENT_MIN,
+    check_encrypted_root_mount_policy, consume_and_zeroize_handoff, parse_tpm_handle,
+    reject_cmdline_key_material, validate_root_dataset_name, validate_tpm_handle,
+    verify_encrypted_root_key,
+};
 pub use checksum::{
     ChecksumAlgorithm, Endianness, ZEC_MAGIC, ZioCksum, ZioEck, compute_block_checksum,
     compute_block_checksum_with_accel, fletcher2_byteswap, fletcher2_native, fletcher4_byteswap,

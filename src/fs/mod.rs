@@ -230,6 +230,25 @@ impl VFS {
         blkdev: Option<Box<dyn BlockDevice>>,
     ) -> Result<()> {
         let fs = self.create_fs_instance(driver_name, blkdev).await?;
+        self.mount_root_fs(fs).await
+    }
+
+    /// Mounts a root filesystem with optional driver mount options.
+    #[cfg(target_arch = "x86_64")]
+    pub async fn mount_root_with_options(
+        &self,
+        driver_name: &str,
+        blkdev: Option<Box<dyn BlockDevice>>,
+        options: Option<&str>,
+    ) -> Result<()> {
+        let fs = self
+            .create_fs_instance_with_options(driver_name, blkdev, options)
+            .await?;
+        self.mount_root_fs(fs).await
+    }
+
+    /// Installs an already-constructed filesystem instance as `/`.
+    pub async fn mount_root_fs(&self, fs: Arc<dyn Filesystem>) -> Result<()> {
         let root_inode = fs.root_inode().await?;
 
         let mount = Mount {
@@ -245,6 +264,12 @@ impl VFS {
         *self.root_inode.lock_save_irq() = Some(root_inode);
 
         Ok(())
+    }
+
+    /// Allocates a unique filesystem identifier for direct driver mounts.
+    #[cfg(target_arch = "x86_64")]
+    pub fn alloc_fs_id(&self) -> u64 {
+        self.next_fs_id.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Snapshots all currently active global mounts into a `MountNamespace`.

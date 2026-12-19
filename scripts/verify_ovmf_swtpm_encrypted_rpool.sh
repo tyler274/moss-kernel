@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+# Headless QEMU q35 + OVMF Enforcing Secure Boot + swtpm TPM 2.0 + Sprout
+# verification harness for booting Moss from an encrypted read-write ZFS root
+# (`rpool/root`) with a TPM2-sealed key (DAB-169 / ZFS-M5).
+#
+# All PK/KEK/db Secure Boot keys, swtpm state, and synthetic 32-byte raw ZFS
+# keys are generated ephemerally inside a temporary directory and zeroized on
+# exit. Key bytes are NEVER placed in the kernel command line, sprout.toml, or
+# logs.
+#
+# Cases executed:
+#   1. Positive RW boot: sealed key at TPM2 persistent handle -> moss-uefi
+#      unseals via EFI_TCG2_PROTOCOL -> Moss mounts encrypted root RW as / ->
+#      /init writes + fsyncs /boot_rw_test.txt -> CURIE_FC_EXIT=0.
+#   2. Positive reboot readback: fresh QEMU/OVMF/swtpm boot against mutated
+#      image -> /init reads back exact file contents -> CURIE_FC_EXIT=0.
+#   3. Negative missing TPM key: empty swtpm (handle absent) -> fails closed
+#      without falling back to unencrypted root (image unchanged).
+#   4. Negative wrong TPM key: swtpm sealing a different 32-byte key -> fails
+#      closed without falling back to unencrypted root (image unchanged).
+#   5. Negative unencrypted root fallback (when --unenc-img is provided):
+#      valid TPM key + unencrypted root dataset -> fails closed.
+#   6. Host OpenZFS verification (when zdb is installed):
+#      zdb -e -bbcc and zdb -e -d on the mutated image.
+#      (When running as root with zpool/zfs, also imports + zfs load-key reads
+#      back /boot_rw_test.txt.)
+#
+# Usage:
+#   ./scripts/verify_ovmf_swtpm_encrypted_rpool.sh \
+#       --moss-efi <moss.efi> \
+#       --sprout-efi <sprout.efi> \
+#       [--pool-img <path> --key-file <path> --dataset <rpool/root>] \
+#       [--unenc-img <path> --unenc-dataset <pool/ds>] \
+#       [--tpm-handle <0x81000001>] \
+#       [--timeout <sec>] [--accel <auto|kvm|tcg>]
+set -euo pipefail
+
+MOSS_EFI=""
+SPROUT_EFI=""
+POOL_IMG=""
+KEY_FILE=""
+DATASET="rpool/root"
+UNENC_IMG=""
+UNENC_DATASET=""
+TPM_HANDLE="0x81000001"
+QEMU_TIMEOUT="${QEMU_TIMEOUT:-60}"
+QEMU_ACCEL="${QEMU_ACCEL:-auto}"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --moss-efi) MOSS_EFI="$2"; shift 2 ;;
+        --sprout-efi) SPROUT_EFI="$2"; shift 2 ;;
+        --pool-img) POOL_IMG="$2"; shift 2 ;;
+        --key-file) KEY_FILE="$2"; shift 2 ;;
+        --dataset) DATASET="$2"; shift 2 ;;
+        --unenc-img) UNENC_IMG="$2"; shift 2 ;;
+        --unenc-dataset) UNENC_DATASET="$2"; shift 2 ;;
+        --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
+        --timeout) QEMU_TIMEOUT="$2"; shift 2 ;;
+        --accel) QEMU_ACCEL="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+[ -n "${MOSS_EFI}" ] && [ -f "${MOSS_EFI}" ] || { echo "ERROR: --moss-efi not found: ${MOSS_EFI}" >&2; exit 2; }
+[ -n "${SPROUT_EFI}" ] && [ -f "${SPROUT_EFI}" ] || { echo "ERROR: --sprout-efi not found: ${SPROUT_EFI}" >&2; exit 2; }
+
+QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
+SWTPM_BIN="${SWTPM_BIN:-swtpm}"
+SBSIGN_BIN="${SBSIGN_BIN:-sbsign}"
+VIRT_FW_VARS_BIN="${VIRT_FW_VARS_BIN:-virt-fw-vars}"
+PARTED_BIN="${PARTED_BIN:-parted}"
+MKFS_VFAT_BIN="${MKFS_VFAT_BIN:-mkfs.vfat}"
+MMD_BIN="${MMD_BIN:-mmd}"
+MCOPY_BIN="${MCOPY_BIN:-mcopy}"
+TPM2_CREATEPRIMARY="${TPM2_CREATEPRIMARY:-tpm2_createprimary}"
+TPM2_CREATE="${TPM2_CREATE:-tpm2_create}"
+TPM2_LOAD="${TPM2_LOAD:-tpm2_load}"
+TPM2_EVICTCONTROL="${TPM2_EVICTCONTROL:-tpm2_evictcontrol}"
+
+for cmd in \
+    "${QEMU_BIN}" "${SWTPM_BIN}" "${SBSIGN_BIN}" "${VIRT_FW_VARS_BIN}" \
+    "${PARTED_BIN}" "${MKFS_VFAT_BIN}" "${MMD_BIN}" "${MCOPY_BIN}" \
+    "${TPM2_CREATEPRIMARY}" "${TPM2_CREATE}" "${TPM2_LOAD}" "${TPM2_EVICTCONTROL}"; do
+    command -v "${cmd}" >/dev/null 2>&1 || { echo "ERROR: required command not found: ${cmd}" >&2; exit 1; }
+done
+
+detect_ovmf() {
+    if [ -n "${OVMF_CODE_PATH:-}" ] && [ -n "${OVMF_VARS_PATH:-}" ]; then
+        return 0
+    fi
+    local pairs=(
+        "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+        "/usr/share/OVMF/OVMF_CODE.secboot.fd:/usr/share/OVMF/OVMF_VARS.fd"
+        "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd"
+    )
+    local pair code vars
+    for pair in "${pairs[@]}"; do
+        code="${pair%%:*}"
+        vars="${pair#*:}"
+        if [ -f "${code}" ] && [ -f "${vars}" ]; then
+            OVMF_CODE_PATH="${code}"
+            OVMF_VARS_PATH="${vars}"
+            return 0
+        fi
+    done
+    echo "ERROR: run inside 'nix develop' or set OVMF_CODE_PATH and OVMF_VARS_PATH" >&2
+    exit 1
+}
+
+detect_ovmf
+
+if [ "${QEMU_ACCEL}" = "auto" ]; then
+    if [ -w /dev/kvm ]; then
+        QEMU_ACCEL="kvm"
+    else
+        QEMU_ACCEL="tcg"
+    fi
+fi
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/moss-enc-rpool.XXXXXX")"
+chmod 700 "${WORK_DIR}"
+SWTPM_PID=""
+QEMU_PID=""
+
+wipe_file() {
+    local f="$1"
+    if [ -f "${f}" ]; then
+        local sz
+        sz="$(wc -c <"${f}" | tr -d '[:space:]')"
+        if [ "${sz}" -gt 0 ]; then
+            dd if=/dev/zero of="${f}" bs="${sz}" count=1 conv=notrunc status=none 2>/dev/null || true
+        fi
+        rm -f "${f}"
+    fi
+}
+
+cleanup() {
+    [ -n "${QEMU_PID}" ] && kill "${QEMU_PID}" 2>/dev/null || true
+    [ -n "${SWTPM_PID}" ] && kill "${SWTPM_PID}" 2>/dev/null || true
+    wipe_file "${WORK_DIR}/good.key"
+    wipe_file "${WORK_DIR}/wrong.key"
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+# Must supply pre-built encrypted pool + key, OR run as root with zpool/zfs.
+if [ -n "${POOL_IMG}" ] || [ -n "${KEY_FILE}" ]; then
+    [ -f "${POOL_IMG}" ] && [ -f "${KEY_FILE}" ] || {
+        echo "ERROR: both --pool-img and --key-file must exist" >&2
+        exit 2
+    }
+    cp "${POOL_IMG}" "${WORK_DIR}/rpool.img"
+    install -m 600 "${KEY_FILE}" "${WORK_DIR}/good.key"
+else
+    command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1 || {
+        echo "ERROR: provide --pool-img/--key-file or run as root with zpool, zfs, and gcc" >&2
+        exit 2
+    }
+    [ "$(id -u)" -eq 0 ] || {
+        echo "ERROR: creating an OpenZFS pool requires root; run with sudo or pass --pool-img/--key-file" >&2
+        exit 2
+    }
+    POOL_NAME="${DATASET%%/*}"
+    DS_TAIL="${DATASET#*/}"
+    dd if=/dev/urandom of="${WORK_DIR}/good.key" bs=32 count=1 status=none
+    chmod 600 "${WORK_DIR}/good.key"
+
+    truncate -s 128M "${WORK_DIR}/rpool.img"
+    mkdir -p "${WORK_DIR}/mnt"
+    zpool create -f -o ashift=12 -O mountpoint=none -R "${WORK_DIR}/mnt" "${POOL_NAME}" "${WORK_DIR}/rpool.img"
+    zfs create -o encryption=aes-256-gcm -o keyformat=raw -o "keylocation=file://${WORK_DIR}/good.key" \
+        -o mountpoint=/ "${DATASET}"
+    cat >"${WORK_DIR}/init.c" <<'EOF'
+typedef unsigned long usize;
+typedef long isize;
+static inline isize sc3(long n, long a, long b, long c) {
+    isize r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+static inline isize sc1(long n, long a) { return sc3(n, a, 0, 0); }
+static void puts_fd(int fd, const char *s) {
+    usize n = 0; while (s[n]) n++; sc3(1, fd, (long)s, (long)n);
+}
+static int streq(const char *a, const char *b) {
+    while (*a && *b) { if (*a++ != *b++) return 0; } return *a == *b;
+}
+static void init_main(long *sp) {
+    long argc = *sp;
+    const char *arg = (argc > 1) ? (const char *)sp[2] : "write";
+    const char *msg = "encrypted-rpool-rw-ok\n";
+    if (streq(arg, "write")) {
+        int fd = (int)sc3(2, (long)"/boot_rw_test.txt", 0x241, 0644); /* O_WRONLY|O_CREAT|O_TRUNC */
+        if (fd < 0) { puts_fd(1, "RPOOL_WRITE_FAIL\n"); sc1(231, 1); }
+        sc3(1, fd, (long)msg, 22);
+        sc1(74, fd); /* fsync */
+        sc1(3, fd);  /* close */
+        puts_fd(1, "RPOOL_WRITE_OK\n");
+        sc1(231, 0);
+    } else {
+        int fd = (int)sc3(2, (long)"/boot_rw_test.txt", 0, 0); /* O_RDONLY */
+        if (fd < 0) { puts_fd(1, "RPOOL_READBACK_FAIL_OPEN\n"); sc1(231, 1); }
+        char buf[64]; for (int i = 0; i < 64; i++) buf[i] = 0;
+        isize n = sc3(0, fd, (long)buf, 63);
+        sc1(3, fd);
+        if (n == 22 && streq(buf, msg)) {
+            puts_fd(1, "RPOOL_READBACK_OK\n");
+            sc1(231, 0);
+        }
+        puts_fd(1, "RPOOL_READBACK_MISMATCH\n");
+        sc1(231, 1);
+    }
+    for (;;) {}
+}
+__asm__(".global _start\n_start:\n mov %rsp, %rdi\n and $-16, %rsp\n call init_main\n");
+EOF
+    gcc -static -nostdlib -ffreestanding -fno-stack-protector -fno-pie -no-pie -O2 \
+        -o "${WORK_DIR}/mnt/init" "${WORK_DIR}/init.c"
+    mkdir -p "${WORK_DIR}/mnt/dev" "${WORK_DIR}/mnt/tmp" "${WORK_DIR}/mnt/proc" "${WORK_DIR}/mnt/sys"
+    sync
+    zpool export "${POOL_NAME}"
+fi
+
+KEY_HEX="$(od -An -tx1 -v "${WORK_DIR}/good.key" | tr -d ' \n')"
+dd if=/dev/urandom of="${WORK_DIR}/wrong.key" bs=32 count=1 status=none
+chmod 600 "${WORK_DIR}/wrong.key"
+if cmp -s "${WORK_DIR}/good.key" "${WORK_DIR}/wrong.key"; then
+    dd if=/dev/urandom of="${WORK_DIR}/wrong.key" bs=32 count=1 status=none
+fi
+
+# Generate strictly ephemeral PK/KEK/db Secure Boot keys.
+mkdir -p "${WORK_DIR}/keys"
+python3 -c 'import uuid; print(uuid.uuid4())' >"${WORK_DIR}/GUID"
+for role in PK KEK db; do
+    mkdir -p "${WORK_DIR}/keys/${role}"
+    openssl req -newkey rsa:2048 -nodes \
+        -keyout "${WORK_DIR}/keys/${role}/${role}.key" \
+        -new -x509 -sha256 -days 1 \
+        -subj "/CN=Moss Ephemeral Test ${role}/" \
+        -out "${WORK_DIR}/keys/${role}/${role}.pem" >/dev/null 2>&1
+done
+OWNER_GUID="$(tr -d '[:space:]' <"${WORK_DIR}/GUID")"
+ENROLLED_VARS="${WORK_DIR}/OVMF_VARS.enrolled.fd"
+"${VIRT_FW_VARS_BIN}" \
+    -i "${OVMF_VARS_PATH}" \
+    -o "${ENROLLED_VARS}" \
+    --set-pk "${OWNER_GUID}" "${WORK_DIR}/keys/PK/PK.pem" \
+    --add-kek "${OWNER_GUID}" "${WORK_DIR}/keys/KEK/KEK.pem" \
+    --add-db "${OWNER_GUID}" "${WORK_DIR}/keys/db/db.pem" \
+    --sb >/dev/null
+
+SPROUT_SIGNED="${WORK_DIR}/sprout.signed.efi"
+MOSS_SIGNED="${WORK_DIR}/moss.signed.efi"
+"${SBSIGN_BIN}" --key "${WORK_DIR}/keys/db/db.key" --cert "${WORK_DIR}/keys/db/db.pem" \
+    --output "${SPROUT_SIGNED}" "${SPROUT_EFI}" >/dev/null 2>&1
+"${SBSIGN_BIN}" --key "${WORK_DIR}/keys/db/db.key" --cert "${WORK_DIR}/keys/db/db.pem" \
+    --output "${MOSS_SIGNED}" "${MOSS_EFI}" >/dev/null 2>&1
+
+# Provision an ephemeral swtpm state directory optionally sealing a 32-byte key at TPM_HANDLE.
+provision_swtpm_state() {
+    local tpm_dir="$1"
+    local seal_key_file="${2:-}"
+    mkdir -p "${tpm_dir}"
+    local tcti_sock="${tpm_dir}/prov.sock"
+    local ctrl_sock="${tcti_sock}.ctrl"
+    "${SWTPM_BIN}" socket \
+        --tpm2 \
+        --tpmstate "dir=${tpm_dir}" \
+        --server "type=unixio,path=${tcti_sock}" \
+        --ctrl "type=unixio,path=${ctrl_sock}" \
+        --flags startup-clear \
+        --log "file=${tpm_dir}/prov.log,level=1" &
+    local pid=$!
+    local tries=0
+    while [ ! -S "${tcti_sock}" ] || [ ! -S "${ctrl_sock}" ]; do
+        kill -0 "${pid}" 2>/dev/null || { echo "ERROR: swtpm provisioning failed" >&2; exit 1; }
+        tries=$((tries + 1))
+        [ "${tries}" -lt 50 ] || { echo "ERROR: swtpm provisioning socket timeout" >&2; exit 1; }
+        sleep 0.1
+    done
+    if [ -n "${seal_key_file}" ]; then
+        local tcti="swtpm:path=${tcti_sock}"
+        local pdir="${tpm_dir}/ctx"
+        mkdir -p "${pdir}"
+        local tpm2_flush="${TPM2_FLUSHCONTEXT:-tpm2_flushcontext}"
+        TPM2TOOLS_TCTI="${tcti}" "${TPM2_CREATEPRIMARY}" -C o -g sha256 -G ecc -c "${pdir}/primary.ctx" >/dev/null
+        TPM2TOOLS_TCTI="${tcti}" "${TPM2_CREATE}" -C "${pdir}/primary.ctx" -g sha256 \
+            -i "${seal_key_file}" -u "${pdir}/seal.pub" -r "${pdir}/seal.priv" >/dev/null
+        TPM2TOOLS_TCTI="${tcti}" "${tpm2_flush}" -t >/dev/null 2>&1 || true
+        TPM2TOOLS_TCTI="${tcti}" "${TPM2_LOAD}" -C "${pdir}/primary.ctx" \
+            -u "${pdir}/seal.pub" -r "${pdir}/seal.priv" -c "${pdir}/seal.ctx" >/dev/null
+        TPM2TOOLS_TCTI="${tcti}" "${TPM2_EVICTCONTROL}" -C o -c "${pdir}/seal.ctx" "${TPM_HANDLE}" >/dev/null
+        TPM2TOOLS_TCTI="${tcti}" "${tpm2_flush}" -t >/dev/null 2>&1 || true
+        rm -rf "${pdir}"
+    fi
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+    rm -f "${tcti_sock}" "${ctrl_sock}"
+}
+
+build_esp_image() {
+    local img="$1"
+    local sprout_toml="$2"
+    local part="${img}.part"
+    rm -f "${img}" "${part}"
+    truncate -s 40M "${img}"
+    "${PARTED_BIN}" --script "${img}" mklabel gpt >/dev/null 2>&1
+    "${PARTED_BIN}" --script "${img}" mkpart primary fat32 1MiB 39MiB >/dev/null 2>&1
+    "${PARTED_BIN}" --script "${img}" set 1 esp on >/dev/null 2>&1
+    truncate -s 38M "${part}"
+    "${MKFS_VFAT_BIN}" -F 32 -n EFI "${part}" >/dev/null
+    "${MMD_BIN}" -i "${part}" ::/EFI ::/EFI/BOOT ::/EFI/moss ::/loader
+    "${MCOPY_BIN}" -i "${part}" "${SPROUT_SIGNED}" ::/EFI/BOOT/BOOTX64.EFI
+    "${MCOPY_BIN}" -i "${part}" "${MOSS_SIGNED}" ::/EFI/moss/moss.efi
+    "${MCOPY_BIN}" -i "${part}" "${sprout_toml}" ::/sprout.toml
+    dd if="${part}" of="${img}" bs=1M seek=1 conv=notrunc status=none
+    rm -f "${part}"
+}
+
+write_sprout_toml() {
+    local out="$1"
+    local ds="$2"
+    local init_arg="$3"
+    cat >"${out}" <<EOF
+version = 1
+
+[options]
+menu-timeout = 0
+default-entry = "moss"
+
+[actions.boot-moss.chainload]
+path = "\\\\EFI\\\\moss\\\\moss.efi"
+options = ["--rootfs=zfs", "--zfs-root-dataset=${ds}", "--zfs-tpm-handle=${TPM_HANDLE}", "--zfs-tpm-require", "--automount=/dev,devfs", "--init=/init", "--init-arg=${init_arg}"]
+
+[entries.moss]
+title = "Moss Encrypted ZFS Root"
+actions = ["boot-moss"]
+EOF
+    if grep -iq -- "${KEY_HEX}" "${out}"; then
+        echo "FAIL: ephemeral key leaked into sprout.toml" >&2
+        exit 1
+    fi
+}
+
+run_vm_case() {
+    local case_name="$1"
+    local esp_img="$2"
+    local tpm_src_dir="$3"
+    local disk_img="$4"
+    local stop_regex="$5"
+
+    local case_dir="${WORK_DIR}/case-${case_name}"
+    rm -rf "${case_dir}"
+    mkdir -p "${case_dir}/tpm"
+    cp -a "${tpm_src_dir}/." "${case_dir}/tpm/"
+    cp "${ENROLLED_VARS}" "${case_dir}/OVMF_VARS.fd"
+
+    local tpm_sock="${case_dir}/swtpm.sock"
+    SERIAL_LOG="${case_dir}/serial.log"
+    : >"${SERIAL_LOG}"
+
+    "${SWTPM_BIN}" socket \
+        --tpm2 \
+        --tpmstate "dir=${case_dir}/tpm" \
+        --ctrl "type=unixio,path=${tpm_sock}" \
+        --log "file=${case_dir}/swtpm.log,level=1" &
+    SWTPM_PID=$!
+
+    local tries=0
+    while [ ! -S "${tpm_sock}" ]; do
+        kill -0 "${SWTPM_PID}" 2>/dev/null || { echo "ERROR: swtpm exited early" >&2; exit 1; }
+        tries=$((tries + 1))
+        [ "${tries}" -lt 50 ] || { echo "ERROR: swtpm socket timeout" >&2; exit 1; }
+        sleep 0.1
+    done
+
+    local qemu_args=(
+        -machine "q35,smm=on,accel=${QEMU_ACCEL}"
+        -global "driver=cfi.pflash01,property=secure,value=on"
+        -smp 2
+        -m 1024
+        -nodefaults
+        -no-reboot
+        -display none
+        -serial stdio
+        -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE_PATH}"
+        -drive "if=pflash,format=raw,file=${case_dir}/OVMF_VARS.fd"
+        -chardev "socket,id=chrtpm,path=${tpm_sock}"
+        -tpmdev "emulator,id=tpm0,chardev=chrtpm"
+        -device "tpm-crb,tpmdev=tpm0"
+        -drive "if=none,id=esp,format=raw,readonly=on,file=${esp_img}"
+        -device "virtio-blk-pci,drive=esp,bootindex=1"
+        -drive "if=none,id=rpool,format=raw,file=${disk_img}"
+        -device "virtio-blk-pci,drive=rpool"
+    )
+    if [ "${QEMU_ACCEL}" = "kvm" ]; then
+        qemu_args+=(-cpu host)
+    else
+        qemu_args+=(-cpu qemu64,+x2apic)
+    fi
+
+    "${QEMU_BIN}" "${qemu_args[@]}" </dev/null >"${SERIAL_LOG}" 2>"${case_dir}/qemu.stderr.log" &
+    QEMU_PID=$!
+
+    local deadline=$(($(date +%s) + QEMU_TIMEOUT))
+    while kill -0 "${QEMU_PID}" 2>/dev/null; do
+        if grep -aEq -- "${stop_regex}" "${SERIAL_LOG}" 2>/dev/null; then
+            sleep 1
+            break
+        fi
+        [ "$(date +%s)" -lt "${deadline}" ] || break
+        sleep 0.2
+    done
+
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+    QEMU_PID=""
+    kill "${SWTPM_PID}" 2>/dev/null || true
+    wait "${SWTPM_PID}" 2>/dev/null || true
+    SWTPM_PID=""
+
+    if grep -aiq -- "${KEY_HEX}" "${SERIAL_LOG}"; then
+        echo "FAIL: ephemeral key leaked into serial log (${case_name})" >&2
+        exit 1
+    fi
+}
+
+assert_grep() {
+    local pat="$1" file="$2" desc="$3"
+    if ! grep -aEq -- "${pat}" "${file}"; then
+        echo "FAIL: ${desc} (missing: ${pat})" >&2
+        cat "${file}" >&2
+        exit 1
+    fi
+}
+
+echo "[swtpm] provisioning good, wrong, and missing TPM2 state dirs (handle=${TPM_HANDLE})"
+provision_swtpm_state "${WORK_DIR}/tpm-good" "${WORK_DIR}/good.key"
+provision_swtpm_state "${WORK_DIR}/tpm-wrong" "${WORK_DIR}/wrong.key"
+provision_swtpm_state "${WORK_DIR}/tpm-missing"
+
+write_sprout_toml "${WORK_DIR}/write.toml" "${DATASET}" "write"
+write_sprout_toml "${WORK_DIR}/verify.toml" "${DATASET}" "verify"
+build_esp_image "${WORK_DIR}/esp-write.img" "${WORK_DIR}/write.toml"
+build_esp_image "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/verify.toml"
+
+sha_before="$(sha256sum "${WORK_DIR}/rpool.img" | awk '{print $1}')"
+
+echo "[case 1] positive encrypted rpool/root RW boot + write + fsync"
+run_vm_case "pos-write" "${WORK_DIR}/esp-write.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/rpool.img" "CURIE_FC_EXIT="
+assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi TPM2 unseal"
+assert_grep "zfs: mounted encrypted root dataset \"${DATASET}\".*mode=rw, encryption=aes-gcm" "${SERIAL_LOG}" "encrypted RW root mount"
+assert_grep "RPOOL_WRITE_OK" "${SERIAL_LOG}" "write+fsync to encrypted root"
+assert_grep "CURIE_FC_EXIT=0" "${SERIAL_LOG}" "clean exit after write"
+sha_after="$(sha256sum "${WORK_DIR}/rpool.img" | awk '{print $1}')"
+[ "${sha_before}" != "${sha_after}" ] || { echo "FAIL: encrypted rpool image did not change after write+fsync" >&2; exit 1; }
+echo "  PASS"
+
+echo "[case 2] positive reboot readback from encrypted rpool/root"
+run_vm_case "pos-verify" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/rpool.img" "CURIE_FC_EXIT="
+assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi TPM2 unseal on reboot"
+assert_grep "RPOOL_READBACK_OK" "${SERIAL_LOG}" "reboot readback matches written file"
+assert_grep "CURIE_FC_EXIT=0" "${SERIAL_LOG}" "clean exit after readback"
+echo "  PASS"
+
+cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/neg-missing.img"
+echo "[case 3] negative missing TPM key fails boot closed"
+run_vm_case "neg-missing" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-missing" "${WORK_DIR}/neg-missing.img" "CURIE_FC_EXIT="
+assert_grep '\[moss-uefi\] TPM2 unseal FAILED' "${SERIAL_LOG}" "moss-uefi reports missing TPM key"
+assert_grep "Refusing boot:" "${SERIAL_LOG}" "kernel fails closed on missing TPM key"
+assert_grep "CURIE_FC_EXIT=1" "${SERIAL_LOG}" "non-zero fail-closed exit"
+[ "$(sha256sum "${WORK_DIR}/neg-missing.img" | awk '{print $1}')" = "${sha_after}" ] || {
+    echo "FAIL: missing-key boot modified rpool image" >&2
+    exit 1
+}
+echo "  PASS"
+
+cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/neg-wrong.img"
+echo "[case 4] negative wrong TPM key fails boot closed"
+run_vm_case "neg-wrong" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-wrong" "${WORK_DIR}/neg-wrong.img" "CURIE_FC_EXIT="
+assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi unseals wrong handle value"
+assert_grep "Refusing boot:" "${SERIAL_LOG}" "kernel fails closed on wrong TPM key"
+assert_grep "CURIE_FC_EXIT=1" "${SERIAL_LOG}" "non-zero fail-closed exit"
+[ "$(sha256sum "${WORK_DIR}/neg-wrong.img" | awk '{print $1}')" = "${sha_after}" ] || {
+    echo "FAIL: wrong-key boot modified rpool image" >&2
+    exit 1
+}
+echo "  PASS"
+
+if [ -n "${UNENC_IMG}" ] && [ -n "${UNENC_DATASET}" ]; then
+    cp "${UNENC_IMG}" "${WORK_DIR}/neg-unenc.img"
+    write_sprout_toml "${WORK_DIR}/unenc.toml" "${UNENC_DATASET}" "verify"
+    build_esp_image "${WORK_DIR}/esp-unenc.img" "${WORK_DIR}/unenc.toml"
+    echo "[case 5] negative unencrypted dataset fails boot closed"
+    run_vm_case "neg-unenc" "${WORK_DIR}/esp-unenc.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/neg-unenc.img" "CURIE_FC_EXIT="
+    assert_grep "Refusing boot:" "${SERIAL_LOG}" "kernel refuses unencrypted dataset fallback"
+    assert_grep "CURIE_FC_EXIT=1" "${SERIAL_LOG}" "non-zero fail-closed exit"
+    echo "  PASS"
+fi
+
+if command -v zdb >/dev/null 2>&1; then
+    POOL_NAME="${DATASET%%/*}"
+    echo "[case 6] OpenZFS zdb -e -bbcc and zdb -e -d on mutated image"
+    cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/${POOL_NAME}.img"
+    mkdir -p "${WORK_DIR}/zdb-dir"
+    mv "${WORK_DIR}/${POOL_NAME}.img" "${WORK_DIR}/zdb-dir/${POOL_NAME}.img"
+    zdb -e -bbcc -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
+    zdb -e -d -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
+    echo "  PASS: zdb -e -bbcc and zdb -e -d exited 0"
+fi
+
+if [ "$(id -u)" -eq 0 ] && command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
+    POOL_NAME="${DATASET%%/*}"
+    echo "[case 7] OpenZFS host import + zfs load-key readback"
+    mkdir -p "${WORK_DIR}/verify-mnt"
+    zpool import -f -N -d "${WORK_DIR}/zdb-dir" -R "${WORK_DIR}/verify-mnt" "${POOL_NAME}"
+    zfs load-key -L "file://${WORK_DIR}/good.key" "${DATASET}"
+    zfs mount "${DATASET}"
+    got="$(cat "${WORK_DIR}/verify-mnt/boot_rw_test.txt")"
+    [ "${got}" = "encrypted-rpool-rw-ok" ] || { echo "FAIL: unexpected readback: ${got}" >&2; zpool export "${POOL_NAME}" || true; exit 1; }
+    zpool export "${POOL_NAME}"
+    echo "  PASS: host zfs load-key readback verified"
+fi
+
+echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED"

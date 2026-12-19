@@ -28,16 +28,23 @@ mod efi_entry {
     use core::ptr;
 
     use moss_uefi::{
-        HvmMemmapEntry, HvmStartInfo, MAX_CMDLINE_LEN, MAX_MEMMAP_ENTRIES, MOSS_BOOT_FLAG_UEFI,
-        PAGE_SIZE, XEN_HVM_START_MAGIC_VALUE, build_coalesced_memmap, copy_ascii_cmdline,
-        decode_utf16le_cmdline, parse_moss_elf, ranges_overlap,
+        BOOT_KEY_FLAG_ERROR, BOOT_KEY_FLAG_SEALED_TPM, BOOT_KEY_MAGIC, BOOT_KEY_RAW_LEN,
+        BOOT_KEY_VERSION, BootTpmConfig, HvmMemmapEntry, HvmModlistEntry, HvmStartInfo,
+        MAX_CMDLINE_LEN, MAX_MEMMAP_ENTRIES, MOSS_BOOT_FLAG_BOOT_KEY, MOSS_BOOT_FLAG_UEFI,
+        MossBootKeyHandoff, PAGE_SIZE, TPM2_RS_PW, XEN_HVM_START_MAGIC_VALUE,
+        build_coalesced_memmap, copy_ascii_cmdline, decode_tpm2_header_rc,
+        decode_tpm2_start_policy_session, decode_tpm2_unseal, decode_utf16le_cmdline,
+        encode_tpm2_flush_context, encode_tpm2_policy_pcr, encode_tpm2_start_policy_session,
+        encode_tpm2_unseal, parse_moss_elf, parse_tpm_cmdline, ranges_overlap,
         uefi_abi::{
             ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ANY_PAGES, ALLOCATE_MAX_ADDRESS,
             BootServices, EFI_BUFFER_TOO_SMALL, EFI_INVALID_PARAMETER, EFI_LOAD_ERROR,
             EFI_LOADER_DATA, EFI_OUT_OF_RESOURCES, EFI_SUCCESS, GRAPHICS_OUTPUT_PROTOCOL_GUID,
             GraphicsOutputProtocol, Handle, LOADED_IMAGE_PROTOCOL_GUID, LoadedImageProtocol,
-            MemoryDescriptor, SimpleTextOutputProtocol, Status, SystemTable,
+            MemoryDescriptor, SimpleTextOutputProtocol, Status, SystemTable, TCG2_PROTOCOL_GUID,
+            Tcg2Protocol,
         },
+        zeroize_bytes,
     };
 
     include!(concat!(env!("OUT_DIR"), "/embedded_kernel.rs"));
@@ -53,12 +60,14 @@ mod efi_entry {
     /// 8-page (32 KiB) handoff region allocated below 1 GiB outside the kernel image.
     #[repr(C, align(4096))]
     struct BootHandoffBlock {
-        // Page 0 (0x0000..0x1000): PVH handoff struct + memmap + cmdline + GDT
+        // Page 0 (0x0000..0x1000): PVH handoff struct + memmap + cmdline + modlist + boot key + GDT
         start_info: HvmStartInfo,
         gdt: [u64; 3],
         memmap: [HvmMemmapEntry; MAX_MEMMAP_ENTRIES],
         cmdline: [u8; MAX_CMDLINE_LEN],
-        _pad0: [u8; 4096 - 56 - 24 - (MAX_MEMMAP_ENTRIES * 24) - MAX_CMDLINE_LEN],
+        modlist: HvmModlistEntry,
+        boot_key: MossBootKeyHandoff,
+        _pad0: [u8; 4096 - 56 - 24 - (MAX_MEMMAP_ENTRIES * 24) - MAX_CMDLINE_LEN - 32 - 64],
 
         // Pages 1..8 (0x1000..0x8000): 4-level bootstrap page tables
         pml4: [u64; 512],
@@ -226,6 +235,140 @@ mod efi_entry {
             }
         }
         acpi10
+    }
+
+    fn fill_nonce(out: &mut [u8; 32]) {
+        for chunk in out.as_chunks_mut::<8>().0 {
+            let mut val: u64 = 0;
+            let mut ok: u8;
+            unsafe {
+                asm!(
+                    "rdrand {v}",
+                    "setc {ok}",
+                    v = out(reg) val,
+                    ok = out(reg_byte) ok,
+                    options(nomem, nostack),
+                );
+            }
+            if ok == 0 {
+                let lo: u32;
+                let hi: u32;
+                unsafe {
+                    asm!(
+                        "rdtsc",
+                        out("eax") lo,
+                        out("edx") hi,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                let mut x = (((hi as u64) << 32) | (lo as u64)).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                val = x ^ (x >> 31);
+            }
+            *chunk = val.to_le_bytes();
+        }
+    }
+
+    fn tpm2_submit(tcg2: *mut Tcg2Protocol, cmd: &[u8], resp: &mut [u8]) -> Result<(), u32> {
+        let status = unsafe {
+            ((*tcg2).submit_command)(
+                tcg2,
+                cmd.len() as u32,
+                cmd.as_ptr(),
+                resp.len() as u32,
+                resp.as_mut_ptr(),
+            )
+        };
+        if status != EFI_SUCCESS {
+            return Err(0xFFFF_1000 | (status as u32 & 0x0FFF));
+        }
+        Ok(())
+    }
+
+    /// Unseal a 32-byte OpenZFS wrapping key from TPM 2.0 via `EFI_TCG2_PROTOCOL::SubmitCommand`
+    /// before `ExitBootServices`. Never logs key bytes and zeroizes all temporary buffers.
+    fn unseal_tpm2_key(bs: &BootServices, cfg: BootTpmConfig, out: &mut MossBootKeyHandoff) {
+        *out = MossBootKeyHandoff::empty();
+        out.magic = BOOT_KEY_MAGIC;
+        out.version = BOOT_KEY_VERSION;
+        out.tpm_handle = cfg.handle;
+
+        let mut tcg2_ptr: *mut c_void = ptr::null_mut();
+        let tcg2_guid = TCG2_PROTOCOL_GUID;
+        let status =
+            unsafe { (bs.locate_protocol)(&raw const tcg2_guid, ptr::null(), &raw mut tcg2_ptr) };
+        if status != EFI_SUCCESS || tcg2_ptr.is_null() {
+            out.flags = BOOT_KEY_FLAG_ERROR;
+            out.tpm_rc = 0xFFFF_2001;
+            com1_write_str("[moss-uefi] TPM2 unseal failed: EFI_TCG2_PROTOCOL unavailable\n");
+            return;
+        }
+        let tcg2 = tcg2_ptr as *mut Tcg2Protocol;
+
+        let mut cmd = [0u8; 64];
+        let mut resp = [0u8; 128];
+        let mut session_handle = TPM2_RS_PW;
+        let mut active_policy_session: Option<u32> = None;
+
+        let result: Result<(), u32> = (|| {
+            if let Some(pcr_mask) = cfg.pcr_mask {
+                let mut nonce = [0u8; 32];
+                fill_nonce(&mut nonce);
+                let len =
+                    encode_tpm2_start_policy_session(&nonce, &mut cmd).ok_or(0xFFFF_3001u32)?;
+                zeroize_bytes(&mut nonce);
+                tpm2_submit(tcg2, &cmd[..len], &mut resp)?;
+                let sess = decode_tpm2_start_policy_session(&resp)?;
+                active_policy_session = Some(sess);
+
+                let len = encode_tpm2_policy_pcr(sess, pcr_mask, &mut cmd).ok_or(0xFFFF_3002u32)?;
+                tpm2_submit(tcg2, &cmd[..len], &mut resp)?;
+                decode_tpm2_header_rc(&resp)?;
+                session_handle = sess;
+            }
+
+            let len =
+                encode_tpm2_unseal(cfg.handle, session_handle, &mut cmd).ok_or(0xFFFF_3003u32)?;
+            tpm2_submit(tcg2, &cmd[..len], &mut resp)?;
+            // `TPM2_Unseal` with sessionAttributes=0 auto-flushes the policy session on success.
+            let unseal_res = decode_tpm2_unseal(&resp, &mut out.key);
+            if unseal_res.is_ok() {
+                active_policy_session = None;
+            }
+            unseal_res
+        })();
+
+        if let Some(sess) = active_policy_session
+            && let Some(len) = encode_tpm2_flush_context(sess, &mut cmd)
+        {
+            let _ = tpm2_submit(tcg2, &cmd[..len], &mut resp);
+        }
+
+        // Unconditionally wipe TPM command and response buffers (which held the key plaintext).
+        zeroize_bytes(&mut cmd);
+        zeroize_bytes(&mut resp);
+
+        match result {
+            Ok(()) => {
+                out.flags = BOOT_KEY_FLAG_SEALED_TPM;
+                out.key_len = BOOT_KEY_RAW_LEN as u32;
+                out.tpm_rc = 0;
+                com1_write_str("[moss-uefi] TPM2 unseal OK (handle=");
+                com1_write_hex(cfg.handle as u64);
+                com1_write_str(")\n");
+            }
+            Err(rc) => {
+                out.zeroize_key();
+                out.flags = BOOT_KEY_FLAG_ERROR;
+                out.tpm_rc = rc;
+                com1_write_str("[moss-uefi] TPM2 unseal FAILED (handle=");
+                com1_write_hex(cfg.handle as u64);
+                com1_write_str(", rc=");
+                com1_write_hex(rc as u64);
+                com1_write_str(")\n");
+            }
+        }
     }
 
     fn log_gop_info(bs: &BootServices) {
@@ -536,11 +679,32 @@ mod efi_entry {
             cmdline_len = copy_ascii_cmdline(DEFAULT_CMDLINE, &mut handoff.cmdline);
         }
 
+        let tpm_cfg = match core::str::from_utf8(&handoff.cmdline[..cmdline_len])
+            .map_err(|_| ())
+            .and_then(|s| parse_tpm_cmdline(s).map_err(|_| ()))
+        {
+            Ok(cfg) => cfg,
+            Err(()) => {
+                log_line(
+                    con_out,
+                    "[moss-uefi] ERROR: refused invalid or secret-bearing cmdline",
+                );
+                return EFI_INVALID_PARAMETER;
+            }
+        };
+
         com1_write_str("[moss-uefi] cmdline=\"");
         if let Ok(s) = core::str::from_utf8(&handoff.cmdline[..cmdline_len]) {
             com1_write_str(s);
         }
         com1_write_str("\"\n");
+
+        let has_boot_key = if let Some(cfg) = tpm_cfg {
+            unseal_tpm2_key(bs, cfg, &mut handoff.boot_key);
+            true
+        } else {
+            false
+        };
 
         let (elf_src_ptr, elf_src_len) = match stage_elf_if_overlapping(
             bs,
@@ -668,12 +832,26 @@ mod efi_entry {
         let gdt_pa = (&raw const handoff.gdt).addr() as u64;
         let start_info_pa = (&raw const handoff.start_info).addr() as u64;
 
+        let (flags, nr_modules, modlist_paddr) = if has_boot_key {
+            let key_pa = (&raw const handoff.boot_key).addr() as u64;
+            let modlist_pa = (&raw const handoff.modlist).addr() as u64;
+            handoff.modlist = HvmModlistEntry {
+                paddr: key_pa,
+                size: size_of::<MossBootKeyHandoff>() as u64,
+                cmdline_paddr: 0,
+                reserved: 0,
+            };
+            (MOSS_BOOT_FLAG_UEFI | MOSS_BOOT_FLAG_BOOT_KEY, 1, modlist_pa)
+        } else {
+            (MOSS_BOOT_FLAG_UEFI, 0, 0)
+        };
+
         handoff.start_info = HvmStartInfo {
             magic: XEN_HVM_START_MAGIC_VALUE,
             version: 1,
-            flags: MOSS_BOOT_FLAG_UEFI,
-            nr_modules: 0,
-            modlist_paddr: 0,
+            flags,
+            nr_modules,
+            modlist_paddr,
             cmdline_paddr: cmdline_pa,
             rsdp_paddr,
             memmap_paddr: memmap_pa,

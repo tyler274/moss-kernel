@@ -18,6 +18,48 @@ pub const HVM_MEMMAP_TYPE_RAM: u32 = 1;
 /// Optional `HvmStartInfo::flags` bit set when handed off from Moss's UEFI EFI-stub (`moss-uefi`).
 pub const MOSS_BOOT_FLAG_UEFI: u32 = 1 << 0;
 
+/// Optional `HvmStartInfo::flags` bit indicating `modlist[0]` carries a `MossBootKeyHandoff`.
+pub const MOSS_BOOT_FLAG_BOOT_KEY: u32 = 1 << 1;
+
+/// PVH `hvm_modlist_entry` (32 bytes, matches Xen PVH and `moss-uefi`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HvmModlistEntry {
+    pub paddr: u64,
+    pub size: u64,
+    pub cmdline_paddr: u64,
+    pub reserved: u64,
+}
+
+/// Early-boot TPM2-unsealed root-key handoff record (64 bytes, matches `moss-uefi`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MossBootKeyHandoff {
+    pub magic: u64,
+    pub version: u32,
+    pub flags: u32,
+    pub key_len: u32,
+    pub tpm_handle: u32,
+    pub tpm_rc: u32,
+    pub reserved: u32,
+    pub key: [u8; 32],
+}
+
+impl MossBootKeyHandoff {
+    pub const fn empty() -> Self {
+        Self {
+            magic: 0,
+            version: 0,
+            flags: 0,
+            key_len: 0,
+            tpm_handle: 0,
+            tpm_rc: 0,
+            reserved: 0,
+            key: [0u8; 32],
+        }
+    }
+}
+
 /// Maximum number of PVH memory-map entries copied during early boot.
 pub const MAX_MEMMAP_ENTRIES: usize = 128;
 
@@ -58,6 +100,9 @@ const _: () = {
     assert!(offset_of!(HvmStartInfo, memmap_paddr) == 40);
     assert!(offset_of!(HvmStartInfo, memmap_entries) == 48);
     assert!(size_of::<HvmMemmapEntry>() == 24);
+    assert!(size_of::<HvmModlistEntry>() == 32);
+    assert!(size_of::<MossBootKeyHandoff>() == 64);
+    assert!(offset_of!(MossBootKeyHandoff, key) == 32);
 };
 
 /// Parsed, higher-half-resident snapshot of PVH boot metadata.
@@ -118,6 +163,20 @@ impl PvhBootInfo {
 
 static PVH_INFO_READY: AtomicBool = AtomicBool::new(false);
 static PVH_INFO: SyncUnsafeCell<PvhBootInfo> = SyncUnsafeCell::new(PvhBootInfo::empty());
+static BOOT_KEY_PRESENT: AtomicBool = AtomicBool::new(false);
+static BOOT_KEY_HANDOFF: SyncUnsafeCell<MossBootKeyHandoff> =
+    SyncUnsafeCell::new(MossBootKeyHandoff::empty());
+
+/// Overwrites memory bytes using volatile writes so the compiler cannot elide zeroization.
+///
+/// # Safety
+/// `ptr` must be valid for writes of `len` bytes.
+unsafe fn volatile_zeroize(ptr: *mut u8, len: usize) {
+    for i in 0..len {
+        unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
 
 /// Parses `hvm_start_info` at physical address `pvh_start_info_pa` while the
 /// early 1 GiB identity mapping is still active, storing a higher-half copy in
@@ -172,6 +231,25 @@ pub unsafe fn parse_and_store(pvh_start_info_pa: usize) -> Result<&'static PvhBo
         parsed.cmdline_len = len;
     }
 
+    // Copy and immediately wipe any early-boot TPM2 key handoff before dropping identity map.
+    if (raw_info.flags & MOSS_BOOT_FLAG_BOOT_KEY) != 0
+        && raw_info.nr_modules >= 1
+        && raw_info.modlist_paddr != 0
+    {
+        // SAFETY: Identity map covers low physical RAM where `moss-uefi` placed the modlist.
+        let mod_entry =
+            unsafe { core::ptr::read_unaligned(raw_info.modlist_paddr as *const HvmModlistEntry) };
+        if mod_entry.paddr != 0 && mod_entry.size >= size_of::<MossBootKeyHandoff>() as u64 {
+            let key_ptr = mod_entry.paddr as *mut MossBootKeyHandoff;
+            // SAFETY: Single-core early boot before `BOOT_KEY_PRESENT` is published.
+            let handoff = unsafe { core::ptr::read_unaligned(key_ptr) };
+            // SAFETY: Wipe the low-memory handoff record immediately so key bytes cannot linger.
+            unsafe { volatile_zeroize(key_ptr as *mut u8, size_of::<MossBootKeyHandoff>()) };
+            unsafe { BOOT_KEY_HANDOFF.get().write(handoff) };
+            BOOT_KEY_PRESENT.store(true, Ordering::Release);
+        }
+    }
+
     // SAFETY: Single-core early boot initialization before `PVH_INFO_READY` is published.
     unsafe {
         PVH_INFO.get().write(parsed);
@@ -206,4 +284,17 @@ pub fn is_uefi_boot() -> bool {
     }
     // SAFETY: `PVH_INFO` is immutable once `PVH_INFO_READY` is true.
     unsafe { (&*PVH_INFO.get()).is_uefi_boot() }
+}
+
+/// Consumes and zeroizes the single-use early-boot TPM2 key handoff record, if present.
+pub fn take_boot_key() -> Option<MossBootKeyHandoff> {
+    if !BOOT_KEY_PRESENT.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    // SAFETY: Exclusive access granted by the `swap(false)` above.
+    let ptr = BOOT_KEY_HANDOFF.get();
+    let handoff = unsafe { core::ptr::read(ptr) };
+    // SAFETY: Zeroize the static handoff slot immediately after taking ownership.
+    unsafe { volatile_zeroize(ptr as *mut u8, size_of::<MossBootKeyHandoff>()) };
+    Some(handoff)
 }

@@ -25,6 +25,37 @@ pub const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
 /// Optional `HvmStartInfo::flags` bit identifying UEFI EFI-stub handoff.
 pub const MOSS_BOOT_FLAG_UEFI: u32 = 1 << 0;
 
+/// Optional `HvmStartInfo::flags` bit indicating `modlist[0]` carries a `MossBootKeyHandoff`.
+pub const MOSS_BOOT_FLAG_BOOT_KEY: u32 = 1 << 1;
+
+/// Magic tag identifying a valid `MossBootKeyHandoff` record (`"MOSSTPMK"`).
+pub const BOOT_KEY_MAGIC: u64 = 0x4D4F_5353_5450_4D4B;
+/// Handoff format version understood by `moss-kernel`.
+pub const BOOT_KEY_VERSION: u32 = 1;
+/// Flag indicating `key` was unsealed from a TPM 2.0 sealed object prior to `ExitBootServices`.
+pub const BOOT_KEY_FLAG_SEALED_TPM: u32 = 1 << 0;
+/// Flag indicating early-boot TPM 2.0 unsealing was requested but failed.
+pub const BOOT_KEY_FLAG_ERROR: u32 = 1 << 1;
+/// Raw wrapping key length in bytes (OpenZFS `keyformat=raw`).
+pub const BOOT_KEY_RAW_LEN: usize = 32;
+
+/// Inclusive range of TPM 2.0 persistent object handles (`TPM_HT_PERSISTENT`).
+pub const TPM2_PERSISTENT_MIN: u32 = 0x8100_0000;
+pub const TPM2_PERSISTENT_MAX: u32 = 0x81FF_FFFF;
+
+/// TPM 2.0 protocol constants (TPM 2.0 Library Spec Part 2 & 3).
+pub const TPM2_ST_NO_SESSIONS: u16 = 0x8001;
+pub const TPM2_ST_SESSIONS: u16 = 0x8002;
+pub const TPM2_CC_UNSEAL: u32 = 0x0000_015E;
+pub const TPM2_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
+pub const TPM2_CC_START_AUTH_SESSION: u32 = 0x0000_0176;
+pub const TPM2_CC_POLICY_PCR: u32 = 0x0000_017F;
+pub const TPM2_ALG_SHA256: u16 = 0x000B;
+pub const TPM2_ALG_NULL: u16 = 0x0010;
+pub const TPM2_RH_NULL: u32 = 0x4000_0007;
+pub const TPM2_RS_PW: u32 = 0x4000_0009;
+pub const TPM2_SE_POLICY: u8 = 0x01;
+
 /// E820 / PVH memory-map entry type for usable RAM.
 pub const HVM_MEMMAP_TYPE_RAM: u32 = 1;
 
@@ -75,6 +106,73 @@ pub struct HvmMemmapEntry {
     pub reserved: u32,
 }
 
+/// PVH `hvm_modlist_entry` (ABI-identical to Xen PVH and `moss::arch::x86_64::boot::pvh`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HvmModlistEntry {
+    pub paddr: u64,
+    pub size: u64,
+    pub cmdline_paddr: u64,
+    pub reserved: u64,
+}
+
+/// Early-boot TPM2-unsealed root-key handoff record (64 bytes).
+/// ABI-identical to `moss::arch::x86_64::boot::pvh::MossBootKeyHandoff`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MossBootKeyHandoff {
+    pub magic: u64,
+    pub version: u32,
+    pub flags: u32,
+    pub key_len: u32,
+    pub tpm_handle: u32,
+    pub tpm_rc: u32,
+    pub reserved: u32,
+    pub key: [u8; BOOT_KEY_RAW_LEN],
+}
+
+impl Default for MossBootKeyHandoff {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl MossBootKeyHandoff {
+    pub const fn empty() -> Self {
+        Self {
+            magic: 0,
+            version: 0,
+            flags: 0,
+            key_len: 0,
+            tpm_handle: 0,
+            tpm_rc: 0,
+            reserved: 0,
+            key: [0u8; BOOT_KEY_RAW_LEN],
+        }
+    }
+
+    pub fn zeroize_key(&mut self) {
+        zeroize_bytes(&mut self.key);
+        self.key_len = 0;
+    }
+}
+
+/// Parsed non-secret TPM2 unseal configuration extracted from UEFI `LoadOptions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootTpmConfig {
+    pub handle: u32,
+    /// Optional 24-bit SHA-256 PCR selection bitmap (`None` uses `TPM_RS_PW` empty auth).
+    pub pcr_mask: Option<u32>,
+}
+
+/// Errors returned while validating UEFI cmdline for TPM2 boot-key policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpmCmdlineError {
+    KeyMaterialInCmdline,
+    InvalidTpmHandle,
+    InvalidPcrSpec,
+}
+
 const _: () = {
     assert!(size_of::<HvmStartInfo>() == 56);
     assert!(offset_of!(HvmStartInfo, magic) == 0);
@@ -84,6 +182,9 @@ const _: () = {
     assert!(offset_of!(HvmStartInfo, memmap_paddr) == 40);
     assert!(offset_of!(HvmStartInfo, memmap_entries) == 48);
     assert!(size_of::<HvmMemmapEntry>() == 24);
+    assert!(size_of::<HvmModlistEntry>() == 32);
+    assert!(size_of::<MossBootKeyHandoff>() == 64);
+    assert!(offset_of!(MossBootKeyHandoff, key) == 32);
 };
 
 /// One parsed `PT_LOAD` segment from the embedded Moss ELF64 kernel.
@@ -465,6 +566,243 @@ pub const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) 
     a_start < b_end && b_start < a_end
 }
 
+/// Overwrite sensitive buffers with zeros in a way the optimizer cannot elide.
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    core::hint::black_box(&*bytes);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+const FORBIDDEN_CMDLINE_PREFIXES: &[&str] = &[
+    "zfs.key=",
+    "zfs.raw_key=",
+    "zfs.passphrase=",
+    "moss.zfs.key=",
+    "--zfs-key=",
+    "--zfs-raw-key=",
+    "--zfs-passphrase=",
+    "--root-key=",
+    "--passphrase=",
+    "key=",
+    "raw_key=",
+    "passphrase=",
+    "keylocation=prompt",
+];
+
+const FORBIDDEN_CMDLINE_FLAGS: &[&str] = &[
+    "--zfs-key",
+    "--zfs-raw-key",
+    "--zfs-passphrase",
+    "--root-key",
+    "--passphrase",
+];
+
+fn parse_handle_str(raw: &str) -> Result<u32, TpmCmdlineError> {
+    let val = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| TpmCmdlineError::InvalidTpmHandle)?
+    } else {
+        raw.parse::<u32>()
+            .map_err(|_| TpmCmdlineError::InvalidTpmHandle)?
+    };
+    if (TPM2_PERSISTENT_MIN..=TPM2_PERSISTENT_MAX).contains(&val) {
+        Ok(val)
+    } else {
+        Err(TpmCmdlineError::InvalidTpmHandle)
+    }
+}
+
+fn parse_pcr_mask_str(raw: &str) -> Result<u32, TpmCmdlineError> {
+    if raw.is_empty() {
+        return Err(TpmCmdlineError::InvalidPcrSpec);
+    }
+    let mut mask = 0u32;
+    for part in raw.split(',') {
+        let idx = part
+            .parse::<u32>()
+            .map_err(|_| TpmCmdlineError::InvalidPcrSpec)?;
+        if idx > 23 {
+            return Err(TpmCmdlineError::InvalidPcrSpec);
+        }
+        mask |= 1u32 << idx;
+    }
+    Ok(mask)
+}
+
+/// Validates that the UEFI command line carries no raw key material or passphrases,
+/// and extracts optional `--zfs-tpm-handle` / `--zfs-tpm-pcrs` selectors.
+pub fn parse_tpm_cmdline(cmdline: &str) -> Result<Option<BootTpmConfig>, TpmCmdlineError> {
+    let mut handle: Option<u32> = None;
+    let mut pcr_mask: Option<u32> = None;
+    let mut iter = cmdline.split_whitespace();
+    while let Some(tok) = iter.next() {
+        for &flag in FORBIDDEN_CMDLINE_FLAGS {
+            if tok.eq_ignore_ascii_case(flag) {
+                return Err(TpmCmdlineError::KeyMaterialInCmdline);
+            }
+        }
+        for &prefix in FORBIDDEN_CMDLINE_PREFIXES {
+            if tok.len() >= prefix.len() && tok[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                return Err(TpmCmdlineError::KeyMaterialInCmdline);
+            }
+        }
+        if let Some(val) = tok.strip_prefix("--zfs-tpm-handle=") {
+            handle = Some(parse_handle_str(val)?);
+        } else if tok == "--zfs-tpm-handle" {
+            let val = iter.next().ok_or(TpmCmdlineError::InvalidTpmHandle)?;
+            handle = Some(parse_handle_str(val)?);
+        } else if let Some(val) = tok.strip_prefix("--zfs-tpm-pcrs=") {
+            pcr_mask = Some(parse_pcr_mask_str(val)?);
+        } else if tok == "--zfs-tpm-pcrs" {
+            let val = iter.next().ok_or(TpmCmdlineError::InvalidPcrSpec)?;
+            pcr_mask = Some(parse_pcr_mask_str(val)?);
+        }
+    }
+    Ok(handle.map(|h| BootTpmConfig {
+        handle: h,
+        pcr_mask,
+    }))
+}
+
+fn read_be_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off + 2)?;
+    Some(u16::from_be_bytes([s[0], s[1]]))
+}
+
+fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Encode `TPM2_StartAuthSession` (unbound/unsalted SHA-256 policy session). Returns command length (59 bytes).
+pub fn encode_tpm2_start_policy_session(nonce: &[u8; 32], out: &mut [u8]) -> Option<usize> {
+    const CMD_LEN: usize = 59;
+    if out.len() < CMD_LEN {
+        return None;
+    }
+    out[0..2].copy_from_slice(&TPM2_ST_NO_SESSIONS.to_be_bytes());
+    out[2..6].copy_from_slice(&(CMD_LEN as u32).to_be_bytes());
+    out[6..10].copy_from_slice(&TPM2_CC_START_AUTH_SESSION.to_be_bytes());
+    out[10..14].copy_from_slice(&TPM2_RH_NULL.to_be_bytes()); // tpmKey
+    out[14..18].copy_from_slice(&TPM2_RH_NULL.to_be_bytes()); // bind
+    out[18..20].copy_from_slice(&(nonce.len() as u16).to_be_bytes());
+    out[20..52].copy_from_slice(nonce);
+    out[52..54].copy_from_slice(&0u16.to_be_bytes()); // encryptedSalt (empty)
+    out[54] = TPM2_SE_POLICY;
+    out[55..57].copy_from_slice(&TPM2_ALG_NULL.to_be_bytes()); // symmetric
+    out[57..59].copy_from_slice(&TPM2_ALG_SHA256.to_be_bytes()); // authHash
+    Some(CMD_LEN)
+}
+
+/// Decode `TPM2_StartAuthSession` response, returning the `sessionHandle` or TPM RC.
+pub fn decode_tpm2_start_policy_session(resp: &[u8]) -> Result<u32, u32> {
+    let size = read_be_u32(resp, 2).ok_or(0xFFFF_0001u32)? as usize;
+    let rc = read_be_u32(resp, 6).ok_or(0xFFFF_0001u32)?;
+    if rc != 0 {
+        return Err(rc);
+    }
+    if size < 14 || size > resp.len() {
+        return Err(0xFFFF_0002u32);
+    }
+    read_be_u32(resp, 10).ok_or(0xFFFF_0002u32)
+}
+
+/// Encode `TPM2_PolicyPCR` with an empty `pcrDigest` so the TPM hashes live SHA-256 PCR values.
+pub fn encode_tpm2_policy_pcr(session_handle: u32, pcr_mask: u32, out: &mut [u8]) -> Option<usize> {
+    const CMD_LEN: usize = 26;
+    if out.len() < CMD_LEN {
+        return None;
+    }
+    let pcr_select = [
+        (pcr_mask & 0xFF) as u8,
+        ((pcr_mask >> 8) & 0xFF) as u8,
+        ((pcr_mask >> 16) & 0xFF) as u8,
+    ];
+    out[0..2].copy_from_slice(&TPM2_ST_NO_SESSIONS.to_be_bytes());
+    out[2..6].copy_from_slice(&(CMD_LEN as u32).to_be_bytes());
+    out[6..10].copy_from_slice(&TPM2_CC_POLICY_PCR.to_be_bytes());
+    out[10..14].copy_from_slice(&session_handle.to_be_bytes());
+    out[14..16].copy_from_slice(&0u16.to_be_bytes()); // pcrDigest empty
+    out[16..20].copy_from_slice(&1u32.to_be_bytes()); // TPML_PCR_SELECTION count
+    out[20..22].copy_from_slice(&TPM2_ALG_SHA256.to_be_bytes());
+    out[22] = 3; // sizeofSelect
+    out[23..26].copy_from_slice(&pcr_select);
+    Some(CMD_LEN)
+}
+
+/// Decode a TPM 2.0 response header, returning `Ok(())` when `responseCode == 0`.
+pub fn decode_tpm2_header_rc(resp: &[u8]) -> Result<(), u32> {
+    let size = read_be_u32(resp, 2).ok_or(0xFFFF_0001u32)? as usize;
+    let rc = read_be_u32(resp, 6).ok_or(0xFFFF_0001u32)?;
+    if rc != 0 {
+        return Err(rc);
+    }
+    if size < 10 || size > resp.len() {
+        return Err(0xFFFF_0002u32);
+    }
+    Ok(())
+}
+
+/// Encode `TPM2_Unseal` for persistent `item_handle` authorized by `session_handle`
+/// (either `TPM2_RS_PW` or a policy session handle from `TPM2_StartAuthSession`).
+pub fn encode_tpm2_unseal(item_handle: u32, session_handle: u32, out: &mut [u8]) -> Option<usize> {
+    const CMD_LEN: usize = 27;
+    if out.len() < CMD_LEN {
+        return None;
+    }
+    out[0..2].copy_from_slice(&TPM2_ST_SESSIONS.to_be_bytes());
+    out[2..6].copy_from_slice(&(CMD_LEN as u32).to_be_bytes());
+    out[6..10].copy_from_slice(&TPM2_CC_UNSEAL.to_be_bytes());
+    out[10..14].copy_from_slice(&item_handle.to_be_bytes());
+    out[14..18].copy_from_slice(&9u32.to_be_bytes()); // authorizationSize
+    out[18..22].copy_from_slice(&session_handle.to_be_bytes());
+    out[22..24].copy_from_slice(&0u16.to_be_bytes()); // nonceCaller empty
+    out[24] = 0; // sessionAttributes (auto-flush on success)
+    out[25..27].copy_from_slice(&0u16.to_be_bytes()); // hmac empty
+    Some(CMD_LEN)
+}
+
+/// Decode `TPM2_Unseal` response and copy the 32-byte sealed secret into `out_key`.
+/// Fails closed if the TPM returned an error code or any length other than 32 bytes.
+pub fn decode_tpm2_unseal(resp: &[u8], out_key: &mut [u8; BOOT_KEY_RAW_LEN]) -> Result<(), u32> {
+    let tag = read_be_u16(resp, 0).ok_or(0xFFFF_0001u32)?;
+    let size = read_be_u32(resp, 2).ok_or(0xFFFF_0001u32)? as usize;
+    let rc = read_be_u32(resp, 6).ok_or(0xFFFF_0001u32)?;
+    if rc != 0 {
+        return Err(rc);
+    }
+    if size < 12 || size > resp.len() {
+        return Err(0xFFFF_0002u32);
+    }
+    let cursor = if tag == TPM2_ST_SESSIONS {
+        let param_size = read_be_u32(resp, 10).ok_or(0xFFFF_0002u32)? as usize;
+        if 14usize.saturating_add(param_size) > size {
+            return Err(0xFFFF_0002u32);
+        }
+        14usize
+    } else {
+        10usize
+    };
+    let secret_len = read_be_u16(resp, cursor).ok_or(0xFFFF_0002u32)? as usize;
+    if secret_len != BOOT_KEY_RAW_LEN || cursor + 2 + secret_len > size {
+        return Err(0xFFFF_0003u32);
+    }
+    out_key.copy_from_slice(&resp[cursor + 2..cursor + 2 + secret_len]);
+    Ok(())
+}
+
+/// Encode `TPM2_FlushContext` to release an active transient/session handle.
+pub fn encode_tpm2_flush_context(handle: u32, out: &mut [u8]) -> Option<usize> {
+    const CMD_LEN: usize = 14;
+    if out.len() < CMD_LEN {
+        return None;
+    }
+    out[0..2].copy_from_slice(&TPM2_ST_NO_SESSIONS.to_be_bytes());
+    out[2..6].copy_from_slice(&(CMD_LEN as u32).to_be_bytes());
+    out[6..10].copy_from_slice(&TPM2_CC_FLUSH_CONTEXT.to_be_bytes());
+    out[10..14].copy_from_slice(&handle.to_be_bytes());
+    Some(CMD_LEN)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -618,5 +956,96 @@ mod tests {
         assert_eq!(out[2].addr, 0x0041_0000);
         assert_eq!(out[2].size, 0x0002_0000);
         assert_eq!(out[2].entry_type, HVM_MEMMAP_TYPE_RAM);
+    }
+
+    #[test]
+    fn parses_tpm_cmdline_and_rejects_secrets() {
+        assert_eq!(parse_tpm_cmdline("console=ttyS0 --rootfs=zfs"), Ok(None));
+        assert_eq!(
+            parse_tpm_cmdline(
+                "--rootfs=zfs --zfs-root-dataset=rpool/root --zfs-tpm-handle=0x81000001 --zfs-tpm-pcrs=5,7,11,12"
+            ),
+            Ok(Some(BootTpmConfig {
+                handle: 0x8100_0001,
+                pcr_mask: Some((1 << 5) | (1 << 7) | (1 << 11) | (1 << 12)),
+            }))
+        );
+        assert_eq!(
+            parse_tpm_cmdline("--zfs-tpm-handle 0x81000002"),
+            Ok(Some(BootTpmConfig {
+                handle: 0x8100_0002,
+                pcr_mask: None,
+            }))
+        );
+        assert_eq!(
+            parse_tpm_cmdline("--zfs-key=deadbeef --zfs-tpm-handle=0x81000001"),
+            Err(TpmCmdlineError::KeyMaterialInCmdline)
+        );
+        assert_eq!(
+            parse_tpm_cmdline("--zfs-tpm-handle=0x01000001"),
+            Err(TpmCmdlineError::InvalidTpmHandle)
+        );
+        assert_eq!(
+            parse_tpm_cmdline("--zfs-tpm-handle=0x81000001 --zfs-tpm-pcrs=24"),
+            Err(TpmCmdlineError::InvalidPcrSpec)
+        );
+    }
+
+    #[test]
+    fn encodes_and_decodes_tpm2_unseal_commands() {
+        let mut cmd = [0u8; 64];
+        let nonce = [0x42u8; 32];
+        assert_eq!(encode_tpm2_start_policy_session(&nonce, &mut cmd), Some(59));
+        assert_eq!(read_be_u16(&cmd, 0), Some(TPM2_ST_NO_SESSIONS));
+        assert_eq!(read_be_u32(&cmd, 6), Some(TPM2_CC_START_AUTH_SESSION));
+
+        let mut sess_resp = [0u8; 16];
+        sess_resp[0..2].copy_from_slice(&TPM2_ST_NO_SESSIONS.to_be_bytes());
+        sess_resp[2..6].copy_from_slice(&16u32.to_be_bytes());
+        sess_resp[6..10].copy_from_slice(&0u32.to_be_bytes());
+        sess_resp[10..14].copy_from_slice(&0x0300_0001u32.to_be_bytes());
+        assert_eq!(
+            decode_tpm2_start_policy_session(&sess_resp),
+            Ok(0x0300_0001)
+        );
+
+        assert_eq!(
+            encode_tpm2_policy_pcr(0x0300_0001, 1 << 7, &mut cmd),
+            Some(26)
+        );
+        assert_eq!(cmd[23..26], [0x80, 0x00, 0x00]);
+
+        assert_eq!(
+            encode_tpm2_unseal(0x8100_0001, TPM2_RS_PW, &mut cmd),
+            Some(27)
+        );
+        assert_eq!(read_be_u16(&cmd, 0), Some(TPM2_ST_SESSIONS));
+        assert_eq!(read_be_u32(&cmd, 6), Some(TPM2_CC_UNSEAL));
+        assert_eq!(read_be_u32(&cmd, 10), Some(0x8100_0001));
+
+        assert_eq!(encode_tpm2_flush_context(0x0300_0001, &mut cmd), Some(14));
+
+        // Valid 32-byte TPM2_Unseal response with TPM_ST_SESSIONS header.
+        let mut resp = [0u8; 64];
+        let total = 14 + 2 + 32 + 5;
+        resp[0..2].copy_from_slice(&TPM2_ST_SESSIONS.to_be_bytes());
+        resp[2..6].copy_from_slice(&(total as u32).to_be_bytes());
+        resp[6..10].copy_from_slice(&0u32.to_be_bytes());
+        resp[10..14].copy_from_slice(&34u32.to_be_bytes()); // parameterSize
+        resp[14..16].copy_from_slice(&32u16.to_be_bytes()); // outData.size
+        resp[16..48].fill(0x9A);
+        let mut key = [0u8; BOOT_KEY_RAW_LEN];
+        assert_eq!(decode_tpm2_unseal(&resp[..total], &mut key), Ok(()));
+        assert_eq!(key, [0x9A; BOOT_KEY_RAW_LEN]);
+
+        // Reject wrong secret length and non-zero TPM RC.
+        resp[14..16].copy_from_slice(&16u16.to_be_bytes());
+        assert!(decode_tpm2_unseal(&resp[..total], &mut key).is_err());
+
+        resp[6..10].copy_from_slice(&0x0000_099Du32.to_be_bytes());
+        assert_eq!(
+            decode_tpm2_unseal(&resp[..total], &mut key),
+            Err(0x0000_099D)
+        );
     }
 }

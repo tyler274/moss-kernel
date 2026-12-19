@@ -79,6 +79,9 @@ pub extern "C" fn x86_64_boot_main(pvh_start_info_pa: usize) -> ! {
     //    (ACPI MADT or Intel MP table) while the early 1 GiB identity map is active.
     let pvh_info = unsafe { pvh::parse_and_store(pvh_start_info_pa) }
         .unwrap_or_else(|e| panic!("Failed to parse Firecracker PVH hvm_start_info: {e:?}"));
+    if let Err(err) = moss_zfs::boot_key::reject_cmdline_key_material(pvh_info.cmdline_str()) {
+        panic!("Refusing boot: {err}");
+    }
     serial::write_fmt(format_args!(
         "[moss-x86_64] {} v{}: {} memmap entries, rsdp=0x{:x}, cmdline=\"{}\"\n",
         if pvh_info.is_uefi_boot() {

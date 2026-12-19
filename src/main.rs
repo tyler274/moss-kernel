@@ -270,22 +270,95 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
     // Probe discovered VirtIO block devices in order. On UEFI boot, disk 0 (`vda`)
     // is often the GPT FAT32 EFI System Partition (ESP), so scan remaining disks
     // for a valid root filesystem and fall back to embedded Ring-3 smoke if only
-    // an ESP is attached.
+    // an ESP is attached. When an encrypted ZFS root or TPM2 boot key is requested,
+    // fail closed and never fall back to an unencrypted root or Ring-3 smoke.
+    let boot_key_handoff = arch::x86_64::boot::pvh::take_boot_key();
+    let require_encrypted_root =
+        opts.zfs_tpm_require || opts.zfs_tpm_handle.is_some() || boot_key_handoff.is_some();
     let mut root_disk_idx: Option<usize> = None;
     let mut last_mount_err = None;
     let mut idx = 0usize;
-    while let Some(blk_dev) = drivers::virtio::block_device(idx) {
-        match VFS.mount_root(&root_fs, Some(blk_dev)).await {
-            Ok(()) => {
-                root_disk_idx = Some(idx);
-                if idx > 0 {
-                    log::info!("Mounted x86_64 root FS ({root_fs}) from virtio-blk disk #{idx}");
+
+    if require_encrypted_root {
+        if root_fs != "zfs" {
+            panic!("Encrypted TPM root requires --rootfs=zfs (got {root_fs})");
+        }
+        let target_dataset = opts.zfs_root_dataset.as_deref().unwrap_or("rpool/root");
+        let Some(mut handoff) = boot_key_handoff else {
+            panic!("Encrypted ZFS root \"{target_dataset}\" requires TPM2 boot key handoff");
+        };
+        let raw_handoff = moss_zfs::RawBootKeyHandoff {
+            magic: handoff.magic,
+            version: handoff.version,
+            flags: handoff.flags,
+            key_len: handoff.key_len,
+            tpm_handle: handoff.tpm_handle,
+            tpm_rc: handoff.tpm_rc,
+            key: handoff.key,
+        };
+        handoff.key.fill(0);
+        core::hint::black_box(&handoff.key);
+        let sealed_key =
+            moss_zfs::consume_and_zeroize_handoff(raw_handoff, target_dataset, opts.zfs_tpm_handle)
+                .unwrap_or_else(|e| {
+                    panic!("Refusing boot: encrypted ZFS root key validation failed ({e})")
+                });
+
+        while let Some(blk_dev) = drivers::virtio::block_device(idx) {
+            let fs_id = VFS.alloc_fs_id();
+            match drivers::fs::zfs::MossZfsFilesystem::mount_encrypted_root(
+                blk_dev,
+                fs_id,
+                &sealed_key,
+            ) {
+                Ok(fs) => {
+                    VFS.mount_root_fs(fs)
+                        .await
+                        .unwrap_or_else(|e| panic!("Failed to install encrypted root FS: {e}"));
+                    root_disk_idx = Some(idx);
+                    log::info!(
+                        "Mounted encrypted ZFS root \"{target_dataset}\" from virtio-blk disk #{idx}"
+                    );
+                    break;
                 }
-                break;
+                Err(e) => {
+                    last_mount_err = Some(e);
+                    idx += 1;
+                }
             }
-            Err(e) => {
-                last_mount_err = Some(e);
-                idx += 1;
+        }
+        drop(sealed_key);
+        if root_disk_idx.is_none() {
+            panic!(
+                "Refusing boot: failed to mount encrypted ZFS root \"{target_dataset}\" ({last_mount_err:?})"
+            );
+        }
+    } else {
+        let zfs_mount_opts = (root_fs == "zfs")
+            .then_some(opts.zfs_root_dataset.as_deref())
+            .flatten()
+            .map(|ds| alloc::format!("dataset={ds}"));
+        while let Some(blk_dev) = drivers::virtio::block_device(idx) {
+            let mount_res = if let Some(ref mo) = zfs_mount_opts {
+                VFS.mount_root_with_options(&root_fs, Some(blk_dev), Some(mo.as_str()))
+                    .await
+            } else {
+                VFS.mount_root(&root_fs, Some(blk_dev)).await
+            };
+            match mount_res {
+                Ok(()) => {
+                    root_disk_idx = Some(idx);
+                    if idx > 0 {
+                        log::info!(
+                            "Mounted x86_64 root FS ({root_fs}) from virtio-blk disk #{idx}"
+                        );
+                    }
+                    break;
+                }
+                Err(e) => {
+                    last_mount_err = Some(e);
+                    idx += 1;
+                }
             }
         }
     }
@@ -595,6 +668,12 @@ struct KOptions {
     debug_faults: bool,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     nvme_gpu_smoke: bool,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    zfs_root_dataset: Option<String>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    zfs_tpm_handle: Option<u32>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    zfs_tpm_require: bool,
 }
 
 fn normalize_rootfs_name(name: &str) -> String {
@@ -621,6 +700,9 @@ fn parse_args(args: &str) -> KOptions {
         trace_syscalls: false,
         debug_faults: false,
         nvme_gpu_smoke: false,
+        zfs_root_dataset: None,
+        zfs_tpm_handle: None,
+        zfs_tpm_require: false,
     };
 
     // Separate Moss `--option` arguments from standard Linux/Firecracker
@@ -633,7 +715,16 @@ fn parse_args(args: &str) -> KOptions {
         if tok.starts_with('-') {
             moss_tokens.push(tok);
             if !tok.contains('=')
-                && matches!(tok, "--init" | "--init-arg" | "--rootfs" | "--automount")
+                && matches!(
+                    tok,
+                    "--init"
+                        | "--init-arg"
+                        | "--rootfs"
+                        | "--automount"
+                        | "--zfs-root-dataset"
+                        | "--zfs-tpm-handle"
+                        | "--zfs-tpm-pcrs"
+                )
                 && let Some(val) = iter.next()
             {
                 moss_tokens.push(val);
@@ -670,6 +761,24 @@ fn parse_args(args: &str) -> KOptions {
                         kopts.init = Some(PathBuf::from("/sbin/init"));
                     }
                 }
+                Opt::Long("zfs-root-dataset") => {
+                    let val = opts.value().unwrap();
+                    if let Err(err) = moss_zfs::validate_root_dataset_name(val) {
+                        panic!("Refusing boot: {err}");
+                    }
+                    kopts.zfs_root_dataset = Some(val.to_string());
+                }
+                Opt::Long("zfs-tpm-handle") => {
+                    let val = opts.value().unwrap();
+                    let handle = moss_zfs::parse_tpm_handle(val)
+                        .unwrap_or_else(|err| panic!("Refusing boot: {err}"));
+                    kopts.zfs_tpm_handle = Some(handle);
+                }
+                Opt::Long("zfs-tpm-pcrs") => {
+                    // Consumed by `moss-uefi` before `ExitBootServices`.
+                    let _ = opts.value();
+                }
+                Opt::Long("zfs-tpm-require") => kopts.zfs_tpm_require = true,
                 Opt::Long(x) => warn!("Unknown option {x}"),
                 Opt::Short(x) => warn!("Unknown option {x}"),
             },
@@ -682,6 +791,9 @@ fn parse_args(args: &str) -> KOptions {
 pub fn kmain(args: String, ctx_frame: *mut UserCtx) {
     #[cfg(target_arch = "x86_64")]
     {
+        if let Err(err) = moss_zfs::reject_cmdline_key_material(&args) {
+            panic!("Refusing boot: {err}");
+        }
         register_fs_drivers();
         let kopts = parse_args(&args);
         arch::x86_64::debug::set_trace_syscalls(kopts.trace_syscalls);

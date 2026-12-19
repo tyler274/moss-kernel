@@ -90,6 +90,14 @@ pub const ACPI_10_TABLE_GUID: Guid = Guid::new(
     [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 );
 
+/// `EFI_TCG2_PROTOCOL_GUID`: `607f766c-7455-42be-930b-e4d76db2720f`
+pub const TCG2_PROTOCOL_GUID: Guid = Guid::new(
+    0x607f_766c,
+    0x7455,
+    0x42be,
+    [0x93, 0x0b, 0xe4, 0xd7, 0x6d, 0xb2, 0x72, 0x0f],
+);
+
 /// `EFI_TABLE_HEADER`
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +181,21 @@ pub struct GraphicsOutputProtocol {
     pub set_mode: *const c_void,
     pub blt: *const c_void,
     pub mode: *const GraphicsOutputProtocolMode,
+}
+
+/// `EFI_TCG2_PROTOCOL` (TCG EFI Protocol Specification, Revision 1.01+).
+#[repr(C)]
+pub struct Tcg2Protocol {
+    pub get_capability: *const c_void,
+    pub get_event_log: *const c_void,
+    pub hash_log_extend_event: *const c_void,
+    pub submit_command: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        input_parameter_block_size: u32,
+        input_parameter_block: *const u8,
+        output_parameter_block_size: u32,
+        output_parameter_block: *mut u8,
+    ) -> Status,
 }
 
 /// `EFI_BOOT_SERVICES` (64-bit x86_64 table layout).
@@ -307,4 +330,5 @@ const _: () = {
     assert!(offset_of!(GraphicsOutputProtocol, mode) == 24);
     assert!(offset_of!(GraphicsOutputProtocolMode, frame_buffer_base) == 24);
     assert!(offset_of!(GraphicsOutputModeInformation, pixels_per_scan_line) == 32);
+    assert!(offset_of!(Tcg2Protocol, submit_command) == 24);
 };

@@ -621,6 +621,70 @@ pub struct MossZfsFilesystem {
 }
 
 impl MossZfsFilesystem {
+    /// Mount an explicitly selected encrypted root dataset read-write using a
+    /// TPM2-unsealed [`moss_zfs::SealedRootKey`].
+    ///
+    /// Fails closed if the dataset is unencrypted, absent, fails key/HMAC
+    /// verification, or cannot be opened read-write.
+    #[cfg(target_arch = "x86_64")]
+    pub fn mount_encrypted_root(
+        dev: Box<dyn VfsBlockDevice>,
+        fs_id: u64,
+        sealed_key: &moss_zfs::SealedRootKey,
+    ) -> Result<Arc<Self>> {
+        let dataset_name = sealed_key.dataset();
+        let adapter = SharedZfsDev::Leaf(Arc::new(MossZfsBlockAdapter::new(dev)?));
+        let pool = adapter.open_pool().map_err(zfs_err_to_kernel)?;
+        let pool_name = String::from(pool.name());
+        let txg = pool.txg();
+        if !is_filesystem_in_pool(dataset_name, &pool_name) {
+            return Err(FsError::NotFound.into());
+        }
+        let wrapping_key = moss_zfs::verify_encrypted_root_key(&pool, dataset_name, sealed_key)
+            .map_err(zfs_err_to_kernel)?;
+        let key = DatasetKey::Wrapping(&wrapping_key);
+        let dataset = pool
+            .open_encrypted_head(dataset_name, key)
+            .map_err(zfs_err_to_kernel)?;
+        let root_ino = {
+            let zpl = ZplFilesystem::open(&adapter, &dataset).map_err(zfs_err_to_kernel)?;
+            zpl.root_ino()
+        };
+        let writer = ZfsDatasetWriter::open_with_key(adapter.clone(), dataset_name, key)
+            .map_err(zfs_err_to_kernel)?;
+        drop(wrapping_key);
+
+        let mut keys = LOADED_KEYS.lock_save_irq();
+        if keys.contains_key(dataset_name) {
+            return Err(FsError::AlreadyExists.into());
+        }
+        keys.insert(
+            String::from(dataset_name),
+            LoadedKey {
+                format: moss_zfs_ioctl::KeyFormat::Raw32,
+                bytes: sealed_key.raw_bytes().to_vec(),
+                authenticated: true,
+            },
+        );
+        drop(keys);
+
+        info!(
+            "zfs: mounted encrypted root dataset \"{dataset_name}\" (txg={txg}, root_ino={root_ino}, mode=rw, encryption=aes-gcm)"
+        );
+        let state = Arc::new(ZfsMountState {
+            fs_id,
+            pool_name,
+            dev: adapter,
+            rw: SpinLock::new(ZfsRwState {
+                dataset,
+                writer: Some(writer),
+                dirty: false,
+            }),
+        });
+        MOUNTED_ZFS.lock_save_irq().push(Arc::downgrade(&state));
+        Ok(Arc::new(Self { state, root_ino }))
+    }
+
     /// Mount the pool root, or the filesystem `dataset` within the pool.
     ///
     /// An encrypted dataset needs a key loaded with `ZFS_IOC_LOAD_KEY` for it or
