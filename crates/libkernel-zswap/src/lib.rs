@@ -13,6 +13,8 @@
 
 extern crate alloc;
 
+pub mod cgroup;
+pub mod codecs;
 pub mod pool;
 pub mod swap_slot;
 pub mod watermark;
@@ -22,6 +24,15 @@ pub mod zsmalloc;
 #[cfg(kani)]
 mod kani_proofs;
 
+pub use cgroup::{
+    CgroupId, CgroupStoreRoute, CgroupZswapConfig, CgroupZswapController, CgroupZswapError,
+    CgroupZswapStats, PartitionArenaQuota, ZswapArenaQuota, parse_zswap_max, parse_zswap_writeback,
+};
+pub use codecs::{
+    CodecBackend, CodecCapabilities, CodecDispatch, CodecKind, CompressCodec, CompressOutcome,
+    DEFAULT_MAX_RATIO_PERMILLE, Lz4ScalarCodec, MAX_RATIO_PERMILLE, PoolCodecAdapter, RleSameCodec,
+    ZstdLightCodec, exceeds_ratio_threshold, max_compressed_bytes,
+};
 pub use pool::{
     Compressor, LoadStats, PoolBatchFreeReport, RleCompressor, StoreStats, WritebackBatch,
     WritebackExtent, ZswapConfig, ZswapPool, ZswapStats,

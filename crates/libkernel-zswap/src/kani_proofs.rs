@@ -5,6 +5,11 @@
 //! `QuotaState`, `SlotKindAccounting`, `detect_same_filled`/`fill_same_filled`,
 //! and folio-order bounds helpers without unwinding `alloc::collections::BTreeMap`.
 
+use crate::cgroup::{chain_try_charge_in_place, chain_writeback_allowed, check_charge_allowed};
+use crate::codecs::{
+    CompressOutcome, RleSameCodec, classify_compress_len, exceeds_ratio_threshold,
+    max_compressed_bytes, validate_lz4_literals, validate_lz4_match,
+};
 use crate::swap_slot::{
     SlotKindAccounting, detect_same_filled, fill_same_filled, folio_byte_len, folio_page_count,
 };
@@ -425,4 +430,198 @@ fn kani_discard_and_slab_free_never_leave_readable_data() {
         Err(ZramError::EncryptionRequired)
     );
     assert_eq!(EncryptionPolicy::Required.check_store_allowed(true), Ok(()));
+}
+
+#[kani::proof]
+fn kani_codec_short_circuit_ratio_bounds() {
+    let src_len = usize::from(kani::any::<u16>() % 4097);
+    let max_ratio = kani::any::<u16>() % 1200;
+    let out_len = usize::from(kani::any::<u16>() % 4097);
+    let dst_len = usize::from(kani::any::<u16>() % 4097);
+
+    let budget = max_compressed_bytes(src_len, max_ratio);
+    let exceeds = exceeds_ratio_threshold(out_len, src_len, max_ratio);
+    assert_eq!(exceeds, out_len > budget);
+
+    let clamped = if max_ratio > 1000 { 1000 } else { max_ratio };
+    assert!(budget <= src_len);
+    if clamped == 0 {
+        assert_eq!(budget, 0);
+    }
+
+    match classify_compress_len(out_len, src_len, dst_len, max_ratio) {
+        Ok(CompressOutcome::Compressed(n)) => {
+            assert_eq!(n, out_len);
+            assert!(n <= budget);
+            assert!(n <= dst_len);
+        }
+        Ok(CompressOutcome::IncompressibleShortCircuit) => {
+            assert!(out_len > budget);
+        }
+        Err(ZswapError::BufferTooSmall) => {
+            assert!(out_len <= budget);
+            assert!(out_len > dst_len);
+        }
+        Err(_) => unreachable!("classify_compress_len only returns BufferTooSmall"),
+    }
+}
+
+#[kani::proof]
+fn kani_codec_short_circuit_lz4_rejects_malformed() {
+    let ip: usize = kani::any();
+    let op: usize = kani::any();
+    let lit_len: usize = kani::any();
+    let src_len: usize = kani::any();
+    let dst_len: usize = kani::any();
+    let offset: u16 = kani::any();
+    let match_len: usize = kani::any();
+
+    match validate_lz4_literals(ip, op, lit_len, src_len, dst_len) {
+        Ok((lit_end, dst_lit_end)) => {
+            assert_eq!(lit_end, ip + lit_len);
+            assert_eq!(dst_lit_end, op + lit_len);
+            assert!(lit_end <= src_len);
+            assert!(dst_lit_end <= dst_len);
+        }
+        Err(ZswapError::DecompressionFailed) => {
+            assert!(
+                ip.checked_add(lit_len).is_none_or(|e| e > src_len)
+                    || op.checked_add(lit_len).is_none()
+            );
+        }
+        Err(ZswapError::BufferTooSmall) => {
+            assert!(op.checked_add(lit_len).is_some_and(|e| e > dst_len));
+        }
+        Err(_) => unreachable!("unexpected literal validation error"),
+    }
+
+    match validate_lz4_match(offset, op, match_len, dst_len) {
+        Ok(end) => {
+            assert!(offset >= 1);
+            assert!(usize::from(offset) <= op);
+            assert_eq!(end, op + match_len);
+            assert!(end <= dst_len);
+        }
+        Err(ZswapError::DecompressionFailed) => {
+            assert!(offset == 0 || usize::from(offset) > op || op.checked_add(match_len).is_none());
+        }
+        Err(ZswapError::BufferTooSmall) => {
+            assert!(offset >= 1);
+            assert!(usize::from(offset) <= op);
+            assert!(op.checked_add(match_len).is_some_and(|e| e > dst_len));
+        }
+        Err(_) => unreachable!("unexpected match validation error"),
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_codec_short_circuit_early_abort() {
+    use crate::codecs::CompressCodec;
+
+    let src: [u8; 2] = kani::any();
+    let max_ratio = kani::any::<u16>() % 1001;
+    let mut dst = [0u8; 4];
+
+    let budget = max_compressed_bytes(src.len(), max_ratio);
+    if let Ok(CompressOutcome::Compressed(n)) =
+        RleSameCodec.compress_with_limit(&src, &mut dst, max_ratio)
+    {
+        assert!(n <= budget);
+        assert!(n <= dst.len());
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_cgroup_zswap_hierarchy_quota_conservation() {
+    let root_max = if kani::any::<bool>() {
+        Some(u64::from(kani::any::<u16>()))
+    } else {
+        None
+    };
+    let a_max = if kani::any::<bool>() {
+        Some(u64::from(kani::any::<u16>()))
+    } else {
+        None
+    };
+    let b_max = if kani::any::<bool>() {
+        Some(u64::from(kani::any::<u16>()))
+    } else {
+        None
+    };
+
+    let mut root_cur = 0u64;
+    let mut a_cur = 0u64;
+    let mut b_cur = 0u64;
+
+    for _ in 0..3 {
+        let charge_a = kani::any::<bool>();
+        let bytes = u64::from(kani::any::<u16>());
+        let prev_root = root_cur;
+        let prev_a = a_cur;
+        let prev_b = b_cur;
+
+        if charge_a {
+            let mut currents = [a_cur, root_cur];
+            let maxes = [a_max, root_max];
+            let res = chain_try_charge_in_place(&mut currents, &maxes, bytes);
+            if res.is_ok() {
+                a_cur = currents[0];
+                root_cur = currents[1];
+                assert_eq!(a_cur, prev_a + bytes);
+                assert_eq!(root_cur, prev_root + bytes);
+                assert_eq!(b_cur, prev_b); // Sibling strictly untouched!
+            } else {
+                // Atomic rollback: zero partial mutation on denial.
+                assert_eq!(currents[0], prev_a);
+                assert_eq!(currents[1], prev_root);
+            }
+        } else {
+            let mut currents = [b_cur, root_cur];
+            let maxes = [b_max, root_max];
+            let res = chain_try_charge_in_place(&mut currents, &maxes, bytes);
+            if res.is_ok() {
+                b_cur = currents[0];
+                root_cur = currents[1];
+                assert_eq!(b_cur, prev_b + bytes);
+                assert_eq!(root_cur, prev_root + bytes);
+                assert_eq!(a_cur, prev_a); // Sibling strictly untouched!
+            } else {
+                assert_eq!(currents[0], prev_b);
+                assert_eq!(currents[1], prev_root);
+            }
+        }
+
+        // Exact hierarchical conservation and limit bounds hold after every step.
+        assert_eq!(root_cur, a_cur + b_cur);
+        if let Some(m) = root_max {
+            assert!(root_cur <= m);
+        }
+        if let Some(m) = a_max {
+            assert!(a_cur <= m);
+        }
+        if let Some(m) = b_max {
+            assert!(b_cur <= m);
+        }
+    }
+
+    // Overflow guard verified explicitly against u64::MAX.
+    assert!(check_charge_allowed(u64::MAX, None, 1).is_err());
+    assert!(check_charge_allowed(10, Some(15), 6).is_err());
+    assert_eq!(check_charge_allowed(10, Some(15), 5), Ok(15));
+}
+
+#[kani::proof]
+fn kani_cgroup_zswap_writeback_ancestor_propagation() {
+    let flags: [bool; 4] = kani::any();
+    let allowed = chain_writeback_allowed(&flags);
+    let expected = flags[0] && flags[1] && flags[2] && flags[3];
+    assert_eq!(allowed, expected);
+
+    // Any single ancestor setting writeback=0 strictly forces denial.
+    let idx = usize::from(kani::any::<u8>() % 4);
+    let mut blocked = flags;
+    blocked[idx] = false;
+    assert!(!chain_writeback_allowed(&blocked));
 }
