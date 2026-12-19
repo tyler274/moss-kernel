@@ -569,3 +569,165 @@ mod rt_m8_1 {
         assert_eq!(m.stats().throttles, 0);
     }
 }
+
+mod sched_ext_proofs {
+    use crate::sched_ext::{
+        CoreClass, RunnableClasses, SCX_MAX_QUOTA_PPM, SchedClass, ScxError, ScxGrant, ScxWatchdog,
+        select_next_class, validate_attach,
+    };
+
+    fn any_core_class() -> CoreClass {
+        if kani::any() {
+            CoreClass::SafetyIsolated
+        } else {
+            CoreClass::GeneralPurpose
+        }
+    }
+
+    fn any_runnable() -> RunnableClasses {
+        RunnableClasses {
+            arinc653: kani::any(),
+            sched_deadline: kani::any(),
+            sched_fifo: kani::any(),
+            sched_ext: kani::any(),
+            eevdf: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    fn kani_sched_ext_safety_core_never_runs() {
+        let runnable = any_runnable();
+        let scx_attached: bool = kani::any();
+        let grant_active: bool = kani::any();
+        let timeout: u64 = kani::any();
+        let start: u64 = kani::any();
+        let now: u64 = kani::any();
+
+        if let Ok(mut wd) = ScxWatchdog::new(timeout, kani::any(), kani::any(), start) {
+            let decision = select_next_class(
+                CoreClass::SafetyIsolated,
+                runnable,
+                scx_attached,
+                grant_active,
+                &mut wd,
+                now,
+            );
+            assert_ne!(decision.selected, SchedClass::SchedExt);
+        }
+
+        let grant = ScxGrant {
+            grant_id: kani::any(),
+            cpu_quota_ppm: kani::any(),
+            core_mask: kani::any(),
+            revoked: kani::any(),
+            generation: kani::any(),
+        };
+        let safety_mask: u64 = kani::any();
+        let core_id: u8 = kani::any();
+        assert_eq!(
+            validate_attach(CoreClass::SafetyIsolated, core_id, &grant, safety_mask),
+            Err(ScxError::ForbiddenOnSafetyCore)
+        );
+        if core_id < 64 && (safety_mask & (1u64 << core_id)) != 0 {
+            assert_eq!(
+                validate_attach(CoreClass::GeneralPurpose, core_id, &grant, safety_mask),
+                Err(ScxError::ForbiddenOnSafetyCore)
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn kani_sched_ext_hard_rt_always_preempts() {
+        let core_class = any_core_class();
+        let runnable = any_runnable();
+        let scx_attached: bool = kani::any();
+        let grant_active: bool = kani::any();
+        let timeout: u64 = kani::any();
+        let start: u64 = kani::any();
+        let now: u64 = kani::any();
+
+        if let Ok(mut wd) = ScxWatchdog::new(timeout, kani::any(), kani::any(), start) {
+            let decision = select_next_class(
+                core_class,
+                runnable,
+                scx_attached,
+                grant_active,
+                &mut wd,
+                now,
+            );
+            if runnable.arinc653 {
+                assert_eq!(decision.selected, SchedClass::Arinc653);
+                assert!(decision.selected.preempts(SchedClass::SchedExt));
+            } else if runnable.sched_deadline {
+                assert_eq!(decision.selected, SchedClass::SchedDeadline);
+                assert!(decision.selected.preempts(SchedClass::SchedExt));
+            } else if runnable.sched_fifo {
+                assert_eq!(decision.selected, SchedClass::SchedFifo);
+                assert!(decision.selected.preempts(SchedClass::SchedExt));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_sched_ext_watchdog_expiry_restores_eevdf() {
+        let timeout: u64 = kani::any();
+        let start: u64 = kani::any();
+        let now: u64 = kani::any();
+        let later: u64 = kani::any();
+        let scx_attached: bool = kani::any();
+        let grant_active: bool = kani::any();
+
+        if let Ok(mut wd) = ScxWatchdog::new(timeout, kani::any(), kani::any(), start) {
+            let non_rt = RunnableClasses {
+                arinc653: false,
+                sched_deadline: false,
+                sched_fifo: false,
+                sched_ext: kani::any(),
+                eevdf: kani::any(),
+            };
+            if now.saturating_sub(start) >= timeout {
+                let d1 = select_next_class(
+                    CoreClass::GeneralPurpose,
+                    non_rt,
+                    scx_attached,
+                    grant_active,
+                    &mut wd,
+                    now,
+                );
+                assert_eq!(d1.selected, SchedClass::Eevdf);
+                assert!(wd.trip_reason().is_some());
+
+                // Remains latched on any subsequent timestamp until explicit reset.
+                let d2 = select_next_class(
+                    CoreClass::GeneralPurpose,
+                    non_rt,
+                    true,
+                    true,
+                    &mut wd,
+                    later,
+                );
+                assert_eq!(d2.selected, SchedClass::Eevdf);
+                assert_eq!(wd.kick(later), Err(ScxError::WatchdogTripped));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_sched_ext_grant_derive_never_exceeds_parent() {
+        let safety_mask: u64 = kani::any();
+        let p_quota: u32 = kani::any();
+        let p_mask: u64 = kani::any();
+        let c_quota: u32 = kani::any();
+        let c_mask: u64 = kani::any();
+
+        if let Ok(parent) = ScxGrant::new(1, p_quota, p_mask, safety_mask)
+            && let Ok(child) = parent.derive_child(2, c_quota, c_mask, safety_mask)
+        {
+            assert!(child.cpu_quota_ppm > 0 && child.cpu_quota_ppm <= SCX_MAX_QUOTA_PPM);
+            assert!(child.cpu_quota_ppm <= parent.cpu_quota_ppm);
+            assert_eq!(child.core_mask & !parent.core_mask, 0);
+            assert_eq!(child.core_mask & safety_mask, 0);
+            assert!(child.is_bounded_by(&parent, safety_mask));
+        }
+    }
+}

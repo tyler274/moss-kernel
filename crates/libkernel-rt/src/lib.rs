@@ -6,6 +6,7 @@
 //! - [`multicore`]: `RT-M8.1` AMP/BMP/SMP major/minor-frame schedule and MIF barrier.
 //! - [`cache_partition`]: `RT-M8.1` L3 CAT/CDP and page-colouring isolation plans.
 //! - [`memguard`]: `RT-M8.1` PMU-driven MemGuard bandwidth admission and regulation.
+//! - [`sched_ext`]: `M7.12e` nested `sched_ext` sub-scheduler hierarchy, watchdog, and hard-RT isolation.
 
 #![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
@@ -17,6 +18,7 @@ pub mod fault_policy;
 pub mod memguard;
 pub mod multicore;
 pub mod partition;
+pub mod sched_ext;
 
 #[cfg(kani)]
 mod kani_proofs;

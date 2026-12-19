@@ -6,6 +6,7 @@
 //! - [`ptrace`]: Linux `ptrace_may_access` & `INTEGRITY` partition confinement.
 //! - [`mitigations`]: `kptr_restrict` scrubbing & x86_64/Zen 5 CPU mitigations.
 //! - [`seccomp`]: cBPF `seccomp` filter validator, bounded interpreter & ABI guard.
+//! - [`io_uring_cbpf`]: `io_uring` cBPF SQE opcode filter & `binfmt_misc` BPF dispatch policy.
 //! - [`sud`]: Syscall User Dispatch range and selector policy.
 //! - [`toctou`]: single-fetch `CopyOnceSlice` & `SingleFetchGuard` TOCTOU eliminators.
 
@@ -15,6 +16,7 @@
 
 pub mod bpf_cap;
 pub mod capsicum;
+pub mod io_uring_cbpf;
 pub mod landlock;
 pub mod mitigations;
 pub mod ptrace;

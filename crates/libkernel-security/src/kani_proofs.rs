@@ -446,3 +446,82 @@ fn kani_bpf_sig_enforce_rejects_unsigned_and_tampered() {
         assert!(!auth.is_allowed());
     }
 }
+
+#[kani::proof]
+fn kani_io_uring_cbpf_unknown_and_disallowed_fail_closed() {
+    use crate::io_uring_cbpf::{IORING_OP_LAST, IoUringOp, IoUringOpcodePolicy};
+    use crate::seccomp::SeccompAction;
+
+    let allowed_a: u64 = kani::any();
+    let logged_a: u64 = kani::any();
+    let denied_a: u64 = kani::any();
+    let deny_action_a = SeccompAction::from_raw(kani::any());
+    let unknown_action_a = SeccompAction::from_raw(kani::any());
+
+    let policy_a = IoUringOpcodePolicy::from_masks(
+        allowed_a,
+        logged_a,
+        denied_a,
+        deny_action_a,
+        unknown_action_a,
+    );
+    let policy_b = IoUringOpcodePolicy::from_masks(
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        SeccompAction::from_raw(kani::any()),
+        SeccompAction::from_raw(kani::any()),
+    );
+    let opcode: u8 = kani::any();
+    let verdict = policy_a.evaluate(opcode);
+
+    if opcode >= IORING_OP_LAST || IoUringOp::from_u8(opcode).is_none() {
+        assert!(!verdict.is_allow());
+    } else {
+        let bit = 1u64 << opcode;
+        if (denied_a & bit) != 0 || (allowed_a & bit) == 0 {
+            assert!(!verdict.is_allow());
+        }
+    }
+
+    let stacked = policy_a.stack(&policy_b);
+    assert!(stacked.evaluate(opcode).rank() <= verdict.rank());
+    assert!(stacked.evaluate(opcode).rank() <= policy_b.evaluate(opcode).rank());
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn kani_binfmt_recursion_never_exceeds_max_depth() {
+    use crate::io_uring_cbpf::{
+        BinfmtError, BinfmtPolicy, BinfmtRule, BinfmtTarget, MAX_BINFMT_DEPTH,
+    };
+
+    let allowed_mask: u8 = kani::any();
+    let requested_depth: usize = kani::any();
+    let mut policy = BinfmtPolicy::new(allowed_mask, requested_depth);
+    assert!(policy.max_depth() <= MAX_BINFMT_DEPTH);
+
+    let target = match kani::any::<u8>() % 5 {
+        0 => BinfmtTarget::NixOsRelocatableLoader,
+        1 => BinfmtTarget::WineProton,
+        2 => BinfmtTarget::Fex,
+        3 => BinfmtTarget::Rosetta,
+        _ => BinfmtTarget::Custom(kani::any()),
+    };
+    let magic: [u8; 2] = kani::any();
+    let rule = BinfmtRule::new_magic(1, 0, &magic, None, target).unwrap();
+    let _ = policy.register(rule);
+
+    let header: [u8; 4] = kani::any();
+    let current_depth: usize = kani::any();
+    let res = policy.match_binary(b"bin", &header, current_depth);
+
+    if current_depth >= MAX_BINFMT_DEPTH || current_depth >= policy.max_depth() {
+        assert_eq!(res, Err(BinfmtError::DepthExceeded));
+    } else if let Ok(Some(dispatch)) = res {
+        assert!(dispatch.next_depth <= MAX_BINFMT_DEPTH);
+        assert!(dispatch.next_depth <= policy.max_depth());
+        assert_eq!(dispatch.target, target);
+        assert_ne!(allowed_mask & target.policy_bit(), 0);
+    }
+}

@@ -197,6 +197,82 @@ pub const fn validate_abi_syscall(
     Ok(nr)
 }
 
+/// Structured representation of a seccomp/cBPF filter verdict.
+///
+/// Unknown action bits fail closed to [`Self::KillProcess`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeccompAction {
+    /// Terminate the entire process (`SECCOMP_RET_KILL_PROCESS`).
+    KillProcess,
+    /// Terminate the offending thread (`SECCOMP_RET_KILL_THREAD`).
+    KillThread,
+    /// Deliver `SIGSYS` (`SECCOMP_RET_TRAP | data`).
+    Trap(u16),
+    /// Return `-errno` (`SECCOMP_RET_ERRNO | errno`).
+    Errno(u16),
+    /// Notify userspace supervisor (`SECCOMP_RET_USER_NOTIF`).
+    UserNotif,
+    /// Notify ptrace tracer (`SECCOMP_RET_TRACE | data`).
+    Trace(u16),
+    /// Allow and audit-log (`SECCOMP_RET_LOG`).
+    Log,
+    /// Allow unconditionally (`SECCOMP_RET_ALLOW`).
+    Allow,
+}
+
+impl SeccompAction {
+    /// Decodes a raw `SECCOMP_RET_*` word, failing closed to
+    /// [`Self::KillProcess`] for any unknown action bits.
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Self {
+        let data = (raw & SECCOMP_RET_DATA) as u16;
+        match raw & SECCOMP_RET_ACTION_FULL {
+            SECCOMP_RET_KILL_PROCESS => Self::KillProcess,
+            SECCOMP_RET_KILL_THREAD => Self::KillThread,
+            SECCOMP_RET_TRAP => Self::Trap(data),
+            SECCOMP_RET_ERRNO => Self::Errno(data),
+            SECCOMP_RET_USER_NOTIF => Self::UserNotif,
+            SECCOMP_RET_TRACE => Self::Trace(data),
+            SECCOMP_RET_LOG => Self::Log,
+            SECCOMP_RET_ALLOW => Self::Allow,
+            _ => Self::KillProcess,
+        }
+    }
+
+    /// Encodes this verdict back into a raw `SECCOMP_RET_*` word.
+    #[inline]
+    pub const fn to_raw(self) -> u32 {
+        match self {
+            Self::KillProcess => SECCOMP_RET_KILL_PROCESS,
+            Self::KillThread => SECCOMP_RET_KILL_THREAD,
+            Self::Trap(data) => SECCOMP_RET_TRAP | (data as u32),
+            Self::Errno(errno) => SECCOMP_RET_ERRNO | (errno as u32),
+            Self::UserNotif => SECCOMP_RET_USER_NOTIF,
+            Self::Trace(data) => SECCOMP_RET_TRACE | (data as u32),
+            Self::Log => SECCOMP_RET_LOG,
+            Self::Allow => SECCOMP_RET_ALLOW,
+        }
+    }
+
+    /// Returns the privilege rank of this action (`0` = most restrictive).
+    #[inline]
+    pub const fn rank(self) -> u8 {
+        action_rank(self.to_raw())
+    }
+
+    /// Returns `true` if this action permits execution (`Allow` or `Log`).
+    #[inline]
+    pub const fn is_allow(self) -> bool {
+        matches!(self, Self::Allow | Self::Log)
+    }
+
+    /// Combines two actions monotonically, keeping the more restrictive verdict.
+    #[inline]
+    pub const fn stack(self, other: Self) -> Self {
+        Self::from_raw(stack_results(self.to_raw(), other.to_raw()))
+    }
+}
+
 /// Returns the privilege rank of a raw seccomp verdict (`0` = most restrictive
 /// `KILL_PROCESS`, `7` = least restrictive `ALLOW`). Unknown actions rank `0`.
 #[inline]
