@@ -1,5 +1,6 @@
 //! Pure-safe `#![no_std]` exploit-mitigation & security policy primitives
 //! for Moss (`M7.8e` / `M9`):
+//! - [`bpf_cap`]: signed BPF bytecode policy, `BPF_TOKEN` delegation & BPF rights.
 //! - [`capsicum`]: per-descriptor rights and one-way capability mode.
 //! - [`uaccess`]: fail-closed canonical userspace slice & `iovec` validation.
 //! - [`ptrace`]: Linux `ptrace_may_access` & `INTEGRITY` partition confinement.
@@ -12,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod bpf_cap;
 pub mod capsicum;
 pub mod landlock;
 pub mod mitigations;

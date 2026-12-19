@@ -21,7 +21,122 @@ use libkernel::{
     error::{KernelError, Result},
     memory::address::UA,
 };
-use libkernel_security::capsicum::{CapError, CapMode, IoctlList, MAX_IOCTLS, Rights};
+use libkernel_security::{
+    bpf_cap::{BpfAuthDecision, BpfAuthDenyReason, BpfAuthRequest, BpfCapRights, effective_rights},
+    capsicum::{CapError, CapMode, IoctlList, MAX_IOCTLS, Rights},
+};
+
+// Re-exported Capsicum BPF right constants and helpers consumed by the
+// parallel BPF syscall/token track (DAB-466).
+/// Capsicum BPF right bit: load verified BPF programs.
+#[allow(dead_code)]
+pub const CAP_BPF_LOAD: u64 = BpfCapRights::CAP_BPF_LOAD.bits();
+/// Capsicum BPF right bit: read BPF map entries.
+#[allow(dead_code)]
+pub const CAP_BPF_MAP_READ: u64 = BpfCapRights::CAP_BPF_MAP_READ.bits();
+/// Capsicum BPF right bit: write or delete BPF map entries.
+#[allow(dead_code)]
+pub const CAP_BPF_MAP_WRITE: u64 = BpfCapRights::CAP_BPF_MAP_WRITE.bits();
+/// Capsicum BPF right bit: attach to tracing hooks.
+#[allow(dead_code)]
+pub const CAP_BPF_ATTACH_TRACE: u64 = BpfCapRights::CAP_BPF_ATTACH_TRACE.bits();
+/// Capsicum BPF right bit: attach to networking hooks.
+#[allow(dead_code)]
+pub const CAP_BPF_ATTACH_NET: u64 = BpfCapRights::CAP_BPF_ATTACH_NET.bits();
+/// Capsicum BPF right bit: attach to scheduler hooks.
+#[allow(dead_code)]
+pub const CAP_BPF_ATTACH_SCHED: u64 = BpfCapRights::CAP_BPF_ATTACH_SCHED.bits();
+/// Capsicum BPF right bit: delegate a narrowed `BPF_TOKEN`.
+#[allow(dead_code)]
+pub const CAP_BPF_TOKEN_DELEGATE: u64 = BpfCapRights::CAP_BPF_TOKEN_DELEGATE.bits();
+/// Mask of all defined Capsicum BPF rights bits.
+#[allow(dead_code)]
+pub const CAP_BPF_ALL: u64 = BpfCapRights::ALL.bits();
+/// Default capability-mode ceiling for scoped BPF descriptors.
+#[allow(dead_code)]
+pub const CAP_BPF_MODE_DEFAULT_CEILING: u64 = BpfCapRights::CAP_MODE_DEFAULT_CEILING.bits();
+
+/// Parses raw Capsicum BPF right bits, rejecting undefined bits with `EINVAL`.
+#[allow(dead_code)]
+pub fn bpf_rights_from_bits(bits: u64) -> Result<BpfCapRights> {
+    BpfCapRights::from_bits(bits).ok_or(KernelError::InvalidValue)
+}
+
+/// Projects Capsicum BPF rights onto generic descriptor [`Rights`].
+#[allow(dead_code)]
+pub fn bpf_rights_to_fd_rights(bpf: BpfCapRights) -> Rights {
+    let mut rights = Rights::NONE;
+    if bpf.contains(BpfCapRights::CAP_BPF_MAP_READ) {
+        rights = rights.union(Rights::READ);
+    }
+    if bpf.contains(BpfCapRights::CAP_BPF_MAP_WRITE) {
+        rights = rights.union(Rights::WRITE);
+    }
+    if bpf.contains(BpfCapRights::CAP_BPF_LOAD)
+        || bpf.contains(BpfCapRights::CAP_BPF_ATTACH_TRACE)
+        || bpf.contains(BpfCapRights::CAP_BPF_ATTACH_NET)
+        || bpf.contains(BpfCapRights::CAP_BPF_ATTACH_SCHED)
+        || bpf.contains(BpfCapRights::CAP_BPF_TOKEN_DELEGATE)
+    {
+        rights = rights.union(Rights::IOCTL);
+    }
+    rights
+}
+
+/// Maps a [`BpfAuthDenyReason`] to the kernel errno returned to userspace.
+#[allow(dead_code)]
+pub fn bpf_deny_errno(reason: BpfAuthDenyReason) -> KernelError {
+    match reason {
+        BpfAuthDenyReason::SignatureRejected(_) => KernelError::NotPermitted,
+        BpfAuthDenyReason::CapModeDenied => KernelError::CapMode,
+        BpfAuthDenyReason::TokenCmdDenied
+        | BpfAuthDenyReason::TokenProgDenied
+        | BpfAuthDenyReason::TokenMapDenied
+        | BpfAuthDenyReason::TokenAttachDenied
+        | BpfAuthDenyReason::MissingCapRights(_) => KernelError::NotCapable,
+    }
+}
+
+/// Evaluates effective Capsicum BPF rights for `process`, returning `ECAPMODE`
+/// or `ENOTCAPABLE` fail-closed when `required` is not covered.
+#[allow(dead_code)]
+pub fn check_bpf_rights(
+    process: &ThreadGroup,
+    token_rights: BpfCapRights,
+    fd_bpf_rights: BpfCapRights,
+    cap_mode_ceiling: BpfCapRights,
+    required: BpfCapRights,
+) -> Result<BpfCapRights> {
+    let cap_mode = mode(process);
+    let ceiling = if cap_mode.is_on() {
+        cap_mode_ceiling
+    } else {
+        BpfCapRights::ALL
+    };
+    let effective = effective_rights(token_rights, fd_bpf_rights, ceiling);
+    if cap_mode.is_on() && cap_mode_ceiling == BpfCapRights::NONE {
+        return Err(KernelError::CapMode);
+    }
+    if !effective.contains(required) {
+        return Err(KernelError::NotCapable);
+    }
+    Ok(effective)
+}
+
+/// Runs combined signature, `BPF_TOKEN`, and Capsicum BPF authorization using
+/// the live capability mode of `process`.
+#[allow(dead_code)]
+pub fn authorize_bpf_for_process(
+    process: &ThreadGroup,
+    req: &BpfAuthRequest<'_>,
+) -> Result<BpfCapRights> {
+    let mut scoped = *req;
+    scoped.cap_mode = mode(process);
+    match libkernel_security::bpf_cap::authorize_bpf(&scoped) {
+        BpfAuthDecision::Allow { effective, .. } => Ok(effective),
+        BpfAuthDecision::Deny { reason, .. } => Err(bpf_deny_errno(reason)),
+    }
+}
 
 /// Maps a model error to the kernel error the syscall returns.
 pub fn errno(err: CapError) -> KernelError {

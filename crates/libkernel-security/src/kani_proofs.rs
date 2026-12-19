@@ -1,5 +1,10 @@
 //! Bounded Kani formal verification proofs for `libkernel-security` (`M7.8e`).
 
+use crate::bpf_cap::{
+    BpfAuthRequest, BpfCapRights, BpfKeyOrigin, BpfSigAlg, BpfSigEnforcement, BpfSigError,
+    BpfSigStatus, BpfTokenPolicy, authorize_bpf, effective_rights,
+};
+use crate::capsicum::CapMode;
 use crate::mitigations::{CpuMitigationCaps, KptrRestrict, MitigationPolicy, scrub_kptr};
 use crate::ptrace::{CredSnapshot, DumpableState, PtraceMode, can_ptrace_or_vm_access};
 use crate::seccomp::{
@@ -335,5 +340,109 @@ fn kani_capsicum_mode_is_one_way() {
         assert_eq!(mode.check_global(), Err(CapError::CapMode));
     } else {
         assert!(mode.check_global().is_ok());
+    }
+}
+
+#[kani::proof]
+fn kani_bpf_token_delegation_never_amplifies() {
+    let root = BpfTokenPolicy::new(kani::any(), kani::any(), kani::any(), kani::any());
+    let req1 = BpfTokenPolicy::new(kani::any(), kani::any(), kani::any(), kani::any());
+    let req2 = BpfTokenPolicy::new(kani::any(), kani::any(), kani::any(), kani::any());
+
+    let child = root.delegate_child(&req1);
+    let grandchild = child.delegate_child(&req2);
+
+    assert!(child.is_subset_of(&root));
+    assert!(child.is_subset_of(&req1));
+    assert!(grandchild.is_subset_of(&child));
+    assert!(grandchild.is_subset_of(&root));
+    assert!(grandchild.is_subset_of(&req1));
+    assert!(grandchild.is_subset_of(&req2));
+
+    let cmd: u32 = kani::any();
+    let prog: u32 = kani::any();
+    let map: u32 = kani::any();
+    let attach: u32 = kani::any();
+    if cmd >= 64 {
+        assert!(!grandchild.permits_cmd(cmd));
+    }
+    if prog >= 64 {
+        assert!(!grandchild.permits_prog(prog));
+    }
+    if map >= 64 {
+        assert!(!grandchild.permits_map(map));
+    }
+    if attach >= 128 {
+        assert!(!grandchild.permits_attach(attach));
+    }
+}
+
+#[kani::proof]
+fn kani_bpf_cap_derive_and_effective_rights_never_amplify() {
+    let token_r = BpfCapRights::from_bits_truncate(kani::any());
+    let fd_r = BpfCapRights::from_bits_truncate(kani::any());
+    let ceiling_r = BpfCapRights::from_bits_truncate(kani::any());
+    let req_r = BpfCapRights::from_bits_truncate(kani::any());
+
+    let derived = fd_r.derive(req_r);
+    assert!(fd_r.contains(derived));
+    assert!(req_r.contains(derived));
+    assert!(BpfCapRights::ALL.contains(derived));
+
+    let eff = effective_rights(token_r, derived, ceiling_r);
+    assert!(token_r.contains(eff));
+    assert!(fd_r.contains(eff));
+    assert!(req_r.contains(eff));
+    assert!(ceiling_r.contains(eff));
+    assert!(BpfCapRights::ALL.contains(eff));
+}
+
+#[kani::proof]
+fn kani_bpf_sig_enforce_rejects_unsigned_and_tampered() {
+    let kind: u8 = kani::any();
+    let status = match kind % 9 {
+        0 => BpfSigStatus::Valid {
+            alg: BpfSigAlg::Ed25519,
+            origin: BpfKeyOrigin::SproutSbctl,
+            vtl1_attested: kani::any(),
+        },
+        1 => BpfSigStatus::Unsigned,
+        2 => BpfSigStatus::MalformedEnvelope(BpfSigError::Truncated),
+        3 => BpfSigStatus::UnknownKey,
+        4 => BpfSigStatus::RevokedKey,
+        5 => BpfSigStatus::AlgorithmMismatch,
+        6 => BpfSigStatus::MissingVtl1Attestation,
+        7 => BpfSigStatus::NoVerifierConfigured,
+        _ => BpfSigStatus::InvalidSignature,
+    };
+
+    let decision = BpfSigEnforcement::Enforce.evaluate(status);
+    let is_valid = matches!(status, BpfSigStatus::Valid { .. });
+    assert_eq!(decision.allowed, is_valid);
+    if !is_valid {
+        assert!(decision.error.is_some());
+        assert!(decision.audit_event.is_some());
+    } else {
+        assert!(decision.error.is_none());
+        assert!(decision.audit_event.is_none());
+    }
+
+    let token = BpfTokenPolicy::ALL;
+    let auth = authorize_bpf(&BpfAuthRequest {
+        cmd: 1,
+        prog_type: None,
+        map_type: None,
+        attach_type: None,
+        required_rights: BpfCapRights::CAP_BPF_LOAD,
+        sig_status: status,
+        sig_enforcement: BpfSigEnforcement::Enforce,
+        token: &token,
+        token_rights: BpfCapRights::ALL,
+        fd_caps: BpfCapRights::ALL,
+        cap_mode: CapMode::Off,
+        cap_mode_ceiling: BpfCapRights::ALL,
+    });
+    if !is_valid {
+        assert!(!auth.is_allowed());
     }
 }

@@ -1,5 +1,11 @@
 //! Property-based tests for `libkernel-security` (`M7.8e`).
 
+use crate::bpf_cap::{
+    BPF_SIG_DIGEST_LEN, BPF_SIG_HEADER_LEN, BPF_SIG_KNOWN_FLAGS, BPF_SIG_MAGIC, BPF_SIG_VERSION_V1,
+    BpfAuthDecision, BpfAuthRequest, BpfCapRights, BpfKeyOrigin, BpfSigAlg, BpfSigEnforcement,
+    BpfSigEnvelope, BpfSigError, BpfSigStatus, BpfTokenPolicy, authorize_bpf, effective_rights,
+};
+use crate::capsicum::CapMode;
 use crate::mitigations::{KptrRestrict, scrub_kptr};
 use crate::ptrace::{CredSnapshot, DumpableState, PtraceMode, can_ptrace_or_vm_access};
 use crate::seccomp::{
@@ -152,5 +158,129 @@ proptest! {
             prop_assert!(r1.is_err());
             prop_assert_eq!(slice.remaining(), total);
         }
+    }
+
+    #[test]
+    fn bpf_sig_envelope_parser_rejects_truncation_and_trailing_bytes(
+        key_len in 1usize..=32,
+        sig_len in 64usize..=72,
+        flags in 0u32..=BPF_SIG_KNOWN_FLAGS,
+        cut in 1usize..=20,
+        extra in 1usize..=16,
+    ) {
+        let mut raw = Vec::with_capacity(BPF_SIG_HEADER_LEN + key_len + BPF_SIG_DIGEST_LEN + sig_len);
+        raw.extend_from_slice(&BPF_SIG_MAGIC);
+        raw.extend_from_slice(&BPF_SIG_VERSION_V1.to_le_bytes());
+        raw.extend_from_slice(&(BpfSigAlg::EcdsaP256Sha256 as u16).to_le_bytes());
+        raw.extend_from_slice(&flags.to_le_bytes());
+        raw.extend_from_slice(&(key_len as u16).to_le_bytes());
+        raw.extend_from_slice(&(BPF_SIG_DIGEST_LEN as u16).to_le_bytes());
+        raw.extend_from_slice(&(sig_len as u16).to_le_bytes());
+        raw.resize(raw.len() + key_len, 0xAB);
+        raw.resize(raw.len() + BPF_SIG_DIGEST_LEN, 0xCD);
+        raw.resize(raw.len() + sig_len, 0xEF);
+
+        let parsed = BpfSigEnvelope::parse(&raw).unwrap();
+        prop_assert_eq!(parsed.key_id.len(), key_len);
+        prop_assert_eq!(parsed.signature.len(), sig_len);
+
+        let truncated_len = raw.len().saturating_sub(cut);
+        prop_assert_eq!(BpfSigEnvelope::parse(&raw[..truncated_len]), Err(BpfSigError::Truncated));
+
+        let mut trailing = raw;
+        trailing.resize(trailing.len() + extra, 0x01);
+        prop_assert_eq!(BpfSigEnvelope::parse(&trailing), Err(BpfSigError::TrailingBytes));
+    }
+
+    #[test]
+    fn bpf_sig_envelope_parser_never_panics_on_arbitrary_bytes(
+        buf in prop::collection::vec(any::<u8>(), 0..=160),
+    ) {
+        let _ = BpfSigEnvelope::parse(&buf);
+    }
+
+    #[test]
+    fn bpf_token_delegation_chain_never_amplifies(
+        root_c in any::<u64>(),
+        root_p in any::<u64>(),
+        root_m in any::<u64>(),
+        root_a in any::<u128>(),
+        req1_c in any::<u64>(),
+        req1_p in any::<u64>(),
+        req1_m in any::<u64>(),
+        req1_a in any::<u128>(),
+        req2_c in any::<u64>(),
+        req2_p in any::<u64>(),
+        req2_m in any::<u64>(),
+        req2_a in any::<u128>(),
+    ) {
+        let root = BpfTokenPolicy::new(root_c, root_p, root_m, root_a);
+        let req1 = BpfTokenPolicy::new(req1_c, req1_p, req1_m, req1_a);
+        let req2 = BpfTokenPolicy::new(req2_c, req2_p, req2_m, req2_a);
+        let child = root.delegate_child(&req1);
+        let grandchild = child.delegate_child(&req2);
+        prop_assert!(child.is_subset_of(&root));
+        prop_assert!(child.is_subset_of(&req1));
+        prop_assert!(grandchild.is_subset_of(&child));
+        prop_assert!(grandchild.is_subset_of(&root));
+        prop_assert!(grandchild.is_subset_of(&req2));
+    }
+
+    #[test]
+    fn bpf_cap_effective_rights_and_authorize_fail_closed(
+        token_bits in any::<u64>(),
+        fd_bits in any::<u64>(),
+        ceiling_bits in any::<u64>(),
+        req_bits in any::<u64>(),
+        cmd in 0u32..80,
+        cap_on in any::<bool>(),
+        sig_valid in any::<bool>(),
+    ) {
+        let token_r = BpfCapRights::from_bits_truncate(token_bits);
+        let fd_r = BpfCapRights::from_bits_truncate(fd_bits);
+        let ceiling_r = BpfCapRights::from_bits_truncate(ceiling_bits);
+        let req_r = BpfCapRights::from_bits_truncate(req_bits);
+
+        let derived = token_r.derive(fd_r);
+        prop_assert!(token_r.contains(derived));
+        prop_assert!(fd_r.contains(derived));
+
+        let eff = effective_rights(token_r, fd_r, ceiling_r);
+        prop_assert!(token_r.contains(eff));
+        prop_assert!(fd_r.contains(eff));
+        prop_assert!(ceiling_r.contains(eff));
+        prop_assert!(BpfCapRights::ALL.contains(eff));
+
+        let token = BpfTokenPolicy::new(u64::MAX, u64::MAX, u64::MAX, u128::MAX);
+        let sig_status = if sig_valid {
+            BpfSigStatus::Valid {
+                alg: BpfSigAlg::Ed25519,
+                origin: BpfKeyOrigin::SproutSbctl,
+                vtl1_attested: true,
+            }
+        } else {
+            BpfSigStatus::InvalidSignature
+        };
+        let decision = authorize_bpf(&BpfAuthRequest {
+            cmd,
+            prog_type: None,
+            map_type: None,
+            attach_type: None,
+            required_rights: req_r,
+            sig_status,
+            sig_enforcement: BpfSigEnforcement::Enforce,
+            token: &token,
+            token_rights: token_r,
+            fd_caps: fd_r,
+            cap_mode: if cap_on { CapMode::On } else { CapMode::Off },
+            cap_mode_ceiling: ceiling_r,
+        });
+        let eff_mode = if cap_on { ceiling_r } else { BpfCapRights::ALL };
+        let expected_eff = effective_rights(token_r, fd_r, eff_mode);
+        let should_allow = sig_valid
+            && cmd < 64
+            && !(cap_on && ceiling_r == BpfCapRights::NONE)
+            && expected_eff.contains(req_r);
+        prop_assert_eq!(matches!(decision, BpfAuthDecision::Allow { .. }), should_allow);
     }
 }
