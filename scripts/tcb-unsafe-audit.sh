@@ -21,6 +21,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-ftmr"
     "crates/libkernel-security"
     "crates/libkernel-ttd"
+    "crates/libkernel-vbs"
     "crates/libkernel-vmm"
     "crates/libkernel-perf"
     "crates/libkernel-rdma"

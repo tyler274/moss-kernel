@@ -902,6 +902,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-vbs"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "libkernel-vfs"
 version = "0.2.2"
 dependencies = [
