@@ -1,14 +1,23 @@
+<div align="center">
+
+<img src="etc/elysia-miss-pink-elf.png" alt="moss — Miss Pink Elf♪ emblem" width="240" />
+
 # moss
 
-![Miss Pink Elf mark](etc/elysia-miss-pink-elf.svg)
+**Miss Pink Elf♪ Edition — Async Rust OS Kernel**
 
-![Architecture](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64%20%7C%20riscv64-blue)
-![Language](https://img.shields.io/badge/language-Rust%202024-orange)
-![License](https://img.shields.io/badge/license-MIT-yellow)
+[![Architecture](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64%20%7C%20riscv64-f4a6c6?style=for-the-badge&labelColor=3d2142)](https://github.com/tyler274/moss-kernel)
+[![Language](https://img.shields.io/badge/Rust-2024-c98cff?style=for-the-badge&labelColor=3d2142)](https://github.com/tyler274/moss-kernel)
+[![License](https://img.shields.io/badge/license-MIT-f5d69b?style=for-the-badge&labelColor=3d2142)](LICENSE)
+
+<sub>**Elysian Systems Stack:** [Sprout](https://github.com/tyler274/sprout) (Hi♪ Love Elf♥) · **moss** (Miss Pink Elf♪) · [ElyLD](https://github.com/tyler274/ElyLD) (Miss Pink Elf♪) · [ElyMalloc](https://github.com/tyler274/ElyMalloc) (Hi♪ Love Elf♥)</sub>
+
+</div>
 
 ![Moss Boot Demo](etc/moss_demo.gif)
 
-This kernel is part of the Elysia-branded stack, named with Miss Pink Elf.
+This kernel is part of the Elysia-inspired systems stack, styled after Elysia's **Miss Pink Elf♪** motif from *Honkai Impact 3rd* (original fan-inspired artwork, not official HoYoverse assets). Product name, `uname`, and `MOSS_VERSION` remain unchanged.
+
 
 **moss** is an asynchronous, Unix-like, Linux-compatible kernel written in Rust.
 Originally created by Matthew Leach for AArch64, this fork expands `moss` toward
