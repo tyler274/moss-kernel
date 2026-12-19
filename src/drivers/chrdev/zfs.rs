@@ -72,6 +72,17 @@ fn check_zfs_cmd_privilege(cmd: ZfsIoctlCmd) -> Result<()> {
     }
 }
 
+fn reply_status_to_result(status: ReplyStatus) -> Result<usize> {
+    match status {
+        ReplyStatus::Ok => Ok(0),
+        ReplyStatus::NotFound => Err(FsError::NotFound.into()),
+        ReplyStatus::InvalidArg => Err(KernelError::InvalidValue),
+        ReplyStatus::ReadOnly => Err(FsError::PermissionDenied.into()),
+        ReplyStatus::IoChecksum => Err(FsError::Io.into()),
+        ReplyStatus::Busy => Err(FsError::Busy.into()),
+    }
+}
+
 struct ZfsCharFileOps {
     pending_reply: SpinLock<Vec<u8>>,
 }
@@ -184,14 +195,7 @@ impl FileOps for ZfsCharFileOps {
         validate_user_buf(user_ptr, encoded.len())?;
         copy_to_user_slice(&encoded, user_ptr).await?;
 
-        match reply.status {
-            ReplyStatus::Ok => Ok(0),
-            ReplyStatus::NotFound => Err(FsError::NotFound.into()),
-            ReplyStatus::InvalidArg => Err(KernelError::InvalidValue),
-            ReplyStatus::ReadOnly => Err(FsError::PermissionDenied.into()),
-            ReplyStatus::IoChecksum => Err(FsError::InvalidInput.into()),
-            ReplyStatus::Busy => Err(FsError::Busy.into()),
-        }
+        reply_status_to_result(reply.status)
     }
 }
 
@@ -237,3 +241,42 @@ pub fn zfs_chardev_init(
 }
 
 kernel_driver!(zfs_chardev_init);
+
+#[cfg(test)]
+mod tests {
+    use super::reply_status_to_result;
+    use libkernel::error::{
+        FsError, KernelError,
+        syscall_error::{EACCES, EBUSY, EINVAL, EIO, ENOENT, kern_err_to_syscall},
+    };
+    use moss_macros::ktest;
+    use moss_zfs_ioctl::ReplyStatus;
+
+    #[ktest]
+    fn zfs_reply_status_maps_io_checksum_to_eio_and_invalid_arg_to_einval() {
+        assert_eq!(reply_status_to_result(ReplyStatus::Ok), Ok(0));
+
+        let cases = [
+            (ReplyStatus::IoChecksum, KernelError::Fs(FsError::Io), EIO),
+            // Wrong-key ZFS_IOC_LOAD_KEY returns ReplyStatus::InvalidArg on MAC failure.
+            (ReplyStatus::InvalidArg, KernelError::InvalidValue, EINVAL),
+            (
+                ReplyStatus::NotFound,
+                KernelError::Fs(FsError::NotFound),
+                ENOENT,
+            ),
+            (
+                ReplyStatus::ReadOnly,
+                KernelError::Fs(FsError::PermissionDenied),
+                EACCES,
+            ),
+            (ReplyStatus::Busy, KernelError::Fs(FsError::Busy), EBUSY),
+        ];
+
+        for (status, expected_err, expected_errno) in cases {
+            let err = reply_status_to_result(status).unwrap_err();
+            assert_eq!(err, expected_err);
+            assert_eq!(kern_err_to_syscall(err), expected_errno);
+        }
+    }
+}

@@ -164,6 +164,10 @@ pub enum FsError {
     /// Attempted to modify a read-only filesystem.
     #[error("Read-only file system.")]
     ReadOnlyFilesystem,
+
+    /// An I/O error occurred.
+    #[error("I/O error.")]
+    Io,
 }
 
 /// Errors that occur when loading or parsing an executable.

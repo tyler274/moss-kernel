@@ -77,6 +77,7 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
         KernelError::Fs(FsError::InvalidInput) => EINVAL, // TODO: Is this right?
         KernelError::Fs(FsError::PermissionDenied) => EACCES,
         KernelError::Fs(FsError::ReadOnlyFilesystem) => EROFS,
+        KernelError::Fs(FsError::Io) => EIO,
         KernelError::Fs(FsError::TooManyFiles) => EMFILE,
         KernelError::Fs(FsError::NoDevice) => ENODEV,
         KernelError::Fs(FsError::Loop) => ELOOP,
@@ -116,5 +117,33 @@ mod tests {
             kern_err_to_syscall(KernelError::Fs(FsError::PermissionDenied)),
             EACCES
         );
+    }
+
+    #[test]
+    fn fs_io_maps_to_eio() {
+        assert_eq!(EIO, -5);
+        assert_eq!(kern_err_to_syscall(KernelError::Fs(FsError::Io)), EIO);
+    }
+
+    #[test]
+    fn existing_fs_and_invalid_value_errnos_unchanged() {
+        let cases = [
+            (KernelError::InvalidValue, EINVAL),
+            (KernelError::Fs(FsError::NotFound), ENOENT),
+            (KernelError::Fs(FsError::IsADirectory), EISDIR),
+            (KernelError::Fs(FsError::NotADirectory), ENOTDIR),
+            (KernelError::Fs(FsError::AlreadyExists), EEXIST),
+            (KernelError::Fs(FsError::DirectoryNotEmpty), ENOTEMPTY),
+            (KernelError::Fs(FsError::Busy), EBUSY),
+            (KernelError::Fs(FsError::InvalidInput), EINVAL),
+            (KernelError::Fs(FsError::PermissionDenied), EACCES),
+            (KernelError::Fs(FsError::ReadOnlyFilesystem), EROFS),
+            (KernelError::Fs(FsError::TooManyFiles), EMFILE),
+            (KernelError::Fs(FsError::NoDevice), ENODEV),
+            (KernelError::Fs(FsError::Loop), ELOOP),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(kern_err_to_syscall(err), expected);
+        }
     }
 }
