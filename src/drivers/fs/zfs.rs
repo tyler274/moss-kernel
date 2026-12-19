@@ -286,9 +286,15 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         }
         ZfsIoctlRequest::PoolScan(r) | ZfsIoctlRequest::PoolScrub(r) => {
             if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
-                m.flush_if_dirty()?;
-                m.dev.scan(r.mode, |repair| {
-                    if repair && m.rw.lock_save_irq().writer.is_none() {
+                // Hold `rw` for the whole scan, as a TXG commit does, so a
+                // repair never interleaves with a commit. The RAIDZ lock is
+                // taken inside, giving the commit's order: `rw`, then RAIDZ.
+                let mut rw = m.rw.lock_save_irq();
+                m.flush_locked(&mut rw)?;
+                let can_repair = rw.writer.is_some();
+                let creation_txg = rw.dataset.dsl_dataset.creation_txg;
+                m.dev.scan(r.mode, can_repair, |repair| {
+                    if repair && !can_repair {
                         return (ReplyStatus::ReadOnly, 0, 0, 0);
                     }
                     match moss_zfs::scrub_pool(&mut m.dev.clone(), repair) {
@@ -298,12 +304,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
                             } else {
                                 ReplyStatus::Ok
                             };
-                            (
-                                st,
-                                m.rw.lock_save_irq().dataset.dsl_dataset.creation_txg,
-                                rep.checksum_errors,
-                                rep.bytes_examined,
-                            )
+                            (st, creation_txg, rep.checksum_errors, rep.bytes_examined)
                         }
                         Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
                     }

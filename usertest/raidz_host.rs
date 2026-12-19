@@ -1,7 +1,9 @@
-//! Build with `rustc --edition=2024 --test usertest/raidz_host.rs` and pass
+//! Run with `scripts/test-raidz-host.sh`, which CI runs too. It builds with
+//! `rustc --edition=2024 --test usertest/raidz_host.rs` and passes
 //! `--extern moss_zfs=... --extern moss_zfs_ioctl=...` for the two host rlibs.
 //! `--cfg moss_zfs_host` selects the std mutex; this file is not part of the kernel crate.
-//! Set MOSS_ZFS_M5B_ORACLE_DIR to the directory containing the RAIDZ1 oracle images.
+//! MOSS_ZFS_M5B_ORACLE_DIR points at the RAIDZ1 oracle images from
+//! `usertest/fixtures/m5b-raidz1`.
 #![cfg(moss_zfs_host)]
 
 #[path = "../src/drivers/fs/zfs/vdev.rs"]
@@ -108,7 +110,7 @@ fn scan_modes_reject_unsupported_operations_before_io() {
                 unreachable!()
             };
             let mut called = None;
-            let result = leaf.scan(r.mode, |repair| {
+            let result = leaf.scan(r.mode, false, |repair| {
                 called = Some(repair);
                 (ReplyStatus::Ok, 1, 0, 42)
             });
@@ -122,9 +124,18 @@ fn scan_modes_reject_unsupported_operations_before_io() {
                 }
             );
             reads.set(0);
-            let result = raidz.scan(r.mode, |_| panic!("RAIDZ must not use leaf scrub"));
+            // A read-only mount refuses repair before touching a disk.
+            let result = raidz.scan(r.mode, false, |_| panic!("RAIDZ must not use leaf scrub"));
             assert_eq!(result.0, raidz_status);
             assert_eq!(reads.get() > 0, mode == ScanMode::ScrubVerify);
+            if mode == ScanMode::ScrubRepair {
+                // A writable mount may repair. This fixture is clean, so the
+                // scan reads stripes and reports no errors.
+                let result = raidz.scan(r.mode, true, |_| panic!("RAIDZ must not use leaf scrub"));
+                assert_eq!(result.0, ReplyStatus::Ok);
+                assert_eq!(result.2, 0);
+                assert!(reads.get() > 0);
+            }
         }
     }
 }
@@ -333,33 +344,173 @@ fn vfs_raidz_writes_survive_restart_and_failed_publish() {
     }
 }
 
-/// OpenZFS must read the Moss-written pool. Skipped only when `zdb` is absent.
-fn zdb_check(pool: &str, disks: &[std::sync::Arc<std::sync::Mutex<Vec<u8>>>]) {
-    let out = std::env::temp_dir().join(format!("moss-raidz-vfs-{}", std::process::id()));
-    std::fs::create_dir_all(&out).unwrap();
-    for (i, d) in disks.iter().enumerate() {
-        std::fs::write(out.join(format!("d{i}.img")), &*d.lock().unwrap()).unwrap();
-    }
-    for args in [&["-bbcc"][..], &["-d"][..]] {
-        let zdb = match std::process::Command::new("zdb")
-            .args(["-e", "-p"])
-            .arg(&out)
-            .args(args)
-            .arg(pool)
-            .output()
-        {
-            Ok(zdb) => zdb,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("zdb not found; skipping OpenZFS check");
-                break;
-            }
-            Err(e) => panic!("zdb: {e}"),
+/// Scrub-repair on a writable RAIDZ mount rewrites bad columns from the
+/// reconstructed stripe. Two damaged leaves are covered: one whose data region
+/// is overwritten, and one that missed every TXG written while it was absent.
+/// Before repair, OpenZFS `zdb -e -bbcc` fails on some pool with one leaf
+/// left out. After repair it exits 0 with "No leaks" for the whole pool and
+/// for every one-leaf-missing pool.
+#[test]
+fn vfs_raidz_scrub_repair_heals_damaged_leaf() {
+    use moss_zfs::ZfsDatasetWriter;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("MOSS_ZFS_M5B_ORACLE_DIR").expect("RAIDZ1 oracle fixture directory"),
+    );
+    for (write_source, label) in [
+        ("raidz:vdb:vdc:vdd", "overwritten leaf"),
+        ("raidz:vdb:missing:vdd", "stale leaf"),
+    ] {
+        let disks: Vec<_> = (0..3)
+            .map(|i| {
+                Arc::new(Mutex::new(
+                    std::fs::read(dir.join(format!("raidz1-d{i}.img"))).unwrap(),
+                ))
+            })
+            .collect();
+        let resolve = |name: &str| {
+            let idx = ["vdb", "vdc", "vdd"].iter().position(|n| *n == name)?;
+            Some(MemDisk {
+                data: Arc::clone(&disks[idx]),
+                fail_flush: Arc::new(AtomicBool::new(false)),
+            })
         };
-        let text = String::from_utf8_lossy(&zdb.stdout);
-        assert!(zdb.status.success(), "zdb {args:?} failed:\n{text}");
-        if args == ["-bbcc"] {
-            assert!(text.contains("No leaks"), "zdb reported leaks:\n{text}");
+
+        let dev = SharedDev::open_raidz(write_source, resolve).unwrap();
+        let name = String::from(dev.open_pool().unwrap().name());
+        let mut writer = ZfsDatasetWriter::open(dev.clone(), &name).expect("RAIDZ writer");
+        let root = writer.root_ino();
+        let body: Vec<u8> = (0..96 * 1024u32).map(|i| (i * 7 + 3) as u8).collect();
+        writer
+            .create_file(root, "repaired.bin", 0o644, 0, 0, &body)
+            .unwrap();
+        writer.commit_and_reopen().expect("publish");
+        drop(writer);
+        drop(dev);
+
+        if label == "overwritten leaf" {
+            let mut d1 = disks[1].lock().unwrap();
+            let start = moss_zfs::VDEV_LABEL_START_SIZE as usize;
+            let end = d1.len() - moss_zfs::VDEV_LABEL_END_SIZE as usize;
+            d1[start..end].fill(0x55);
+        }
+
+        // OpenZFS reconstructs a bad column silently while every leaf is
+        // present, so the oracle degrades the pool: some one-leaf-missing
+        // view must fail before repair.
+        if zdb_found() {
+            assert!(
+                (0..3).any(|omit| !zdb_bbcc(&name, &disks, Some(omit)).0),
+                "{label}: zdb cannot see the damage"
+            );
+        }
+
+        let dev = SharedDev::open_raidz("raidz:vdb:vdc:vdd", resolve).unwrap();
+        let verify = dev.scan(ScanMode::ScrubVerify, true, |_| unreachable!());
+        assert_eq!(verify.0, ReplyStatus::IoChecksum, "{label}: damage seen");
+
+        // A read-only mount still refuses and leaves the damage in place.
+        let refused = dev.scan(ScanMode::ScrubRepair, false, |_| unreachable!());
+        assert_eq!(refused.0, ReplyStatus::ReadOnly, "{label}");
+        let verify = dev.scan(ScanMode::ScrubVerify, true, |_| unreachable!());
+        assert_eq!(verify.0, ReplyStatus::IoChecksum, "{label}: still damaged");
+
+        let repaired = dev.scan(ScanMode::ScrubRepair, true, |_| unreachable!());
+        assert_eq!(repaired.0, ReplyStatus::Ok, "{label}: repair {repaired:?}");
+        assert!(repaired.2 > 0, "{label}: repair found no bad columns");
+        let SharedDev::Raidz(v) = &dev else {
+            panic!("expected RAIDZ")
+        };
+        assert!(v.lock().unwrap().telemetry().snapshot().raidz_repairs > 0);
+
+        let verify = dev.scan(ScanMode::ScrubVerify, true, |_| unreachable!());
+        assert_eq!(verify, (ReplyStatus::Ok, verify.1, 0, 0), "{label}: clean");
+        let again = dev.scan(ScanMode::ScrubRepair, true, |_| unreachable!());
+        assert_eq!(again.0, ReplyStatus::Ok, "{label}: second repair");
+        assert_eq!(again.2, 0, "{label}: second repair found errors");
+
+        // The repaired column alone must now carry its share: drop a different leaf.
+        drop(dev);
+        let dev = SharedDev::open_raidz("raidz:vdb:vdc:missing", resolve).unwrap();
+        let pool = dev.open_pool().unwrap();
+        let ds = pool.open_dataset(&name, DatasetKey::None).unwrap();
+        let fs = ZplFilesystem::open(&dev, &ds).unwrap();
+        let got = fs
+            .read_file_all(fs.resolve_path("/repaired.bin", true).unwrap())
+            .unwrap();
+        assert!(got == body, "{label}: file differs after repair");
+        drop(fs);
+        drop(pool);
+        drop(dev);
+
+        zdb_check(&name, &disks);
+        // Every column now verifies on its own: each degraded view is clean.
+        if zdb_found() {
+            for omit in 0..3 {
+                let (ok, text) = zdb_bbcc(&name, &disks, Some(omit));
+                assert!(ok, "{label}: zdb -bbcc without d{omit} failed:\n{text}");
+            }
         }
     }
+}
+
+type Disks = [std::sync::Arc<std::sync::Mutex<Vec<u8>>>];
+
+/// Whether `zdb` is on PATH. `MOSS_ZFS_REQUIRE_ZDB`, set in CI, makes its
+/// absence a failure instead of a skip.
+fn zdb_found() -> bool {
+    match std::process::Command::new("zdb").arg("-V").output() {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("MOSS_ZFS_REQUIRE_ZDB").is_none(),
+                "zdb is required but not on PATH"
+            );
+            eprintln!("zdb not found; skipping OpenZFS check");
+            false
+        }
+        Err(e) => panic!("zdb: {e}"),
+    }
+}
+
+/// Runs `zdb -e` with `args` over copies of `disks`, leaving out leaf `omit`.
+fn zdb_run(pool: &str, disks: &Disks, omit: Option<usize>, args: &[&str]) -> (bool, String) {
+    static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("moss-raidz-vfs-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
+    for (i, d) in disks.iter().enumerate() {
+        if Some(i) != omit {
+            std::fs::write(out.join(format!("d{i}.img")), &*d.lock().unwrap()).unwrap();
+        }
+    }
+    let zdb = std::process::Command::new("zdb")
+        .args(["-e", "-p"])
+        .arg(&out)
+        .args(args)
+        .arg(pool)
+        .output()
+        .expect("zdb");
     std::fs::remove_dir_all(&out).unwrap();
+    let text =
+        String::from_utf8_lossy(&zdb.stdout).into_owned() + &String::from_utf8_lossy(&zdb.stderr);
+    (zdb.status.success(), text)
+}
+
+/// `zdb -e -bbcc`: exit 0 and "No leaks".
+fn zdb_bbcc(pool: &str, disks: &Disks, omit: Option<usize>) -> (bool, String) {
+    let (ok, text) = zdb_run(pool, disks, omit, &["-bbcc"]);
+    (ok && text.contains("No leaks"), text)
+}
+
+/// OpenZFS must read the Moss-written pool with every leaf present.
+fn zdb_check(pool: &str, disks: &Disks) {
+    if !zdb_found() {
+        return;
+    }
+    let (ok, text) = zdb_bbcc(pool, disks, None);
+    assert!(ok, "zdb -bbcc failed:\n{text}");
+    let (ok, text) = zdb_run(pool, disks, None, &["-d"]);
+    assert!(ok, "zdb -d failed:\n{text}");
 }

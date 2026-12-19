@@ -67,21 +67,44 @@ impl<D: BlockDevice> SharedDev<D> {
     }
 
     /// Scans are synchronous. Neither backend has a live scan to cancel or pause.
+    ///
+    /// The caller holds the mount's TXG writer lock for the whole call and
+    /// passes `can_repair` when the mount has a writer. RAIDZ repair then takes
+    /// the vdev lock, the same order as a TXG commit: writer, then RAIDZ.
     pub(super) fn scan(
         &self,
         mode: ScanMode,
+        can_repair: bool,
         scrub_leaf: impl FnOnce(bool) -> ScanReply,
-    ) -> ScanReply {
+    ) -> ScanReply
+    where
+        D: BlockDeviceMut,
+    {
         match (self, mode) {
             (_, ScanMode::None | ScanMode::ScrubPause) => (ReplyStatus::InvalidArg, 0, 0, 0),
             (Self::Leaf(_), ScanMode::ScrubVerify) => scrub_leaf(false),
             (Self::Leaf(_), ScanMode::ScrubRepair) => scrub_leaf(true),
-            (Self::Raidz(v), ScanMode::ScrubRepair) => (
-                ReplyStatus::ReadOnly,
-                lock_raidz(v).leaf_probe().active_uberblock.uberblock.txg,
-                0,
-                0,
-            ),
+            (Self::Raidz(v), ScanMode::ScrubRepair) => {
+                // Refuse before the writable vdev lock. A read-only mount must
+                // not touch a leaf, and the TXG writer takes `rw` before RAIDZ.
+                let txg = lock_raidz(v).leaf_probe().active_uberblock.uberblock.txg;
+                if !can_repair {
+                    return (ReplyStatus::ReadOnly, txg, 0, 0);
+                }
+                let mut v = lock_raidz_mut(v);
+                match moss_zfs::scrub_raidz_pool(&mut v, true, &[]) {
+                    Ok(rep) => {
+                        let errors = rep.checksum_errors.saturating_add(rep.io_errors);
+                        let status = if rep.is_clean() {
+                            ReplyStatus::Ok
+                        } else {
+                            ReplyStatus::IoChecksum
+                        };
+                        (status, txg, errors, rep.bytes_examined)
+                    }
+                    Err(_) => (ReplyStatus::IoChecksum, txg, 1, 0),
+                }
+            }
             (Self::Raidz(v), ScanMode::ScrubVerify) => {
                 let v = lock_raidz(v);
                 let txg = v.leaf_probe().active_uberblock.uberblock.txg;
