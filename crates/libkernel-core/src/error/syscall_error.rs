@@ -76,6 +76,7 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
         KernelError::Fs(FsError::Busy) => EBUSY,
         KernelError::Fs(FsError::InvalidInput) => EINVAL, // TODO: Is this right?
         KernelError::Fs(FsError::PermissionDenied) => EACCES,
+        KernelError::Fs(FsError::ReadOnlyFilesystem) => EROFS,
         KernelError::Fs(FsError::TooManyFiles) => EMFILE,
         KernelError::Fs(FsError::NoDevice) => ENODEV,
         KernelError::Fs(FsError::Loop) => ELOOP,
@@ -98,5 +99,22 @@ pub fn kern_err_to_syscall(err: KernelError) -> isize {
         KernelError::Overflow => EOVERFLOW,
         KernelError::OwnerDead => EOWNERDEAD,
         e => todo!("{e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_filesystem_maps_to_erofs() {
+        assert_eq!(
+            kern_err_to_syscall(KernelError::Fs(FsError::ReadOnlyFilesystem)),
+            EROFS
+        );
+        assert_eq!(
+            kern_err_to_syscall(KernelError::Fs(FsError::PermissionDenied)),
+            EACCES
+        );
     }
 }

@@ -377,7 +377,7 @@ fn zfs_err_to_kernel(err: ZfsError) -> KernelError {
         ZfsError::DirectoryNotEmpty => FsError::DirectoryNotEmpty.into(),
         ZfsError::OutOfBounds { .. } => FsError::InvalidInput.into(),
         ZfsError::NoSpace => KernelError::NoMemory,
-        ZfsError::ReadOnlyDataset => FsError::PermissionDenied.into(),
+        ZfsError::ReadOnlyDataset => FsError::ReadOnlyFilesystem.into(),
         ZfsError::MissingEncryptionKey | ZfsError::MacVerificationFailed => {
             FsError::PermissionDenied.into()
         }
@@ -607,7 +607,7 @@ impl ZfsMountState {
         let writer = rw
             .writer
             .as_mut()
-            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+            .ok_or(KernelError::Fs(FsError::ReadOnlyFilesystem))?;
         let out = f(writer)?;
         rw.dirty = true;
         Ok(out)
@@ -897,7 +897,7 @@ impl Inode for MossZfsInode {
             let writer = rw
                 .writer
                 .as_mut()
-                .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+                .ok_or(KernelError::Fs(FsError::ReadOnlyFilesystem))?;
             if add_bytes > writer.allocator().total_free_bytes() {
                 return Err(KernelError::NoMemory);
             }
@@ -950,7 +950,7 @@ impl Inode for MossZfsInode {
         let writer = rw
             .writer
             .as_mut()
-            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+            .ok_or(KernelError::Fs(FsError::ReadOnlyFilesystem))?;
         writer
             .unlink(parent_ino, &name)
             .map_err(zfs_err_to_kernel)?;
@@ -1090,7 +1090,7 @@ impl Inode for MossZfsInode {
         let writer = rw
             .writer
             .as_mut()
-            .ok_or(KernelError::Fs(FsError::PermissionDenied))?;
+            .ok_or(KernelError::Fs(FsError::ReadOnlyFilesystem))?;
         writer
             .rename(old_parent_ino, old_name, new_parent_ino, new_name)
             .map_err(zfs_err_to_kernel)?;

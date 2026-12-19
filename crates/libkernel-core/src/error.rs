@@ -160,6 +160,10 @@ pub enum FsError {
     /// Attempted to rename across devices.
     #[error("Attempted to rename from cross device")]
     CrossDevice,
+
+    /// Attempted to modify a read-only filesystem.
+    #[error("Read-only file system.")]
+    ReadOnlyFilesystem,
 }
 
 /// Errors that occur when loading or parsing an executable.
