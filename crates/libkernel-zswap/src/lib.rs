@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod pool;
 pub mod swap_slot;
+pub mod watermark;
 pub mod zsmalloc;
 
 #[cfg(kani)]
@@ -27,6 +28,10 @@ pub use pool::{
 pub use swap_slot::{
     BackingSlot, FolioDescriptor, FolioId, SwapEntryKind, SwapOffset, SwapSlotEntry,
     VirtualSwapTable, detect_same_filled, fill_same_filled, folio_byte_len, folio_page_count,
+};
+pub use watermark::{
+    MemoryTelemetry, PressureLevel, ReclaimDirective, WatermarkConfig, WatermarkCoordinator,
+    compute_deficit_pages, next_pressure_level, used_permille,
 };
 pub use zsmalloc::{
     BatchFreeReport, CompactionReport, DEFAULT_SIZE_CLASSES, Handle, ZsPool, ZsPoolStats,

@@ -8,6 +8,9 @@
 use crate::swap_slot::{
     SlotKindAccounting, detect_same_filled, fill_same_filled, folio_byte_len, folio_page_count,
 };
+use crate::watermark::{
+    MemoryTelemetry, PressureLevel, WatermarkConfig, WatermarkCoordinator, next_pressure_level,
+};
 use crate::zsmalloc::{QuotaState, SlotMeta};
 use crate::{MAX_FOLIO_ORDER, PAGE_SIZE, ZswapError};
 
@@ -160,5 +163,153 @@ fn kani_slab_and_swap_slot_accounting_invariants() {
             assert!(order > MAX_FOLIO_ORDER);
         }
         Err(_) => unreachable!("folio_page_count only returns InvalidOrder"),
+    }
+}
+
+fn bounded_watermark_config() -> WatermarkConfig {
+    let elev = u16::from(kani::any::<u8>() % 200) + 500; // 500..=699
+    let high = elev + u16::from(kani::any::<u8>() % 150); // elev..=848
+    let crit = high + u16::from(kani::any::<u8>() % 150); // high..=997
+    let hyst = u16::from(kani::any::<u8>() % 100); // 0..=99 < elev
+    WatermarkConfig {
+        elevated_water_permille: elev,
+        high_water_permille: high,
+        critical_water_permille: crit,
+        hysteresis_permille: hyst,
+        arc_min_pages: u64::from(kani::any::<u16>()),
+        cooldown_ticks: u32::from(kani::any::<u8>() % 4),
+        max_arc_shrink_per_tick: u64::from(kani::any::<u16>()),
+        max_zswap_compress_per_tick: u64::from(kani::any::<u16>()),
+        max_zswap_writeback_per_tick: u64::from(kani::any::<u16>()),
+        swap_backing_reserve_pages: u64::from(kani::any::<u16>()),
+    }
+}
+
+fn bounded_telemetry() -> MemoryTelemetry {
+    let total_pages = if kani::any::<bool>() {
+        u64::from(kani::any::<u16>())
+    } else {
+        // Exercise near-MAX and zero edges without slow arbitrary u128 division.
+        match kani::any::<u8>() % 3 {
+            0 => 0,
+            1 => u64::MAX,
+            _ => u64::MAX - u64::from(kani::any::<u16>()),
+        }
+    };
+    let free_pages = if total_pages == 0 {
+        u64::from(kani::any::<u16>())
+    } else if kani::any::<bool>() {
+        u64::from(kani::any::<u16>())
+    } else {
+        total_pages.saturating_sub(u64::from(kani::any::<u16>()))
+    };
+    MemoryTelemetry {
+        total_pages,
+        free_pages,
+        arc_pages: u64::from(kani::any::<u16>()),
+        arc_clean_pages: u64::from(kani::any::<u16>()),
+        anon_cold_pages: u64::from(kani::any::<u16>()),
+        zswap_pages: u64::from(kani::any::<u16>()),
+        zswap_max_pages: u64::from(kani::any::<u16>()),
+        swap_backing_free_pages: u64::from(kani::any::<u16>()),
+    }
+}
+
+#[kani::proof]
+fn kani_watermark_nominal_emits_zero_and_no_overflow() {
+    let cfg = bounded_watermark_config();
+    let mut coord = WatermarkCoordinator::new(cfg).expect("valid bounded config");
+    let t = bounded_telemetry();
+    let d = coord.evaluate(t);
+
+    if d.level == PressureLevel::Nominal {
+        assert_eq!(d.arc_shrink_pages, 0);
+        assert_eq!(d.zswap_compress_pages, 0);
+        assert_eq!(d.zswap_writeback_pages, 0);
+    }
+    let sum = d
+        .arc_shrink_pages
+        .checked_add(d.zswap_compress_pages)
+        .and_then(|s| s.checked_add(d.zswap_writeback_pages));
+    assert!(sum.is_some());
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_watermark_floor_and_conservation_bounds() {
+    let cfg = bounded_watermark_config();
+    let mut coord = WatermarkCoordinator::new(cfg).expect("valid bounded config");
+
+    for _ in 0..3 {
+        let t = bounded_telemetry();
+        let d = coord.evaluate(t);
+
+        // ARC floor and clean bounds.
+        assert!(d.arc_shrink_pages <= t.arc_pages.saturating_sub(cfg.arc_min_pages));
+        assert!(d.arc_shrink_pages <= t.arc_clean_pages);
+        assert!(d.arc_shrink_pages <= t.arc_pages);
+        assert!(d.arc_shrink_pages <= cfg.max_arc_shrink_per_tick);
+
+        // zswap compression bounds and cap conservation.
+        assert!(d.zswap_compress_pages <= t.anon_cold_pages);
+        assert!(d.zswap_compress_pages <= cfg.max_zswap_compress_per_tick);
+        if t.zswap_pages <= t.zswap_max_pages {
+            assert!(t.zswap_pages + d.zswap_compress_pages <= t.zswap_max_pages);
+        } else {
+            assert_eq!(d.zswap_compress_pages, 0);
+        }
+
+        // zswap writeback bounds and exhausted backing-swap guard.
+        assert!(d.zswap_writeback_pages <= t.zswap_pages);
+        assert!(d.zswap_writeback_pages <= cfg.max_zswap_writeback_per_tick);
+        if t.swap_backing_free_pages <= cfg.swap_backing_reserve_pages {
+            assert_eq!(d.zswap_writeback_pages, 0);
+        }
+
+        // Exact non-overflowing sum and Nominal zero guarantee.
+        let sum = d
+            .arc_shrink_pages
+            .checked_add(d.zswap_compress_pages)
+            .and_then(|s| s.checked_add(d.zswap_writeback_pages));
+        assert!(sum.is_some());
+        if d.level == PressureLevel::Nominal {
+            assert!(d.is_idle());
+        }
+    }
+}
+
+#[kani::proof]
+fn kani_watermark_hysteresis_no_premature_drop() {
+    let cfg = bounded_watermark_config();
+    let permille = u16::from(kani::any::<u16>() % 1001);
+    let current = match kani::any::<u8>() % 4 {
+        0 => PressureLevel::Nominal,
+        1 => PressureLevel::Elevated,
+        2 => PressureLevel::High,
+        _ => PressureLevel::Critical,
+    };
+    let next = next_pressure_level(&cfg, current, permille);
+
+    match current {
+        PressureLevel::Critical => {
+            if permille >= cfg.critical_low_permille() {
+                assert_eq!(next, PressureLevel::Critical);
+            }
+        }
+        PressureLevel::High => {
+            if permille >= cfg.high_low_permille() {
+                assert!(next >= PressureLevel::High);
+            }
+        }
+        PressureLevel::Elevated => {
+            if permille >= cfg.elevated_low_permille() {
+                assert!(next >= PressureLevel::Elevated);
+            }
+        }
+        PressureLevel::Nominal => {
+            if permille < cfg.elevated_water_permille {
+                assert_eq!(next, PressureLevel::Nominal);
+            }
+        }
     }
 }

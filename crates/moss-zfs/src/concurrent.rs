@@ -910,6 +910,59 @@ impl ZfsArc {
             unique_resident_keys: keys.len(),
         }
     }
+
+    /// Observe `(resident, pinned, unpinned_clean)` slot counts atomically under the
+    /// ascending lock hierarchy (`dir_gate -> mru_gate -> mfu_gate`).
+    #[must_use]
+    pub fn pressure_counts(&self) -> (usize, usize, usize) {
+        let _dir = self.dir_gate.lock();
+        let _mru = self.mru_gate.lock();
+        let _mfu = self.mfu_gate.lock();
+
+        let mut resident = 0usize;
+        let mut pinned = 0usize;
+        let mut unpinned_clean = 0usize;
+        for slot in &self.slots {
+            if slot.list.load(Ordering::Acquire) != ArcList::Empty as usize {
+                resident += 1;
+                if slot.pin_count.load(Ordering::Acquire) > 0 {
+                    pinned += 1;
+                } else {
+                    unpinned_clean += 1;
+                }
+            }
+        }
+        (resident, pinned, unpinned_clean)
+    }
+
+    /// Evict up to `max_evict` unpinned resident slots without reducing total residency below
+    /// `min_resident`. Prefers `MRU` cold slots before falling back to `MFU`.
+    ///
+    /// Returns the exact number of evicted slots.
+    #[must_use]
+    pub fn shrink_unpinned_above(&self, max_evict: usize, min_resident: usize) -> usize {
+        if max_evict == 0 {
+            return 0;
+        }
+        let _dir = self.dir_gate.lock();
+        let _mru = self.mru_gate.lock();
+        let _mfu = self.mfu_gate.lock();
+
+        let mut evicted = 0usize;
+        while evicted < max_evict {
+            let total_live =
+                self.mru_len.load(Ordering::Acquire) + self.mfu_len.load(Ordering::Acquire);
+            if total_live <= min_resident {
+                break;
+            }
+            let prefer_mru = self.mru_len.load(Ordering::Acquire) > 0;
+            if self.evict_one_locked(prefer_mru).is_err() {
+                break;
+            }
+            evicted += 1;
+        }
+        evicted
+    }
 }
 
 #[repr(usize)]

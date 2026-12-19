@@ -23,6 +23,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod accel;
+pub mod arc_pressure;
 pub mod blkptr;
 pub mod checksum;
 pub mod compress;
@@ -51,6 +52,7 @@ pub mod zio;
 pub mod zpl;
 
 pub use accel::{ScalarAccel, ZfsAccel};
+pub use arc_pressure::{ArcPressureAdapter, ArcPressureSnapshot};
 pub use blkptr::{Blkptr, CompressionAlgo, Dva, EmbeddedType, dmu_ot_is_encrypted};
 pub use checksum::{
     ChecksumAlgorithm, Endianness, ZEC_MAGIC, ZioCksum, ZioEck, compute_block_checksum,
