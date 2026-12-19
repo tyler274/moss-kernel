@@ -15,7 +15,9 @@ extern crate alloc;
 
 pub mod cgroup;
 pub mod codecs;
+pub mod mglru;
 pub mod pool;
+pub mod shrinker;
 pub mod swap_slot;
 pub mod watermark;
 pub mod zram;
@@ -33,9 +35,23 @@ pub use codecs::{
     DEFAULT_MAX_RATIO_PERMILLE, Lz4ScalarCodec, MAX_RATIO_PERMILLE, PoolCodecAdapter, RleSameCodec,
     ZstdLightCodec, exceeds_ratio_threshold, max_compressed_bytes,
 };
+pub use mglru::{
+    AnyReclaimer, ClassicLruReclaimer, DEFAULT_ACTIVE_RATIO_PERMILLE, DEFAULT_MIN_TTL_MS,
+    DEFAULT_NR_GENS, DEFAULT_SCAN_BUDGET, MAX_NR_GENS, MAX_REF_TIER, MIN_NR_GENS, MglruReclaimer,
+    ReclaimCandidate, ReclaimConfig, ReclaimMode, ReclaimPolicy, ReclaimPolicyStats,
+    bounded_scan_limit, can_advance_max_seq, gen_ring_index, is_gen_count_valid, is_ttl_protected,
+    ref_tier_from_hits,
+};
 pub use pool::{
     Compressor, LoadStats, PoolBatchFreeReport, RleCompressor, StoreStats, WritebackBatch,
     WritebackExtent, ZswapConfig, ZswapPool, ZswapStats,
+};
+pub use shrinker::{
+    AcceptThresholdConfig, AcceptThresholdHysteresis, AcceptThresholdStats,
+    DEFAULT_ACCEPT_THRESHOLD_PERCENT, DEFAULT_HIGH_PERCENT, DEFAULT_MAX_BIO_PAGES,
+    DEFAULT_MAX_PAGES_PER_PASS, DEFAULT_SHRINK_SCAN_BUDGET, MergedBio, ShrinkPassReport,
+    ShrinkerConfig, ShrinkerStats, ZswapShrinker, can_merge_bio_slot, coalesce_writeback_bios,
+    next_accepting_state, usage_percent,
 };
 pub use swap_slot::{
     BackingSlot, FolioDescriptor, FolioId, SwapEntryKind, SwapOffset, SwapSlotEntry,

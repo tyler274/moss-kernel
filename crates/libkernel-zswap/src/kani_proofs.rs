@@ -10,6 +10,14 @@ use crate::codecs::{
     CompressOutcome, RleSameCodec, classify_compress_len, exceeds_ratio_threshold,
     max_compressed_bytes, validate_lz4_literals, validate_lz4_match,
 };
+use crate::mglru::{
+    MAX_NR_GENS, MAX_REF_TIER, MIN_NR_GENS, bounded_scan_limit, can_advance_max_seq,
+    gen_ring_index, is_gen_count_valid, is_ttl_protected, ref_tier_from_hits,
+};
+use crate::shrinker::{
+    AcceptThresholdConfig, AcceptThresholdHysteresis, can_merge_bio_slot, next_accepting_state,
+    usage_percent,
+};
 use crate::swap_slot::{
     SlotKindAccounting, detect_same_filled, fill_same_filled, folio_byte_len, folio_page_count,
 };
@@ -624,4 +632,144 @@ fn kani_cgroup_zswap_writeback_ancestor_propagation() {
     let mut blocked = flags;
     blocked[idx] = false;
     assert!(!chain_writeback_allowed(&blocked));
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_mglru_ring_bounds_and_ttl_guard() {
+    let nr_gens = usize::from(kani::any::<u8>() % 3) + MIN_NR_GENS; // 2..=4
+    assert!(is_gen_count_valid(nr_gens));
+    assert!(nr_gens <= MAX_NR_GENS);
+
+    let mut min_seq = u64::from(kani::any::<u16>());
+    let mut max_seq = min_seq;
+
+    // Simulate bounded ring advancement and pruning without aliasing.
+    for _ in 0..4 {
+        let do_advance = kani::any::<bool>();
+        if do_advance {
+            if can_advance_max_seq(max_seq, min_seq, nr_gens) {
+                max_seq += 1;
+            }
+        } else if min_seq < max_seq {
+            min_seq += 1;
+        }
+        assert!(min_seq <= max_seq);
+        assert!(max_seq - min_seq < nr_gens as u64);
+        assert!(gen_ring_index(min_seq, nr_gens) < nr_gens);
+        assert!(gen_ring_index(max_seq, nr_gens) < nr_gens);
+        if max_seq > min_seq {
+            assert_ne!(
+                gen_ring_index(min_seq, nr_gens),
+                gen_ring_index(max_seq, nr_gens)
+            );
+        }
+    }
+
+    // Verify TTL thrash guard and emergency override semantics.
+    let birth_ms = u64::from(kani::any::<u16>());
+    let now_ms = u64::from(kani::any::<u16>());
+    let min_ttl_ms = u64::from(kani::any::<u16>());
+    assert!(!is_ttl_protected(birth_ms, now_ms, min_ttl_ms, true));
+    assert!(!is_ttl_protected(birth_ms, now_ms, 0, false));
+    if now_ms.saturating_sub(birth_ms) < min_ttl_ms {
+        assert!(is_ttl_protected(birth_ms, now_ms, min_ttl_ms, false));
+    } else {
+        assert!(!is_ttl_protected(birth_ms, now_ms, min_ttl_ms, false));
+    }
+
+    // Verify scan budget clamping and reference tier saturation.
+    let budget = usize::from(kani::any::<u16>());
+    let live = usize::from(kani::any::<u16>());
+    let clamped = bounded_scan_limit(budget, live);
+    assert!(clamped <= budget);
+    assert!(clamped <= live);
+    let hits: u32 = kani::any();
+    assert!(ref_tier_from_hits(hits) <= MAX_REF_TIER);
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_accept_threshold_hysteresis_no_oscillation() {
+    let high_percent = (kani::any::<u8>() % 100) + 1; // 1..=100
+    let accept_percent = (kani::any::<u8>() % high_percent) + 1; // 1..=high_percent
+    let cfg = AcceptThresholdConfig {
+        high_percent,
+        accept_threshold_percent: accept_percent,
+    };
+    let mut hyst = AcceptThresholdHysteresis::new(cfg).expect("valid bounded config");
+    assert!(hyst.check_invariants());
+
+    // Verify usage_percent stays within 0..=100 and never overflows.
+    let used = u64::from(kani::any::<u16>());
+    let cap = u64::from(kani::any::<u16>());
+    let pct = usage_percent(used, cap);
+    assert!(pct <= 100);
+    if cap > 0 && used >= cap {
+        assert_eq!(pct, 100);
+    }
+    if cap == 0 && used == 0 {
+        assert_eq!(pct, 0);
+    }
+
+    // Verify deadband preservation across arbitrary sequences.
+    for _ in 0..4 {
+        let prev = hyst.is_accepting();
+        let prev_transitions = hyst.transition_count();
+        let sample = kani::any::<u8>() % 101; // 0..=100
+        let expected = next_accepting_state(prev, sample, accept_percent, high_percent);
+        let next = hyst.update_percent(sample);
+        assert_eq!(next, expected);
+
+        if sample > accept_percent && sample < high_percent {
+            assert_eq!(next, prev);
+            assert_eq!(hyst.transition_count(), prev_transitions);
+        } else if prev && sample < high_percent {
+            assert!(next);
+            assert_eq!(hyst.transition_count(), prev_transitions);
+        } else if !prev && sample > accept_percent {
+            assert!(!next);
+            assert_eq!(hyst.transition_count(), prev_transitions);
+        }
+        assert!(hyst.check_invariants());
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_merged_bio_coalescing_conservation() {
+    let max_bio_pages = usize::from(kani::any::<u8>() % 4) + 1; // 1..=4
+    let base = u64::from(kani::any::<u16>());
+    // Construct 4 non-decreasing backing slots by bounded deltas (0..=2).
+    let d0 = u64::from(kani::any::<u8>() % 3);
+    let d1 = u64::from(kani::any::<u8>() % 3);
+    let d2 = u64::from(kani::any::<u8>() % 3);
+    let slots = [base, base + d0, base + d0 + d1, base + d0 + d1 + d2];
+
+    let mut cur_start = slots[0];
+    let mut cur_pages = 1usize;
+    let mut bios_issued = 1usize;
+    let mut bios_merged = 0usize;
+    let mut total_pages = 1usize;
+
+    for i in 1..4 {
+        let next_slot = slots[i];
+        if can_merge_bio_slot(cur_start, cur_pages, next_slot, max_bio_pages) {
+            cur_pages += 1;
+            bios_merged += 1;
+        } else {
+            assert!(cur_pages >= 1 && cur_pages <= max_bio_pages);
+            cur_start = next_slot;
+            cur_pages = 1;
+            bios_issued += 1;
+        }
+        total_pages += 1;
+        assert!(cur_pages >= 1 && cur_pages <= max_bio_pages);
+    }
+
+    assert_eq!(total_pages, 4);
+    assert_eq!(bios_issued + bios_merged, total_pages);
+    assert!(bios_issued >= 1 && bios_issued <= total_pages);
+    // Overflow edge check on BackingSlot::MAX.
+    assert!(!can_merge_bio_slot(u64::MAX, 1, 0, max_bio_pages));
 }
