@@ -14,6 +14,7 @@
 //! - [`bpffs`]: `/sys/fs/bpf` pin table for programs, maps, links, token mounts, and arenas.
 //! - [`hooks`]: Linux 7.3 `bpf_sock_read_xattr` LSM policy, OpenBSD `dt(4)` minimal-trace
 //!   profile, `AF_XDP`/`sch_bpf` Qdisc models, and `hid-bpf` rewrite engine.
+//! - [`pcc`]: pure-safe Proof-Carrying Code (PCC) certificate format and O(N) linear checker.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -28,6 +29,7 @@ pub mod hooks;
 pub mod interp;
 pub mod isa;
 pub mod maps;
+pub mod pcc;
 pub mod stream;
 pub mod tnum;
 pub mod uapi;
@@ -66,6 +68,13 @@ pub use maps::{
     BPF_RINGBUF_BUSY_BIT, BPF_RINGBUF_DISCARD_BIT, BPF_RINGBUF_HDR_SZ, BpfMap, BpfQuota,
     BpfRingBuf, PercpuDataDesc, PercpuDataStore, QuotaAccount, RcuEpoch, RcuRetiredList,
     RingBufReservation, percpu_layout, percpu_resolve_offset, quota_can_charge,
+};
+pub use pcc::{
+    PCC_ANN_WIRE_LEN, PCC_CERT_HEADER_LEN, PCC_MAGIC, PCC_MAX_HELPERS, PCC_MAX_PROGRAM_LEN,
+    PCC_REG_FACT_WIRE_LEN, PCC_VERSION, PccCertificate, PccConfig, PccError, PccInsnAnnotation,
+    PccLoopWitness, PccRegFact, PccRegKind, PccSummary, check_pcc_certificate,
+    check_pcc_certificate_with_config, emit_pcc_certificate_for_linear_prog, sha256_bytes,
+    sha256_program,
 };
 pub use stream::{
     BPF_STREAM_DEFAULT_CAP, BPF_STREAM_MAX_CAP, BpfStream, BpfStreamId, BpfStreamSet,

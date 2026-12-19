@@ -8,7 +8,13 @@ use crate::hooks::{
     MAX_XATTR_NAME_LEN, SockXattrCtx, TraceHookKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup,
     bpf_sock_read_xattr_bytes, validate_hid_fixup, validate_user_xattr_key_bytes,
 };
+use crate::isa::{BPF_ALU64, BPF_JA, BPF_JMP, BPF_K, BPF_MOV, BPF_REG_0, BpfInsn};
 use crate::maps::{percpu_layout, percpu_resolve_offset, quota_can_charge};
+use crate::pcc::{
+    PCC_CERT_HEADER_LEN, PCC_MAGIC, PCC_VERSION, PccCertificate, PccConfig, PccError,
+    PccInsnAnnotation, PccLoopWitness, PccRegFact, PccRegKind, check_rank_edge,
+    validate_cert_envelope, validate_cert_wire_header, verify_digest_binding,
+};
 use crate::tnum::{RegBounds, Tnum};
 use crate::uapi::{BPF_COMMON_ATTR_SIZE_V1, BpfCommonAttr, BpfError, validate_extensible_attr};
 use crate::verifier::consume_timed_may_goto_budget;
@@ -462,4 +468,150 @@ fn kani_xdp_umem_and_hid_bpf_bounds_safe() {
             assert!(small.iter().all(|&b| b == 0x5A));
         }
     }
+}
+
+#[kani::proof]
+fn kani_pcc_rejects_digest_mismatch_and_tampered_header() {
+    let base_digest: [u8; 32] = kani::any();
+    let byte_idx: usize = kani::any();
+    let flip_mask: u8 = kani::any();
+    if byte_idx >= 32 || flip_mask == 0 {
+        return;
+    }
+    let mut bad_digest = base_digest;
+    bad_digest[byte_idx] ^= flip_mask;
+    assert_eq!(
+        verify_digest_binding(&base_digest, &bad_digest),
+        Err(PccError::DigestMismatch)
+    );
+    assert_eq!(verify_digest_binding(&base_digest, &base_digest), Ok(()));
+
+    // Envelope fails closed on mismatched limits, magic, version, or program length.
+    let stack_limit: u32 = kani::any();
+    let cfg = PccConfig {
+        max_stack_size: 4096,
+        ctx_size: 256,
+        arena_size: 4096,
+        max_may_goto_depth: 64,
+        allow_helpers: true,
+    };
+    let cert = PccCertificate {
+        magic: PCC_MAGIC,
+        version: PCC_VERSION,
+        prog_len: 1,
+        prog_digest: base_digest,
+        max_stack_size: stack_limit,
+        ctx_size: 256,
+        arena_size: 4096,
+        max_loop_bound: 64,
+        allowed_helper_ids: alloc::vec![],
+        annotations: alloc::vec![PccInsnAnnotation::blank(0, 1)],
+    };
+    if stack_limit > cfg.max_stack_size {
+        assert_eq!(
+            validate_cert_envelope(1, &cert, &cfg),
+            Err(PccError::ConfigLimitExceeded)
+        );
+    } else {
+        assert_eq!(validate_cert_envelope(1, &cert, &cfg), Ok(()));
+    }
+}
+
+#[kani::proof]
+fn kani_pcc_rejects_truncated_wire_header() {
+    let len: usize = kani::any();
+    if len >= PCC_CERT_HEADER_LEN {
+        return;
+    }
+    let raw = [0u8; PCC_CERT_HEADER_LEN];
+    assert_eq!(
+        validate_cert_wire_header(&raw[..len]),
+        Err(PccError::TruncatedCertificate)
+    );
+}
+
+#[kani::proof]
+fn kani_pcc_rejects_non_decreasing_rank_and_tampered_facts() {
+    let prog = [
+        BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, 1),
+        BpfInsn::new(BPF_JMP | BPF_JA | BPF_K, 0, 0, -2, 0),
+    ];
+    let r0_rank: u64 = kani::any();
+    let r1_rank: u64 = kani::any();
+    let bound: u32 = kani::any();
+    let anns = [
+        PccInsnAnnotation::blank(0, r0_rank),
+        PccInsnAnnotation {
+            loop_witness: Some(PccLoopWitness { exit_pc: 0, bound }),
+            ..PccInsnAnnotation::blank(1, r1_rank)
+        },
+    ];
+    let cert = PccCertificate {
+        magic: PCC_MAGIC,
+        version: PCC_VERSION,
+        prog_len: 2,
+        prog_digest: [0u8; 32],
+        max_stack_size: 4096,
+        ctx_size: 256,
+        arena_size: 4096,
+        max_loop_bound: 64,
+        allowed_helper_ids: alloc::vec![],
+        annotations: alloc::vec![],
+    };
+    let mut back_edges = 0usize;
+    if r1_rank >= r0_rank {
+        assert_eq!(
+            check_rank_edge(&prog, &cert, 0, 1, &anns, &mut back_edges),
+            Err(PccError::NonDecreasingRank {
+                pc: 0,
+                target: 1,
+                cur_rank: r0_rank,
+                target_rank: r1_rank,
+            })
+        );
+    } else {
+        assert_eq!(
+            check_rank_edge(&prog, &cert, 0, 1, &anns, &mut back_edges),
+            Ok(())
+        );
+    }
+    // Backward edge with non-may_goto guard or out-of-range bound must always fail closed.
+    assert_eq!(
+        check_rank_edge(&prog, &cert, 1, 0, &anns, &mut back_edges),
+        Err(PccError::InvalidLoopExitWitness { pc: 1, target: 0 })
+    );
+}
+
+#[kani::proof]
+fn kani_pcc_reg_fact_well_formed_and_subsumption_sound() {
+    let umin: u64 = kani::any();
+    let umax: u64 = kani::any();
+    let smin: i64 = kani::any();
+    let smax: i64 = kani::any();
+    let fact = PccRegFact {
+        kind: PccRegKind::Scalar,
+        off: 0,
+        umin,
+        umax,
+        smin,
+        smax,
+    };
+    if !fact.is_well_formed() {
+        assert!(
+            umin > umax
+                || smin > smax
+                || (smin >= 0 && smax >= 0 && ((smin as u64) > umax || umin > (smax as u64)))
+        );
+        return;
+    }
+    assert!(umin <= umax);
+    assert!(smin <= smax);
+    assert!(fact.subsumes(&fact));
+
+    // Nullable arena pointer can never be soundly subsumed by a non-null arena pointer.
+    let nullable_arena = PccRegFact::ptr_to_arena(true, umin, umax, smin, smax);
+    let non_null_arena = PccRegFact::ptr_to_arena(false, umin, umax, smin, smax);
+    assert!(!non_null_arena.subsumes(&nullable_arena));
+    assert!(nullable_arena.subsumes(&non_null_arena));
+    assert!(PccRegFact::not_init().subsumes(&nullable_arena));
 }
