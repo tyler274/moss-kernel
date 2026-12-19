@@ -328,7 +328,7 @@ impl ZsPage {
         let end = start + self.obj_size;
         let dest = &mut self.data[start..end];
         dest[..data.len()].copy_from_slice(data);
-        dest[data.len()..].fill(0);
+        crate::zram::zeroize_bytes(&mut dest[data.len()..]);
 
         self.live_payload_bytes = self.live_payload_bytes - old_len + data.len();
         Ok(data.len() as isize - old_len as isize)
@@ -352,7 +352,7 @@ impl ZsPage {
 
         let start = slot_idx * self.obj_size;
         let end = start + self.obj_size;
-        self.data[start..end].fill(0);
+        crate::zram::zeroize_bytes(&mut self.data[start..end]);
 
         self.live_count -= 1;
         self.live_payload_bytes -= freed_len;
@@ -661,6 +661,8 @@ impl SizeClassPool {
                     }
                     relocated.push((old_handle, new_handle));
                 }
+                let mut tmp = payload;
+                crate::zram::zeroize_bytes(&mut tmp);
             }
         }
         (relocated, reclaimed)
@@ -828,6 +830,30 @@ impl ZsPool {
     #[inline]
     pub const fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    /// Updates the pool's page and byte quotas at runtime.
+    pub(crate) fn set_limits(&mut self, max_pages: usize, max_bytes: usize) {
+        self.max_pages = max_pages;
+        self.max_bytes = max_bytes;
+    }
+
+    /// Returns `true` if `needle` appears anywhere in live slab storage bytes.
+    #[cfg(test)]
+    pub(crate) fn raw_bytes_contains(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        for class in &self.classes {
+            for slot in &class.pages {
+                if let Some(page) = slot.page.as_ref()
+                    && page.data.windows(needle.len()).any(|w| w == needle)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Allocates a slot in the smallest fitting size class and copies `data`

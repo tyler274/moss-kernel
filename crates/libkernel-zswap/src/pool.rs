@@ -318,16 +318,125 @@ impl ZswapPool<RleCompressor> {
 impl<C: Compressor> ZswapPool<C> {
     /// Creates a new [`ZswapPool`] with the given quota configuration and compressor.
     pub fn new(config: ZswapConfig, compressor: C) -> Self {
+        let slab = ZsPool::new(config.max_pages, config.max_bytes);
+        Self::with_slab(config, compressor, slab)
+    }
+
+    /// Creates a [`ZswapPool`] backed by a caller-configured [`ZsPool`] (for
+    /// example with extended size classes for AEAD tags).
+    pub(crate) fn with_slab(config: ZswapConfig, compressor: C, slab: ZsPool) -> Self {
         Self {
             config,
             compressor,
-            slab: ZsPool::new(config.max_pages, config.max_bytes),
+            slab,
             slots: VirtualSwapTable::new(),
             load_stats: LoadAccounting::default(),
             store_stats: StoreStats::default(),
             next_lru_seq: 1,
             next_batch_id: 1,
         }
+    }
+
+    /// Returns a shared reference to the configured compressor.
+    pub(crate) fn compressor(&self) -> &C {
+        &self.compressor
+    }
+
+    /// Updates the backing slab pool's page and byte quotas.
+    pub(crate) fn set_limits(&mut self, max_pages: usize, max_bytes: usize) {
+        self.config.max_pages = max_pages;
+        self.config.max_bytes = max_bytes;
+        self.slab.set_limits(max_pages, max_bytes);
+    }
+
+    /// Stores an already-encoded (e.g. compressed and/or encrypted) payload
+    /// directly into the slab pool under `offset`.
+    pub(crate) fn store_slab_entry(
+        &mut self,
+        offset: SwapOffset,
+        payload: &[u8],
+        original_len: usize,
+        raw: bool,
+    ) -> Result<(), ZswapError> {
+        if let Some(existing) = self.slots.get(offset)
+            && existing.writeback_pinned
+        {
+            return Err(ZswapError::WritebackInProgress);
+        }
+        let handle = match self.slab.alloc_and_write(payload) {
+            Ok(h) => h,
+            Err(ZswapError::OutOfMemory) => {
+                self.store_stats.stores_rejected_oom += 1;
+                return Err(ZswapError::OutOfMemory);
+            }
+            Err(err) => return Err(err),
+        };
+        let stored_len = payload.len();
+        let entry = SwapSlotEntry {
+            logical_offset: offset,
+            backing_slot: None,
+            kind: SwapEntryKind::Compressed {
+                handle,
+                stored_len,
+                original_len,
+                raw,
+            },
+            folio_id: None,
+            folio_order: 0,
+            folio_head: offset,
+            folio_page_index: 0,
+            lru_seq: self.next_seq(),
+            writeback_pinned: false,
+        };
+        let prev = match self.slots.insert(entry) {
+            Ok(old) => old,
+            Err(err) => {
+                let _ = self.slab.free(handle);
+                return Err(err);
+            }
+        };
+        if let Some(old) = prev {
+            self.store_stats.stores_replaced += 1;
+            if let SwapEntryKind::Compressed { handle, .. } = old.kind {
+                let _ = self.slab.free(handle);
+            }
+        }
+        self.store_stats.stores_total += 1;
+        self.store_stats.bytes_stored_logical += original_len as u64;
+        self.store_stats.bytes_stored_compressed += stored_len as u64;
+        if raw {
+            self.store_stats.stores_raw += 1;
+        } else {
+            self.store_stats.stores_compressed += 1;
+        }
+        Ok(())
+    }
+
+    /// Reads the raw stored slab bytes for a slab-backed entry at `offset`.
+    pub(crate) fn read_slab_entry(
+        &self,
+        offset: SwapOffset,
+        out: &mut [u8],
+    ) -> Result<(usize, bool), ZswapError> {
+        let entry = self.slots.get(offset).ok_or(ZswapError::SlotNotFound)?;
+        match entry.kind {
+            SwapEntryKind::Compressed { handle, raw, .. } => {
+                let n = self.slab.read(handle, out)?;
+                Ok((n, raw))
+            }
+            SwapEntryKind::SameFilled { .. } => Err(ZswapError::InvalidHandle),
+        }
+    }
+
+    /// Returns up to `max_count` oldest unpinned logical offsets in LRU order.
+    pub(crate) fn lru_candidates(&self, max_count: usize) -> Vec<SwapOffset> {
+        self.slots.lru_candidates(max_count)
+    }
+
+    /// Returns `true` if `needle` appears anywhere in live slab storage bytes.
+    #[cfg(test)]
+    pub(crate) fn slab_raw_contains(&self, needle: &[u8]) -> bool {
+        self.slab.raw_bytes_contains(needle)
     }
 
     /// Returns the name of the configured compressor.
@@ -388,13 +497,12 @@ impl<C: Compressor> ZswapPool<C> {
         let mut scratch = vec![0u8; PAGE_SIZE];
         match self.compressor.compress(page, &mut scratch) {
             Ok(comp_len) if comp_len > 0 && comp_len < PAGE_SIZE => {
-                scratch.truncate(comp_len);
-                Ok(PreparedPayload::Compressed {
-                    buf: scratch,
-                    raw: false,
-                })
+                let buf = scratch[..comp_len].to_vec();
+                crate::zram::zeroize_bytes(&mut scratch);
+                Ok(PreparedPayload::Compressed { buf, raw: false })
             }
             Ok(_) | Err(ZswapError::BufferTooSmall) => {
+                crate::zram::zeroize_bytes(&mut scratch);
                 if self.config.reject_incompressible {
                     Err(ZswapError::CompressionFailed)
                 } else {
@@ -404,7 +512,10 @@ impl<C: Compressor> ZswapPool<C> {
                     })
                 }
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                crate::zram::zeroize_bytes(&mut scratch);
+                Err(err)
+            }
         }
     }
 
@@ -621,6 +732,7 @@ impl<C: Compressor> ZswapPool<C> {
                     let read_len = match self.slab.read(handle, &mut comp) {
                         Ok(n) => n,
                         Err(err) => {
+                            crate::zram::zeroize_bytes(&mut comp);
                             self.load_stats.load_errors.fetch_add(1, Ordering::Relaxed);
                             return Err(err);
                         }
@@ -629,8 +741,12 @@ impl<C: Compressor> ZswapPool<C> {
                         .compressor
                         .decompress(&comp[..read_len], &mut out[..original_len])
                     {
-                        Ok(n) => n,
+                        Ok(n) => {
+                            crate::zram::zeroize_bytes(&mut comp);
+                            n
+                        }
                         Err(err) => {
+                            crate::zram::zeroize_bytes(&mut comp);
                             self.load_stats.load_errors.fetch_add(1, Ordering::Relaxed);
                             return Err(err);
                         }

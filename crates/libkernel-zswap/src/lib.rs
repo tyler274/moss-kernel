@@ -16,6 +16,7 @@ extern crate alloc;
 pub mod pool;
 pub mod swap_slot;
 pub mod watermark;
+pub mod zram;
 pub mod zsmalloc;
 
 #[cfg(kani)]
@@ -32,6 +33,12 @@ pub use swap_slot::{
 pub use watermark::{
     MemoryTelemetry, PressureLevel, ReclaimDirective, WatermarkConfig, WatermarkCoordinator,
     compute_deficit_pages, next_pressure_level, used_permille,
+};
+pub use zram::{
+    BackingDeviceKind, BackingStore, DiscardSlotState, EncryptionPolicy, InMemoryBackingStore,
+    KeyedTestCipher, MAX_TAG_LEN, PageSensitivity, SECTOR_SIZE, SECTORS_PER_PAGE, SwapCipher,
+    SwapEligibility, SwapNonce, ZramConfig, ZramDevice, ZramError, ZramStats,
+    check_swap_backing_allowed, zeroize_bytes,
 };
 pub use zsmalloc::{
     BatchFreeReport, CompactionReport, DEFAULT_SIZE_CLASSES, Handle, ZsPool, ZsPoolStats,

@@ -11,6 +11,10 @@ use crate::swap_slot::{
 use crate::watermark::{
     MemoryTelemetry, PressureLevel, WatermarkConfig, WatermarkCoordinator, next_pressure_level,
 };
+use crate::zram::{
+    BackingDeviceKind, DiscardSlotState, EncryptionPolicy, PageSensitivity, SwapEligibility,
+    ZramError, check_swap_backing_allowed,
+};
 use crate::zsmalloc::{QuotaState, SlotMeta};
 use crate::{MAX_FOLIO_ORDER, PAGE_SIZE, ZswapError};
 
@@ -312,4 +316,113 @@ fn kani_watermark_hysteresis_no_premature_drop() {
             }
         }
     }
+}
+
+#[kani::proof]
+fn kani_protected_page_classes_always_refused() {
+    let tag = kani::any::<u8>() % 5;
+    let sensitivity = match tag {
+        0 => PageSensitivity::Normal,
+        1 => PageSensitivity::MemfdSecret,
+        2 => PageSensitivity::Vtl1Private,
+        3 => PageSensitivity::DmaPinned,
+        _ => PageSensitivity::HardRtPartition,
+    };
+    let eligibility = SwapEligibility::new(sensitivity);
+    if matches!(sensitivity, PageSensitivity::Normal) {
+        assert!(sensitivity.is_swappable());
+        assert!(eligibility.is_swappable());
+        assert_eq!(sensitivity.check_swappable(), Ok(()));
+        assert_eq!(eligibility.evaluate(), Ok(()));
+    } else {
+        assert!(!sensitivity.is_swappable());
+        assert!(!eligibility.is_swappable());
+        assert_eq!(sensitivity.check_swappable(), Err(ZramError::NonSwappable));
+        assert_eq!(eligibility.evaluate(), Err(ZramError::NonSwappable));
+    }
+
+    // Explicitly check all four protected classes unconditionally.
+    assert_eq!(
+        PageSensitivity::MemfdSecret.check_swappable(),
+        Err(ZramError::NonSwappable)
+    );
+    assert_eq!(
+        PageSensitivity::Vtl1Private.check_swappable(),
+        Err(ZramError::NonSwappable)
+    );
+    assert_eq!(
+        PageSensitivity::DmaPinned.check_swappable(),
+        Err(ZramError::NonSwappable)
+    );
+    assert_eq!(
+        PageSensitivity::HardRtPartition.check_swappable(),
+        Err(ZramError::NonSwappable)
+    );
+}
+
+#[kani::proof]
+fn kani_anti_stacking_rejects_zram_backing() {
+    let tag = kani::any::<u8>() % 3;
+    let kind = match tag {
+        0 => BackingDeviceKind::RawBlock,
+        1 => BackingDeviceKind::Nvme,
+        _ => BackingDeviceKind::Zram,
+    };
+    match kind {
+        BackingDeviceKind::Zram => {
+            assert!(!kind.allows_swap_backing());
+            assert_eq!(
+                check_swap_backing_allowed(kind),
+                Err(ZramError::DoubleCompressionDisallowed)
+            );
+        }
+        BackingDeviceKind::RawBlock | BackingDeviceKind::Nvme => {
+            assert!(kind.allows_swap_backing());
+            assert_eq!(check_swap_backing_allowed(kind), Ok(()));
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_discard_and_slab_free_never_leave_readable_data() {
+    let mut slot = SlotMeta::new();
+    let mut data: [u8; 8] = kani::any();
+    let len = usize::from(kani::any::<u8>() % 8) + 1;
+
+    let gen1 = slot.alloc(len);
+    let mut state = DiscardSlotState::Live;
+    assert!(state.is_readable());
+    assert_eq!(slot.check_live(gen1), Ok(()));
+
+    // BLKDISCARD / slab free scrubs backing bytes, marks slot discarded, and
+    // invalidates the generation handle.
+    state.discard_and_zeroize(&mut data);
+    assert_eq!(slot.free(gen1), Ok((len, true)));
+
+    assert!(!state.is_readable());
+    assert_eq!(slot.check_live(gen1), Err(ZswapError::StaleHandle));
+    assert_eq!(slot.free(gen1), Err(ZswapError::DoubleFree));
+
+    let mut idx = 0usize;
+    while idx < data.len() {
+        assert_eq!(data[idx], 0u8);
+        idx += 1;
+    }
+
+    let mut out = [0xAAu8; 8];
+    let readable = state.read_into(&data, &mut out);
+    assert!(!readable);
+    let mut out_idx = 0usize;
+    while out_idx < out.len() {
+        assert_eq!(out[out_idx], 0u8);
+        out_idx += 1;
+    }
+
+    // EncryptionPolicy::Required must fail closed when no cipher is configured.
+    assert_eq!(
+        EncryptionPolicy::Required.check_store_allowed(false),
+        Err(ZramError::EncryptionRequired)
+    );
+    assert_eq!(EncryptionPolicy::Required.check_store_allowed(true), Ok(()));
 }
