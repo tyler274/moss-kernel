@@ -32,6 +32,7 @@ use libkernel::{
     },
     sync::per_cpu::setup_percpu,
 };
+use log::info;
 use logical_map::setup_logical_map;
 use memory::{setup_allocator, setup_stack_and_heap};
 use secondary::{boot_secondaries, cpu_count, save_idmap, secondary_booted};
@@ -70,6 +71,7 @@ fn arch_init_stage1(
 ) -> VA {
     (|| -> Result<VA> {
         setup_console_logger();
+        info!("Elysia stack · Miss Pink Elf");
 
         setup_allocator(dtb_ptr, image_start, image_end)?;
 

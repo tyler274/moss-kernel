@@ -1,10 +1,14 @@
 # moss
 
+![Miss Pink Elf mark](etc/elysia-miss-pink-elf.svg)
+
 ![Architecture](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64%20%7C%20riscv64-blue)
 ![Language](https://img.shields.io/badge/language-Rust%202024-orange)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 
 ![Moss Boot Demo](etc/moss_demo.gif)
+
+This kernel is part of the Elysia-branded stack, named with Miss Pink Elf.
 
 **moss** is an asynchronous, Unix-like, Linux-compatible kernel written in Rust.
 Originally created by Matthew Leach for AArch64, this fork expands `moss` toward

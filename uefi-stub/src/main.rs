@@ -463,6 +463,7 @@ mod efi_entry {
         }
 
         log_line(con_out, "[moss-uefi] Moss x86_64 UEFI EFI-stub starting");
+        log_line(con_out, "[moss-uefi] Elysia stack · Miss Pink Elf");
 
         if EMBEDDED_KERNEL_ELF.is_empty() {
             log_line(

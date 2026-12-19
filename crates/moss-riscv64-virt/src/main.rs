@@ -827,6 +827,7 @@ extern "C" fn boot_main(hartid: u64, dtb: u64) -> ! {
         spec.minor,
         USE_DBCN.load(Ordering::Relaxed)
     );
+    println!("moss-riscv64: Elysia stack · Miss Pink Elf");
     for (ext, name) in [(SbiExtensionId::Hsm, "HSM"), (SbiExtensionId::Srst, "SRST")] {
         assert!(sbi_probe(ext), "SBI {name} extension missing");
     }

@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Original geometric mark inspired by a pink-elf motif: hair, ears, dress,
+     crystal, and flower. Not derived from third-party character art. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title desc">
+  <title id="title">Miss Pink Elf mark</title>
+  <desc id="desc">Original pink-and-white emblem with elf-ear silhouette, crystal, and flower motifs.</desc>
+  <defs>
+    <linearGradient id="hair" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF8FBF"/>
+      <stop offset="1" stop-color="#F4A7C3"/>
+    </linearGradient>
+    <linearGradient id="crystal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#E8B4F0"/>
+      <stop offset="1" stop-color="#C9A0FF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Deep field -->
+  <rect width="256" height="256" rx="36" fill="#7A3E6D"/>
+
+  <!-- Hair halo -->
+  <ellipse cx="128" cy="118" rx="78" ry="86" fill="url(#hair)"/>
+  <path d="M58 128 C52 168 62 214 92 232 C78 196 74 160 78 132 Z" fill="#F4A7C3"/>
+  <path d="M198 128 C204 168 194 214 164 232 C178 196 182 160 178 132 Z" fill="#F4A7C3"/>
+
+  <!-- Elf-ear silhouette -->
+  <path d="M62 108 L28 62 L78 92 Z" fill="#FF8FBF"/>
+  <path d="M194 108 L228 62 L178 92 Z" fill="#FF8FBF"/>
+  <path d="M64 104 L40 74 L76 94 Z" fill="#F4A7C3"/>
+  <path d="M192 104 L216 74 L180 94 Z" fill="#F4A7C3"/>
+
+  <!-- Face and bangs -->
+  <ellipse cx="128" cy="112" rx="40" ry="44" fill="#FFF7FB"/>
+  <path d="M90 96 C104 78 152 78 166 96 C150 88 106 88 90 96 Z" fill="#FF8FBF"/>
+  <circle cx="114" cy="114" r="3.2" fill="#7A3E6D"/>
+  <circle cx="142" cy="114" r="3.2" fill="#7A3E6D"/>
+  <path d="M120 128 Q128 134 136 128" fill="none" stroke="#F4A7C3" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- White-and-pink dress -->
+  <path d="M96 150 L160 150 L176 214 L80 214 Z" fill="#FFF7FB"/>
+  <path d="M96 150 L160 150 L154 168 L102 168 Z" fill="#F4A7C3"/>
+  <path d="M88 186 L168 186 L176 214 L80 214 Z" fill="#FF8FBF" opacity="0.85"/>
+  <path d="M108 168 L148 168 L152 186 L104 186 Z" fill="#FFF7FB"/>
+
+  <!-- Chest crystal -->
+  <polygon points="128,156 138,170 128,186 118,170" fill="url(#crystal)"/>
+  <polygon points="128,160 134,170 128,180 122,170" fill="#FFF7FB" opacity="0.55"/>
+
+  <!-- Side crystals -->
+  <polygon points="52,168 60,180 52,192 44,180" fill="#E8B4F0"/>
+  <polygon points="204,168 212,180 204,192 196,180" fill="#C9A0FF"/>
+
+  <!-- Flower motifs -->
+  <g fill="#FF8FBF">
+    <circle cx="86" cy="78" r="5"/>
+    <circle cx="78" cy="86" r="5"/>
+    <circle cx="94" cy="86" r="5"/>
+    <circle cx="82" cy="94" r="5"/>
+    <circle cx="90" cy="94" r="5"/>
+  </g>
+  <circle cx="86" cy="86" r="3.2" fill="#E8B4F0"/>
+  <g fill="#F4A7C3">
+    <circle cx="170" cy="78" r="5"/>
+    <circle cx="162" cy="86" r="5"/>
+    <circle cx="178" cy="86" r="5"/>
+    <circle cx="166" cy="94" r="5"/>
+    <circle cx="174" cy="94" r="5"/>
+  </g>
+  <circle cx="170" cy="86" r="3.2" fill="#C9A0FF"/>
+</svg>

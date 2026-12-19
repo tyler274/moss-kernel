@@ -46,6 +46,7 @@ pub extern "C" fn x86_64_boot_main(pvh_start_info_pa: usize) -> ! {
         "[moss-x86_64] Moss early boot ({}) entered higher-half _start64 (pvh_pa=0x{pvh_start_info_pa:x})\n",
         env!("MOSS_VERSION"),
     ));
+    serial::write_fmt(format_args!("[moss-x86_64] Elysia stack · Miss Pink Elf\n"));
 
     // 2. Load BSP private GDT + TSS (with IST1 double-fault stack), initialize
     //    BSP `IA32_GS_BASE` (must happen AFTER `gdt::init_for_cpu` reloads `gs`),
