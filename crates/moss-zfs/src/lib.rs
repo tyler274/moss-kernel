@@ -26,6 +26,7 @@ pub mod accel;
 pub mod arc_pressure;
 pub mod blkptr;
 pub mod boot_key;
+pub mod casefold;
 pub mod checksum;
 pub mod compress;
 pub mod concurrent;
@@ -62,6 +63,11 @@ pub use boot_key::{
     check_encrypted_root_mount_policy, consume_and_zeroize_handoff, parse_tpm_handle,
     reject_cmdline_key_material, validate_root_dataset_name, validate_tpm_handle,
     verify_encrypted_root_key,
+};
+pub use casefold::{
+    MAX_ZAP_CASEFOLD_LEN, ZFS_CASE_INSENSITIVE, ZFS_CASE_MIXED, ZFS_CASE_SENSITIVE, ZfsCaseLookup,
+    ZfsCaseSensitivity, fold_char, fold_zap_name_into, resolve_dir_entry_casefold,
+    resolve_zpl_dirent_casefold,
 };
 pub use checksum::{
     ChecksumAlgorithm, Endianness, ZEC_MAGIC, ZioCksum, ZioEck, compute_block_checksum,

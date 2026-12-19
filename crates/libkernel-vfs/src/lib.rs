@@ -18,6 +18,9 @@ extern crate alloc;
 
 pub mod attr;
 pub mod blk;
+pub mod casefold;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod path;
 pub mod pathbuf;
 pub mod stats;
