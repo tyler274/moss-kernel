@@ -847,7 +847,7 @@ impl ZsPool {
         for class in &self.classes {
             for slot in &class.pages {
                 if let Some(page) = slot.page.as_ref()
-                    && page.data.windows(needle.len()).any(|w| w == needle)
+                    && crate::zram::contains_subslice(&page.data, needle)
                 {
                     return true;
                 }

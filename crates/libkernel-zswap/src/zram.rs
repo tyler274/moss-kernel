@@ -168,11 +168,28 @@ pub const fn check_swap_backing_allowed(kind: BackingDeviceKind) -> Result<(), Z
 /// eliminate the zeroing loop as a dead store.
 #[inline(never)]
 pub fn zeroize_bytes(buf: &mut [u8]) {
-    for byte in buf.iter_mut() {
-        *byte = 0;
-    }
+    buf.fill(0);
     black_box(buf);
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Fast pure-safe subslice search avoiding per-byte `Windows` iterator overhead.
+pub(crate) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let first = needle[0];
+    let mut i = 0usize;
+    while i <= last_start {
+        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Policy controlling whether swap payloads must be encrypted.
@@ -343,12 +360,25 @@ impl KeyedTestCipher {
         let [k0, k1, k2, k3] = self.key_words();
         let mut h0 = k0 ^ k2 ^ self.derive_seed(nonce) ^ 0xA5A5_5A5A_1234_5678;
         let mut h1 = k1 ^ k3 ^ (ciphertext.len() as u64).rotate_left(13) ^ 0x5A5A_A5A5_8765_4321;
-        for (i, &byte) in ciphertext.iter().enumerate() {
-            let lane = u64::from(byte).wrapping_add((i as u64).wrapping_mul(0x9E37_79B9));
-            h0 = (h0 ^ lane)
+        let (chunks, rem) = ciphertext.as_chunks::<8>();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let word =
+                u64::from_le_bytes(*chunk).wrapping_add((i as u64).wrapping_mul(0x9E37_79B9));
+            h0 = (h0 ^ word)
                 .rotate_left(7)
                 .wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            h1 = (h1 ^ lane.rotate_left(19))
+            h1 = (h1 ^ word.rotate_left(19))
+                .rotate_right(11)
+                .wrapping_mul(0x94D0_49BB_1331_11EB);
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let word = u64::from_le_bytes(tail);
+            h0 = (h0 ^ word)
+                .rotate_left(7)
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h1 = (h1 ^ word.rotate_left(19))
                 .rotate_right(11)
                 .wrapping_mul(0x94D0_49BB_1331_11EB);
         }
@@ -362,16 +392,20 @@ impl KeyedTestCipher {
 
     fn xor_keystream(&self, nonce: SwapNonce, src: &[u8], dst: &mut [u8]) {
         let mut state = self.derive_seed(nonce);
-        let mut block = [0u8; 8];
-        let mut idx = 0usize;
-        while idx < src.len() {
-            if idx.is_multiple_of(8) {
-                block = Self::splitmix64(&mut state).to_le_bytes();
-            }
-            dst[idx] = src[idx] ^ block[idx % 8];
-            idx += 1;
+        let (src_chunks, src_rem) = src.as_chunks::<8>();
+        let (dst_chunks, dst_rem) = dst.as_chunks_mut::<8>();
+        for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let ks = Self::splitmix64(&mut state);
+            let word = u64::from_le_bytes(*s) ^ ks;
+            *d = word.to_le_bytes();
         }
-        zeroize_bytes(&mut block);
+        if !src_rem.is_empty() {
+            let mut block = Self::splitmix64(&mut state).to_le_bytes();
+            for (s, (d, k)) in src_rem.iter().zip(dst_rem.iter_mut().zip(block.iter())) {
+                *d = *s ^ *k;
+            }
+            zeroize_bytes(&mut block);
+        }
     }
 }
 
@@ -470,13 +504,10 @@ impl InMemoryBackingStore {
 
     /// Returns `true` if `needle` appears in any occupied backing slot.
     pub fn raw_bytes_contains(&self, needle: &[u8]) -> bool {
-        if needle.is_empty() {
-            return false;
-        }
         self.slots
             .iter()
             .flatten()
-            .any(|buf| buf.len() >= needle.len() && buf.windows(needle.len()).any(|w| w == needle))
+            .any(|buf| contains_subslice(buf, needle))
     }
 }
 
@@ -1691,7 +1722,14 @@ mod tests {
 
     #[test]
     fn zram_rejects_zram_backing_double_compression() {
-        let mut dev = ZramDevice::with_rle(ZramConfig::default()).expect("valid");
+        let mut dev = ZramDevice::with_rle(ZramConfig {
+            disksize_pages: 8,
+            mem_limit_pages: 8,
+            mem_limit_bytes: 8 * PAGE_SIZE,
+            streams: 2,
+            ..ZramConfig::default()
+        })
+        .expect("valid");
         let store = InMemoryBackingStore::new(16);
         assert_eq!(
             dev.attach_backing(BackingDeviceKind::Zram, store),
@@ -1756,6 +1794,10 @@ mod tests {
     #[test]
     fn zram_encryption_required_fails_closed_without_cipher() {
         let mut dev = ZramDevice::with_rle(ZramConfig {
+            disksize_pages: 4,
+            mem_limit_pages: 4,
+            mem_limit_bytes: 4 * PAGE_SIZE,
+            streams: 2,
             encryption: EncryptionPolicy::Required,
             ..ZramConfig::default()
         })
