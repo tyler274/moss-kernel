@@ -3,6 +3,11 @@
 use crate::arena::{
     ARENA_MAX_PAGES, ARENA_MAX_VIRTUAL_SIZE, arena_page_range, validate_arena_access,
 };
+use crate::hooks::{
+    BpfHookProfile, HidFixupRule, HidRewriteTarget, HookError, MAX_HID_REPORT_LEN,
+    MAX_XATTR_NAME_LEN, SockXattrCtx, TraceHookKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup,
+    bpf_sock_read_xattr_bytes, validate_hid_fixup, validate_user_xattr_key_bytes,
+};
 use crate::maps::{percpu_layout, percpu_resolve_offset, quota_can_charge};
 use crate::tnum::{RegBounds, Tnum};
 use crate::uapi::{BPF_COMMON_ATTR_SIZE_V1, BpfCommonAttr, BpfError, validate_extensible_attr};
@@ -292,5 +297,169 @@ fn kani_percpu_offset_bounds() {
         assert!(stride >= size);
         let end = resolved.checked_add(len).unwrap();
         assert!(end <= total);
+    }
+}
+
+#[kani::proof]
+fn kani_hook_profiles_enforce_minimal_trace_and_off() {
+    let idx: usize = kani::any();
+    if idx >= TraceHookKind::ALL.len() {
+        return;
+    }
+    let kind = TraceHookKind::ALL[idx];
+
+    // Off unconditionally rejects every hook kind.
+    assert_eq!(
+        BpfHookProfile::Off.check_hook_allowed(kind),
+        Err(HookError::HooksDisabled)
+    );
+
+    // MinimalTrace unconditionally rejects Kprobe, Uprobe, FmodRet, Fentry, Fexit.
+    match kind {
+        TraceHookKind::Kprobe
+        | TraceHookKind::Uprobe
+        | TraceHookKind::FmodRet
+        | TraceHookKind::Fentry
+        | TraceHookKind::Fexit => {
+            assert_eq!(
+                BpfHookProfile::MinimalTrace.check_hook_allowed(kind),
+                Err(HookError::DisallowedByMinimalTrace)
+            );
+        }
+        TraceHookKind::Sdt
+        | TraceHookKind::Usdt
+        | TraceHookKind::Syscall
+        | TraceHookKind::Tracepoint
+        | TraceHookKind::Pmu => {
+            assert_eq!(
+                BpfHookProfile::MinimalTrace.check_hook_allowed(kind),
+                Ok(())
+            );
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn kani_sock_read_xattr_guards_namespace_ctx_and_buffer() {
+    let key: [u8; 10] = kani::any();
+    let key_len: usize = kani::any();
+    let val: [u8; 8] = kani::any();
+    let val_len: usize = kani::any();
+    let out_len: usize = kani::any();
+    let in_rcu: bool = kani::any();
+    let in_sleepable: bool = kani::any();
+    let require_spinlock_safe: bool = kani::any();
+
+    if key_len > key.len() || val_len > val.len() || out_len > 8 {
+        return;
+    }
+
+    let ctx = SockXattrCtx {
+        in_rcu_read_lock: in_rcu,
+        in_sleepable_ctx: in_sleepable,
+        require_spinlock_safe,
+    };
+    let mut out = [0u8; 8];
+    let res = bpf_sock_read_xattr_bytes(ctx, &key[..key_len], &val[..val_len], &mut out[..out_len]);
+
+    match res {
+        Ok(written) => {
+            assert!(in_rcu);
+            assert!(!(require_spinlock_safe && in_sleepable));
+            assert!(validate_user_xattr_key_bytes(&key[..key_len]).is_ok());
+            assert!(key_len > 5 && key_len <= MAX_XATTR_NAME_LEN);
+            assert!(
+                key[0] == b'u'
+                    && key[1] == b's'
+                    && key[2] == b'e'
+                    && key[3] == b'r'
+                    && key[4] == b'.'
+            );
+            assert_eq!(written, val_len);
+            assert!(written <= out_len);
+        }
+        Err(HookError::MissingRcuLock) => assert!(!in_rcu),
+        Err(HookError::SleepableContextDisallowed) => {
+            assert!(in_rcu && require_spinlock_safe && in_sleepable);
+        }
+        Err(HookError::InvalidNamespace) => {
+            assert!(validate_user_xattr_key_bytes(&key[..key_len]).is_err());
+        }
+        Err(HookError::BufferTooSmall) => assert!(val_len > out_len),
+        Err(_) => panic!("unexpected error from bpf_sock_read_xattr_bytes"),
+    }
+}
+
+#[kani::proof]
+fn kani_xdp_umem_and_hid_bpf_bounds_safe() {
+    let base: u64 = kani::any();
+    let size: u64 = kani::any();
+    let frame_size: u32 = kani::any();
+    let min_headroom: u32 = kani::any();
+    let addr: u64 = kani::any();
+    let len: u32 = kani::any();
+    let headroom: u32 = kani::any();
+
+    let region = XdpUmemRegion {
+        base,
+        size,
+        frame_size,
+        min_headroom,
+    };
+    let desc = XdpRingDesc {
+        addr,
+        len,
+        headroom,
+    };
+    if let Ok((start, end)) = region.validate_desc(desc) {
+        let region_end = base.checked_add(size).unwrap();
+        assert!(size > 0 && frame_size > 0);
+        assert!(headroom >= min_headroom);
+        assert!(headroom.checked_add(len).unwrap() <= frame_size);
+        assert!(addr >= base);
+        assert!(start >= base);
+        assert!(start <= end);
+        assert!(end <= region_end);
+        assert_eq!(end - start, len as u64);
+    }
+
+    // hid-bpf patch bounds and in-place write safety.
+    let buf_len: usize = kani::any();
+    let offset: usize = kani::any();
+    let patch_len: usize = kani::any();
+    if let Ok(end) = validate_hid_fixup(buf_len, offset, patch_len) {
+        assert!(buf_len <= MAX_HID_REPORT_LEN);
+        assert!(patch_len <= MAX_HID_REPORT_LEN);
+        assert_eq!(offset.checked_add(patch_len), Some(end));
+        assert!(end <= buf_len);
+    }
+
+    // Concrete small buffer check verifying apply_hid_fixup never panics or alters on error.
+    let mut small = [0x5Au8; 16];
+    let s_off: usize = kani::any();
+    let s_patch_len: usize = kani::any();
+    let replacement = [0xA5u8; 8];
+    if s_patch_len > replacement.len() {
+        return;
+    }
+    let rule = HidFixupRule {
+        target: HidRewriteTarget::InputReport,
+        offset: s_off,
+        replacement: &replacement[..s_patch_len],
+    };
+    match apply_hid_fixup(HidRewriteTarget::InputReport, &mut small, &rule) {
+        Ok(applied) => {
+            assert!(applied);
+            assert!(s_off + s_patch_len <= small.len());
+        }
+        Err(_) => {
+            assert!(
+                s_off
+                    .checked_add(s_patch_len)
+                    .is_none_or(|e| e > small.len())
+            );
+            assert!(small.iter().all(|&b| b == 0x5A));
+        }
     }
 }

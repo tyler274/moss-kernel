@@ -12,6 +12,8 @@
 //! - [`arena`]: sparse file-backed `BPF_MAP_TYPE_ARENA` (4 GiB virtual span, quota-capped backing).
 //! - [`stream`]: `bpf_stream` (`stdout`/`stderr`) with capacity caps and `.mosstrace` hook.
 //! - [`bpffs`]: `/sys/fs/bpf` pin table for programs, maps, links, token mounts, and arenas.
+//! - [`hooks`]: Linux 7.3 `bpf_sock_read_xattr` LSM policy, OpenBSD `dt(4)` minimal-trace
+//!   profile, `AF_XDP`/`sch_bpf` Qdisc models, and `hid-bpf` rewrite engine.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -22,6 +24,7 @@ extern crate alloc;
 pub mod arena;
 pub mod bpffs;
 pub mod btf;
+pub mod hooks;
 pub mod interp;
 pub mod isa;
 pub mod maps;
@@ -47,6 +50,16 @@ pub use bpffs::{
     BPFFS_MAX_COMPONENT_LEN, BPFFS_MAX_PATH_LEN, BpffsObject, BpffsTable, validate_pin_path,
 };
 pub use btf::{Btf, BtfError, BtfHeader, BtfIndex, BtfKind, BtfTypeRef};
+pub use hooks::{
+    BPF_HOOKS_CMDLINE_KEY, BpfHookProfile, HidFixupRule, HidRewriteTarget, HookError,
+    MAX_HID_FIXUP_RULES, MAX_HID_REPORT_LEN, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
+    SYSTEMD_RATE_LIMIT_KEY, SYSTEMD_VARLINK_ALLOW_KEY, SchBpfEntry, SchBpfQueue, SkbToken,
+    SockLsmHook, SockPolicyDecision, SockXattrCtx, SockXattrStore, SystemdSockPolicy,
+    TraceHookKind, USER_XATTR_PREFIX, XdpAction, XdpRingDesc, XdpUmemRegion, apply_hid_fixup,
+    apply_hid_fixups, bpf_sock_read_xattr, bpf_sock_read_xattr_bytes, evaluate_systemd_sock_policy,
+    sock_read_xattr_kfunc_flags, validate_hid_fixup, validate_user_xattr_key,
+    validate_user_xattr_key_bytes,
+};
 pub use interp::{ExecContext, ExecResult, InterpError, KfuncDispatcher, NoopDispatcher, execute};
 pub use isa::{BpfInsn, IsaError, NUM_REGS, decode_program, encode_program};
 pub use maps::{
