@@ -1,8 +1,8 @@
 ## Traceability
-- **Linear**: Refs TYL-NNN <!-- Use `Closes TYL-NNN` ONLY when 100% of acceptance criteria are verified on PR HEAD -->
-- **Project / Milestone**: P-TYL-15 | P-TYL-16 | P-TYL-17 — <Milestone, e.g. M6.8 / M7.9 / ZFS-M5 / RT-M6>
+- **Linear**: Refs DAB-NNN <!-- Use `Closes DAB-NNN` ONLY when 100% of acceptance criteria are verified on PR HEAD; legacy `TYL-<n>` keys remain accepted -->
+- **Project / Milestone**: P-DAB-15 | P-DAB-16 | P-DAB-17 — <Milestone, e.g. M6.8 / M7.9 / ZFS-M5 / RT-M6>
 - **Spec / Doc**: <Linear architecture doc URL or N/A>
-- **Follow-up Tickets**: <TYL-MMM for deferred/unverified scope, or None>
+- **Follow-up Tickets**: <DAB-MMM for deferred/unverified scope, or None>
 
 ## Summary & Design Rationale
 - **What changed**: <concise bullets of behavioral/structural changes>
@@ -21,17 +21,17 @@ State **only** commands actually executed on the exact PR `HEAD` and observed ou
 ```
 
 ## Unverified Scope & Known Gaps
-- <Explicitly list anything NOT executed (e.g. host-only vs live VM, bare-metal hardware not tested, read-only vs RW), and link follow-up TYL-MMM or state None>
+- <Explicitly list anything NOT executed (e.g. host-only vs live VM, bare-metal hardware not tested, read-only vs RW), and link follow-up DAB-MMM or state None>
 
 ## Impact Matrix (Security, Performance, TCB & Formal Proofs)
 - **TCB / `unsafe` & Isolation**: <`#![forbid(unsafe_code)]` preserved / TCB delta / IOMMU / `VTL1` / partition impact, or `N/A — <reason>`>
 - **Security & Mitigations (`M7.9` / `M8.6`)**: <fail-closed behavior, opt-in policy, secret hygiene, or `N/A — <reason>`>
-- **Performance & RT WCET (`M6.5` / `M6.7` / `M7.6` / `P-TYL-17`)**: <ON-vs-OFF delta, allocation/lock impact, hard-RT WCET impact, or `N/A — <reason>`>
+- **Performance & RT WCET (`M6.5` / `M6.7` / `M7.6` / `P-DAB-17`)**: <ON-vs-OFF delta, allocation/lock impact, hard-RT WCET impact, or `N/A — <reason>`>
 - **Formal & Proof Ratchet (`M9.5`)**: <Verus/Kani/Loom/Miri delta in `proof-ratchet.json`, or `N/A — <reason>`>
 - **Userspace / Cross-OS / Hardware Compatibility (`M6.8` / `M7` / `M7.10`)**: <Linux/Windows/macOS/browser/Cyrene driver impact, or `N/A — <reason>`>
 
 ## Safety & Hygiene Checklist
 - [ ] Every commit uses Conventional Commits with **zero AI attribution** (no `Co-Authored-By:` AI trailers, no "Generated with" lines).
 - [ ] No secrets, private keys, certificates, tokens, or `/var/lib/sbctl` material committed; protected paths untouched.
-- [ ] `Closes TYL-NNN` is used **only** if 100% of acceptance criteria are verified on PR `HEAD` (otherwise `Refs TYL-NNN`).
+- [ ] `Closes DAB-NNN` is used **only** if 100% of acceptance criteria are verified on PR `HEAD` (otherwise `Refs DAB-NNN`).
 - [ ] Docs, specs, and Linear ticket status/links updated alongside code changes.

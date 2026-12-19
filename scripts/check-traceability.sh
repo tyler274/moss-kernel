@@ -9,8 +9,8 @@
 # The PR body must contain:
 #   - all 6 canonical `##` sections (case-insensitive prefix match):
 #       Traceability, Summary, Verification, Unverified, Impact, Safety
-#   - at least one `Refs TYL-<n>` or `Closes TYL-<n>` reference
-#   - no unfilled `TYL-NNN` placeholder outside HTML comments (<!-- ... -->)
+#   - at least one `Refs DAB-<n>` / `Closes DAB-<n>` (or legacy `TYL-<n>`) reference
+#   - no unfilled `DAB-NNN` or `TYL-NNN` placeholder outside HTML comments (<!-- ... -->)
 # Neither the PR body nor any commit message may carry AI attribution:
 #   - a `Co-Authored-By:` trailer whose name or email names an AI tool,
 #     assistant, agent or bot (human co-authors pass), or
@@ -18,8 +18,8 @@
 # Missing or unreadable inputs fail the check.
 set -euo pipefail
 
-TICKET_RE='(^|[^[:alnum:]])(refs|closes)[[:space:]]+TYL-[0-9]+([^[:alnum:]]|$)'
-PLACEHOLDER_RE='(^|[^[:alnum:]])TYL-NNN([^[:alnum:]]|$)'
+TICKET_RE='(^|[^[:alnum:]])(refs|closes)[[:space:]]+(DAB|TYL)-[0-9]+([^[:alnum:]]|$)'
+PLACEHOLDER_RE='(^|[^[:alnum:]])(DAB|TYL)-NNN([^[:alnum:]]|$)'
 COAUTHOR_RE='^[[:space:]]*co-authored-by[[:space:]]*:'
 # Matched case-insensitively against the trailer value (name and email).
 # Distinctive tool and vendor names match anywhere; words that also occur in
@@ -97,11 +97,11 @@ check() {
     strip_html_comments "${body}" >"${stripped}"
 
     if ! grep -Eiq "${TICKET_RE}" "${stripped}"; then
-        echo "error: PR body has no 'Refs TYL-<n>' or 'Closes TYL-<n>' reference" >&2
+        echo "error: PR body has no 'Refs DAB-<n>' / 'Closes DAB-<n>' (or legacy 'TYL-<n>') reference" >&2
         errors=1
     fi
     if grep -Eiq "${PLACEHOLDER_RE}" "${stripped}"; then
-        echo "error: PR body contains unfilled 'TYL-NNN' placeholder outside HTML comments" >&2
+        echo "error: PR body contains unfilled 'DAB-NNN' or 'TYL-NNN' placeholder outside HTML comments" >&2
         errors=1
     fi
     for entry in "${REQUIRED_HEADINGS[@]}"; do
@@ -263,6 +263,68 @@ EOF
 
     expect_pass "valid full 6-section body + human co-authors + comment placeholder" "${dir}/body-ok" "${dir}/commits-ok"
     expect_pass "valid minimal 6-section Refs body" "${dir}/body-refs" "${dir}/commits-ok"
+
+    cat >"${dir}/body-dab-closes" <<'EOF'
+## Traceability
+- **Linear**: Closes DAB-206 <!-- Use Closes DAB-NNN only when done -->
+- **Project / Milestone**: P-DAB-15 — M7.10
+
+## Summary
+Add ptrace SUD config.
+
+## Verification
+Host tests.
+
+## Unverified
+None.
+
+## Impact
+No TCB delta.
+
+## Safety
+Clean.
+EOF
+    cat >"${dir}/body-dab-refs" <<'EOF'
+## Traceability
+Refs DAB-139
+
+## Summary
+Random key per run.
+
+## Verification
+Host tests.
+
+## Unverified
+Live VM pending.
+
+## Impact
+No TCB delta.
+
+## Safety
+Clean.
+EOF
+    cat >"${dir}/body-dab-placeholder" <<'EOF'
+## Traceability
+- **Linear**: Refs DAB-NNN
+
+## Summary
+Left template placeholder unfilled.
+
+## Verification
+Checked.
+
+## Unverified
+None.
+
+## Impact
+N/A
+
+## Safety
+Clean.
+EOF
+    expect_pass "valid DAB Closes body + comment placeholder" "${dir}/body-dab-closes" "${dir}/commits-ok"
+    expect_pass "valid DAB Refs body" "${dir}/body-dab-refs" "${dir}/commits-ok"
+    expect_fail "unfilled DAB-NNN placeholder" "${dir}/body-dab-placeholder" "${dir}/commits-ok"
     expect_fail "missing Refs/Closes keyword" "${dir}/body-no-ticket" "${dir}/commits-ok"
     expect_fail "unfilled TYL-NNN placeholder" "${dir}/body-placeholder" "${dir}/commits-ok"
     expect_fail "AI generated-with line in body" "${dir}/body-ai" "${dir}/commits-ok"
