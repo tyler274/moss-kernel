@@ -307,22 +307,27 @@ fn map_rt_err(err: RtError) -> KernelError {
     }
 }
 
-/// Configures or disarms MemGuard on `core` (must match the calling CPU so the
-/// core-local PMU MSRs and Local APIC LVT entry are programmed directly).
+/// Configures or disarms MemGuard on `core` (must match the calling CPU once
+/// admitted so the core-local PMU MSRs and Local APIC LVT entry are programmed
+/// directly).
 ///
 /// Fails closed with [`KernelError::OpNotSupported`] when no usable PMU counter
-/// (or overflow interrupt for regulated mode) is available.
+/// (or overflow interrupt for regulated mode) is available, before enforcing
+/// the calling-CPU restriction.
 pub fn configure_core(core: usize, budget: u64, period_ns: u64, flags: u64) -> Result<usize> {
     if (flags & !MEMGUARD_ALLOWED_FLAGS) != 0 {
         return Err(KernelError::InvalidValue);
     }
     let online = ArchImpl::cpu_count().min(MAX_MEMGUARD_CORES);
-    if core >= online || core != CpuId::this().value() {
+    if core >= online {
         return Err(KernelError::InvalidValue);
     }
     let slot = &CORES[core];
 
     if (flags & MEMGUARD_FLAG_DISARM) != 0 {
+        if core != CpuId::this().value() {
+            return Err(KernelError::InvalidValue);
+        }
         let mut st = slot.state.lock_save_irq();
         if let Some(plan) = st.plan.take() {
             hw_stop_counter(plan);
@@ -346,6 +351,9 @@ pub fn configure_core(core: usize, budget: u64, period_ns: u64, flags: u64) -> R
     let Some(plan) = plan else {
         return Err(KernelError::OpNotSupported);
     };
+    if core != CpuId::this().value() {
+        return Err(KernelError::InvalidValue);
+    }
 
     let irq_enabled = regulated && plan.is_regulatable();
     let preload = monitor.programmed();
