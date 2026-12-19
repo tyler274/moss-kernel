@@ -16,13 +16,19 @@
 //! - [`zfs_vault`]: [`Vtl1ZfsKeyVault`] handle-only Moss-ZFS key vault and RPC policy
 //!   enforcing `VTL1`-private storage, PCR/dataset binding, lifetime/use bounds, and
 //!   ingress bounce scrubbing (`M8.6c.1`).
+//! - [`enclave`]: [`VbsEnclaveRuntime`] general-purpose `VTL1` enclave & Credential/Key Guard
+//!   runtime managing opaque generation-stamped key handles across secret classes (`M8.6c`).
+//! - [`lsa_guard`]: [`LsaDaemonGuard`] pure-safe policy guard for LSA-style protected auth/key
+//!   daemons enforcing signed loads, introspection denial, and monotonic `mseal(2)` (`M8.6c`).
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod backend;
+pub mod enclave;
 pub mod hvci;
+pub mod lsa_guard;
 pub mod npt;
 pub mod pinned;
 pub mod vmcall;
@@ -32,11 +38,22 @@ pub mod zfs_vault;
 mod kani_proofs;
 
 pub use backend::{TrapReason, VbsError, VsmArch, VsmBackend, VtlId};
+pub use enclave::{
+    DEFAULT_MAX_ENCLAVE_PAYLOAD, DEFAULT_MAX_ENCLAVE_SLOTS, DEFAULT_MAX_ENCLAVES,
+    ENCLAVE_HANDLE_WIRE_LEN, ENCLAVE_KEY_LEN, ENCLAVE_NONCE_LEN, ENCLAVE_REVOKED_WIRE_LEN,
+    ENCLAVE_TAG_LEN, EnclaveCrypto, EnclaveError, EnclaveId, EnclaveKeyHandle, EnclaveResponse,
+    EnclaveRpc, KeyOp, KeyOpMask, ProvisionParams, SecretClass, UnwrapChildPolicy,
+    VbsEnclaveRuntime,
+};
 pub use hvci::{
     CodePageState, DEFAULT_MAX_BLOCKLIST_ENTRIES, DEFAULT_MAX_HVCI_REGIONS, DriverBlocklist,
     ExecModeCaps, ExecPriv, HvciError, HvciPolicyEngine, HvciRegion, KeyringOrigin, PAGE_SIZE_1G,
     PAGE_SIZE_2M, PageSize, RegionKind, SigStatus, SigVerification, SignatureVerifier,
     Stage2ExecModel, Stage2ExecPerm, digests_equal,
+};
+pub use lsa_guard::{
+    DEFAULT_MAX_MSEAL_REGIONS, DEFAULT_MAX_PROTECTED_DAEMONS, IntrospectionOp, LoadKind,
+    LsaDaemonGuard, LsaGuardError, MemMutationOp, MsealRegion, ProtFlags,
 };
 pub use npt::{
     AccessKind, AccessPerm, NptEntry, PAGE_OFFSET_MASK, PAGE_SHIFT, PAGE_SIZE, PageOwner,

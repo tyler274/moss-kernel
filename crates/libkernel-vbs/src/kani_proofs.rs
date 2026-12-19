@@ -3,10 +3,18 @@
 //! Zero `kani::assume` calls: every proof uses total domains or explicit early returns.
 
 use crate::backend::{TrapReason, VbsError, VsmArch, VtlId};
+use crate::enclave::{
+    ENCLAVE_HANDLE_WIRE_LEN, ENCLAVE_KEY_LEN, ENCLAVE_NONCE_LEN, ENCLAVE_TAG_LEN, EnclaveCrypto,
+    EnclaveError, EnclaveId, EnclaveKeyHandle, EnclaveResponse, EnclaveRpc, KeyOpMask,
+    ProvisionParams, SecretClass, UnwrapChildPolicy, VbsEnclaveRuntime,
+};
 use crate::hvci::{
     CodePageState, DriverBlocklist, ExecModeCaps, ExecPriv, HvciError, HvciPolicyEngine,
     KeyringOrigin, PageSize, SigStatus, SigVerification, SignatureVerifier, Stage2ExecModel,
     Stage2ExecPerm,
+};
+use crate::lsa_guard::{
+    IntrospectionOp, LoadKind, LsaDaemonGuard, LsaGuardError, MemMutationOp, ProtFlags,
 };
 use crate::npt::{AccessKind, AccessPerm, PAGE_SIZE, PageOwner, VsmMemoryMap};
 use crate::pinned::{
@@ -983,4 +991,429 @@ fn kani_hvci_hugepage_preserved_unless_split() {
         assert!(engine.region_for_gpa(base_gpa).unwrap().split_for_dynamic);
     }
     assert!(engine.invariants_hold());
+}
+
+impl EnclaveCrypto for KaniPolicyCipher {
+    fn mac(
+        key: &[u8; ENCLAVE_KEY_LEN],
+        secret_class: u8,
+        message: &[u8],
+        out_tag: &mut [u8; ENCLAVE_TAG_LEN],
+    ) -> Result<(), EnclaveError> {
+        let mut i = 0;
+        while i < ENCLAVE_TAG_LEN {
+            let m = if i < message.len() { message[i] } else { 0 };
+            out_tag[i] = key[i] ^ secret_class ^ m ^ 0x5C;
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+fn any_secret_class() -> SecretClass {
+    match kani::any::<u8>() & 3 {
+        0 => SecretClass::ZfsWrapKey,
+        1 => SecretClass::Tpm2HmacKey,
+        2 => SecretClass::SshFido2Token,
+        _ => SecretClass::SwapEphemeralKey,
+    }
+}
+
+fn any_load_kind() -> LoadKind {
+    match kani::any::<u8>() & 3 {
+        0 => LoadKind::Executable,
+        1 => LoadKind::SharedLibrary,
+        2 => LoadKind::DynamicDlopen,
+        _ => LoadKind::LdPreload,
+    }
+}
+
+fn any_introspection_op() -> IntrospectionOp {
+    match kani::any::<u8>() {
+        0 => IntrospectionOp::Ptrace,
+        1 => IntrospectionOp::ProcessVmReadv,
+        2 => IntrospectionOp::ProcessVmWritev,
+        3 => IntrospectionOp::ProcMemOpen,
+        4 => IntrospectionOp::ProcMemRead,
+        _ => IntrospectionOp::ProcMemWrite,
+    }
+}
+
+fn any_mem_mutation_op() -> MemMutationOp {
+    match kani::any::<u8>() {
+        0 => MemMutationOp::Unmap,
+        1 => MemMutationOp::Remap,
+        2 => MemMutationOp::ProtectRelax,
+        3 => MemMutationOp::WriteProtectClear,
+        4 => MemMutationOp::ExecEnable,
+        _ => MemMutationOp::MadviseDontNeed,
+    }
+}
+
+#[kani::proof]
+fn kani_enclave_wire_handle_rejects_truncation_and_mutation() {
+    let valid = EnclaveKeyHandle {
+        enclave_id: EnclaveId {
+            slot: 0,
+            generation: 1,
+        },
+        slot: 0,
+        generation: 1,
+        secret_class: any_secret_class(),
+        allowed_ops: KeyOpMask::SIGN_ONLY,
+        max_uses: 4,
+        expires_at_tick: 100,
+    };
+    let wire = valid.to_bytes();
+    assert_eq!(EnclaveKeyHandle::from_bytes(&wire), Ok(valid));
+
+    let mut mutated = wire;
+    let idx = (kani::any::<u8>() as usize) % ENCLAVE_HANDLE_WIRE_LEN;
+    let flip = kani::any::<u8>() | 1;
+    mutated[idx] ^= flip;
+    if let Ok(decoded) = EnclaveKeyHandle::from_bytes(&mutated) {
+        assert_ne!(decoded, valid);
+    }
+
+    let trunc = (kani::any::<u8>() as usize) % ENCLAVE_HANDLE_WIRE_LEN;
+    assert_eq!(
+        EnclaveKeyHandle::from_bytes(&wire[..trunc]),
+        Err(EnclaveError::MalformedFrame)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(34)]
+fn kani_enclave_cross_enclave_class_and_op_rejected() {
+    let mut map = VsmMemoryMap::<1>::new();
+    let enclave_hpa: u64 = 0x7000_0000;
+    assert!(
+        map.register_frame(enclave_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+
+    let mut rt: VbsEnclaveRuntime<2, 1, 20, KaniPolicyCipher> =
+        VbsEnclaveRuntime::new(enclave_hpa, PAGE_SIZE, &map).unwrap();
+    let enc_a = rt.create_enclave([0x11; 32], &map).unwrap();
+    let enc_b = rt.create_enclave([0x22; 32], &map).unwrap();
+
+    let class = any_secret_class();
+    let mut secret = [0xA3; ENCLAVE_KEY_LEN];
+    let valid = rt
+        .provision_key(
+            ProvisionParams {
+                enclave_id: enc_a,
+                secret_class: class,
+                allowed_ops: KeyOpMask::SIGN_ONLY,
+                max_uses: 4,
+                expires_at_tick: 100,
+            },
+            &mut secret,
+            &map,
+        )
+        .unwrap();
+    assert!(secret.iter().all(|&b| b == 0));
+
+    let msg = BoundedBytes::<20>::from_slice(b"m").unwrap();
+    assert_eq!(
+        rt.sign(enc_b, valid, class, 1, msg, &map),
+        Err(EnclaveError::CrossEnclaveHandle)
+    );
+    assert_eq!(
+        rt.seal(
+            enc_a,
+            valid,
+            class,
+            1,
+            [0; ENCLAVE_NONCE_LEN],
+            [0; 32],
+            msg,
+            &map,
+        ),
+        Err(EnclaveError::OperationNotPermitted)
+    );
+    let other_class = any_secret_class();
+    if other_class != class {
+        assert_eq!(
+            rt.sign(enc_a, valid, other_class, 1, msg, &map),
+            Err(EnclaveError::SecretClassMismatch)
+        );
+    }
+    let mut forged = valid;
+    forged.max_uses = 99;
+    assert_eq!(
+        rt.sign(enc_a, forged, class, 1, msg, &map),
+        Err(EnclaveError::HandleMetadataMismatch)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(50)]
+fn kani_enclave_rpc_zero_key_leakage_and_scrub() {
+    let mut map = VsmMemoryMap::<4>::new();
+    let enclave_hpa: u64 = 0x7100_0000;
+    let bounce_hpa: u64 = 0x7100_1000;
+    let req_gpa: u64 = 0x7100_2000;
+    let resp_gpa: u64 = 0x7100_3000;
+    assert!(
+        map.register_frame(enclave_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+    assert!(
+        map.register_frame(bounce_hpa, PageOwner::BounceShared)
+            .is_ok()
+    );
+    assert!(map.register_frame(req_gpa, PageOwner::Vtl0Ram).is_ok());
+    assert!(map.register_frame(resp_gpa, PageOwner::Vtl0Ram).is_ok());
+
+    let mut rt: VbsEnclaveRuntime<1, 1, 48, KaniPolicyCipher> =
+        VbsEnclaveRuntime::new(enclave_hpa, PAGE_SIZE, &map).unwrap();
+    let mut ch = BounceChannel::<48>::new(
+        48,
+        DEFAULT_BOUNCE_ALIGN,
+        PhysRange::new(bounce_hpa, 48).unwrap(),
+        &map,
+    )
+    .unwrap();
+    let enc = rt.create_enclave([0x55; 32], &map).unwrap();
+
+    let key_byte: u8 = kani::any();
+    let secret = [key_byte; ENCLAVE_KEY_LEN];
+    let hdr = VmcallRequestHeader {
+        id: VmcallId::ZfsVaultRpc,
+        req_gpa,
+        req_len: ENCLAVE_KEY_LEN,
+        resp_gpa,
+        resp_cap: ENCLAVE_HANDLE_WIRE_LEN,
+    };
+    ch.begin_vmcall(VtlId::Vtl0, hdr, &secret, &map).unwrap();
+
+    let resp = rt
+        .dispatch_bounce(
+            EnclaveRpc::ProvisionKey {
+                params: ProvisionParams {
+                    enclave_id: enc,
+                    secret_class: SecretClass::ZfsWrapKey,
+                    allowed_ops: KeyOpMask::UNWRAP_AND_SEAL,
+                    max_uses: 4,
+                    expires_at_tick: 100,
+                },
+                key_len: ENCLAVE_KEY_LEN,
+            },
+            &mut ch,
+            &map,
+        )
+        .unwrap();
+
+    // Ingress bounce buffer is always zeroized before returning.
+    let req_raw = ch.request_buf_raw();
+    let mut i = 0;
+    while i < req_raw.len() {
+        assert_eq!(req_raw[i], 0);
+        i += 1;
+    }
+
+    let handle = match resp {
+        EnclaveResponse::Provisioned { handle } => handle,
+        _ => panic!("expected Provisioned"),
+    };
+    // Response wire payload contains only the serialized opaque handle.
+    let expected_wire = handle.to_bytes();
+    let resp_raw = ch.response_buf_raw();
+    let mut j = 0;
+    while j < ENCLAVE_HANDLE_WIRE_LEN {
+        assert_eq!(resp_raw[j], expected_wire[j]);
+        j += 1;
+    }
+    assert_eq!(
+        EnclaveKeyHandle::from_bytes(&resp_raw[..ENCLAVE_HANDLE_WIRE_LEN]),
+        Ok(handle)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(34)]
+fn kani_enclave_teardown_zeroizes_and_blocks_handle() {
+    let mut map = VsmMemoryMap::<1>::new();
+    let enclave_hpa: u64 = 0x7200_0000;
+    assert!(
+        map.register_frame(enclave_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+    let mut rt: VbsEnclaveRuntime<2, 1, 20, KaniPolicyCipher> =
+        VbsEnclaveRuntime::new(enclave_hpa, PAGE_SIZE, &map).unwrap();
+
+    let enc_a = rt.create_enclave([0x01; 32], &map).unwrap();
+    let enc_b = rt.create_enclave([0x02; 32], &map).unwrap();
+
+    let mut key_a = [0xD1; ENCLAVE_KEY_LEN];
+    let handle_a = rt
+        .provision_key(
+            ProvisionParams {
+                enclave_id: enc_a,
+                secret_class: SecretClass::SshFido2Token,
+                allowed_ops: KeyOpMask::SIGN_ONLY,
+                max_uses: 2,
+                expires_at_tick: 50,
+            },
+            &mut key_a,
+            &map,
+        )
+        .unwrap();
+
+    assert_eq!(rt.teardown_enclave(enc_a, &map), Ok(1));
+    assert!(!rt.slot_is_active(handle_a.slot));
+    let stored_a = rt.slot_key_raw(handle_a.slot).unwrap();
+    let mut i = 0;
+    while i < ENCLAVE_KEY_LEN {
+        assert_eq!(stored_a[i], 0);
+        i += 1;
+    }
+    assert_eq!(
+        rt.revoke(enc_a, handle_a, SecretClass::SshFido2Token, &map),
+        Err(EnclaveError::EnclaveTerminated)
+    );
+    assert_eq!(rt.active_enclaves(), 1);
+    assert_ne!(enc_a, enc_b);
+    let _ = UnwrapChildPolicy {
+        allowed_ops: KeyOpMask::SEAL_ONLY,
+        max_uses: 1,
+        expires_at_tick: 10,
+    };
+}
+
+#[kani::proof]
+#[kani::unwind(34)]
+fn kani_enclave_revoke_zeroizes_and_rejects_replay() {
+    let mut map = VsmMemoryMap::<1>::new();
+    let enclave_hpa: u64 = 0x7300_0000;
+    assert!(
+        map.register_frame(enclave_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+    let mut rt: VbsEnclaveRuntime<1, 1, 20, KaniPolicyCipher> =
+        VbsEnclaveRuntime::new(enclave_hpa, PAGE_SIZE, &map).unwrap();
+
+    let enc = rt.create_enclave([0x44; 32], &map).unwrap();
+    let mut key = [kani::any::<u8>(); ENCLAVE_KEY_LEN];
+    let handle = rt
+        .provision_key(
+            ProvisionParams {
+                enclave_id: enc,
+                secret_class: SecretClass::SwapEphemeralKey,
+                allowed_ops: KeyOpMask::SEAL_ONLY,
+                max_uses: 2,
+                expires_at_tick: 50,
+            },
+            &mut key,
+            &map,
+        )
+        .unwrap();
+
+    assert!(
+        rt.revoke(enc, handle, SecretClass::SwapEphemeralKey, &map)
+            .is_ok()
+    );
+    assert!(!rt.slot_is_active(handle.slot));
+    let stored = rt.slot_key_raw(handle.slot).unwrap();
+    let mut i = 0;
+    while i < ENCLAVE_KEY_LEN {
+        assert_eq!(stored[i], 0);
+        i += 1;
+    }
+    assert_eq!(
+        rt.revoke(enc, handle, SecretClass::SwapEphemeralKey, &map),
+        Err(EnclaveError::InvalidHandle)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_lsa_guard_denies_introspection_and_unsigned_loads() {
+    let pki_byte: u8 = 0x5A;
+    let hash_byte: u8 = 0xC3;
+    let pki = [pki_byte; 32];
+    let hash = [hash_byte; 32];
+
+    let mut guard = LsaDaemonGuard::<2, 2>::new();
+    let protected_pid: u32 = 42;
+    assert!(guard.protect_daemon(protected_pid, pki).is_ok());
+
+    let caller_pid: u32 = kani::any();
+    let op = any_introspection_op();
+    let introspect = guard.check_introspection(caller_pid, protected_pid, op);
+    if caller_pid != protected_pid {
+        assert_eq!(introspect, Err(LsaGuardError::IntrospectionDenied));
+    } else {
+        assert_eq!(introspect, Ok(()));
+    }
+
+    let kind = any_load_kind();
+    let status = any_sig_status();
+    let keyring = any_keyring();
+    let signer_byte: u8 = kani::any();
+    let verdict_hash_byte: u8 = kani::any();
+    let has_sig: bool = kani::any();
+    let v = KaniStubVerifier {
+        verdict: SigVerification {
+            status,
+            keyring,
+            signer_digest: [signer_byte; 32],
+            image_sha256: [verdict_hash_byte; 32],
+        },
+    };
+    let sig: &[u8] = if has_sig { b"s" } else { b"" };
+    let res = guard.check_load(protected_pid, kind, &hash, sig, &v);
+
+    if kind == LoadKind::LdPreload {
+        assert_eq!(res, Err(LsaGuardError::LdPreloadDenied));
+    } else if !has_sig || status != SigStatus::Valid || verdict_hash_byte != hash_byte {
+        assert!(res.is_err());
+    } else if keyring != KeyringOrigin::SproutSbctl || signer_byte != pki_byte {
+        assert_eq!(res, Err(LsaGuardError::UntrustedSigner));
+    } else {
+        assert_eq!(res, Ok(()));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_lsa_guard_mseal_monotonic_and_denies_mutations() {
+    let mut guard = LsaDaemonGuard::<1, 1>::new();
+    let pid: u32 = 9;
+    assert!(guard.protect_daemon(pid, [0x77; 32]).is_ok());
+
+    let seal_start: u64 = 0x0040_0000;
+    let seal_len: u64 = PAGE_SIZE * 2;
+    assert!(guard.seal_region(pid, seal_start, seal_len).is_ok());
+    assert!(guard.is_range_sealed(pid, seal_start, PAGE_SIZE));
+
+    // Re-sealing the same region stays sealed (idempotent monotonic latch).
+    assert!(guard.seal_region(pid, seal_start, seal_len).is_ok());
+    assert!(guard.is_range_sealed(pid, seal_start, seal_len));
+
+    let page_off = (kani::any::<u8>() & 3) as u64;
+    let addr = seal_start + page_off * PAGE_SIZE;
+    let op = any_mem_mutation_op();
+    let res = guard.check_mem_mutation(pid, addr, PAGE_SIZE, op);
+    if page_off < 2 {
+        assert_eq!(res, Err(LsaGuardError::MemorySealed));
+    } else {
+        assert_eq!(res, Ok(()));
+    }
+
+    let prot = ProtFlags {
+        read: kani::any(),
+        write: kani::any(),
+        exec: kani::any(),
+    };
+    let mp = guard.check_mprotect(pid, addr, PAGE_SIZE, prot);
+    if page_off < 2 {
+        assert_eq!(mp, Err(LsaGuardError::MemorySealed));
+    } else if prot.write && prot.exec {
+        assert_eq!(mp, Err(LsaGuardError::WxTransitionDenied));
+    } else {
+        assert_eq!(mp, Ok(()));
+    }
+    assert!(guard.invariants_hold());
 }
