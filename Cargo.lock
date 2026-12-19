@@ -704,6 +704,13 @@ name = "libkernel-bpf"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-bpf-jit"
+version = "0.1.0"
+dependencies = [
+ "libkernel-bpf",
+]
+
+[[package]]
 name = "libkernel-core"
 version = "0.2.2"
 dependencies = [

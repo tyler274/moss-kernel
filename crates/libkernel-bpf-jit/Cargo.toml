@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-bpf-jit"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std eBPF JIT compiler (x86_64 Zen 5 and multi-arch scaffolds) with OpenBSD-style W^X policy for Moss"
+license = "MIT"
+
+[dependencies]
+libkernel-bpf = { path = "../libkernel-bpf" }
+
+[lints]
+workspace = true

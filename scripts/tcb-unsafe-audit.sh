@@ -7,6 +7,7 @@ cd "${REPO_ROOT}"
 
 PURE_SAFE_CRATES=(
     "crates/libkernel-bpf"
+    "crates/libkernel-bpf-jit"
     "crates/libkernel-cpu"
     "crates/libkernel-fs-ext4"
     "crates/libkernel-fs-fat32"
