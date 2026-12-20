@@ -244,6 +244,75 @@ pub enum OneShotTimerMode {
     LegacyApicOneShot,
 }
 
+/// Strategy selected for user/kernel copy loops from `FSRM` / `ERMS` CPUID bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyStrategy {
+    /// Fast Short `REP MOVSB` (`FSRM`): use `REP MOVSB` for any length.
+    FsrmRepMovsb,
+    /// Enhanced `REP MOVSB` (`ERMS` without `FSRM`): use `REP MOVSB` at or above `min_len`.
+    ErmsRepMovsb {
+        /// Minimum remaining length in bytes.
+        min_len: usize,
+    },
+    /// Portable scalar byte loop fallback.
+    ByteLoop,
+}
+
+/// Strategy selected for 64-byte cache-line zeroing from `CLZERO` CPUID gating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroLineStrategy {
+    /// AMD `CLZERO` + `SFENCE` (requires `CLFLUSH == 64`).
+    Clzero64B,
+    /// Portable scalar zero-fill fallback.
+    ScalarFill,
+}
+
+/// Strategy selected for reading/writing user `FS` base (`TLS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsBaseStrategy {
+    /// Unprivileged `RDFSBASE`/`WRFSBASE` (requires `CR4.FSGSBASE`).
+    FsGsBase,
+    /// `RDMSR`/`WRMSR` on `IA32_FS_BASE` fallback.
+    MsrFsBase,
+}
+
+/// Strategy selected for hardware entropy acquisition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntropyStrategy {
+    /// Conditioned `RDSEED` (`CPUID.07H.0:EBX[18]`).
+    Rdseed,
+    /// `RDRAND` (`CPUID.01H:ECX[30]`) fallback when `RDSEED` is absent.
+    Rdrand,
+    /// Software/TSC entropy fallback when neither instruction is advertised.
+    Fallback,
+}
+
+/// Strategy selected for cross-PCID non-global TLB invalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlbFlushStrategy {
+    /// `INVPCID` type 3 (all non-global entries across all PCIDs).
+    InvpcidAllNonGlobal,
+    /// Full `CR3` reload fallback.
+    Cr3Reload,
+}
+
+/// Unified pure-safe Zen 5 CPUID feature/fallback plan (`DAB-332`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zen5FallbackPlan {
+    /// User-copy instruction strategy (`FSRM` -> `ERMS` -> byte loop).
+    pub copy: CopyStrategy,
+    /// 64-byte cache-line zeroing strategy (`CLZERO` -> scalar fill).
+    pub zero_line: ZeroLineStrategy,
+    /// User TLS `FS` base access strategy (`FSGSBASE` -> `IA32_FS_BASE` MSR).
+    pub tls_base: TlsBaseStrategy,
+    /// Hardware entropy instruction strategy (`RDSEED` -> `RDRAND` -> fallback).
+    pub entropy: EntropyStrategy,
+    /// Non-global TLB invalidation strategy (`INVPCID` -> `CR3` reload).
+    pub tlb_flush: TlbFlushStrategy,
+    /// Whether `CR4.PCIDE` may be safely enabled (`PCID && INVPCID`).
+    pub pcide_enabled: bool,
+}
+
 /// Decoded x86_64 CPU feature set and XSAVE geometry.
 #[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -651,6 +720,62 @@ impl CpuFeatures {
         }
     }
 
+    /// Computes the pure-safe Zen 5 feature/fallback execution plan covering
+    /// `CLZERO`, `ERMS`, `FSRM`, `PCID`, `FSGSBASE`, and `RDSEED` (`DAB-332`).
+    pub const fn zen5_fallback_plan(&self) -> Zen5FallbackPlan {
+        let copy = if self.flags.contains(CpuFeatureFlags::FSRM) {
+            CopyStrategy::FsrmRepMovsb
+        } else if self.flags.contains(CpuFeatureFlags::ERMS) {
+            CopyStrategy::ErmsRepMovsb {
+                min_len: ERMS_REP_MOVSB_MIN_LEN,
+            }
+        } else {
+            CopyStrategy::ByteLoop
+        };
+        let zero_line = if self.flags.contains(CpuFeatureFlags::CLZERO) && self.clflush_size == 64 {
+            ZeroLineStrategy::Clzero64B
+        } else {
+            ZeroLineStrategy::ScalarFill
+        };
+        let tls_base = if self.flags.contains(CpuFeatureFlags::FSGSBASE) {
+            TlsBaseStrategy::FsGsBase
+        } else {
+            TlsBaseStrategy::MsrFsBase
+        };
+        let entropy = if self.flags.contains(CpuFeatureFlags::RDSEED) {
+            EntropyStrategy::Rdseed
+        } else if self.flags.contains(CpuFeatureFlags::RDRAND) {
+            EntropyStrategy::Rdrand
+        } else {
+            EntropyStrategy::Fallback
+        };
+        let tlb_flush = if self.flags.contains(CpuFeatureFlags::INVPCID) {
+            TlbFlushStrategy::InvpcidAllNonGlobal
+        } else {
+            TlbFlushStrategy::Cr3Reload
+        };
+        Zen5FallbackPlan {
+            copy,
+            zero_line,
+            tls_base,
+            entropy,
+            tlb_flush,
+            pcide_enabled: self.pcid_usable(),
+        }
+    }
+
+    /// Returns `true` when all Zen 5 baseline acceleration features
+    /// (`CLZERO`, `ERMS`, `FSRM`, `PCID`, `INVPCID`, `FSGSBASE`, `RDSEED`) are active.
+    #[inline]
+    pub const fn supports_zen5_baseline(&self) -> bool {
+        self.flags.contains(CpuFeatureFlags::CLZERO)
+            && self.flags.contains(CpuFeatureFlags::ERMS)
+            && self.flags.contains(CpuFeatureFlags::FSRM)
+            && self.pcid_usable()
+            && self.flags.contains(CpuFeatureFlags::FSGSBASE)
+            && self.flags.contains(CpuFeatureFlags::RDSEED)
+    }
+
     /// Returns `true` when `IA32_PQR_ASSOC` (`0x0C8F`) enforcement (`PQE`) is
     /// backed by hardware `CAT_L3` or `MBA`.
     #[inline]
@@ -930,6 +1055,70 @@ mod tests {
         assert_eq!(f_no_pqe.encode_pqr_assoc(1, 1), None);
         assert_eq!(f_no_pqe.sanitize_cat_l3_mask(0xF), None);
     }
+
+    #[test]
+    fn zen5_fallback_plan_degrades_cleanly_across_profiles() {
+        // Full Zen 5 baseline (with PCID).
+        let mut raw = zen5_raw();
+        raw.leaf1_ecx |= 1 << 17;
+        let full = CpuFeatures::from_cpuid_raw(raw);
+        assert!(full.supports_zen5_baseline());
+        assert_eq!(
+            full.zen5_fallback_plan(),
+            Zen5FallbackPlan {
+                copy: CopyStrategy::FsrmRepMovsb,
+                zero_line: ZeroLineStrategy::Clzero64B,
+                tls_base: TlsBaseStrategy::FsGsBase,
+                entropy: EntropyStrategy::Rdseed,
+                tlb_flush: TlbFlushStrategy::InvpcidAllNonGlobal,
+                pcide_enabled: true,
+            }
+        );
+
+        // Partial CPU: ERMS without FSRM, RDRAND without RDSEED, PCID without INVPCID,
+        // and CLZERO with non-64B cache line.
+        let mut partial = raw;
+        partial.leaf7_0_edx &= !(1 << 4); // drop FSRM
+        partial.leaf7_0_ebx &= !(1 << 18); // drop RDSEED
+        partial.leaf7_0_ebx &= !(1 << 10); // drop INVPCID
+        partial.leaf1_ebx = 4 << 8; // 32B CLFLUSH disables CLZERO
+        let partial_f = CpuFeatures::from_cpuid_raw(partial);
+        assert!(!partial_f.supports_zen5_baseline());
+        assert_eq!(
+            partial_f.zen5_fallback_plan(),
+            Zen5FallbackPlan {
+                copy: CopyStrategy::ErmsRepMovsb {
+                    min_len: ERMS_REP_MOVSB_MIN_LEN,
+                },
+                zero_line: ZeroLineStrategy::ScalarFill,
+                tls_base: TlsBaseStrategy::FsGsBase,
+                entropy: EntropyStrategy::Rdrand,
+                tlb_flush: TlbFlushStrategy::Cr3Reload,
+                pcide_enabled: false,
+            }
+        );
+
+        // Minimal legacy CPU (`max_leaf = 1`, no RDRAND, no ext 0x8000_0008).
+        let minimal = CpuFeatures::from_cpuid_raw(CpuidRaw {
+            max_leaf: 1,
+            max_ext_leaf: 0x8000_0001,
+            leaf1_ebx: 8 << 8,
+            leaf1_edx: 1 << 26, // SSE2 only
+            ..CpuidRaw::default()
+        });
+        assert!(!minimal.supports_zen5_baseline());
+        assert_eq!(
+            minimal.zen5_fallback_plan(),
+            Zen5FallbackPlan {
+                copy: CopyStrategy::ByteLoop,
+                zero_line: ZeroLineStrategy::ScalarFill,
+                tls_base: TlsBaseStrategy::MsrFsBase,
+                entropy: EntropyStrategy::Fallback,
+                tlb_flush: TlbFlushStrategy::Cr3Reload,
+                pcide_enabled: false,
+            }
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -1100,6 +1289,70 @@ mod kani_proofs {
                 let s = cbm >> cbm.trailing_zeros();
                 assert_eq!(s & s.wrapping_add(1), 0);
             }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_zen5_fallback_plan_never_selects_absent_feature() {
+        let raw = any_cpuid_raw();
+        let f = CpuFeatures::from_cpuid_raw(raw);
+        let plan = f.zen5_fallback_plan();
+
+        match plan.copy {
+            CopyStrategy::FsrmRepMovsb => {
+                assert!(f.flags.contains(CpuFeatureFlags::FSRM));
+            }
+            CopyStrategy::ErmsRepMovsb { min_len } => {
+                assert!(!f.flags.contains(CpuFeatureFlags::FSRM));
+                assert!(f.flags.contains(CpuFeatureFlags::ERMS));
+                assert_eq!(min_len, ERMS_REP_MOVSB_MIN_LEN);
+            }
+            CopyStrategy::ByteLoop => {
+                assert!(!f.flags.contains(CpuFeatureFlags::FSRM));
+                assert!(!f.flags.contains(CpuFeatureFlags::ERMS));
+            }
+        }
+        match plan.zero_line {
+            ZeroLineStrategy::Clzero64B => {
+                assert!(f.flags.contains(CpuFeatureFlags::CLZERO));
+                assert_eq!(f.clflush_size, 64);
+            }
+            ZeroLineStrategy::ScalarFill => {
+                assert!(!f.flags.contains(CpuFeatureFlags::CLZERO) || f.clflush_size != 64);
+            }
+        }
+        match plan.tls_base {
+            TlsBaseStrategy::FsGsBase => {
+                assert!(f.flags.contains(CpuFeatureFlags::FSGSBASE));
+            }
+            TlsBaseStrategy::MsrFsBase => {
+                assert!(!f.flags.contains(CpuFeatureFlags::FSGSBASE));
+            }
+        }
+        match plan.entropy {
+            EntropyStrategy::Rdseed => {
+                assert!(f.flags.contains(CpuFeatureFlags::RDSEED));
+            }
+            EntropyStrategy::Rdrand => {
+                assert!(!f.flags.contains(CpuFeatureFlags::RDSEED));
+                assert!(f.flags.contains(CpuFeatureFlags::RDRAND));
+            }
+            EntropyStrategy::Fallback => {
+                assert!(!f.flags.contains(CpuFeatureFlags::RDSEED));
+                assert!(!f.flags.contains(CpuFeatureFlags::RDRAND));
+            }
+        }
+        match plan.tlb_flush {
+            TlbFlushStrategy::InvpcidAllNonGlobal => {
+                assert!(f.flags.contains(CpuFeatureFlags::INVPCID));
+            }
+            TlbFlushStrategy::Cr3Reload => {
+                assert!(!f.flags.contains(CpuFeatureFlags::INVPCID));
+            }
+        }
+        if plan.pcide_enabled {
+            assert!(f.flags.contains(CpuFeatureFlags::PCID));
+            assert!(f.flags.contains(CpuFeatureFlags::INVPCID));
         }
     }
 }

@@ -22,40 +22,21 @@ use alloc::boxed::Box;
 use core::{
     alloc::Layout,
     mem::{offset_of, size_of},
-    ptr, slice,
+    slice,
 };
 use libkernel::{
+    arm64_sigframe::{
+        FpsimdRecord, SIGCONTEXT_RESERVED_LEN, USER_PSTATE_MASK, is_valid_aligned_frame,
+        is_valid_user_pc as is_valid_user_pc_with_bounds, is_valid_user_range as is_user_range,
+        parse_fpsimd_context as parse_fpsimd_bytes, validate_sigreturn_pstate,
+        write_fpsimd_context as write_fpsimd_bytes,
+    },
     error::{KernelError, Result},
     memory::{PAGE_SIZE, address::UA},
 };
 
 const SS_ONSTACK: i32 = 1;
 const SS_DISABLE: i32 = 2;
-
-/// Linux AArch64 `FPSIMD_MAGIC` identifier for `struct fpsimd_context`.
-const FPSIMD_MAGIC: u32 = 0x4650_8001;
-const SIGCONTEXT_RESERVED_LEN: usize = 4096;
-
-// AArch64 SPSR_EL1 / PSTATE bit definitions (ARMv8-A C5.2.18).
-const PSR_MODE_MASK: u64 = 0x0000_000f;
-const PSR_MODE32_BIT: u64 = 0x0000_0010;
-const PSR_DAIF_MASK: u64 = 0x0000_03c0;
-const PSR_BTYPE_MASK: u64 = 0x0000_0c00;
-const PSR_SSBS_BIT: u64 = 0x0000_1000;
-const PSR_IL_BIT: u64 = 0x0010_0000;
-const PSR_PAN_BIT: u64 = 0x0040_0000;
-const PSR_UAO_BIT: u64 = 0x0080_0000;
-const PSR_DIT_BIT: u64 = 0x0100_0000;
-const PSR_TCO_BIT: u64 = 0x0200_0000;
-const PSR_NZCV_MASK: u64 = 0xf000_0000;
-
-/// Bits that must remain zero for AArch64 EL0t `pstate` on `rt_sigreturn`.
-const PSTATE_FORBIDDEN_MASK: u64 =
-    PSR_MODE_MASK | PSR_MODE32_BIT | PSR_DAIF_MASK | PSR_IL_BIT | PSR_PAN_BIT | PSR_UAO_BIT;
-
-/// User-modifiable/preserved `pstate` bits permitted across signal transitions.
-const USER_PSTATE_MASK: u64 =
-    PSR_NZCV_MASK | PSR_TCO_BIT | PSR_DIT_BIT | PSR_SSBS_BIT | PSR_BTYPE_MASK;
 
 /// Linux 64-bit `siginfo_t` (128 bytes).
 ///
@@ -215,85 +196,51 @@ fn frame_as_bytes_mut(frame: &mut RtSigFrame) -> &mut [u8] {
 }
 
 fn write_fpsimd_context(reserved: &mut [u8; SIGCONTEXT_RESERVED_LEN], fpsimd: &FpSimdState) {
-    let record = FpsimdContext {
-        head: Aarch64Ctx {
-            magic: FPSIMD_MAGIC,
-            size: size_of::<FpsimdContext>() as u32,
+    write_fpsimd_bytes(
+        reserved,
+        &FpsimdRecord {
+            fpsr: fpsimd.fpsr,
+            fpcr: fpsimd.fpcr,
+            vregs: fpsimd.q,
         },
-        fpsr: fpsimd.fpsr,
-        fpcr: fpsimd.fpcr,
-        vregs: fpsimd.q,
-    };
-    let end = Aarch64Ctx { magic: 0, size: 0 };
-    // SAFETY: Both `record` and `end` fit within `SIGCONTEXT_RESERVED_LEN` (528 + 8 <= 4096)
-    // and `reserved` is 16-byte aligned within `LinuxSigContext`.
-    unsafe {
-        ptr::write_unaligned(reserved.as_mut_ptr().cast::<FpsimdContext>(), record);
-        ptr::write_unaligned(
-            reserved
-                .as_mut_ptr()
-                .add(size_of::<FpsimdContext>())
-                .cast::<Aarch64Ctx>(),
-            end,
-        );
-    }
+    );
 }
 
 fn parse_fpsimd_context(
     reserved: &[u8; SIGCONTEXT_RESERVED_LEN],
     fallback: &FpSimdState,
 ) -> Result<FpSimdState> {
-    let mut offset = 0usize;
-    while offset + size_of::<Aarch64Ctx>() <= reserved.len() {
-        // SAFETY: Loop guard ensures at least `size_of::<Aarch64Ctx>()` bytes remain.
-        let head =
-            unsafe { ptr::read_unaligned(reserved.as_ptr().add(offset).cast::<Aarch64Ctx>()) };
-        let size = head.size as usize;
-        if head.magic == 0 {
-            if size != 0 {
-                return Err(KernelError::Fault);
-            }
-            return Ok(*fallback);
-        }
-        if size < size_of::<Aarch64Ctx>()
-            || !size.is_multiple_of(16)
-            || offset
-                .checked_add(size)
-                .is_none_or(|end| end > reserved.len())
-        {
-            return Err(KernelError::Fault);
-        }
-        if head.magic == FPSIMD_MAGIC {
-            if size != size_of::<FpsimdContext>() {
-                return Err(KernelError::Fault);
-            }
-            // SAFETY: `offset + size <= reserved.len()` and `size == size_of::<FpsimdContext>()`.
-            let fp = unsafe {
-                ptr::read_unaligned(reserved.as_ptr().add(offset).cast::<FpsimdContext>())
-            };
-            return Ok(FpSimdState {
-                q: fp.vregs,
-                fpcr: fp.fpcr,
-                fpsr: fp.fpsr,
-                reserved: 0,
-            });
-        }
-        offset += size;
+    match parse_fpsimd_bytes(reserved).map_err(|_| KernelError::Fault)? {
+        Some(fp) => Ok(FpSimdState {
+            q: fp.vregs,
+            fpcr: fp.fpcr,
+            fpsr: fp.fpsr,
+            reserved: 0,
+        }),
+        None => Ok(*fallback),
     }
-    Err(KernelError::Fault)
 }
 
 fn is_valid_user_pc(pc: u64) -> bool {
     let vdso_start = VDSO_BASE.value() as u64;
     let vdso_end = vdso_start + PAGE_SIZE as u64;
-    (pc as usize) < USER_VA_LIMIT || (pc >= vdso_start && pc < vdso_end)
+    is_valid_user_pc_with_bounds(pc, USER_VA_LIMIT, vdso_start, vdso_end)
 }
 
 fn is_valid_user_range(addr: usize, len: usize) -> bool {
-    addr != 0
-        && addr
-            .checked_add(len)
-            .is_some_and(|end| end <= USER_VA_LIMIT)
+    is_user_range(addr, len, USER_VA_LIMIT)
+}
+
+fn rollback_alt_stack(task: &crate::process::Task, prev: UA) {
+    if prev.is_null() {
+        return;
+    }
+    let mut signals = task.process.signals.lock_save_irq();
+    if let Some(alt_stack) = signals.alt_stack.as_mut()
+        && (prev == alt_stack.range().end_address() || alt_stack.range().contains_address(prev))
+    {
+        alt_stack.restore_alt_stack(prev);
+    }
 }
 
 /// Delivers signal `id` to userspace handler `sa`, passing `siginfo_t` in `x1`
@@ -320,10 +267,6 @@ pub async fn do_signal(
 
     let (uc_stack, frame_va, alt_stack_prev_addr): (LinuxStackT, usize, UA) = {
         let mut signals = task.process.signals.lock_save_irq();
-
-        if sa.flags.contains(SigActionFlags::SA_RESETHAND) {
-            signals.reset_to_default(id);
-        }
 
         let current_sp = saved_state.sp_el0 as usize;
         if let Some(alt_stack) = signals.alt_stack.as_mut() {
@@ -363,16 +306,17 @@ pub async fn do_signal(
     };
 
     if !is_valid_user_range(frame_va, size_of::<RtSigFrame>()) {
+        rollback_alt_stack(task, alt_stack_prev_addr);
         return Err(KernelError::Fault);
     }
 
-    // Apply handler signal mask: block `sa.mask` (and `id` itself unless `SA_NODEFER`).
+    // Compute handler signal mask: block `sa.mask` (and `id` itself unless `SA_NODEFER`).
+    // Commit `sig_mask` and `SA_RESETHAND` only after copying the frame to userspace.
     let mut new_mask = old_sigmask.union(sa.mask);
     if !sa.flags.contains(SigActionFlags::SA_NODEFER) {
         new_mask.insert(id.into());
     }
     new_mask.remove(SigSet::UNMASKABLE_SIGNALS);
-    task.sig_mask.store(new_mask);
 
     let mut frame = boxed_zeroed_frame();
     frame.info.si_signo = id.user_id() as i32;
@@ -401,7 +345,15 @@ pub async fn do_signal(
     frame.saved_tpid_el0 = saved_state.tpid_el0;
     frame.alt_stack_prev_addr = alt_stack_prev_addr;
 
-    copy_to_user_slice(frame_as_bytes(&frame), UA::from_value(frame_va)).await?;
+    if let Err(err) = copy_to_user_slice(frame_as_bytes(&frame), UA::from_value(frame_va)).await {
+        rollback_alt_stack(task, alt_stack_prev_addr);
+        return Err(err);
+    }
+
+    task.sig_mask.store(new_mask);
+    if sa.flags.contains(SigActionFlags::SA_RESETHAND) {
+        task.process.signals.lock_save_irq().reset_to_default(id);
+    }
 
     // Use the provided restorer trampoline, or the vDSO restorer if none.
     let restorer = sa
@@ -427,7 +379,7 @@ pub async fn do_signal_return(ctx: ProcessCtx) -> Result<ExceptionState> {
     let task = ctx.task();
     let frame_va = task.ctx.user().sp_el0 as usize;
 
-    if !is_valid_user_range(frame_va, size_of::<RtSigFrame>()) {
+    if !is_valid_aligned_frame(frame_va, size_of::<RtSigFrame>(), USER_VA_LIMIT) {
         return Err(KernelError::Fault);
     }
 
@@ -444,10 +396,7 @@ pub async fn do_signal_return(ctx: ProcessCtx) -> Result<ExceptionState> {
     }
     // Fail closed on any attempt to escalate out of EL0t, switch to AArch32,
     // mask interrupts/debug exceptions, or set illegal/privileged state bits.
-    if (mctx.pstate & PSTATE_FORBIDDEN_MASK) != 0 {
-        return Err(KernelError::Fault);
-    }
-    let restored_spsr = mctx.pstate & USER_PSTATE_MASK;
+    let restored_spsr = validate_sigreturn_pstate(mctx.pstate).map_err(|_| KernelError::Fault)?;
 
     let restored_fpsimd = parse_fpsimd_context(&mctx.__reserved, &task.ctx.user().fpsimd)?;
 
@@ -455,15 +404,7 @@ pub async fn do_signal_return(ctx: ProcessCtx) -> Result<ExceptionState> {
     restored_mask.remove(SigSet::UNMASKABLE_SIGNALS);
     task.sig_mask.store(restored_mask);
 
-    if !sig_frame.alt_stack_prev_addr.is_null() {
-        let mut signals = task.process.signals.lock_save_irq();
-        if let Some(alt_stack) = signals.alt_stack.as_mut() {
-            let prev = sig_frame.alt_stack_prev_addr;
-            if prev == alt_stack.range().end_address() || alt_stack.range().contains_address(prev) {
-                alt_stack.restore_alt_stack(prev);
-            }
-        }
-    }
+    rollback_alt_stack(task, sig_frame.alt_stack_prev_addr);
 
     Ok(ExceptionState {
         x: mctx.regs,

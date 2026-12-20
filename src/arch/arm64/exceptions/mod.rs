@@ -196,35 +196,16 @@ extern "C" fn el1_serror_spx(state: &mut ExceptionState) {
     default_handler(state);
 }
 
+use libkernel::arm64_sigframe::fpsr_to_fpe_code;
+
 // Linux `si_code` values for synchronous EL0 faults.
 const ILL_ILLOPC: i32 = 1;
 const ILL_PRVOPC: i32 = 5;
-const FPE_FLTDIV: i32 = 3;
-const FPE_FLTOVF: i32 = 4;
-const FPE_FLTUND: i32 = 5;
-const FPE_FLTRES: i32 = 6;
-const FPE_FLTINV: i32 = 7;
 const BUS_ADRALN: i32 = 1;
 const BUS_ADRERR: i32 = 2;
 const TRAP_BRKPT: i32 = 1;
 const TRAP_TRACE: i32 = 2;
 const TRAP_HWBKPT: i32 = 4;
-
-fn fpsr_to_fpe_code(fpsr: u32) -> i32 {
-    if fpsr & (1 << 0) != 0 || fpsr & (1 << 7) != 0 {
-        FPE_FLTINV
-    } else if fpsr & (1 << 1) != 0 {
-        FPE_FLTDIV
-    } else if fpsr & (1 << 2) != 0 {
-        FPE_FLTOVF
-    } else if fpsr & (1 << 3) != 0 {
-        FPE_FLTUND
-    } else if fpsr & (1 << 4) != 0 {
-        FPE_FLTRES
-    } else {
-        FPE_FLTINV
-    }
-}
 
 #[unsafe(no_mangle)]
 #[deny(clippy::undocumented_unsafe_blocks)]

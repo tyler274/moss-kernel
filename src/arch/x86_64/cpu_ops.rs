@@ -543,6 +543,7 @@ pub fn self_test_cpu_features() {
     struct Line([u8; 64]);
 
     let f = cpu_features();
+    let plan = f.zen5_fallback_plan();
     let cr4 = active_cr4_features();
     let on = |b: bool| if b { "on" } else { "off" };
 
@@ -601,7 +602,8 @@ pub fn self_test_cpu_features() {
     log::info!(
         "x86_64 CPU features: SMEP={} SMAP={} UMIP={} FSGSBASE={} PCIDE={} INVPCID={invpcid} \
          CLZERO={clzero} RDSEED={rdseed} MOVDIRI={movdiri} MOVDIR64B={movdir64b} \
-         copy_user rep-movsb-min={:?} CAT_L3={} MBA={}",
+         copy_user rep-movsb-min={:?} CAT_L3={} MBA={} \
+         plan=(copy={:?} zero={:?} tls={:?} entropy={:?} tlb={:?} zen5_base={})",
         on((cr4 & CR4_SMEP) != 0),
         on((cr4 & CR4_SMAP) != 0),
         on((cr4 & CR4_UMIP) != 0),
@@ -610,6 +612,12 @@ pub fn self_test_cpu_features() {
         f.rep_movsb_min_len(),
         on(f.flags.contains(CpuFeatureFlags::CAT_L3)),
         on(f.flags.contains(CpuFeatureFlags::MBA)),
+        plan.copy,
+        plan.zero_line,
+        plan.tls_base,
+        plan.entropy,
+        plan.tlb_flush,
+        on(f.supports_zen5_baseline()),
     );
 }
 
@@ -870,13 +878,20 @@ pub fn enable_cpu_features(cpu_id: usize) {
     if cpu_id == 0 {
         // Every CPU programs the same BSP-probed bits, so the BSP publishes
         // them once for the runtime fast paths.
+        let plan = features.zen5_fallback_plan();
         ACTIVE_CR4_FEATURES.store(cr4_features, Ordering::Relaxed);
         CLZERO_ACTIVE.store(
-            features.flags.contains(CpuFeatureFlags::CLZERO),
+            matches!(
+                plan.zero_line,
+                libkernel::cpu_features::ZeroLineStrategy::Clzero64B
+            ),
             Ordering::Relaxed,
         );
         INVPCID_ACTIVE.store(
-            features.flags.contains(CpuFeatureFlags::INVPCID),
+            matches!(
+                plan.tlb_flush,
+                libkernel::cpu_features::TlbFlushStrategy::InvpcidAllNonGlobal
+            ),
             Ordering::Relaxed,
         );
         __x86_64_uaccess_smap.store(u8::from((cr4_features & CR4_SMAP) != 0), Ordering::Relaxed);
