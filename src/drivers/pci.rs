@@ -1,6 +1,8 @@
 //! x86_64 PCIe root complex enumeration, ACPI `MCFG` ECAM + Port-I/O fallback,
-//! 32/64-bit BAR decoding & assignment, PAT `WC`/`UC` MMIO mapping, and
-//! MSI/MSI-X interrupt wiring.
+//! recursive multi-level switch fabric traversal, 32/64-bit BAR decoding &
+//! assignment, PAT `WC`/`UC` MMIO mapping, and MSI/MSI-X interrupt wiring.
+
+pub mod switch;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -45,8 +47,9 @@ static PCI_PROBED: AtomicBool = AtomicBool::new(false);
 /// Simple bump allocator for unassigned 32-bit PCI MMIO windows when QEMU PVH /
 /// coreboot-free direct-kernel boot leaves bridges or BARs unconfigured.
 static NEXT_MMIO32_PHYS: SpinLock<u64> = SpinLock::new(0xD000_0000);
-/// Highest already-assigned PCI bus number when assigning downstream bridges.
-static NEXT_FREE_BUS: SpinLock<u8> = SpinLock::new(1);
+/// Next unassigned PCI bus number when auto-assigning unconfigured bridges.
+/// `None` once bus `255` has been handed out.
+static NEXT_FREE_BUS: SpinLock<Option<u8>> = SpinLock::new(Some(1));
 
 /// Decoded PCIe endpoint / bridge descriptor.
 #[derive(Clone, Debug)]
@@ -62,6 +65,10 @@ pub struct PciDevice {
     pub bars: [Option<PciBar>; 6],
     pub msi_cap_offset: Option<u8>,
     pub msix_cap_offset: Option<u8>,
+    pub pcie_cap_offset: Option<u8>,
+    pub aer_cap_offset: Option<u16>,
+    pub aspm_mode: Option<switch::AspmMode>,
+    pub bridge_header: Option<switch::Type1BridgeHeader>,
 }
 
 /// Active MSI or MSI-X interrupt binding for a PCIe device.
@@ -222,10 +229,69 @@ fn map_ecam_segments() {
     }
 }
 
-fn find_capabilities(bdf: PciBdf, cap_ptr_off: u16) -> (Option<u8>, Option<u8>) {
+fn ensure_ecam_bus_mapped(segment: u16, bus: u8) {
+    let target_seg = {
+        let mapped = ECAM_WINDOWS.lock_save_irq();
+        if mapped.iter().any(|w| {
+            w.segment.segment == segment && w.segment.start_bus <= bus && bus <= w.segment.end_bus
+        }) {
+            return;
+        }
+        acpi::tables()
+            .ecam_segments()
+            .iter()
+            .copied()
+            .find(|s| s.segment == segment && s.start_bus <= bus && bus <= s.end_bus)
+    };
+
+    let Some(seg) = target_seg else {
+        return;
+    };
+    let bus_offset = (bus - seg.start_bus) as u64;
+    let Some(bus_phys) = seg.base_phys.checked_add(bus_offset * 256 * 4096) else {
+        return;
+    };
+    let map_bytes = 256 * 4096;
+    match map_mmio_region(PA::from_value(bus_phys as usize), map_bytes) {
+        Ok(window) => {
+            let mut mapped = ECAM_WINDOWS.lock_save_irq();
+            if mapped.iter().any(|w| {
+                w.segment.segment == segment
+                    && w.segment.start_bus <= bus
+                    && bus <= w.segment.end_bus
+            }) {
+                return;
+            }
+            let single = EcamSegment {
+                base_phys: bus_phys,
+                segment,
+                start_bus: bus,
+                end_bus: bus,
+            };
+            debug!(
+                "pcie: mapped extra MCFG ECAM seg={} bus={:02x} phys=0x{:x} -> va=0x{:x}",
+                segment,
+                bus,
+                bus_phys,
+                window.base().value()
+            );
+            mapped.push(MappedEcam {
+                segment: single,
+                window,
+            });
+        }
+        Err(e) => {
+            warn!(
+                "pcie: failed to map MCFG ECAM seg={segment} bus={bus:02x} phys=0x{bus_phys:x}: {e}"
+            );
+        }
+    }
+}
+
+fn find_capabilities(bdf: PciBdf, cap_ptr_off: u16) -> (Option<u8>, Option<u8>, Option<u8>) {
     let status = config_read16(bdf, PCI_STATUS_OFFSET);
     if (status & PCI_STATUS_CAP_LIST) == 0 {
-        return (None, None);
+        return (None, None, None);
     }
 
     let mut msi = None;
@@ -248,7 +314,11 @@ fn find_capabilities(bdf: PciBdf, cap_ptr_off: u16) -> (Option<u8>, Option<u8>) 
         visited += 1;
     }
 
-    (msi, msix)
+    let pcie = switch::find_pcie_cap_offset(status, config_read8(bdf, cap_ptr_off), |off| {
+        config_read8(bdf, off)
+    });
+
+    (msi, msix, pcie)
 }
 
 fn probe_and_decode_bars(bdf: PciBdf, bar_slots: usize) -> [Option<PciBar>; 6] {
@@ -327,7 +397,19 @@ fn probe_and_decode_bars(bdf: PciBdf, bar_slots: usize) -> [Option<PciBar>; 6] {
     bars
 }
 
-fn scan_bus(segment: u16, bus: u8, out: &mut Vec<PciDevice>) {
+#[allow(clippy::too_many_arguments)]
+fn scan_bus(
+    segment: u16,
+    bus: u8,
+    parent_range: switch::BusRange,
+    parent_mem: Option<switch::MmioWindow>,
+    parent_pref: Option<switch::MmioWindow>,
+    depth: u8,
+    planner: &mut switch::SwitchPlanner,
+    out: &mut Vec<PciDevice>,
+) {
+    let mut siblings = switch::SiblingTracker::new();
+
     for device in 0..32u8 {
         let bdf0 = PciBdf {
             segment,
@@ -359,16 +441,99 @@ fn scan_bus(segment: u16, bus: u8, out: &mut Vec<PciDevice>) {
             let prog_if = ((class_reg >> 8) & 0xFF) as u8;
             let subclass = ((class_reg >> 16) & 0xFF) as u8;
             let class_code = ((class_reg >> 24) & 0xFF) as u8;
-            let header_type = config_read8(bdf, 0x0E) & 0x7F;
+            let raw_header_type = config_read8(bdf, 0x0E);
+            let header_type = raw_header_type & switch::PCI_HEADER_TYPE_MASK;
             let irq_line = config_read8(bdf, 0x3C);
 
-            let bar_slots = if header_type == 0 { 6 } else { 2 };
-            let bars = probe_and_decode_bars(bdf, bar_slots);
-            let (msi_cap_offset, msix_cap_offset) = if header_type == 0 {
-                find_capabilities(bdf, 0x34)
+            let bar_slots = if header_type == switch::PCI_HEADER_TYPE_ENDPOINT {
+                6
             } else {
-                (None, None)
+                2
             };
+            let bars = probe_and_decode_bars(bdf, bar_slots);
+            let (msi_cap_offset, msix_cap_offset, pcie_cap_offset) = find_capabilities(bdf, 0x34);
+            let aspm_mode = pcie_cap_offset
+                .map(|off| switch::decode_link_control(config_read16(bdf, off as u16 + 0x10)).aspm);
+            let aer_cap_offset = pcie_cap_offset
+                .and_then(|_| switch::find_aer_cap_offset(|off| config_read32(bdf, off)));
+
+            let mut bridge_header = if switch::is_type1_bridge(raw_header_type) {
+                switch::decode_type1_bridge(
+                    raw_header_type,
+                    config_read32(bdf, switch::PCI_BUS_NUMBER_REG),
+                    config_read32(bdf, switch::PCI_MEM_BASE_LIMIT_REG),
+                    config_read32(bdf, switch::PCI_PREF_MEM_BASE_LIMIT_REG),
+                    config_read32(bdf, switch::PCI_PREF_BASE_UPPER32_REG),
+                    config_read32(bdf, switch::PCI_PREF_LIMIT_UPPER32_REG),
+                )
+            } else {
+                None
+            };
+
+            // Traverse PCI-to-PCI / PCIe Root and Switch Port bridges recursively.
+            let mut next_child_range = None;
+            if switch::is_pci_to_pci_bridge(raw_header_type, class_code, subclass)
+                && let Some(ref mut hdr) = bridge_header
+            {
+                if hdr.secondary_bus == 0 {
+                    let mut next_bus_guard = NEXT_FREE_BUS.lock_save_irq();
+                    if let Some(candidate) = *next_bus_guard
+                        && candidate > bus
+                        && candidate <= parent_range.subordinate
+                    {
+                        *next_bus_guard = candidate.checked_add(1);
+                        hdr.primary_bus = bus;
+                        hdr.secondary_bus = candidate;
+                        hdr.subordinate_bus = candidate;
+                        let bus_reg =
+                            (bus as u32) | ((candidate as u32) << 8) | ((candidate as u32) << 16);
+                        config_write32(bdf, switch::PCI_BUS_NUMBER_REG, bus_reg);
+                        config_write16(
+                            bdf,
+                            PCI_COMMAND_OFFSET,
+                            config_read16(bdf, PCI_COMMAND_OFFSET)
+                                | PCI_CMD_IO_SPACE
+                                | PCI_CMD_MEMORY_SPACE
+                                | PCI_CMD_BUS_MASTER,
+                        );
+                    }
+                }
+
+                match planner.validate_and_enter(
+                    bus,
+                    parent_range,
+                    parent_mem,
+                    parent_pref,
+                    depth,
+                    &mut siblings,
+                    hdr,
+                ) {
+                    Ok(child_range) => {
+                        if let Some(known) = switch::lookup_known_switch(vendor_id, device_id) {
+                            info!(
+                                "pcie: switch {:04x}:{:02x}:{:02x}.{} {} ({:04x}:{:04x}) buses={:02x}..={:02x} depth={}",
+                                segment,
+                                bus,
+                                device,
+                                function,
+                                known.name,
+                                vendor_id,
+                                device_id,
+                                child_range.secondary,
+                                child_range.subordinate,
+                                depth,
+                            );
+                        }
+                        next_child_range =
+                            Some((child_range, hdr.memory_window, hdr.prefetch_window));
+                    }
+                    Err(err) => {
+                        warn!(
+                            "pcie: skipping bridge {segment:04x}:{bus:02x}:{device:02x}.{function} ({vendor_id:04x}:{device_id:04x}): {err:?}"
+                        );
+                    }
+                }
+            }
 
             let dev = PciDevice {
                 bdf,
@@ -382,34 +547,25 @@ fn scan_bus(segment: u16, bus: u8, out: &mut Vec<PciDevice>) {
                 bars,
                 msi_cap_offset,
                 msix_cap_offset,
+                pcie_cap_offset,
+                aer_cap_offset,
+                aspm_mode,
+                bridge_header,
             };
             out.push(dev);
 
-            // Traverse PCI-to-PCI / PCIe Root Port bridges (`class=0x06, subclass=0x04`).
-            if header_type == 1 && class_code == 0x06 && subclass == 0x04 {
-                let mut bus_reg = config_read32(bdf, 0x18);
-                let mut sec_bus = ((bus_reg >> 8) & 0xFF) as u8;
-                if sec_bus == 0 {
-                    let mut next_bus = NEXT_FREE_BUS.lock_save_irq();
-                    if *next_bus <= bus {
-                        *next_bus = bus.saturating_add(1);
-                    }
-                    sec_bus = *next_bus;
-                    *next_bus = next_bus.saturating_add(1);
-                    bus_reg = (bus as u32) | ((sec_bus as u32) << 8) | ((sec_bus as u32) << 16);
-                    config_write32(bdf, 0x18, bus_reg);
-                    config_write16(
-                        bdf,
-                        PCI_COMMAND_OFFSET,
-                        config_read16(bdf, PCI_COMMAND_OFFSET)
-                            | PCI_CMD_IO_SPACE
-                            | PCI_CMD_MEMORY_SPACE
-                            | PCI_CMD_BUS_MASTER,
-                    );
-                }
-                if sec_bus > bus {
-                    scan_bus(segment, sec_bus, out);
-                }
+            if let Some((child_range, child_mem, child_pref)) = next_child_range {
+                ensure_ecam_bus_mapped(segment, child_range.secondary);
+                scan_bus(
+                    segment,
+                    child_range.secondary,
+                    child_range,
+                    child_mem,
+                    child_pref,
+                    depth.saturating_add(1),
+                    planner,
+                    out,
+                );
             }
         }
     }
@@ -444,27 +600,59 @@ pub fn probe_all(cmdline: &str) {
         return;
     }
 
-    // Reserve pre-assigned secondary bus numbers before assigning unassigned root ports.
+    // Reserve pre-assigned subordinate bus numbers across all functions on bus 0
+    // before assigning unconfigured root ports (e.g. multifunction 00:01.2).
     let mut max_preassigned = 0u8;
     for dev in 0..32u8 {
-        let bdf = PciBdf {
+        let bdf0 = PciBdf {
             segment: 0,
             bus: 0,
             device: dev,
             function: 0,
         };
-        let id = config_read32(bdf, 0x00);
-        if (id & 0xFFFF) != 0xFFFF && (config_read8(bdf, 0x0E) & 0x7F) == 1 {
-            let sub = ((config_read32(bdf, 0x18) >> 16) & 0xFF) as u8;
-            if sub > max_preassigned {
-                max_preassigned = sub;
+        let id0 = config_read32(bdf0, 0x00);
+        if (id0 & 0xFFFF) == 0xFFFF {
+            continue;
+        }
+        let max_fn = if (config_read8(bdf0, 0x0E) & 0x80) != 0 {
+            8
+        } else {
+            1
+        };
+        for function in 0..max_fn {
+            let bdf = PciBdf {
+                segment: 0,
+                bus: 0,
+                device: dev,
+                function,
+            };
+            let id = config_read32(bdf, 0x00);
+            if (id & 0xFFFF) != 0xFFFF && switch::is_type1_bridge(config_read8(bdf, 0x0E)) {
+                let sub = ((config_read32(bdf, switch::PCI_BUS_NUMBER_REG) >> 16) & 0xFF) as u8;
+                if sub > max_preassigned {
+                    max_preassigned = sub;
+                }
             }
         }
     }
-    *NEXT_FREE_BUS.lock_save_irq() = max_preassigned.saturating_add(1);
+    *NEXT_FREE_BUS.lock_save_irq() = max_preassigned.checked_add(1);
 
     let mut discovered = Vec::new();
-    scan_bus(0, 0, &mut discovered);
+    let mut planner = switch::SwitchPlanner::new(0, switch::DEFAULT_MAX_SWITCH_DEPTH);
+    let root_range = switch::BusRange {
+        secondary: 0,
+        subordinate: u8::MAX,
+    };
+    scan_bus(
+        0,
+        0,
+        root_range,
+        None,
+        None,
+        0,
+        &mut planner,
+        &mut discovered,
+    );
 
     for d in &discovered {
         let bar_desc = d.bars.iter().enumerate().find_map(|(i, b)| match b {
@@ -477,7 +665,7 @@ pub fn probe_all(cmdline: &str) {
             _ => None,
         });
         info!(
-            "pcie: {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}.{:02x}.{:02x} msi={:?} msix={:?} bar0={:?}",
+            "pcie: {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}.{:02x}.{:02x} msi={:?} msix={:?} pcie={:?} aer={:?} aspm={:?} bar0={:?}",
             d.bdf.segment,
             d.bdf.bus,
             d.bdf.device,
@@ -489,6 +677,9 @@ pub fn probe_all(cmdline: &str) {
             d.prog_if,
             d.msi_cap_offset,
             d.msix_cap_offset,
+            d.pcie_cap_offset,
+            d.aer_cap_offset,
+            d.aspm_mode,
             bar_desc,
         );
     }
