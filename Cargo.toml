@@ -162,6 +162,7 @@ bench = false
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
 libkernel-clone = { workspace = true }
+libkernel-dm-crypt = { path = "crates/libkernel-dm-crypt" }
 libkernel-epoll = { workspace = true }
 libkernel-fd-table = { workspace = true }
 libkernel-futex = { workspace = true }

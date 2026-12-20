@@ -250,3 +250,88 @@ fn kani_xfs_ag_headers_bounds_panic_free() {
     };
     assert!(XfsAgflHeader::parse_and_verify(&buf, &sb_v4, &agf_over).is_err());
 }
+
+#[kani::proof]
+fn kani_xfs_extent_decode_and_offset_overflow_free() {
+    let raw: [u8; 16] = kani::any();
+    let max_fsblocks: u64 = kani::any();
+    if let Ok(ext) = crate::xfs::decode_bmx_extent(&raw, max_fsblocks) {
+        assert!(ext.block_count > 0);
+        assert!(
+            ext.start_off
+                .checked_add(u64::from(ext.block_count))
+                .is_some()
+        );
+        assert!(ext.start_block + u64::from(ext.block_count) <= max_fsblocks);
+        assert!(crate::xfs::encode_bmx_extent(&ext) == raw);
+    }
+
+    let sb_v4 = XfsSuperblock {
+        version: 4,
+        version_num: 4,
+        block_size: 4096,
+        sector_size: 512,
+        inode_size: 512,
+        inopblock: 8,
+        dblocks: 1000,
+        rblocks: 0,
+        rextents: 0,
+        uuid: [0u8; 16],
+        meta_uuid: [0u8; 16],
+        root_ino: 128,
+        ag_blocks: 256,
+        ag_count: 4,
+        in_progress: false,
+        imax_pct: 25,
+        icount: 64,
+        ifree: 32,
+        fdblocks: 900,
+        frextents: 0,
+        features_incompat: 0,
+        features_ro_compat: 0,
+    };
+    let ino: u64 = kani::any();
+    if let Some(off) = crate::xfs::inode_to_byte_offset(&sb_v4, ino) {
+        assert!(off.is_multiple_of(u64::from(sb_v4.inode_size)));
+    }
+    let fsbno: u64 = kani::any();
+    if let Some(off) = crate::xfs::fsblock_to_byte_offset(&sb_v4, fsbno) {
+        assert!(off.is_multiple_of(u64::from(sb_v4.block_size)));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn kani_xfs_sf_dir_iter_panic_free() {
+    let fork: [u8; 16] = kani::any();
+    let has_ftype: bool = kani::any();
+    if let Ok(mut iter) = crate::xfs::SfDirIter::new(&fork, has_ftype) {
+        let mut steps = 0usize;
+        while steps < 4 {
+            if iter.next().is_none() {
+                break;
+            }
+            steps += 1;
+        }
+    }
+}
+
+#[kani::proof]
+fn kani_dm_ioctl_header_roundtrip_and_bounds() {
+    let mut buf = [0u8; crate::dm::DM_IOCTL_SIZE];
+    buf[12] = kani::any();
+    buf[13] = kani::any();
+    buf[16] = kani::any();
+    buf[17] = kani::any();
+    buf[28] = kani::any();
+    if let Ok(hdr) = crate::dm::DmIoctlHeader::decode(&buf) {
+        assert!(hdr.data_size >= crate::dm::DM_IOCTL_SIZE as u32);
+        assert!(
+            hdr.data_start == 0
+                || (hdr.data_start >= crate::dm::DM_IOCTL_SIZE as u32
+                    && hdr.data_start <= hdr.data_size)
+        );
+        let mut out = [0u8; crate::dm::DM_IOCTL_SIZE];
+        assert!(hdr.encode(&mut out).is_ok());
+    }
+}

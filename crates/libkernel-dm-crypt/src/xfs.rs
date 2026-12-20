@@ -731,6 +731,530 @@ pub fn validate_ag_group(
     Ok((agf, agi, agfl))
 }
 
+// ---------------------------------------------------------------------------
+// Read-only XFS inode, extent (BMBT), and shortform directory parsers
+// ---------------------------------------------------------------------------
+
+/// XFS on-disk inode magic (`b"IN"`).
+pub const XFS_DINODE_MAGIC: u16 = 0x494E;
+
+/// XFS v3 inode CRC32C field offset.
+pub const XFS_DINODE_CRC_OFFSET: usize = 0x64;
+
+/// Data fork literal area offset for v2 inodes (100 bytes).
+pub const XFS_DINODE_V2_LIT_OFFSET: usize = 0x64;
+
+/// Data fork literal area offset for v3 inodes (176 bytes).
+pub const XFS_DINODE_V3_LIT_OFFSET: usize = 0xB0;
+
+/// Packed `xfs_bmbt_rec_t` extent record size (16 bytes).
+pub const XFS_BMAP_EXTENT_BYTES: usize = 16;
+
+/// Incompatible feature flag indicating directory entries store `ftype`.
+pub const XFS_SB_FEAT_INCOMPAT_FTYPE: u32 = 1 << 0;
+
+/// File-mode type mask.
+pub const XFS_S_IFMT: u16 = 0o170000;
+/// Directory mode bit pattern.
+pub const XFS_S_IFDIR: u16 = 0o040000;
+/// Regular file mode bit pattern.
+pub const XFS_S_IFREG: u16 = 0o100000;
+/// Symbolic link mode bit pattern.
+pub const XFS_S_IFLNK: u16 = 0o120000;
+
+/// XFS inode data-fork storage format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XfsInoFormat {
+    /// Inline data stored inside the inode literal area (shortform dir/symlink).
+    Local,
+    /// Flat array of packed 16-byte `xfs_bmbt_rec_t` extent records.
+    Extents,
+    /// B-tree rooted inside the inode literal area.
+    Btree,
+}
+
+/// Validated read-only view of an XFS v2/v3 on-disk inode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XfsInode {
+    /// Inode number.
+    pub ino: u64,
+    /// Inode format version (`2` on v4 FS, `3` on v5 FS).
+    pub version: u8,
+    /// POSIX mode word (`di_mode`).
+    pub mode: u16,
+    /// Data fork format (`di_format`).
+    pub format: XfsInoFormat,
+    /// Owner UID (`di_uid`).
+    pub uid: u32,
+    /// Owner GID (`di_gid`).
+    pub gid: u32,
+    /// Hard link count (`di_nlink`).
+    pub nlink: u32,
+    /// Access time (seconds since epoch).
+    pub atime_sec: i32,
+    /// Modification time (seconds since epoch).
+    pub mtime_sec: i32,
+    /// Status-change time (seconds since epoch).
+    pub ctime_sec: i32,
+    /// File size in bytes (`di_size`).
+    pub size: u64,
+    /// Allocated data + attr blocks (`di_nblocks`).
+    pub nblocks: u64,
+    /// Number of data-fork extents (`di_nextents`).
+    pub nextents: u32,
+    /// Byte offset from start of inode to the data fork literal area.
+    pub data_fork_offset: usize,
+    /// Length of the data fork literal area in bytes.
+    pub data_fork_len: usize,
+}
+
+impl XfsInode {
+    /// Parses and validates an XFS v2/v3 inode from `buf` (`sb.inode_size`
+    /// bytes).
+    ///
+    /// On v3 (XFS v5), verifies `di_crc`, `di_ino == expected_ino`, and
+    /// `di_uuid == sb.effective_meta_uuid()`.
+    pub fn parse_and_verify(
+        buf: &[u8],
+        sb: &XfsSuperblock,
+        expected_ino: u64,
+    ) -> Result<Self, XfsError> {
+        let ino_len = usize::from(sb.inode_size);
+        if buf.len() < ino_len || ino_len < 256 {
+            return Err(XfsError::BufferTooShort);
+        }
+        if read_be_u16(buf, 0x00)? != XFS_DINODE_MAGIC {
+            return Err(XfsError::InvalidMagic);
+        }
+        let mode = read_be_u16(buf, 0x02)?;
+        let version = buf[0x04];
+        if version != 2 && version != 3 {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        if sb.is_v5() && version != 3 {
+            return Err(XfsError::UnsupportedVersion);
+        }
+        let format = match buf[0x05] {
+            1 => XfsInoFormat::Local,
+            2 => XfsInoFormat::Extents,
+            3 => XfsInoFormat::Btree,
+            _ => return Err(XfsError::InvalidGeometry),
+        };
+
+        let lit_off = if version == 3 {
+            if !xfs_verify_cksum(&buf[..ino_len], XFS_DINODE_CRC_OFFSET) {
+                return Err(XfsError::ChecksumMismatch);
+            }
+            let di_ino = read_be_u64(buf, 0x90)?;
+            if di_ino != expected_ino {
+                return Err(XfsError::InvalidGeometry);
+            }
+            if buf[0x98..0xA8] != sb.effective_meta_uuid() {
+                return Err(XfsError::UuidMismatch);
+            }
+            XFS_DINODE_V3_LIT_OFFSET
+        } else {
+            XFS_DINODE_V2_LIT_OFFSET
+        };
+
+        let uid = read_be_u32(buf, 0x08)?;
+        let gid = read_be_u32(buf, 0x0C)?;
+        let nlink = read_be_u32(buf, 0x10)?;
+        let atime_sec = read_be_u32(buf, 0x20)? as i32;
+        let mtime_sec = read_be_u32(buf, 0x28)? as i32;
+        let ctime_sec = read_be_u32(buf, 0x30)? as i32;
+        let size = read_be_u64(buf, 0x38)?;
+        let nblocks = read_be_u64(buf, 0x40)?;
+        let nextents = read_be_u32(buf, 0x4C)?;
+        let forkoff = buf[0x52];
+
+        let max_lit = ino_len
+            .checked_sub(lit_off)
+            .ok_or(XfsError::BoundsOverflow)?;
+        let data_fork_len = if forkoff == 0 {
+            max_lit
+        } else {
+            let off_bytes = usize::from(forkoff)
+                .checked_mul(8)
+                .ok_or(XfsError::BoundsOverflow)?;
+            if off_bytes > max_lit {
+                return Err(XfsError::InvalidGeometry);
+            }
+            off_bytes
+        };
+
+        Ok(Self {
+            ino: expected_ino,
+            version,
+            mode,
+            format,
+            uid,
+            gid,
+            nlink,
+            atime_sec,
+            mtime_sec,
+            ctime_sec,
+            size,
+            nblocks,
+            nextents,
+            data_fork_offset: lit_off,
+            data_fork_len,
+        })
+    }
+
+    /// Returns the bounded data-fork slice inside the raw inode buffer.
+    #[must_use]
+    pub fn data_fork_slice<'a>(&self, raw_inode: &'a [u8]) -> Option<&'a [u8]> {
+        let end = self.data_fork_offset.checked_add(self.data_fork_len)?;
+        raw_inode.get(self.data_fork_offset..end)
+    }
+
+    /// Returns `true` if this inode is a directory.
+    #[must_use]
+    pub const fn is_dir(&self) -> bool {
+        (self.mode & XFS_S_IFMT) == XFS_S_IFDIR
+    }
+
+    /// Returns `true` if this inode is a regular file.
+    #[must_use]
+    pub const fn is_file(&self) -> bool {
+        (self.mode & XFS_S_IFMT) == XFS_S_IFREG
+    }
+
+    /// Returns `true` if this inode is a symbolic link.
+    #[must_use]
+    pub const fn is_symlink(&self) -> bool {
+        (self.mode & XFS_S_IFMT) == XFS_S_IFLNK
+    }
+
+    /// Returns inline symlink target bytes for a `Local` symlink inode.
+    pub fn read_inline_symlink<'a>(&self, raw_inode: &'a [u8]) -> Result<&'a [u8], XfsError> {
+        if !self.is_symlink() || self.format != XfsInoFormat::Local {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let fork = self
+            .data_fork_slice(raw_inode)
+            .ok_or(XfsError::BufferTooShort)?;
+        let len = usize::try_from(self.size).map_err(|_| XfsError::BoundsOverflow)?;
+        if len > fork.len() {
+            return Err(XfsError::BufferTooShort);
+        }
+        Ok(&fork[..len])
+    }
+}
+
+/// Decoded packed 16-byte XFS B-map extent record (`xfs_bmbt_rec_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XfsExtent {
+    /// Starting logical file block offset (54-bit).
+    pub start_off: u64,
+    /// Starting physical filesystem block number (52-bit).
+    pub start_block: u64,
+    /// Length in filesystem blocks (`1..=2^21-1`).
+    pub block_count: u32,
+    /// Whether this extent is preallocated/unwritten (reads as zeros).
+    pub unwritten: bool,
+}
+
+/// Decodes a 16-byte big-endian `xfs_bmbt_rec_t` extent record and validates
+/// bounds against `max_fsblocks` without overflowing.
+pub fn decode_bmx_extent(
+    raw: &[u8; XFS_BMAP_EXTENT_BYTES],
+    max_fsblocks: u64,
+) -> Result<XfsExtent, XfsError> {
+    let l0 = u64::from_be_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let l1 = u64::from_be_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+
+    let unwritten = (l0 >> 63) != 0;
+    let start_off = (l0 >> 9) & ((1u64 << 54) - 1);
+    let start_block = ((l0 & 0x1FF) << 43) | (l1 >> 21);
+    let block_count = (l1 & ((1u64 << 21) - 1)) as u32;
+
+    if block_count == 0 {
+        return Err(XfsError::InvalidBtree);
+    }
+    let _off_end = start_off
+        .checked_add(u64::from(block_count))
+        .ok_or(XfsError::BoundsOverflow)?;
+    let blk_end = start_block
+        .checked_add(u64::from(block_count))
+        .ok_or(XfsError::BoundsOverflow)?;
+    if blk_end > max_fsblocks {
+        return Err(XfsError::InvalidBtree);
+    }
+
+    Ok(XfsExtent {
+        start_off,
+        start_block,
+        block_count,
+        unwritten,
+    })
+}
+
+/// Encodes an [`XfsExtent`] into its packed 16-byte big-endian
+/// `xfs_bmbt_rec_t` representation (inverse of [`decode_bmx_extent`]).
+#[must_use]
+pub fn encode_bmx_extent(ext: &XfsExtent) -> [u8; XFS_BMAP_EXTENT_BYTES] {
+    let flag = if ext.unwritten { 1u64 << 63 } else { 0 };
+    let l0 = flag | ((ext.start_off & ((1u64 << 54) - 1)) << 9) | ((ext.start_block >> 43) & 0x1FF);
+    let l1 = (ext.start_block << 21) | (u64::from(ext.block_count) & ((1u64 << 21) - 1));
+    let mut out = [0u8; XFS_BMAP_EXTENT_BYTES];
+    out[..8].copy_from_slice(&l0.to_be_bytes());
+    out[8..].copy_from_slice(&l1.to_be_bytes());
+    out
+}
+
+/// Looks up `logical_block` in a flat `Extents`-format data fork.
+///
+/// Returns `Ok(Some((physical_fsblock, unwritten)))` if mapped, `Ok(None)` if
+/// the block lies in a sparse hole, or `Err` on a corrupt extent record.
+pub fn lookup_extent_in_fork(
+    fork: &[u8],
+    nextents: u32,
+    max_fsblocks: u64,
+    logical_block: u64,
+) -> Result<Option<(u64, bool)>, XfsError> {
+    let count = usize::try_from(nextents).map_err(|_| XfsError::BoundsOverflow)?;
+    let needed = count
+        .checked_mul(XFS_BMAP_EXTENT_BYTES)
+        .ok_or(XfsError::BoundsOverflow)?;
+    if needed > fork.len() {
+        return Err(XfsError::BufferTooShort);
+    }
+
+    let mut i = 0;
+    while i < count {
+        let off = i * XFS_BMAP_EXTENT_BYTES;
+        let mut rec = [0u8; XFS_BMAP_EXTENT_BYTES];
+        rec.copy_from_slice(&fork[off..off + XFS_BMAP_EXTENT_BYTES]);
+        let ext = decode_bmx_extent(&rec, max_fsblocks)?;
+        let end_off = ext
+            .start_off
+            .checked_add(u64::from(ext.block_count))
+            .ok_or(XfsError::BoundsOverflow)?;
+        if logical_block >= ext.start_off && logical_block < end_off {
+            let delta = logical_block - ext.start_off;
+            let phys = ext
+                .start_block
+                .checked_add(delta)
+                .ok_or(XfsError::BoundsOverflow)?;
+            return Ok(Some((phys, ext.unwritten)));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+/// Converts a physical XFS `fsblock` number into `(ag_seqno, ag_block)` with
+/// overflow/bounds checks.
+pub fn fsblock_to_ag_and_agbno(sb: &XfsSuperblock, fsbno: u64) -> Option<(u32, u32)> {
+    let agblklog = ag_block_log(sb.ag_blocks)?;
+    let agno = fsbno >> agblklog;
+    let agbno = fsbno & ((1u64 << agblklog) - 1);
+    let agno_u32 = u32::try_from(agno).ok()?;
+    let agbno_u32 = u32::try_from(agbno).ok()?;
+    let ag_len = sb.expected_ag_length(agno_u32)?;
+    if agbno_u32 >= ag_len {
+        return None;
+    }
+    Some((agno_u32, agbno_u32))
+}
+
+/// Converts a physical XFS `fsblock` number into its byte offset on the backing
+/// block device (checked).
+pub fn fsblock_to_byte_offset(sb: &XfsSuperblock, fsbno: u64) -> Option<u64> {
+    let (agno, agbno) = fsblock_to_ag_and_agbno(sb, fsbno)?;
+    let lin_blk = u64::from(agno)
+        .checked_mul(u64::from(sb.ag_blocks))?
+        .checked_add(u64::from(agbno))?;
+    lin_blk.checked_mul(u64::from(sb.block_size))
+}
+
+/// Converts an XFS inode number into its byte offset on the backing block
+/// device (checked).
+pub fn inode_to_byte_offset(sb: &XfsSuperblock, ino: u64) -> Option<u64> {
+    if sb.inopblock == 0 || sb.inode_size == 0 {
+        return None;
+    }
+    let agblklog = ag_block_log(sb.ag_blocks)?;
+    let inopblog = u32::from(sb.inopblock).trailing_zeros();
+    if u32::from(sb.inopblock) != (1u32 << inopblog) {
+        return None;
+    }
+    let rel_ino_bits = agblklog.checked_add(inopblog)?;
+    if rel_ino_bits >= 64 {
+        return None;
+    }
+    let agno = u32::try_from(ino >> rel_ino_bits).ok()?;
+    let rel = ino & ((1u64 << rel_ino_bits) - 1);
+    let agbno = u32::try_from(rel >> inopblog).ok()?;
+    let idx_in_blk = rel & ((1u64 << inopblog) - 1);
+    let ag_len = sb.expected_ag_length(agno)?;
+    if agbno >= ag_len {
+        return None;
+    }
+    let lin_blk = u64::from(agno)
+        .checked_mul(u64::from(sb.ag_blocks))?
+        .checked_add(u64::from(agbno))?;
+    let blk_byte = lin_blk.checked_mul(u64::from(sb.block_size))?;
+    let ino_off = idx_in_blk.checked_mul(u64::from(sb.inode_size))?;
+    blk_byte.checked_add(ino_off)
+}
+
+fn ag_block_log(ag_blocks: u32) -> Option<u32> {
+    if ag_blocks < 5 {
+        return None;
+    }
+    let log = 32 - (ag_blocks - 1).leading_zeros();
+    if log == 0 || log > 32 {
+        return None;
+    }
+    Some(log)
+}
+
+/// One decoded shortform directory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XfsDirEntry<'a> {
+    /// Target inode number.
+    pub ino: u64,
+    /// XFS directory entry file type (`0` if `FTYPE` feature is absent).
+    pub ftype: u8,
+    /// Entry name bytes (non-empty, contains neither `/` nor `\0`).
+    pub name: &'a [u8],
+}
+
+/// Zero-alloc iterator over an XFS shortform (`Local`) directory data fork.
+pub struct SfDirIter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    remaining: u8,
+    parent_ino: u64,
+    use_64bit_ino: bool,
+    has_ftype: bool,
+    failed: bool,
+}
+
+impl<'a> SfDirIter<'a> {
+    /// Creates a new iterator over `fork`.
+    pub fn new(fork: &'a [u8], has_ftype: bool) -> Result<Self, XfsError> {
+        if fork.len() < 2 {
+            return Err(XfsError::BufferTooShort);
+        }
+        let count = fork[0];
+        let i8count = fork[1];
+        let use_64bit_ino = i8count > 0;
+        let (parent_ino, hdr_len) = if use_64bit_ino {
+            if fork.len() < 10 {
+                return Err(XfsError::BufferTooShort);
+            }
+            (read_be_u64(fork, 2)?, 10)
+        } else {
+            if fork.len() < 6 {
+                return Err(XfsError::BufferTooShort);
+            }
+            (u64::from(read_be_u32(fork, 2)?), 6)
+        };
+        Ok(Self {
+            bytes: fork,
+            pos: hdr_len,
+            remaining: count,
+            parent_ino,
+            use_64bit_ino,
+            has_ftype,
+            failed: false,
+        })
+    }
+
+    /// Returns the parent directory inode number stored in the shortform header.
+    #[must_use]
+    pub const fn parent_ino(&self) -> u64 {
+        self.parent_ino
+    }
+}
+
+impl<'a> Iterator for SfDirIter<'a> {
+    type Item = Result<XfsDirEntry<'a>, XfsError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.remaining == 0 {
+            return None;
+        }
+        let namelen = match self.bytes.get(self.pos) {
+            Some(&n) if n > 0 => usize::from(n),
+            _ => {
+                self.failed = true;
+                return Some(Err(XfsError::InvalidGeometry));
+            }
+        };
+        let ftype_len = usize::from(self.has_ftype);
+        let ino_len = if self.use_64bit_ino { 8 } else { 4 };
+        let name_start = match self.pos.checked_add(3) {
+            Some(v) => v,
+            None => {
+                self.failed = true;
+                return Some(Err(XfsError::BoundsOverflow));
+            }
+        };
+        let name_end = match name_start.checked_add(namelen) {
+            Some(v) => v,
+            None => {
+                self.failed = true;
+                return Some(Err(XfsError::BoundsOverflow));
+            }
+        };
+        let entry_end = match name_end
+            .checked_add(ftype_len)
+            .and_then(|v| v.checked_add(ino_len))
+        {
+            Some(v) if v <= self.bytes.len() => v,
+            _ => {
+                self.failed = true;
+                return Some(Err(XfsError::BufferTooShort));
+            }
+        };
+        let name = &self.bytes[name_start..name_end];
+        let mut i = 0;
+        while i < name.len() {
+            if name[i] == 0 || name[i] == b'/' {
+                self.failed = true;
+                return Some(Err(XfsError::InvalidGeometry));
+            }
+            i += 1;
+        }
+        let ftype = if self.has_ftype {
+            self.bytes[name_end]
+        } else {
+            0
+        };
+        let ino_off = name_end + ftype_len;
+        let ino = if self.use_64bit_ino {
+            match read_be_u64(self.bytes, ino_off) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+        } else {
+            match read_be_u32(self.bytes, ino_off) {
+                Ok(v) => u64::from(v),
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+        };
+
+        self.pos = entry_end;
+        self.remaining -= 1;
+        Some(Ok(XfsDirEntry { ino, ftype, name }))
+    }
+}
+
 fn read_be_u16(buf: &[u8], off: usize) -> Result<u16, XfsError> {
     let end = off.checked_add(2).ok_or(XfsError::BoundsOverflow)?;
     if end > buf.len() {
@@ -925,5 +1449,73 @@ mod tests {
             XfsAgiHeader::parse_and_verify(&bad_agi, &sb, 0).unwrap_err(),
             XfsError::UuidMismatch
         );
+    }
+
+    #[test]
+    fn parses_v3_inode_extents_offsets_and_shortform_dir() {
+        let sb = XfsSuperblock::parse_and_verify(&make_v5_sb()).unwrap();
+        assert_eq!(inode_to_byte_offset(&sb, 128), Some(16 * 4096));
+        assert_eq!(fsblock_to_byte_offset(&sb, 256 + 10), Some(266 * 4096));
+        assert_eq!(fsblock_to_byte_offset(&sb, 2000), None);
+
+        let ext = XfsExtent {
+            start_off: 4,
+            start_block: 100,
+            block_count: 8,
+            unwritten: true,
+        };
+        let raw = encode_bmx_extent(&ext);
+        assert_eq!(decode_bmx_extent(&raw, 1000).unwrap(), ext);
+        assert_eq!(
+            lookup_extent_in_fork(&raw, 1, 1000, 6).unwrap(),
+            Some((102, true))
+        );
+        assert_eq!(lookup_extent_in_fork(&raw, 1, 1000, 0).unwrap(), None);
+
+        // Zero-length extent must be rejected.
+        let bad_ext = encode_bmx_extent(&XfsExtent {
+            start_off: 0,
+            start_block: 10,
+            block_count: 0,
+            unwritten: false,
+        });
+        assert_eq!(
+            decode_bmx_extent(&bad_ext, 1000).unwrap_err(),
+            XfsError::InvalidBtree
+        );
+
+        // Build a valid v3 shortform directory inode with 1 entry ("hello" -> ino 131).
+        let mut ino_buf = [0u8; 512];
+        ino_buf[0x00..0x02].copy_from_slice(&XFS_DINODE_MAGIC.to_be_bytes());
+        ino_buf[0x02..0x04].copy_from_slice(&(XFS_S_IFDIR | 0o755).to_be_bytes());
+        ino_buf[0x04] = 3; // v3
+        ino_buf[0x05] = 1; // local
+        ino_buf[0x10..0x14].copy_from_slice(&2u32.to_be_bytes());
+        ino_buf[0x38..0x40].copy_from_slice(&20u64.to_be_bytes());
+        ino_buf[0x90..0x98].copy_from_slice(&128u64.to_be_bytes());
+        ino_buf[0x98..0xA8].copy_from_slice(&TEST_UUID);
+
+        let f = XFS_DINODE_V3_LIT_OFFSET;
+        ino_buf[f] = 1; // count
+        ino_buf[f + 1] = 0; // i8count (32-bit inos)
+        ino_buf[f + 2..f + 6].copy_from_slice(&128u32.to_be_bytes()); // parent
+        ino_buf[f + 6] = 5; // namelen
+        ino_buf[f + 9..f + 14].copy_from_slice(b"hello");
+        ino_buf[f + 14] = 1; // ftype = reg
+        ino_buf[f + 15..f + 19].copy_from_slice(&131u32.to_be_bytes());
+        let crc = xfs_compute_cksum(&ino_buf, XFS_DINODE_CRC_OFFSET).unwrap();
+        ino_buf[XFS_DINODE_CRC_OFFSET..XFS_DINODE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_be_bytes());
+
+        let inode = XfsInode::parse_and_verify(&ino_buf, &sb, 128).unwrap();
+        assert!(inode.is_dir());
+        let fork = inode.data_fork_slice(&ino_buf).unwrap();
+        let mut iter = SfDirIter::new(fork, true).unwrap();
+        assert_eq!(iter.parent_ino(), 128);
+        let entry = iter.next().unwrap().unwrap();
+        assert_eq!(entry.name, b"hello");
+        assert_eq!(entry.ino, 131);
+        assert_eq!(entry.ftype, 1);
+        assert!(iter.next().is_none());
     }
 }

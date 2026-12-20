@@ -13,14 +13,17 @@
 //! - [`luks2`]: LUKS2 binary header (`LUKS\xba\xbe` / `SKUL\xba\xbe` v2),
 //!   SHA-256/SHA-512 checksum check, zero-alloc JSON metadata validator, and
 //!   [`KeyslotTable`] with explicit zeroization on revoke/drop.
-//! - [`xfs`]: read-only XFS `XFSB` superblock, `AGF`/`AGI`/`AGFL` headers, and
-//!   CRC32C/bounds validator.
+//! - [`dm`]: Linux `device-mapper` ioctl codec (`DM_VERSION`, `DM_TABLE_LOAD`,
+//!   `DM_DEV_SUSPEND`), `"crypt"` target parser, and [`DmCryptSession`].
+//! - [`xfs`]: read-only XFS `XFSB` superblock, `AGF`/`AGI`/`AGFL` headers,
+//!   v2/v3 inode, extent, shortform directory, and CRC32C/bounds validator.
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod crypto;
+pub mod dm;
 pub mod luks2;
 pub mod xfs;
 pub mod xts;
@@ -29,6 +32,14 @@ pub mod xts;
 mod kani_proofs;
 
 pub use crypto::{Aes128, Aes256, SecretKey, Sha256, Sha512, ct_eq, is_all_zero, zeroize_bytes};
+pub use dm::{
+    CryptTargetParams, DM_ACTIVE_PRESENT_FLAG, DM_DEV_CREATE, DM_DEV_REMOVE, DM_DEV_STATUS,
+    DM_DEV_SUSPEND, DM_INACTIVE_PRESENT_FLAG, DM_IOCTL_SIZE, DM_IOCTL_TYPE, DM_MAX_TYPE_NAME,
+    DM_NAME_LEN, DM_READONLY_FLAG, DM_SUSPEND_FLAG, DM_TABLE_CLEAR, DM_TABLE_LOAD,
+    DM_TARGET_SPEC_SIZE, DM_UUID_LEN, DM_VERSION, DM_VERSION_MAJOR, DM_VERSION_MINOR,
+    DM_VERSION_PATCHLEVEL, DmCryptSession, DmCryptTable, DmIoctlError, DmIoctlHeader,
+    DmTargetSpecHeader, dm_iowr, parse_crypt_target_params, wipe_param_buf,
+};
 pub use luks2::{
     KEYSLOT_AREA_ALIGN, KEYSLOTS_SIZE_ALIGN, KeyslotArea, KeyslotEntry, KeyslotTable,
     LUKS2_BIN_HDR_SIZE, LUKS2_CSUM_LEN, LUKS2_CSUM_OFFSET, LUKS2_MAGIC_PRIMARY,
@@ -38,12 +49,16 @@ pub use luks2::{
     validate_json_metadata,
 };
 pub use xfs::{
-    XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGFL_CRC_OFFSET, XFS_AGFL_MAGIC, XFS_AGFL_V5_HDR_LEN,
-    XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC, XFS_BTREE_MAXLEVELS, XFS_MAX_BLOCK_SIZE,
-    XFS_MAX_SECTOR_SIZE, XFS_MIN_BLOCK_SIZE, XFS_MIN_SECTOR_SIZE, XFS_SB_CRC_OFFSET,
-    XFS_SB_FEAT_INCOMPAT_META_UUID, XFS_SB_FEAT_RO_COMPAT_FINOBT, XFS_SB_MAGIC, XfsAgfHeader,
-    XfsAgflHeader, XfsAgiHeader, XfsError, XfsSuperblock, crc32c, crc32c_update, validate_ag_group,
-    xfs_compute_cksum, xfs_verify_cksum,
+    SfDirIter, XFS_AGF_CRC_OFFSET, XFS_AGF_MAGIC, XFS_AGFL_CRC_OFFSET, XFS_AGFL_MAGIC,
+    XFS_AGFL_V5_HDR_LEN, XFS_AGI_CRC_OFFSET, XFS_AGI_MAGIC, XFS_BMAP_EXTENT_BYTES,
+    XFS_BTREE_MAXLEVELS, XFS_DINODE_CRC_OFFSET, XFS_DINODE_MAGIC, XFS_DINODE_V2_LIT_OFFSET,
+    XFS_DINODE_V3_LIT_OFFSET, XFS_MAX_BLOCK_SIZE, XFS_MAX_SECTOR_SIZE, XFS_MIN_BLOCK_SIZE,
+    XFS_MIN_SECTOR_SIZE, XFS_S_IFDIR, XFS_S_IFLNK, XFS_S_IFMT, XFS_S_IFREG, XFS_SB_CRC_OFFSET,
+    XFS_SB_FEAT_INCOMPAT_FTYPE, XFS_SB_FEAT_INCOMPAT_META_UUID, XFS_SB_FEAT_RO_COMPAT_FINOBT,
+    XFS_SB_MAGIC, XfsAgfHeader, XfsAgflHeader, XfsAgiHeader, XfsDirEntry, XfsError, XfsExtent,
+    XfsInoFormat, XfsInode, XfsSuperblock, crc32c, crc32c_update, decode_bmx_extent,
+    encode_bmx_extent, fsblock_to_ag_and_agbno, fsblock_to_byte_offset, inode_to_byte_offset,
+    lookup_extent_in_fork, validate_ag_group, xfs_compute_cksum, xfs_verify_cksum,
 };
 pub use xts::{
     AES_BLOCK_BYTES, GF128_FEEDBACK, MAX_SECTOR_SIZE, MIN_SECTOR_SIZE, XtsAes, XtsError,

@@ -1299,6 +1299,7 @@ dependencies = [
  "libkernel",
  "libkernel-bpf",
  "libkernel-clone",
+ "libkernel-dm-crypt",
  "libkernel-epoll",
  "libkernel-fd-table",
  "libkernel-fs-anon",

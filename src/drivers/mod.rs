@@ -22,6 +22,7 @@ use crate::{
 
 pub mod chrdev;
 pub mod display;
+pub mod dm;
 #[cfg(target_arch = "x86_64")]
 pub mod dma;
 pub mod fdt_prober;
