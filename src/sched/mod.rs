@@ -26,6 +26,20 @@ pub mod waker;
 
 pub static NUM_CONTEXT_SWITCHES: AtomicUsize = AtomicUsize::new(0);
 
+/// Bitmask of CPUs reserved for hard-RT / safety-isolated workloads (`RT-M3`).
+static RT_ISOLATED_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the bitmask of CPUs currently reserved for hard-RT workloads (`RT-M3`).
+pub fn rt_isolated_cpu_mask() -> u64 {
+    RT_ISOLATED_CPU_MASK.load(Ordering::Acquire)
+}
+
+/// Updates the bitmask of CPUs reserved for hard-RT workloads (`RT-M3`).
+#[allow(dead_code)]
+pub fn set_rt_isolated_cpu_mask(mask: u64) {
+    RT_ISOLATED_CPU_MASK.store(mask, Ordering::Release);
+}
+
 #[derive(Debug, Default)]
 pub struct CpuStat<T>
 where

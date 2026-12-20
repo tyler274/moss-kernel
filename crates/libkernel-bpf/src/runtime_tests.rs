@@ -5,7 +5,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arena::{ARENA_MAX_VIRTUAL_SIZE, ARENA_PAGE_SIZE, ArenaMap, arena_page_range};
+use crate::arena::{
+    ARENA_MAX_VIRTUAL_SIZE, ARENA_PAGE_SIZE, ArenaMap, arena_page_range, validate_arena_mmap_range,
+};
 use crate::bpffs::{BpffsObject, BpffsTable, validate_pin_path};
 use crate::maps::{
     BPF_RINGBUF_MIN_UAPI_SIZE, BpfMap, BpfQuota, BpfRingBuf, PercpuDataDesc, PercpuDataStore,
@@ -968,4 +970,69 @@ fn uapi_stream_read_lsm_scx_isolation_and_jit_gate() {
         check_jit_exec_gate(BpfJitGateMode::WxSealedJit, true, true, true),
         Ok(true)
     );
+}
+
+#[test]
+fn test_arena_mmap_range_and_external_quota() {
+    let page = ARENA_PAGE_SIZE as u64;
+    let vsize = 8 * page;
+    // Reject zero length, unaligned offset, overflow, OOB, and > max_physical_pages.
+    assert_eq!(
+        validate_arena_mmap_range(vsize, 4, 0, 0),
+        Err(BpfError::InvalidArg)
+    );
+    assert_eq!(
+        validate_arena_mmap_range(vsize, 4, 1, page),
+        Err(BpfError::InvalidArg)
+    );
+    assert_eq!(
+        validate_arena_mmap_range(vsize, 4, u64::MAX - page + 1, 2 * page),
+        Err(BpfError::Overflow)
+    );
+    assert_eq!(
+        validate_arena_mmap_range(vsize, 4, vsize, page),
+        Err(BpfError::Fault)
+    );
+    assert_eq!(
+        validate_arena_mmap_range(vsize, 4, 0, 5 * page),
+        Err(BpfError::NoMem)
+    );
+    assert_eq!(
+        validate_arena_mmap_range(vsize, 4, page, 2 * page),
+        Ok((1, 3))
+    );
+
+    // External reservation charges once, respects cumulative max_physical_pages + quota,
+    // promotes cleanly on write/fault_page without double-charging, and refunds on drop.
+    let quota = Arc::new(BpfQuota::new(3 * ARENA_PAGE_SIZE));
+    {
+        let mut arena = ArenaMap::new(vsize, 4, quota.clone()).unwrap();
+        assert_eq!(arena.reserve_external_range(0, 2 * page), Ok(2));
+        assert_eq!(arena.faulted_pages(), 2);
+        assert_eq!(arena.backed_bytes(), 2 * ARENA_PAGE_SIZE);
+        assert_eq!(quota.live_bytes(), 2 * ARENA_PAGE_SIZE);
+
+        // Overlapping reservation charges zero extra pages.
+        assert_eq!(arena.reserve_external_range(page, page), Ok(0));
+        assert_eq!(quota.live_bytes(), 2 * ARENA_PAGE_SIZE);
+
+        // Exceeding quota fails atomically with zero mutation.
+        assert_eq!(
+            arena.reserve_external_range(2 * page, 2 * page),
+            Err(BpfError::NoMem)
+        );
+        assert_eq!(arena.faulted_pages(), 2);
+        assert!(!arena.is_page_faulted(2));
+
+        // Promoting an externally reserved page via write does not double-charge.
+        arena.write(0, b"hi").unwrap();
+        assert_eq!(arena.faulted_pages(), 2);
+        assert_eq!(quota.live_bytes(), 2 * ARENA_PAGE_SIZE);
+
+        // Punching hole over an externally reserved page refunds quota.
+        assert_eq!(arena.punch_hole(page, page), Ok(1));
+        assert_eq!(arena.faulted_pages(), 1);
+        assert_eq!(quota.live_bytes(), ARENA_PAGE_SIZE);
+    }
+    assert_eq!(quota.live_bytes(), 0);
 }

@@ -2,7 +2,7 @@
 //! `RT-M3` `ArenaQuota`-capped physical page backing (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -61,6 +61,37 @@ pub const fn arena_page_range(
     Ok((first, last_inclusive + 1))
 }
 
+/// Validates a `MAP_SHARED` `mmap` window `[offset, offset + len)` against an arena's
+/// `virtual_size` and `max_physical_pages` ceiling.
+///
+/// Rejects zero-length mappings, unaligned offsets, `u64` overflow, out-of-bounds spans,
+/// and mappings whose page count exceeds `max_physical_pages`. Returns the half-open page
+/// index range `[first_page, end_page)` on success.
+#[inline]
+pub const fn validate_arena_mmap_range(
+    virtual_size: u64,
+    max_physical_pages: usize,
+    offset: u64,
+    len: u64,
+) -> Result<(u64, u64), BpfError> {
+    if len == 0 {
+        return Err(BpfError::InvalidArg);
+    }
+    let page_sz = ARENA_PAGE_SIZE as u64;
+    if !offset.is_multiple_of(page_sz) {
+        return Err(BpfError::InvalidArg);
+    }
+    let (first_page, end_page) = match arena_page_range(virtual_size, offset, len) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e),
+    };
+    let page_count = end_page - first_page;
+    if page_count > max_physical_pages as u64 {
+        return Err(BpfError::NoMem);
+    }
+    Ok((first_page, end_page))
+}
+
 /// Snapshot of sparse `BPF_MAP_TYPE_ARENA` backing and quota usage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaStats {
@@ -83,6 +114,8 @@ pub struct ArenaMap<Q: QuotaAccount> {
     virtual_size: u64,
     max_physical_pages: usize,
     pages: BTreeMap<u64, Box<[u8; ARENA_PAGE_SIZE]>>,
+    /// Pages reserved for external shared VM backing (`SharedAnon`), disjoint from `pages`.
+    external_pages: BTreeSet<u64>,
     quota: Arc<Q>,
     charged_bytes: usize,
 }
@@ -110,6 +143,7 @@ impl<Q: QuotaAccount> ArenaMap<Q> {
             virtual_size,
             max_physical_pages,
             pages: BTreeMap::new(),
+            external_pages: BTreeSet::new(),
             quota,
             charged_bytes: 0,
         })
@@ -133,10 +167,10 @@ impl<Q: QuotaAccount> ArenaMap<Q> {
         self.max_physical_pages
     }
 
-    /// Number of currently faulted-in 4 KiB physical pages.
+    /// Number of currently faulted-in or externally reserved 4 KiB physical pages.
     #[inline]
     pub fn faulted_pages(&self) -> usize {
-        self.pages.len()
+        self.pages.len() + self.external_pages.len()
     }
 
     /// Total physical bytes currently charged against the partition quota.
@@ -151,15 +185,15 @@ impl<Q: QuotaAccount> ArenaMap<Q> {
         ArenaStats {
             virtual_size: self.virtual_size,
             max_physical_pages: self.max_physical_pages,
-            faulted_pages: self.pages.len(),
+            faulted_pages: self.faulted_pages(),
             backed_bytes: self.charged_bytes,
         }
     }
 
-    /// True if `page_idx` is currently backed by a physical page.
+    /// True if `page_idx` is currently backed by a physical page or reserved for `mmap`.
     #[inline]
     pub fn is_page_faulted(&self, page_idx: u64) -> bool {
-        self.pages.contains_key(&page_idx)
+        self.pages.contains_key(&page_idx) || self.external_pages.contains(&page_idx)
     }
 
     /// Sparse read from `[offset, offset + dst.len())`.
@@ -203,36 +237,39 @@ impl<Q: QuotaAccount> ArenaMap<Q> {
         }
 
         let mut missing_pages: Vec<u64> = Vec::new();
+        let mut to_charge_pages = 0usize;
         for p in first_page..end_page {
             if !self.pages.contains_key(&p) {
+                if !self.external_pages.contains(&p) {
+                    to_charge_pages = to_charge_pages.checked_add(1).ok_or(BpfError::Overflow)?;
+                }
                 missing_pages.push(p);
             }
         }
 
-        if !missing_pages.is_empty() {
-            let needed_pages = missing_pages.len();
+        if to_charge_pages > 0 {
             let total_pages = self
-                .pages
-                .len()
-                .checked_add(needed_pages)
+                .faulted_pages()
+                .checked_add(to_charge_pages)
                 .ok_or(BpfError::Overflow)?;
             if total_pages > self.max_physical_pages {
                 return Err(BpfError::NoMem);
             }
-            let charge_bytes = needed_pages
+            let charge_bytes = to_charge_pages
                 .checked_mul(ARENA_PAGE_SIZE)
                 .ok_or(BpfError::Overflow)?;
             if !self.quota.try_charge(charge_bytes) {
                 return Err(BpfError::NoMem);
             }
-            for p in missing_pages {
-                let page = vec![0u8; ARENA_PAGE_SIZE]
-                    .into_boxed_slice()
-                    .try_into()
-                    .expect("ARENA_PAGE_SIZE length guaranteed");
-                self.pages.insert(p, page);
-            }
             self.charged_bytes = self.charged_bytes.saturating_add(charge_bytes);
+        }
+        for p in missing_pages {
+            self.external_pages.remove(&p);
+            let page = vec![0u8; ARENA_PAGE_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("ARENA_PAGE_SIZE length guaranteed");
+            self.pages.insert(p, page);
         }
 
         let page_sz = ARENA_PAGE_SIZE as u64;
@@ -264,20 +301,66 @@ impl<Q: QuotaAccount> ArenaMap<Q> {
         if self.pages.contains_key(&page_idx) {
             return Ok(false);
         }
-        let total = self.pages.len().checked_add(1).ok_or(BpfError::Overflow)?;
-        if total > self.max_physical_pages {
-            return Err(BpfError::NoMem);
+        let already_charged = self.external_pages.contains(&page_idx);
+        if !already_charged {
+            let total = self
+                .faulted_pages()
+                .checked_add(1)
+                .ok_or(BpfError::Overflow)?;
+            if total > self.max_physical_pages {
+                return Err(BpfError::NoMem);
+            }
+            if !self.quota.try_charge(ARENA_PAGE_SIZE) {
+                return Err(BpfError::NoMem);
+            }
+            self.charged_bytes = self.charged_bytes.saturating_add(ARENA_PAGE_SIZE);
         }
-        if !self.quota.try_charge(ARENA_PAGE_SIZE) {
-            return Err(BpfError::NoMem);
-        }
+        self.external_pages.remove(&page_idx);
         let page = vec![0u8; ARENA_PAGE_SIZE]
             .into_boxed_slice()
             .try_into()
             .expect("ARENA_PAGE_SIZE length guaranteed");
         self.pages.insert(page_idx, page);
-        self.charged_bytes = self.charged_bytes.saturating_add(ARENA_PAGE_SIZE);
-        Ok(true)
+        Ok(!already_charged)
+    }
+
+    /// Reserves `[offset, offset + len)` for external `MAP_SHARED` backing (e.g. `SharedAnon`)
+    /// without double-allocating 4 KiB page buffers inside [`ArenaMap`].
+    ///
+    /// Already-faulted or already-reserved pages are not double-charged. Fails atomically with
+    /// [`BpfError::NoMem`] if the cumulative page count exceeds `max_physical_pages` or the
+    /// partition [`QuotaAccount`] denies the charge. Returns the number of newly charged pages.
+    pub fn reserve_external_range(&mut self, offset: u64, len: u64) -> Result<usize, BpfError> {
+        let (first_page, end_page) =
+            validate_arena_mmap_range(self.virtual_size, self.max_physical_pages, offset, len)?;
+        let mut newly_reserved = Vec::new();
+        for p in first_page..end_page {
+            if !self.pages.contains_key(&p) && !self.external_pages.contains(&p) {
+                newly_reserved.push(p);
+            }
+        }
+        if newly_reserved.is_empty() {
+            return Ok(0);
+        }
+        let needed_pages = newly_reserved.len();
+        let total_pages = self
+            .faulted_pages()
+            .checked_add(needed_pages)
+            .ok_or(BpfError::Overflow)?;
+        if total_pages > self.max_physical_pages {
+            return Err(BpfError::NoMem);
+        }
+        let charge_bytes = needed_pages
+            .checked_mul(ARENA_PAGE_SIZE)
+            .ok_or(BpfError::Overflow)?;
+        if !self.quota.try_charge(charge_bytes) {
+            return Err(BpfError::NoMem);
+        }
+        for p in newly_reserved {
+            self.external_pages.insert(p);
+        }
+        self.charged_bytes = self.charged_bytes.saturating_add(charge_bytes);
+        Ok(needed_pages)
     }
 
     /// Releases physical backing for all full pages covered by `[offset, offset + len)` and
@@ -289,7 +372,7 @@ impl<Q: QuotaAccount> ArenaMap<Q> {
         }
         let mut freed = 0usize;
         for p in first_page..end_page {
-            if self.pages.remove(&p).is_some() {
+            if self.pages.remove(&p).is_some() || self.external_pages.remove(&p) {
                 freed += 1;
             }
         }

@@ -33,6 +33,9 @@ use libkernel_bpf::{
     },
     verifier::{VerifiedProgram, VerifierConfig, verify},
 };
+use libkernel_bpf_jit::{
+    BpfJitPolicy, DispatchPlan, JitArch, JitConfig, JitError, WxSealState, compile_for_arch,
+};
 use libkernel_security::{
     SecurityError,
     bpf_cap::{BpfCapRights, BpfTokenPolicy},
@@ -41,7 +44,10 @@ use libkernel_security::{
 
 use crate::{
     fs::{fops::FileOps, open_file::OpenFile},
-    memory::uaccess::{copy_from_user_slice, copy_to_user_slice, cstr::UserCStr},
+    memory::{
+        shared_anon::SharedAnon,
+        uaccess::{copy_from_user_slice, copy_to_user_slice, cstr::UserCStr},
+    },
     process::{
         capsicum,
         fd_table::{Fd, FdFlags},
@@ -56,8 +62,45 @@ const DEFAULT_BPF_QUOTA_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_ARENA_MAX_PAGES: usize = 4096;
 /// Active kernel hook profile (fail-closed `MinimalTrace` blocks dynamic kprobe/fentry/fmod_ret).
 const ACTIVE_HOOK_PROFILE: BpfHookProfile = BpfHookProfile::MinimalTrace;
-/// OpenBSD-style default execution gate: pure-safe interpreter only (zero native JIT emission).
+/// OpenBSD-style default JIT policy: pure-safe interpreter only (zero native JIT emission).
+const ACTIVE_JIT_POLICY: BpfJitPolicy = BpfJitPolicy::InterpreterOnly;
+/// Matching `libkernel-bpf` execution gate mode for defense-in-depth cross-checking.
 const ACTIVE_JIT_GATE_MODE: BpfJitGateMode = BpfJitGateMode::InterpreterOnly;
+
+/// Return the [`JitArch`] corresponding to the running kernel target.
+const fn host_jit_arch() -> JitArch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        JitArch::Aarch64
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        JitArch::Riscv64
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        JitArch::X86_64
+    }
+}
+
+/// Extract the low 64 CPU bits from a scheduler `CpuMask`.
+fn cpu_mask_to_u64(mask: crate::sched::sched_task::CpuMask) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&mask[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+/// Map a [`JitError`] from `libkernel-bpf-jit` to Moss's [`KernelError`].
+const fn jit_err_to_kernel(err: JitError) -> KernelError {
+    match err {
+        JitError::PolicyDisabled | JitError::InvalidSealTransition { .. } => {
+            KernelError::NotPermitted
+        }
+        JitError::UnsupportedArch(_) => KernelError::NotSupported,
+        JitError::ImageTooLarge { .. } => KernelError::TooLarge,
+        _ => KernelError::InvalidValue,
+    }
+}
 /// Default `sched_ext` dispatch slice budget (10 ms, within `MAX_SCX_SLICE_NS`).
 const DEFAULT_SCX_SLICE_NS: u64 = if 10_000_000 < MAX_SCX_SLICE_NS {
     10_000_000
@@ -167,6 +210,8 @@ struct BpfLinkEntry {
 struct BpfState {
     maps: BTreeMap<u64, BpfMap<KernelBpfQuota>>,
     arenas: BTreeMap<u64, ArenaMap<KernelBpfQuota>>,
+    /// Lazily allocated shared VM backing for `MAP_SHARED` `mmap` of `BPF_MAP_TYPE_ARENA`.
+    arena_backings: BTreeMap<u64, Arc<SharedAnon>>,
     progs: BTreeMap<u64, BpfProgEntry>,
     tokens: BTreeMap<u64, BpfTokenEntry>,
     links: BTreeMap<u64, BpfLinkEntry>,
@@ -186,6 +231,7 @@ impl BpfState {
         Self {
             maps: BTreeMap::new(),
             arenas: BTreeMap::new(),
+            arena_backings: BTreeMap::new(),
             progs: BTreeMap::new(),
             tokens: BTreeMap::new(),
             links: BTreeMap::new(),
@@ -239,6 +285,7 @@ impl BpfState {
             }
             BpfObjectRef::Arena(id) => {
                 self.arenas.remove(&id);
+                self.arena_backings.remove(&id);
             }
             BpfObjectRef::Prog(id) => {
                 self.progs.remove(&id);
@@ -275,6 +322,33 @@ impl FileOps for BpfFileOps {
 
     async fn writeat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
         Err(KernelError::InvalidValue)
+    }
+
+    fn mmap_shared(&mut self, offset: u64, len: usize) -> Option<Result<(Arc<SharedAnon>, u64)>> {
+        let id = match self.obj {
+            BpfObjectRef::Arena(id) => id,
+            _ => return None,
+        };
+        if len == 0 {
+            return Some(Err(KernelError::InvalidValue));
+        }
+        let Ok(map_len) = u64::try_from(len) else {
+            return Some(Err(KernelError::InvalidValue));
+        };
+        let mut state = BPF_STATE.lock_save_irq();
+        let state = &mut *state;
+        let Some(arena) = state.arenas.get_mut(&id) else {
+            return Some(Err(KernelError::BadFd));
+        };
+        if let Err(err) = arena.reserve_external_range(offset, map_len) {
+            return Some(Err(bpf_err_to_kernel(err)));
+        }
+        let backing = state
+            .arena_backings
+            .entry(id)
+            .or_insert_with(|| Arc::new(SharedAnon::new()))
+            .clone();
+        Some(Ok((backing, offset)))
     }
 }
 
@@ -740,9 +814,13 @@ async fn handle_prog_load(ctx: &ProcessCtx, raw: &[u8], common: BpfCommonAttr) -
             )
             .map_err(bpf_err_to_kernel)?;
         } else {
+            let rt_isolated_mask = crate::sched::rt_isolated_cpu_mask();
+            let target_cpu_mask = crate::sched::current_cpu_mask()
+                .map(cpu_mask_to_u64)
+                .unwrap_or(1);
             check_scx_rt_isolation(ScxDispatchRequest {
-                rt_isolated_mask: 0,
-                target_cpu_mask: 1,
+                rt_isolated_mask,
+                target_cpu_mask,
                 slice_ns: DEFAULT_SCX_SLICE_NS,
                 ops_flags: attr.prog_flags as u64,
             })
@@ -908,9 +986,12 @@ async fn handle_obj_get(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
 async fn handle_prog_run(ctx: &ProcessCtx, attr_ua: UA, raw: &[u8]) -> Result<usize> {
     require_bpf_privilege(ctx, BpfCapRights::CAP_BPF_LOAD)?;
     // Enforce OpenBSD-style interpreter-only / HVCI W^X gate before executing.
+    let jit_hvci_ok = ACTIVE_JIT_POLICY
+        .evaluate_hvci_gate(true, WxSealState::Writable, false)
+        .map_err(jit_err_to_kernel)?;
     let use_jit =
         check_jit_exec_gate(ACTIVE_JIT_GATE_MODE, true, false, false).map_err(bpf_err_to_kernel)?;
-    if use_jit {
+    if jit_hvci_ok || use_jit {
         return Err(KernelError::NotSupported);
     }
     let decoded = BpfProgTestRunAttr::decode(raw).map_err(bpf_err_to_kernel)?;
@@ -920,11 +1001,20 @@ async fn handle_prog_run(ctx: &ProcessCtx, attr_ua: UA, raw: &[u8]) -> Result<us
         _ => return Err(KernelError::InvalidValue),
     };
 
-    let insns: Vec<BpfInsn> = {
+    let verified: VerifiedProgram = {
         let state = BPF_STATE.lock_save_irq();
         let entry = state.progs.get(&prog_id).ok_or(KernelError::BadFd)?;
-        entry.verified.insns().to_vec()
+        entry.verified.clone()
     };
+    let jit_cfg = JitConfig {
+        policy: ACTIVE_JIT_POLICY,
+        ..JitConfig::default()
+    };
+    match compile_for_arch(&verified, host_jit_arch(), &jit_cfg).map_err(jit_err_to_kernel)? {
+        DispatchPlan::Interpreter => {}
+        DispatchPlan::Jit(_) => return Err(KernelError::NotSupported),
+    }
+    let insns: &[BpfInsn] = verified.insns();
 
     // Prefer `ctx_in` when supplied; otherwise use `data_in` as the program context.
     let (in_ptr, in_len, out_ptr, out_len) = if attr.ctx_in != 0 {
@@ -957,7 +1047,7 @@ async fn handle_prog_run(ctx: &ProcessCtx, attr_ua: UA, raw: &[u8]) -> Result<us
     let mut last_retval = 0u32;
     for _ in 0..repeat {
         let mut env = ExecContext::new(&mut ctx_buf, &mut arena_buf);
-        match execute(&insns, &mut env, &mut NoopDispatcher)
+        match execute(insns, &mut env, &mut NoopDispatcher)
             .map_err(|_| KernelError::InvalidValue)?
         {
             ExecResult::Returned(v) | ExecResult::Threw(v) => last_retval = v as u32,

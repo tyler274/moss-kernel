@@ -970,3 +970,46 @@ fn kani_jit_exec_gate_fail_closed_under_hvci() {
         Err(_) => panic!("unexpected error from check_jit_exec_gate"),
     }
 }
+
+#[kani::proof]
+fn kani_validate_arena_mmap_range_sound() {
+    let virtual_size: u64 = kani::any();
+    let max_physical_pages: usize = kani::any();
+    let offset: u64 = kani::any();
+    let len: u64 = kani::any();
+    let page_sz = crate::arena::ARENA_PAGE_SIZE as u64;
+
+    match crate::arena::validate_arena_mmap_range(virtual_size, max_physical_pages, offset, len) {
+        Ok((first_page, end_page)) => {
+            assert!(len > 0);
+            assert!(offset.is_multiple_of(page_sz));
+            assert!(virtual_size <= crate::arena::ARENA_MAX_VIRTUAL_SIZE);
+            let end = offset.checked_add(len).unwrap();
+            assert!(end <= virtual_size);
+            assert!(first_page < end_page);
+            assert!(end_page - first_page <= max_physical_pages as u64);
+            assert_eq!(first_page, offset / page_sz);
+            assert_eq!(end_page, (end - 1) / page_sz + 1);
+        }
+        Err(BpfError::InvalidArg) => {
+            assert!(
+                len == 0
+                    || !offset.is_multiple_of(page_sz)
+                    || virtual_size > crate::arena::ARENA_MAX_VIRTUAL_SIZE
+            );
+        }
+        Err(BpfError::Overflow) => {
+            assert!(offset.checked_add(len).is_none());
+        }
+        Err(BpfError::Fault) => {
+            assert!(offset.checked_add(len).unwrap() > virtual_size);
+        }
+        Err(BpfError::NoMem) => {
+            let end = offset.checked_add(len).unwrap();
+            let first = offset / page_sz;
+            let end_p = (end - 1) / page_sz + 1;
+            assert!(end_p - first > max_physical_pages as u64);
+        }
+        Err(_) => panic!("unexpected error from validate_arena_mmap_range"),
+    }
+}

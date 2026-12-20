@@ -177,6 +177,7 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
+libkernel-bpf-jit = { path = "crates/libkernel-bpf-jit" }
 libkernel-clone = { workspace = true }
 libkernel-copy-range = { workspace = true }
 libkernel-dm-crypt = { path = "crates/libkernel-dm-crypt" }

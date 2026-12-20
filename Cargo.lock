@@ -1339,6 +1339,7 @@ dependencies = [
  "getargs",
  "libkernel",
  "libkernel-bpf",
+ "libkernel-bpf-jit",
  "libkernel-clone",
  "libkernel-copy-range",
  "libkernel-dm-crypt",
