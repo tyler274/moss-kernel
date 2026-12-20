@@ -358,6 +358,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "elysia"
+version = "0.1.0-alpha.1"
+
+[[package]]
 name = "embedded-io"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

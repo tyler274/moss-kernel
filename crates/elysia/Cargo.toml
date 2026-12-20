@@ -1,0 +1,13 @@
+[package]
+name = "elysia"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "MIT"
+description = "Elysia kernel — high-assurance, Linux-compatible Rust OS kernel (evolution of Moss)"
+repository = "https://github.com/tyler274/moss-kernel"
+readme = "README.md"
+keywords = ["kernel", "os", "no-std", "elysia", "linux-abi"]
+categories = ["os", "no-std"]
+
+[lints]
+workspace = true

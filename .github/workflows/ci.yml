@@ -45,7 +45,7 @@ jobs:
       - name: Run clippy for libkernel workspace crates (all features & targets)
         run: >
           cargo clippy
-          -p libkernel-bpf -p libkernel-bpf-jit -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc
+          -p elysia -p libkernel-bpf -p libkernel-bpf-jit -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc
           -p libkernel-sync -p libkernel-memory -p libkernel-arch
           -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32
           -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-media -p libkernel-proc-vm
@@ -58,7 +58,7 @@ jobs:
           PROPTEST_CASES: "256"
         run: |
           cargo test \
-            -p libkernel-bpf -p libkernel-bpf-jit -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc \
+            -p elysia -p libkernel-bpf -p libkernel-bpf-jit -p libkernel-core -p libkernel-cpu -p libkernel-pci -p libkernel-proc \
             -p libkernel-sync -p libkernel-memory -p libkernel-arch \
             -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32 \
             -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-media -p libkernel-proc-vm \
@@ -96,7 +96,7 @@ jobs:
       - name: Verify no_std builds across libkernel-* subcrates
         run: |
           for pkg in \
-            libkernel-bpf libkernel-bpf-jit libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
+            elysia libkernel-bpf libkernel-bpf-jit libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
             libkernel-sync libkernel-memory libkernel-arch \
             libkernel-vfs libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-media libkernel-proc-vm libkernel-perf libkernel-platform libkernel-rdma libkernel-zswap \
@@ -117,7 +117,7 @@ jobs:
       - name: Verify standalone per-crate host tests
         run: |
           for pkg in \
-            libkernel-bpf libkernel-bpf-jit libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
+            elysia libkernel-bpf libkernel-bpf-jit libkernel-core libkernel-cpu libkernel-pci libkernel-proc \
             libkernel-sync libkernel-arch \
             libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-media libkernel-proc-vm libkernel-perf libkernel-platform libkernel-rdma libkernel-zswap \
