@@ -64,9 +64,55 @@ fn pool_size_alloc_free(pool: &ZfsPool<&FileDevice>) -> (u64, u64, u64) {
     (asize, alloc, free)
 }
 
+fn pool_list_property(property: &str) -> Result<String, String> {
+    let key = property.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "name" | "size" | "alloc" | "free" | "cap" | "capacity" | "health" | "guid" | "txg"
+        | "ashift" => Ok(key),
+        _ => Err(format!("unsupported zpool property `{property}`")),
+    }
+}
+
+struct PoolListRow {
+    name: String,
+    size: u64,
+    alloc: u64,
+    free: u64,
+    cap: u64,
+    health: &'static str,
+    guid: u64,
+    txg: u64,
+    ashift: u64,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PoolListValue<'a> {
+    Text(&'a str),
+    Num(u64),
+}
+
+impl PoolListRow {
+    fn value(&self, col: &str) -> PoolListValue<'_> {
+        match col {
+            "name" => PoolListValue::Text(&self.name),
+            "size" => PoolListValue::Num(self.size),
+            "alloc" => PoolListValue::Num(self.alloc),
+            "free" => PoolListValue::Num(self.free),
+            "cap" | "capacity" => PoolListValue::Num(self.cap),
+            "health" => PoolListValue::Text(self.health),
+            "guid" => PoolListValue::Num(self.guid),
+            "txg" => PoolListValue::Num(self.txg),
+            "ashift" => PoolListValue::Num(self.ashift),
+            _ => unreachable!("validated zpool list property"),
+        }
+    }
+}
+
 fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut scripted = false;
     let mut parseable = false;
+    let mut sort_keys: Vec<(String, bool)> = Vec::new();
+    let mut end_opts = false;
     let mut cols: Vec<String> = vec![
         "name".into(),
         "size".into(),
@@ -78,7 +124,13 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     let mut i = 0;
     while i < args.len() {
+        if end_opts {
+            images.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => end_opts = true,
             "-H" => scripted = true,
             "-p" => parseable = true,
             "-o" => {
@@ -86,7 +138,24 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 let spec = args
                     .get(i)
                     .ok_or_else(|| String::from("-o requires column list"))?;
-                cols = spec.split(',').map(|s| s.trim().to_lowercase()).collect();
+                cols = spec
+                    .split(',')
+                    .map(pool_list_property)
+                    .collect::<Result<_, _>>()?;
+            }
+            "-s" => {
+                i += 1;
+                let key = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-s requires a sort property"))?;
+                sort_keys.push((pool_list_property(key)?, false));
+            }
+            "-S" => {
+                i += 1;
+                let key = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-S requires a sort property"))?;
+                sort_keys.push((pool_list_property(key)?, true));
             }
             s if s.starts_with('-') => return Err(format!("unknown zpool list flag `{s}`")),
             img => images.push(img.to_string()),
@@ -103,29 +172,67 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let _ = writeln!(out, "{}", headers.join("\t"));
     }
 
+    let mut rows: Vec<PoolListRow> = Vec::with_capacity(images.len());
     for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
         let cfg = &pool.probe().best_label().config;
         let (size, alloc, free) = pool_size_alloc_free(&pool);
+        let cap = (alloc * 100).checked_div(size).unwrap_or(0);
         let health = if pool.probe().valid_label_count() == 4 {
             "ONLINE"
         } else {
             "DEGRADED"
         };
+        rows.push(PoolListRow {
+            name: cfg.name.clone(),
+            size,
+            alloc,
+            free,
+            cap,
+            health,
+            guid: cfg.pool_guid,
+            txg: pool.probe().active_uberblock.uberblock.txg,
+            ashift: pool.probe().ashift,
+        });
+    }
 
+    if !sort_keys.is_empty() {
+        rows.sort_by(|a, b| {
+            for (key, descending) in &sort_keys {
+                let ord = if *descending {
+                    b.value(key).cmp(&a.value(key))
+                } else {
+                    a.value(key).cmp(&b.value(key))
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.name.cmp(&b.name)
+        });
+    }
+
+    for row in rows {
         let mut fields = Vec::with_capacity(cols.len());
         for col in &cols {
             let val = match col.as_str() {
-                "name" => cfg.name.clone(),
-                "size" => format_bytes(size, parseable),
-                "alloc" => format_bytes(alloc, parseable),
-                "free" => format_bytes(free, parseable),
-                "health" => String::from(health),
-                "guid" => format!("{}", cfg.pool_guid),
-                "txg" => format!("{}", pool.probe().active_uberblock.uberblock.txg),
-                "ashift" => format!("{}", pool.probe().ashift),
-                other => return Err(format!("unsupported zpool property `{other}`")),
+                "name" => row.name.clone(),
+                "size" => format_bytes(row.size, parseable),
+                "alloc" => format_bytes(row.alloc, parseable),
+                "free" => format_bytes(row.free, parseable),
+                "cap" | "capacity" => {
+                    if parseable {
+                        format!("{}", row.cap)
+                    } else {
+                        format!("{}%", row.cap)
+                    }
+                }
+                "health" => String::from(row.health),
+                "guid" => format!("{}", row.guid),
+                "txg" => format!("{}", row.txg),
+                "ashift" => format!("{}", row.ashift),
+                _ => unreachable!("validated zpool list property"),
             };
             fields.push(val);
         }

@@ -145,8 +145,11 @@ const ZFS_XATTR_SA: u64 = 2;
 /// Maximum depth when walking `parent_dir_obj` for property inheritance.
 const MAX_DIR_DEPTH: usize = 64;
 
-/// Maximum user/string property value length in bytes (excluding trailing NUL).
-const MAX_STRING_PROP_LEN: usize = 1024;
+/// Maximum user property value length in bytes (excluding trailing NUL; matches OpenZFS `ZAP_MAXVALUELEN - 1`).
+const MAX_STRING_PROP_LEN: usize = 8191;
+
+/// Maximum `mountpoint` path length in bytes (`MAXPATHLEN`, checked by ZTS `zfs_set_003_neg.ksh`).
+const MAX_MOUNTPOINT_LEN: usize = 1024;
 
 /// OpenZFS `ZPROP_MAX_COMMENT` (`include/sys/fs/zfs.h:279`).
 pub const ZPROP_MAX_COMMENT: usize = 32;
@@ -186,13 +189,23 @@ pub fn is_user_prop(name: &str) -> bool {
     is_valid_user_prop_name(name)
 }
 
+/// Map OpenZFS dataset property aliases to their canonical on-disk ZAP key name.
+#[must_use]
+pub fn canonical_dataset_prop(name: &str) -> &str {
+    match name {
+        "compress" => "compression",
+        other => other,
+    }
+}
+
 /// Returns `true` if `name` is supported for persistent `set` / `inherit` in `dd_props_zapobj`.
 #[must_use]
 pub fn is_supported_dataset_prop(name: &str) -> bool {
+    let canon = canonical_dataset_prop(name);
     matches!(
-        name,
-        "compression" | "atime" | "readonly" | "xattr" | "mountpoint"
-    ) || is_valid_user_prop_name(name)
+        canon,
+        "compression" | "atime" | "readonly" | "setuid" | "zoned" | "xattr" | "mountpoint"
+    ) || is_valid_user_prop_name(canon)
 }
 
 fn is_valid_user_prop_name(name: &str) -> bool {
@@ -212,7 +225,8 @@ pub fn encode_dataset_prop(prop_name: &str, value: &str) -> Result<DatasetPropVa
     if value.bytes().any(|b| b == 0) {
         return Err(ZfsError::InvalidDmuObject("property value contains NUL"));
     }
-    match prop_name {
+    let canon = canonical_dataset_prop(prop_name);
+    match canon {
         "compression" => {
             let v = match value {
                 "on" => ZIO_COMPRESS_ON,
@@ -238,7 +252,7 @@ pub fn encode_dataset_prop(prop_name: &str, value: &str) -> Result<DatasetPropVa
             };
             Ok(DatasetPropValue::U64(v))
         }
-        "atime" | "readonly" => match value {
+        "atime" | "readonly" | "setuid" | "zoned" => match value {
             "off" => Ok(DatasetPropValue::U64(0)),
             "on" => Ok(DatasetPropValue::U64(1)),
             _ => Err(ZfsError::InvalidDmuObject(
@@ -260,7 +274,7 @@ pub fn encode_dataset_prop(prop_name: &str, value: &str) -> Result<DatasetPropVa
         }
         "mountpoint" => {
             if value.is_empty()
-                || value.len() > MAX_STRING_PROP_LEN
+                || value.len() > MAX_MOUNTPOINT_LEN
                 || !(value == "none" || value == "legacy" || value.starts_with('/'))
             {
                 return Err(ZfsError::InvalidDmuObject(
@@ -269,7 +283,7 @@ pub fn encode_dataset_prop(prop_name: &str, value: &str) -> Result<DatasetPropVa
             }
             Ok(DatasetPropValue::Str(String::from(value)))
         }
-        _ if is_valid_user_prop_name(prop_name) => {
+        _ if is_valid_user_prop_name(canon) => {
             if value.len() > MAX_STRING_PROP_LEN {
                 return Err(ZfsError::InvalidDmuObject("user property value too long"));
             }
@@ -302,7 +316,7 @@ pub fn format_prop_entry(entry: &ZapEntry) -> Result<String, ZfsError> {
                 ZIO_COMPRESS_ZSTD => "zstd",
                 _ => return Ok(alloc::format!("{v}")),
             },
-            "atime" | "readonly" => match v {
+            "atime" | "readonly" | "setuid" | "zoned" => match v {
                 0 => "off",
                 1 => "on",
                 _ => return Ok(alloc::format!("{v}")),
@@ -683,5 +697,62 @@ mod tests {
         .unwrap();
         let gzip_entries = parse_micro_zap(&gzip_mz, Endianness::Little).unwrap();
         assert_eq!(format_prop_entry(&gzip_entries[0]).unwrap(), "gzip");
+
+        // Alias, setuid/zoned, and 8191-byte user property FatZAP round-trip.
+        assert_eq!(canonical_dataset_prop("compress"), "compression");
+        assert!(is_supported_dataset_prop("compress"));
+        assert_eq!(
+            encode_dataset_prop("compress", "lz4"),
+            Ok(DatasetPropValue::U64(ZIO_COMPRESS_LZ4))
+        );
+        assert!(is_supported_dataset_prop("setuid"));
+        assert!(is_supported_dataset_prop("zoned"));
+        assert_eq!(
+            encode_dataset_prop("setuid", "off"),
+            Ok(DatasetPropValue::U64(0))
+        );
+        assert_eq!(
+            encode_dataset_prop("zoned", "on"),
+            Ok(DatasetPropValue::U64(1))
+        );
+        assert!(
+            encode_dataset_prop("mountpoint", &alloc::format!("/{}", "a".repeat(1024))).is_err()
+        );
+
+        let max_val = "A".repeat(MAX_STRING_PROP_LEN);
+        assert_eq!(
+            encode_dataset_prop("too:long:property:value", &max_val),
+            Ok(DatasetPropValue::Str(max_val.clone()))
+        );
+        assert!(
+            encode_dataset_prop(
+                "too:long:property:value",
+                &"A".repeat(MAX_STRING_PROP_LEN + 1)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            encode_pool_prop("long:property:value", &max_val),
+            Ok(Some(DatasetPropValue::Str(max_val.clone())))
+        );
+        assert!(
+            encode_pool_prop("long:property:value", &"A".repeat(MAX_STRING_PROP_LEN + 1)).is_err()
+        );
+
+        let mut max_val_nul = max_val.as_bytes().to_vec();
+        max_val_nul.push(0);
+        let max_name = alloc::format!("x:{}", "a".repeat(253));
+        let (_, leaf) = encode_fat_zap(
+            &[(&max_name, FatZapValue::Bytes(&max_val_nul))],
+            0x4242,
+            16384,
+            Endianness::Little,
+        )
+        .unwrap();
+        let mut parsed_max = Vec::new();
+        parse_fat_zap_leaf(&leaf, Endianness::Little, &mut parsed_max).unwrap();
+        assert_eq!(parsed_max.len(), 1);
+        assert_eq!(parsed_max[0].name, max_name);
+        assert_eq!(format_prop_entry(&parsed_max[0]).unwrap(), max_val);
     }
 }

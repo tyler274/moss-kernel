@@ -38,8 +38,8 @@ pub const ZFS_IOCTL_MAX_PAYLOAD: usize = 64 * 1024;
 /// Maximum ZFS property name length (`ZFS_MAX_DATASET_NAME_LEN`).
 pub const ZFS_MAX_PROP_NAME_LEN: usize = 256;
 
-/// Maximum ZFS property value length (`ZFS_MAXPROPLEN`).
-pub const ZFS_MAX_PROP_VALUE_LEN: usize = 1024;
+/// Maximum ZFS property value length (`ZAP_MAXVALUELEN - 1` for NUL-terminated strings).
+pub const ZFS_MAX_PROP_VALUE_LEN: usize = 8191;
 
 /// OpenZFS `ZFS_IOC_FIRST` base (`'Z' << 8`).
 pub const ZFS_IOC_BASE: u32 = 0x5A00;
@@ -371,7 +371,7 @@ pub fn validate_prop_name(name: &str) -> Result<(), IoctlError> {
     Ok(())
 }
 
-/// Validates a ZFS property value (`<= 1024` bytes, non-empty, no NUL or ASCII control chars).
+/// Validates a ZFS property value (`<= 8191` bytes, non-empty, no NUL or ASCII control chars).
 pub fn validate_prop_value(value: &str) -> Result<(), IoctlError> {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > ZFS_MAX_PROP_VALUE_LEN {

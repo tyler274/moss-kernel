@@ -1462,3 +1462,202 @@ fn zpool_prop_set_get_roundtrip_oracle() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
+    let dir = std::env::temp_dir().join(format!("moss-zts-p10-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("tank.img");
+    let img_str = img.to_str().unwrap();
+    run_cli(&["zpool", "create", "tank", img_str]).unwrap();
+
+    // 1. compress alias, setuid, zoned persistent round-trip + inherit
+    run_cli(&["zfs", "set", "compress=lz4", img_str, "tank"]).unwrap();
+    run_cli(&["zfs", "set", "setuid=off", img_str, "tank"]).unwrap();
+    run_cli(&["zfs", "set", "zoned=on", img_str, "tank"]).unwrap();
+    assert_eq!(
+        run_cli(&["zfs", "get", "-H", "-o", "value,source", "compress", img_str, "tank"])
+            .unwrap()
+            .trim(),
+        "lz4\tlocal"
+    );
+    assert_eq!(
+        run_cli(&["zfs", "get", "-H", "-o", "value,source", "compression", img_str, "tank"])
+            .unwrap()
+            .trim(),
+        "lz4\tlocal"
+    );
+    assert_eq!(
+        run_cli(&["zfs", "get", "-H", "-o", "value,source", "setuid", img_str, "tank"])
+            .unwrap()
+            .trim(),
+        "off\tlocal"
+    );
+    assert_eq!(
+        run_cli(&["zfs", "get", "-H", "-o", "value,source", "zoned", img_str, "tank"])
+            .unwrap()
+            .trim(),
+        "on\tlocal"
+    );
+    run_cli(&["zfs", "inherit", "compress", img_str, "tank"]).unwrap();
+    assert_eq!(
+        run_cli(&["zfs", "get", "-H", "-o", "value,source", "compression", img_str, "tank"])
+            .unwrap()
+            .trim(),
+        "on\tdefault"
+    );
+
+    // 2. 8191-byte user property values on dataset & pool (FatZAP persistence)
+    let max_val = "A".repeat(8191);
+    run_cli(&[
+        "zfs",
+        "set",
+        &format!("too:long:property:value={max_val}"),
+        img_str,
+        "tank",
+    ])
+    .unwrap();
+    assert_eq!(
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "too:long:property:value",
+            img_str,
+            "tank",
+        ])
+        .unwrap()
+        .trim(),
+        format!("{max_val}\tlocal")
+    );
+    assert!(
+        run_cli(&[
+            "zfs",
+            "set",
+            &format!("too:long:property:value={}A", max_val),
+            img_str,
+            "tank",
+        ])
+        .is_err()
+    );
+
+    run_cli(&[
+        "zpool",
+        "set",
+        &format!("long:property:value={max_val}"),
+        img_str,
+    ])
+    .unwrap();
+    assert_eq!(
+        run_cli(&[
+            "zpool",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "long:property:value",
+            img_str,
+        ])
+        .unwrap()
+        .trim(),
+        format!("{max_val}\tlocal")
+    );
+    assert!(
+        run_cli(&[
+            "zpool",
+            "set",
+            &format!("long:property:value={}A", max_val),
+            img_str,
+        ])
+        .is_err()
+    );
+
+    // 3. Snapshot zfs get inherits user property from parent dataset
+    run_cli(&["zfs", "set", "com.curie:s=parent", img_str, "tank"]).unwrap();
+    run_cli(&["zfs", "snapshot", img_str, "tank@s1"]).unwrap();
+    assert_eq!(
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "com.curie:s",
+            img_str,
+            "tank@s1",
+        ])
+        .unwrap()
+        .trim(),
+        "parent\tinherited from tank"
+    );
+    assert_eq!(
+        run_cli(&["zfs", "get", "-H", "-o", "value", "type", img_str, "tank@s1"])
+            .unwrap()
+            .trim(),
+        "snapshot"
+    );
+    assert!(run_cli(&["zfs", "get", "type", img_str, "tank@missing"]).is_err());
+
+    // 4. Honest zdb flags (-c, -s, -q, -v, -P, -L, -C, -m, -M); unimplemented stay rejected
+    assert!(!run_cli(&["zdb", "-C", img_str]).unwrap().is_empty());
+    assert!(run_cli(&["zdb", "-c", img_str]).unwrap().contains("checksum_errors=0"));
+    assert!(run_cli(&["zdb", "-s", img_str]).unwrap().contains("io_stats:"));
+    assert!(run_cli(&["zdb", "-q", "-l", img_str]).unwrap().is_empty());
+    assert!(run_cli(&["zdb", "-L", "-c", img_str]).unwrap().contains("leaked_blocks=skipped"));
+    assert!(run_cli(&["zdb", "-M", "-P", img_str]).unwrap().contains("tank\t"));
+    assert!(run_cli(&["zdb", "-m", img_str]).unwrap().contains("metaslab_shift="));
+    assert!(run_cli(&["zdb", "-v", img_str]).unwrap().contains("Dataset tank:"));
+    for unsupported in ["-i", "-y", "-Y"] {
+        assert!(run_cli(&["zdb", unsupported, img_str]).is_err());
+    }
+
+    // 5. zfs list & zpool list option parity (-H, -p, -o, -s, -S, -t, -r, -d)
+    let list_d0 = run_cli(&["zfs", "list", "-H", "-d", "0", "-t", "all", "-o", "name", img_str])
+        .unwrap();
+    assert_eq!(list_d0.trim(), "tank");
+    let list_asc = run_cli(&[
+        "zfs", "list", "-H", "-p", "-t", "all", "-s", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(list_asc.lines().collect::<Vec<_>>(), vec!["tank", "tank@s1"]);
+    let list_desc = run_cli(&[
+        "zfs", "list", "-H", "-p", "-t", "all", "-S", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(list_desc.lines().collect::<Vec<_>>(), vec!["tank@s1", "tank"]);
+    let zpool_list = run_cli(&[
+        "zpool",
+        "list",
+        "-H",
+        "-p",
+        "-s",
+        "name",
+        "-o",
+        "name,cap,health",
+        img_str,
+    ])
+    .unwrap();
+    assert!(zpool_list.starts_with("tank\t"), "{zpool_list}");
+
+    // 6. Live OpenZFS 2.4.5 zdb -e -bbcc round-trip verification when available
+    if let Ok(zdb_out) = std::process::Command::new("zdb")
+        .args(["-e", "-p", dir.to_str().unwrap(), "-bbcc", "-U", "/dev/null", "tank"])
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&zdb_out.stdout);
+        let stderr = String::from_utf8_lossy(&zdb_out.stderr);
+        assert!(
+            zdb_out.status.success(),
+            "OpenZFS zdb -e -bbcc tank failed: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("No leaks (block sum matches space maps exactly)"),
+            "OpenZFS leak check failed: stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -14,8 +14,15 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut show_labels = false;
     let mut show_uberblocks = false;
+    let mut show_config = false;
+    let mut show_metaslabs = false;
     let mut dump_datasets: u8 = 0;
     let mut check_blocks = false;
+    let mut io_stats = false;
+    let mut quiet = false;
+    let mut parseable = false;
+    let mut skip_leak_tracking = false;
+    let mut verbose: u8 = 0;
     let mut json = false;
     let mut raw_key_path: Option<String> = None;
     let mut passphrase: Option<String> = None;
@@ -28,17 +35,28 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
-                    "usage: zdb [-l] [-u] [-d|-dd|-ddd|-dddd] [-bbcc] [--key <file>] [--passphrase <pw>] <pool.img...>"
+                    "usage: zdb [-C] [-l] [-u] [-m|-M] [-d|-dd|-ddd|-dddd] [-b|-c|-bbcc] [-s] [-q] [-v] [-P] [-L] [--key <file>] [--passphrase <pw>] <pool.img...>"
                 );
                 return Ok(());
             }
             "-l" => show_labels = true,
             "-u" => show_uberblocks = true,
+            "-C" => show_config = true,
+            "-m" | "-M" => show_metaslabs = true,
             "-d" => dump_datasets = dump_datasets.max(1),
             "-dd" => dump_datasets = dump_datasets.max(2),
             "-ddd" => dump_datasets = dump_datasets.max(3),
             "-dddd" => dump_datasets = 4,
-            "-b" | "-bb" | "-bc" | "-bcc" | "-bbcc" => check_blocks = true,
+            "-b" | "-bb" | "-bc" | "-bcc" | "-bbcc" | "-c" | "-cc" => check_blocks = true,
+            "-s" => {
+                io_stats = true;
+                check_blocks = true;
+            }
+            "-q" => quiet = true,
+            "-P" => parseable = true,
+            "-L" => skip_leak_tracking = true,
+            "-v" => verbose = verbose.saturating_add(1),
+            "-vv" => verbose = verbose.saturating_add(2),
             "--json" => json = true,
             "--key" | "--raw-key-file" => {
                 i += 1;
@@ -66,31 +84,136 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         return Err(String::from("missing pool image path"));
     }
 
-    if !show_labels && !show_uberblocks && dump_datasets == 0 && !check_blocks {
-        dump_datasets = 1;
+    if !show_labels
+        && !show_uberblocks
+        && !show_config
+        && !show_metaslabs
+        && dump_datasets == 0
+        && !check_blocks
+    {
+        dump_datasets = 1u8.saturating_add(verbose).min(4);
+    } else if dump_datasets > 0 && verbose > 0 {
+        dump_datasets = dump_datasets.saturating_add(verbose).min(4);
     }
 
     let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
 
     if check_blocks && images.len() > 1 && images.iter().any(|p| is_raidz_pool(p)) {
-        return run_bbcc_raidz(&images, &key_mat, json, out);
+        return run_bbcc_raidz(
+            &images,
+            &key_mat,
+            json,
+            quiet,
+            io_stats,
+            parseable,
+            skip_leak_tracking,
+            out,
+        );
     }
 
     for img in &images {
         if show_labels {
-            dump_labels(img, json, out)?;
+            if quiet {
+                let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+                probe_vdev(&dev).map_err(|e| format!("probe `{img}`: {e}"))?;
+            } else {
+                dump_labels(img, json, out)?;
+            }
+        }
+        if show_config && !quiet {
+            dump_config(img, out)?;
+        }
+        if show_metaslabs && !quiet {
+            dump_metaslabs(img, parseable, out)?;
         }
         if show_uberblocks {
-            dump_uberblocks(img, out)?;
+            if quiet {
+                let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+                probe_vdev(&dev).map_err(|e| format!("probe `{img}`: {e}"))?;
+            } else {
+                dump_uberblocks(img, out)?;
+            }
         }
         if dump_datasets > 0 {
-            dump_mos_and_datasets(img, dump_datasets, &key_mat, out)?;
+            if quiet {
+                let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+                let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+                let _ = pool
+                    .list_datasets()
+                    .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+            } else {
+                dump_mos_and_datasets(img, dump_datasets, &key_mat, out)?;
+            }
         }
         if check_blocks {
-            run_bbcc(img, &key_mat, json, out)?;
+            run_bbcc(
+                img,
+                &key_mat,
+                json,
+                quiet,
+                io_stats,
+                parseable,
+                skip_leak_tracking,
+                out,
+            )?;
         }
     }
 
+    Ok(())
+}
+
+fn dump_config(path: &str, out: &mut dyn Write) -> Result<(), String> {
+    let dev = FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
+    let probe = probe_vdev(&dev).map_err(|e| format!("probe `{path}`: {e}"))?;
+    let c = &probe.best_label().config;
+    let vt = &c.vdev_tree;
+    let _ = writeln!(out, "{}:", c.name);
+    let _ = writeln!(out, "    version: {}", c.version);
+    let _ = writeln!(out, "    name: '{}'", c.name);
+    let _ = writeln!(out, "    state: {}", c.state);
+    let _ = writeln!(out, "    txg: {}", c.txg);
+    let _ = writeln!(out, "    pool_guid: {}", c.pool_guid);
+    let _ = writeln!(out, "    top_guid: {}", c.top_guid);
+    let _ = writeln!(out, "    guid: {}", c.guid);
+    let _ = writeln!(out, "    vdev_tree:");
+    let _ = writeln!(out, "        type: '{}'", vt.vdev_type);
+    let _ = writeln!(out, "        id: {}", vt.id);
+    let _ = writeln!(out, "        guid: {}", vt.guid);
+    if let Some(ashift) = vt.ashift {
+        let _ = writeln!(out, "        ashift: {ashift}");
+    }
+    if let Some(asize) = vt.asize {
+        let _ = writeln!(out, "        asize: {asize}");
+    }
+    Ok(())
+}
+
+fn dump_metaslabs(path: &str, parseable: bool, out: &mut dyn Write) -> Result<(), String> {
+    let dev = FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
+    let probe = probe_vdev(&dev).map_err(|e| format!("probe `{path}`: {e}"))?;
+    let c = &probe.best_label().config;
+    let vt = &c.vdev_tree;
+    let asize = vt.asize.unwrap_or(0);
+    let ms_shift = vt.metaslab_shift.unwrap_or(0);
+    let ms_array = vt.metaslab_array.unwrap_or(0);
+    let ms_count = if ms_shift > 0 && ms_shift < 64 {
+        asize >> ms_shift
+    } else {
+        0
+    };
+    if parseable {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            c.name, vt.id, vt.guid, ms_array, ms_shift, ms_count
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "vdev {}: id={} guid={} metaslab_array={} metaslab_shift={} metaslabs={} asize={}",
+            c.name, vt.id, vt.guid, ms_array, ms_shift, ms_count, asize
+        );
+    }
     Ok(())
 }
 
@@ -350,10 +473,15 @@ fn is_raidz_pool(path: &str) -> bool {
         .starts_with("raidz")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bbcc_raidz(
     paths: &[String],
     key_mat: &SecretKeyMaterial,
     json: bool,
+    quiet: bool,
+    io_stats: bool,
+    parseable: bool,
+    skip_leak_tracking: bool,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let mut disks: Vec<Option<ReadOnlyScrubDevice>> = Vec::with_capacity(paths.len());
@@ -386,13 +514,28 @@ fn run_bbcc_raidz(
         keys_owned.iter().map(|(n, k)| (n.as_str(), *k)).collect();
     let report =
         scrub_raidz_pool(&mut raidz, false, &refs).map_err(|e| format!("scrub raidz: {e}"))?;
-    emit_bbcc_report("raidz", paths.len(), &report, json, out)
+    emit_bbcc_report(
+        "raidz",
+        paths.len(),
+        &report,
+        json,
+        quiet,
+        io_stats,
+        parseable,
+        skip_leak_tracking,
+        out,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bbcc(
     path: &str,
     key_mat: &SecretKeyMaterial,
     json: bool,
+    quiet: bool,
+    io_stats: bool,
+    parseable: bool,
+    skip_leak_tracking: bool,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let raw_dev = FileDevice::open(path).map_err(|e| format!("open `{path}`: {e}"))?;
@@ -419,14 +562,29 @@ fn run_bbcc(
     }
     .map_err(|e| format!("scrub `{path}`: {e}"))?;
 
-    emit_bbcc_report("single", 1, &report, json, out)
+    emit_bbcc_report(
+        "single",
+        1,
+        &report,
+        json,
+        quiet,
+        io_stats,
+        parseable,
+        skip_leak_tracking,
+        out,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_bbcc_report(
     mode: &str,
     disks: usize,
     report: &ScrubReport,
     json: bool,
+    quiet: bool,
+    io_stats: bool,
+    parseable: bool,
+    skip_leak_tracking: bool,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let expected_labels = 4usize;
@@ -434,41 +592,62 @@ fn emit_bbcc_report(
         .checksum_errors
         .saturating_add(report.io_errors)
         .saturating_add(report.unrecoverable_errors);
-    if json {
-        let status = if total_errors > 0 {
-            "errors"
-        } else if report.valid_labels < expected_labels {
-            "degraded"
+    if !quiet {
+        if json {
+            let status = if total_errors > 0 {
+                "errors"
+            } else if report.valid_labels < expected_labels {
+                "degraded"
+            } else {
+                "clean"
+            };
+            let leaked = if skip_leak_tracking {
+                "\"skipped\""
+            } else if total_errors == 0 {
+                "0"
+            } else {
+                "null"
+            };
+            let _ = writeln!(
+                out,
+                "{{\"mode\":\"{mode}\",\"disks\":{disks},\"blocks_examined\":{},\"bytes_examined\":{},\"dvas_checked\":{},\"checksum_errors\":{},\"io_errors\":{},\"unrecoverable_errors\":{},\"datasets_scanned\":{},\"snapshots_scanned\":{},\"valid_labels\":{},\"expected_labels\":{expected_labels},\"leaked_blocks\":{leaked},\"status\":\"{status}\"}}",
+                report.blocks_examined,
+                report.bytes_examined,
+                report.dvas_checked,
+                report.checksum_errors,
+                report.io_errors,
+                report.unrecoverable_errors,
+                report.datasets_scanned,
+                report.snapshots_scanned,
+                report.valid_labels,
+            );
         } else {
-            "clean"
-        };
-        let leaked = if total_errors == 0 { "0" } else { "null" };
-        let _ = writeln!(
-            out,
-            "{{\"mode\":\"{mode}\",\"disks\":{disks},\"blocks_examined\":{},\"bytes_examined\":{},\"dvas_checked\":{},\"checksum_errors\":{},\"io_errors\":{},\"unrecoverable_errors\":{},\"datasets_scanned\":{},\"snapshots_scanned\":{},\"valid_labels\":{},\"expected_labels\":{expected_labels},\"leaked_blocks\":{leaked},\"status\":\"{status}\"}}",
-            report.blocks_examined,
-            report.bytes_examined,
-            report.dvas_checked,
-            report.checksum_errors,
-            report.io_errors,
-            report.unrecoverable_errors,
-            report.datasets_scanned,
-            report.snapshots_scanned,
-            report.valid_labels,
-        );
-    } else {
-        let leaked = if total_errors == 0 { "0" } else { "unknown" };
-        let _ = writeln!(
-            out,
-            "blocks_examined={} bytes_examined={} dvas_checked={} checksum_errors={} valid_labels={}/{expected_labels} datasets_scanned={} snapshots_scanned={} leaked_blocks={leaked}",
-            report.blocks_examined,
-            report.bytes_examined,
-            report.dvas_checked,
-            report.checksum_errors,
-            report.valid_labels,
-            report.datasets_scanned,
-            report.snapshots_scanned,
-        );
+            let leaked = if skip_leak_tracking {
+                "skipped"
+            } else if total_errors == 0 {
+                "0"
+            } else {
+                "unknown"
+            };
+            let bytes_str = crate::format_bytes(report.bytes_examined, parseable || !io_stats);
+            let _ = writeln!(
+                out,
+                "blocks_examined={} bytes_examined={bytes_str} dvas_checked={} checksum_errors={} valid_labels={}/{expected_labels} datasets_scanned={} snapshots_scanned={} leaked_blocks={leaked}",
+                report.blocks_examined,
+                report.dvas_checked,
+                report.checksum_errors,
+                report.valid_labels,
+                report.datasets_scanned,
+                report.snapshots_scanned,
+            );
+            if io_stats {
+                let _ = writeln!(
+                    out,
+                    "io_stats: reads={} bytes={bytes_str} checksum_errors={} io_errors={}",
+                    report.blocks_examined, report.checksum_errors, report.io_errors
+                );
+            }
+        }
     }
     if total_errors > 0 {
         return Err(format!(

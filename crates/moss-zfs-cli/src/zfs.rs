@@ -103,13 +103,15 @@ fn list_property(property: &str) -> Result<String, String> {
 }
 
 fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut sort_keys = Vec::new();
+    let mut sort_keys: Vec<(String, bool)> = Vec::new();
     let mut rows = Vec::new();
     let mut scripted = false;
     let mut parseable = false;
     let mut recursive = false;
+    let mut max_depth: Option<usize> = None;
     let mut show_fs = false;
     let mut show_snap = false;
+    let mut end_opts = false;
     let mut cols: Vec<String> = vec![
         "name".into(),
         "used".into(),
@@ -121,10 +123,27 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     let mut i = 0;
     while i < args.len() {
+        if end_opts {
+            images.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => end_opts = true,
             "-H" => scripted = true,
             "-p" => parseable = true,
             "-r" => recursive = true,
+            "-d" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-d requires depth value"))?;
+                let d: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid depth value `{raw}`"))?;
+                max_depth = Some(d);
+                recursive = true;
+            }
             "-t" => {
                 i += 1;
                 let types = args
@@ -153,10 +172,15 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                     .map(list_property)
                     .collect::<Result<_, _>>()?;
             }
+            "-s" => {
+                i += 1;
+                let key = args.get(i).ok_or("-s requires a sort property")?;
+                sort_keys.push((list_property(key)?, false));
+            }
             "-S" => {
                 i += 1;
                 let key = args.get(i).ok_or("-S requires a sort property")?;
-                sort_keys.push(list_property(key)?);
+                sort_keys.push((list_property(key)?, true));
             }
             s if s.starts_with('-') => return Err(format!("unknown zfs list flag `{s}`")),
             img => images.push(img.to_string()),
@@ -198,7 +222,13 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let avail = asize.saturating_sub(root_used);
 
         for ds in &datasets {
-            if !recursive && ds.name.contains('/') {
+            let rel_depth = ds.name.matches('/').count();
+            if !recursive && rel_depth > 0 {
+                continue;
+            }
+            if let Some(d) = max_depth
+                && rel_depth > d
+            {
                 continue;
             }
             if show_fs {
@@ -212,7 +242,10 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                     encrypted: ds.is_encrypted,
                 });
             }
-            if show_snap && let Ok(snaps) = pool.list_snapshots(&ds.name) {
+            if show_snap
+                && max_depth.is_none_or(|d| rel_depth < d)
+                && let Ok(snaps) = pool.list_snapshots(&ds.name)
+            {
                 for snap in snaps {
                     rows.push(ListRow {
                         name: format!("{}@{}", ds.name, snap.name),
@@ -230,11 +263,17 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     if !sort_keys.is_empty() {
         rows.sort_by(|a, b| {
-            sort_keys
-                .iter()
-                .map(|key| b.value(key))
-                .cmp(sort_keys.iter().map(|key| a.value(key)))
-                .then_with(|| a.tie_breaker().cmp(&b.tie_breaker()))
+            for (key, descending) in &sort_keys {
+                let ord = if *descending {
+                    b.value(key).cmp(&a.value(key))
+                } else {
+                    a.value(key).cmp(&b.value(key))
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.tie_breaker().cmp(&b.tie_breaker())
         });
     }
     for row in rows {
@@ -268,6 +307,7 @@ fn validate_get_props(prop_arg: &str) -> Result<(), String> {
         "reservation",
         "sharenfs",
         "checksum",
+        "compress",
         "compression",
         "encryption",
         "encryptionroot",
@@ -277,6 +317,7 @@ fn validate_get_props(prop_arg: &str) -> Result<(), String> {
         "exec",
         "readonly",
         "setuid",
+        "zoned",
         "snapdir",
         "version",
         "aclinherit",
@@ -426,6 +467,160 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     }
 
     let mut matched_any = false;
+    let snap_target = filter_ds.and_then(|t| t.split_once('@'));
+    if let Some((parent_name, snap_name)) = snap_target {
+        if let Some(parent_ds) = datasets.iter().find(|d| d.name == parent_name)
+            && let Ok(snaps) = pool.list_snapshots(parent_name)
+            && let Some(snap) = snaps.iter().find(|s| s.name == snap_name)
+        {
+            let type_ok = type_filter
+                .as_ref()
+                .is_none_or(|ts| ts.iter().any(|t| t == "all" || t == "snapshot"));
+            if type_ok {
+                matched_any = true;
+                let full_name = format!("{parent_name}@{snap_name}");
+                let parent_props = pool.dataset_props(parent_name).unwrap_or_default();
+                let inherit_prop = |name: &str, default_val: String| -> (String, String) {
+                    parent_props
+                        .get(name)
+                        .map(|(v, s)| {
+                            let src = if s == "local" {
+                                format!("inherited from {parent_name}")
+                            } else {
+                                s.clone()
+                            };
+                            (v.clone(), src)
+                        })
+                        .unwrap_or_else(|| (default_val, String::from("default")))
+                };
+                let enc_val = if parent_ds.is_encrypted {
+                    "aes-256-gcm"
+                } else {
+                    "off"
+                };
+                let keystatus_val = if parent_ds.is_encrypted {
+                    "unavailable"
+                } else {
+                    "-"
+                };
+                let encryptionroot = if prop_arg == "all"
+                    || prop_arg.split(',').any(|p| p.trim() == "encryptionroot")
+                {
+                    pool.encryption_root(parent_ds, &datasets)
+                        .map_err(|e| format!("resolve encryptionroot for `{parent_name}`: {e}"))?
+                        .map_or("-", |root| root.name.as_str())
+                } else {
+                    "-"
+                };
+                let (comp_val, comp_src) = inherit_prop("compression", String::from("on"));
+                let (cksum_val, cksum_src) = inherit_prop("checksum", String::from("on"));
+                let (ro_val, ro_src) = inherit_prop("readonly", String::from("off"));
+                let (atime_val, atime_src) = inherit_prop("atime", String::from("on"));
+                let (xattr_val, xattr_src) = inherit_prop("xattr", String::from("on"));
+                let (devices_val, devices_src) = inherit_prop("devices", String::from("on"));
+                let (exec_val, exec_src) = inherit_prop("exec", String::from("on"));
+                let (setuid_val, setuid_src) = inherit_prop("setuid", String::from("on"));
+                let (zoned_val, zoned_src) = inherit_prop("zoned", String::from("off"));
+                let (snapdir_val, snapdir_src) = inherit_prop("snapdir", String::from("hidden"));
+                let mut props: Vec<(String, String, String)> = vec![
+                    (
+                        String::from("type"),
+                        String::from("snapshot"),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("creation"),
+                        format!("{}", snap.creation_time),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("used"),
+                        format_bytes(snap.unique_bytes, parseable),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("available"),
+                        String::from("-"),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("referenced"),
+                        format_bytes(snap.referenced_bytes, parseable),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("compressratio"),
+                        String::from("1.00x"),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("mounted"),
+                        String::from("-"),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("origin"),
+                        String::from("-"),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("mountpoint"),
+                        String::from("-"),
+                        String::from("-"),
+                    ),
+                    (String::from("checksum"), cksum_val, cksum_src),
+                    (String::from("compression"), comp_val, comp_src),
+                    (
+                        String::from("encryption"),
+                        String::from(enc_val),
+                        String::from("default"),
+                    ),
+                    (
+                        String::from("encryptionroot"),
+                        String::from(encryptionroot),
+                        String::from("-"),
+                    ),
+                    (
+                        String::from("keystatus"),
+                        String::from(keystatus_val),
+                        String::from("-"),
+                    ),
+                    (String::from("devices"), devices_val, devices_src),
+                    (String::from("exec"), exec_val, exec_src),
+                    (String::from("readonly"), ro_val, ro_src),
+                    (String::from("setuid"), setuid_val, setuid_src),
+                    (String::from("zoned"), zoned_val, zoned_src),
+                    (String::from("snapdir"), snapdir_val, snapdir_src),
+                    (String::from("atime"), atime_val, atime_src),
+                    (String::from("xattr"), xattr_val, xattr_src),
+                ];
+                for (k, (v, s)) in &parent_props {
+                    if moss_zfs::props::is_user_prop(k) {
+                        let src = if s == "local" {
+                            format!("inherited from {parent_name}")
+                        } else {
+                            s.clone()
+                        };
+                        props.push((k.clone(), v.clone(), src));
+                    }
+                }
+                if prop_arg != "all" {
+                    for req in prop_arg.split(',').map(str::trim) {
+                        if moss_zfs::props::is_user_prop(req)
+                            && !props.iter().any(|(k, _, _)| k == req)
+                        {
+                            props.push((String::from(req), String::from("-"), String::from("-")));
+                        }
+                    }
+                }
+                emit_get_props(&full_name, prop_arg, &fields, source_filter.as_deref(), &props, out)?;
+            }
+        }
+        if !matched_any {
+            return Err(format!("snapshot `{parent_name}@{snap_name}` does not exist"));
+        }
+        return Ok(());
+    }
     for ds in &datasets {
         if let Some(target) = filter_ds {
             let matches_target = if ds.name == target {
@@ -487,6 +682,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let (devices_val, devices_src) = resolve_prop("devices", String::from("on"));
         let (exec_val, exec_src) = resolve_prop("exec", String::from("on"));
         let (setuid_val, setuid_src) = resolve_prop("setuid", String::from("on"));
+        let (zoned_val, zoned_src) = resolve_prop("zoned", String::from("off"));
         let (snapdir_val, snapdir_src) = resolve_prop("snapdir", String::from("hidden"));
         let zero_bytes = format_bytes(0, parseable);
         let mut props: Vec<(String, String, String)> = vec![
@@ -568,6 +764,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             (String::from("exec"), exec_val, exec_src),
             (String::from("readonly"), ro_val, ro_src),
             (String::from("setuid"), setuid_val, setuid_src),
+            (String::from("zoned"), zoned_val, zoned_src),
             (String::from("snapdir"), snapdir_val, snapdir_src),
             (
                 String::from("version"),
@@ -638,39 +835,55 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 }
             }
         }
-        for (k, v, src) in &props {
-            if let Some(allowed) = &source_filter {
-                let norm = if src.starts_with("inherited") {
-                    "inherited"
-                } else if src == "-" {
-                    "none"
-                } else {
-                    src.as_str()
-                };
-                if !allowed.iter().any(|a| a == norm) {
-                    continue;
-                }
-            }
-            if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == k.as_str()) {
-                let mut row = Vec::with_capacity(fields.len());
-                for f in &fields {
-                    let cell = match f.as_str() {
-                        "name" => ds.name.as_str(),
-                        "property" => k.as_str(),
-                        "value" => v.as_str(),
-                        "source" => src.as_str(),
-                        other => return Err(format!("unknown zfs get field `{other}`")),
-                    };
-                    row.push(cell);
-                }
-                let _ = writeln!(out, "{}", row.join("\t"));
-            }
-        }
+        emit_get_props(&ds.name, prop_arg, &fields, source_filter.as_deref(), &props, out)?;
     }
     if let Some(target) = filter_ds
         && !matched_any
     {
         return Err(format!("dataset `{target}` does not exist"));
+    }
+    Ok(())
+}
+
+fn emit_get_props(
+    ds_name: &str,
+    prop_arg: &str,
+    fields: &[String],
+    source_filter: Option<&[String]>,
+    props: &[(String, String, String)],
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    for (k, v, src) in props {
+        if let Some(allowed) = source_filter {
+            let norm = if src.starts_with("inherited") {
+                "inherited"
+            } else if src == "-" {
+                "none"
+            } else {
+                src.as_str()
+            };
+            if !allowed.iter().any(|a| a == norm) {
+                continue;
+            }
+        }
+        let requested = prop_arg == "all"
+            || prop_arg
+                .split(',')
+                .any(|p| moss_zfs::props::canonical_dataset_prop(p.trim()) == k.as_str());
+        if requested {
+            let mut row = Vec::with_capacity(fields.len());
+            for f in fields {
+                let cell = match f.as_str() {
+                    "name" => ds_name,
+                    "property" => k.as_str(),
+                    "value" => v.as_str(),
+                    "source" => src.as_str(),
+                    other => return Err(format!("unknown zfs get field `{other}`")),
+                };
+                row.push(cell);
+            }
+            let _ = writeln!(out, "{}", row.join("\t"));
+        }
     }
     Ok(())
 }
@@ -1233,7 +1446,8 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
             "usage: zfs set [--key <file>|--passphrase <pw>] <prop=value> <pool.img> <dataset>",
         ));
     }
-    let (prop, val) = validate_dataset_set_kv(&pos[0])?;
+    let (raw_prop, val) = validate_dataset_set_kv(&pos[0])?;
+    let prop = moss_zfs::props::canonical_dataset_prop(raw_prop);
     let img = &pos[1];
     let ds_name = &pos[2];
     let req = moss_zfs_ioctl::ZfsIoctlRequest::SetProp(moss_zfs_ioctl::SetPropReq {
@@ -1276,17 +1490,18 @@ fn cmd_inherit(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
             "usage: zfs inherit [-r] [-S] [--key <file>|--passphrase <pw>] <prop> <pool.img> <dataset>",
         ));
     }
-    let prop = &pos[0];
+    let raw_prop = &pos[0];
+    let prop = moss_zfs::props::canonical_dataset_prop(raw_prop);
     let img = &pos[1];
     let ds_name = &pos[2];
-    moss_zfs_ioctl::validate_prop_name(prop)
-        .map_err(|_| format!("invalid property name `{prop}`"))?;
+    moss_zfs_ioctl::validate_prop_name(raw_prop)
+        .map_err(|_| format!("invalid property name `{raw_prop}`"))?;
     if moss_zfs_ioctl::is_readonly_dataset_prop(prop) {
-        return Err(format!("'{prop}' property cannot be inherited"));
+        return Err(format!("'{raw_prop}' property cannot be inherited"));
     }
     let req = moss_zfs_ioctl::ZfsIoctlRequest::InheritProp(moss_zfs_ioctl::InheritPropReq {
         dataset_name: ds_name.clone(),
-        prop_name: prop.clone(),
+        prop_name: String::from(prop),
         received,
     });
     moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
