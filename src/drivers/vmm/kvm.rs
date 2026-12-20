@@ -52,7 +52,9 @@ use crate::{
         svm::{self, SvmGuestGprs},
     },
     drivers::{
-        CharDriver, DriverManager, OpenableDevice, ReservedMajors, dma::DmaBuffer, fs::dev::devfs,
+        CharDriver, DriverManager, OpenableDevice, ReservedMajors,
+        dma::{DmaBuffer, TypedFrame},
+        fs::dev::devfs,
         iommu::amd_vi,
     },
     fs::{
@@ -70,6 +72,7 @@ use crate::{
     sched::current_work,
     sync::SpinLock,
 };
+use libkernel::pod::{Pod, as_bytes, from_bytes};
 use libkernel_security::{
     SecurityError,
     toctou::{CopyOnceSlice, SingleFetchGuard},
@@ -105,7 +108,8 @@ const KVM_IO_DATA_OFFSET: usize = 2048;
 const MAX_KERNEL_EXITS_PER_RUN: usize = 4096;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct UserKvmNestedStateHeader {
     flags: u16,
     format: u16,
@@ -119,11 +123,11 @@ const _: () = {
     assert!(size_of::<UserKvmNestedStateHeader>() == KVM_STATE_NESTED_HEADER_SIZE);
 };
 
-// SAFETY: `UserKvmNestedStateHeader` is a fixed 128-byte `#[repr(C)]` POD struct.
-unsafe impl UserCopyable for UserKvmNestedStateHeader {}
+crate::impl_user_copyable_pod!(UserKvmNestedStateHeader);
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Pod)]
+#[pod(crate = libkernel)]
 struct KvmSegment {
     base: u64,
     limit: u32,
@@ -141,7 +145,8 @@ struct KvmSegment {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Pod)]
+#[pod(crate = libkernel)]
 struct KvmDtable {
     base: u64,
     limit: u16,
@@ -149,7 +154,8 @@ struct KvmDtable {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Pod)]
+#[pod(crate = libkernel)]
 struct KvmSregs {
     cs: KvmSegment,
     ds: KvmSegment,
@@ -184,8 +190,7 @@ struct UserKvmRegs(KvmRegs);
 // SAFETY: `UserKvmRegs` is a `#[repr(C)]` POD wrapper with no padding invariants.
 unsafe impl UserCopyable for UserKvmRegs {}
 
-// SAFETY: `KvmSregs` is a `#[repr(C)]` POD struct from `libkernel_vmm::kvm_abi`.
-unsafe impl UserCopyable for KvmSregs {}
+crate::impl_user_copyable_pod!(KvmSregs);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -347,9 +352,19 @@ impl KvmVm {
     }
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct VmcbPage(Vmcb);
+
+// SAFETY: `Vmcb` is a `#[repr(C, align(4096))]` 4096-byte struct whose fields
+// (`VmcbControlArea` 1024 B + `VmcbSaveStateArea` 3072 B) are all plain
+// integers/byte arrays with explicit `_reserved_*` fields covering every byte
+// and zero implicit padding.
+unsafe impl Pod for VmcbPage {}
+
 struct KvmVcpuInner {
-    vmcb_page: DmaBuffer,
-    vmcb02_page: DmaBuffer,
+    vmcb_page: TypedFrame<VmcbPage>,
+    vmcb02_page: TypedFrame<VmcbPage>,
     iopm_page: DmaBuffer,
     msrpm_page: DmaBuffer,
     gprs: SvmGuestGprs,
@@ -371,16 +386,15 @@ impl KvmVcpuInner {
             assert!(size_of::<Vmcb>() == PAGE_SIZE);
             assert!(align_of::<Vmcb>() == PAGE_SIZE);
         }
-        let mut vmcb_page = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
-        let vmcb02_page = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
+        let mut vmcb_page = TypedFrame::<VmcbPage>::alloc_zeroed()?;
+        let vmcb02_page = TypedFrame::<VmcbPage>::alloc_zeroed()?;
         let mut iopm_page = DmaBuffer::alloc_zeroed(3 * PAGE_SIZE)?;
         let mut msrpm_page = DmaBuffer::alloc_zeroed(2 * PAGE_SIZE)?;
         let shadow_npt_hw = NptPageTable::new(None)?;
         iopm_page.as_mut_slice().fill(0xFF);
         msrpm_page.as_mut_slice().fill(0xFF);
 
-        // SAFETY: `vmcb_page` is 4 KiB-aligned (`PAGE_SIZE == size_of::<Vmcb>()`) and uniquely owned here.
-        let vmcb = unsafe { &mut *(vmcb_page.as_mut_ptr() as *mut Vmcb) };
+        let vmcb = &mut vmcb_page.as_mut().0;
         *vmcb = Vmcb::default();
         vmcb.control.guest_asid = 1;
         vmcb.control.tlb_control = 1;
@@ -479,26 +493,22 @@ impl KvmVcpuInner {
 
     #[inline]
     fn vmcb(&self) -> &Vmcb {
-        // SAFETY: `vmcb_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
-        unsafe { &*(self.vmcb_page.as_slice().as_ptr() as *const Vmcb) }
+        &self.vmcb_page.as_ref().0
     }
 
     #[inline]
     fn vmcb_mut(&mut self) -> &mut Vmcb {
-        // SAFETY: `vmcb_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
-        unsafe { &mut *(self.vmcb_page.as_mut_ptr() as *mut Vmcb) }
+        &mut self.vmcb_page.as_mut().0
     }
 
     #[inline]
     fn vmcb02(&self) -> &Vmcb {
-        // SAFETY: `vmcb02_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
-        unsafe { &*(self.vmcb02_page.as_slice().as_ptr() as *const Vmcb) }
+        &self.vmcb02_page.as_ref().0
     }
 
     #[inline]
     fn vmcb02_mut(&mut self) -> &mut Vmcb {
-        // SAFETY: `vmcb02_page` is 4 KiB-aligned and exclusively protected by `KvmVcpu::state`.
-        unsafe { &mut *(self.vmcb02_page.as_mut_ptr() as *mut Vmcb) }
+        &mut self.vmcb02_page.as_mut().0
     }
 
     #[inline]
@@ -522,9 +532,9 @@ impl KvmVcpuInner {
     #[inline]
     fn active_vmcb_pa(&self) -> u64 {
         if self.nested.in_guest_mode {
-            self.vmcb02_page.phys_addr()
+            self.vmcb02_page.paddr()
         } else {
-            self.vmcb_page.phys_addr()
+            self.vmcb_page.paddr()
         }
     }
 
@@ -1129,21 +1139,15 @@ impl KvmVcpu {
 
 #[inline]
 fn bytes_to_vmcb(bytes: &[u8]) -> Vmcb {
-    // SAFETY: `Vmcb` is a 4096-byte `#[repr(C)]` POD value; unaligned read copies all 4096 bytes.
-    unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const Vmcb) }
+    from_bytes::<VmcbPage>(&bytes[..PAGE_SIZE])
+        .expect("vmcb snapshot buffer must be PAGE_SIZE bytes")
+        .0
 }
 
 #[inline]
 fn vmcb_to_bytes(vmcb: &Vmcb) -> [u8; PAGE_SIZE] {
     let mut out = [0u8; PAGE_SIZE];
-    // SAFETY: `Vmcb` is 4096 bytes with no uninitialized padding assumptions beyond raw bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            vmcb as *const Vmcb as *const u8,
-            out.as_mut_ptr(),
-            PAGE_SIZE,
-        );
-    }
+    out.copy_from_slice(as_bytes(&VmcbPage(*vmcb)));
     out
 }
 

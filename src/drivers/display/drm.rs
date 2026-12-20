@@ -9,6 +9,7 @@ use libkernel::fs::OpenFlags;
 use libkernel::fs::attr::FilePermissions;
 use libkernel::memory::PAGE_SIZE;
 use libkernel::memory::address::{TUA, UA};
+use libkernel::pod::Pod;
 
 use crate::drivers::display::{dma_buf, system_display};
 use crate::drivers::fs::dev::devfs;
@@ -18,9 +19,7 @@ use crate::fs::fops::FileOps;
 use crate::fs::open_file::{FileCtx, OpenFile};
 use crate::kernel_driver;
 use crate::memory::shared_anon::SharedAnon;
-use crate::memory::uaccess::{
-    UserCopyable, copy_from_user, copy_to_user, copy_to_user_slice, validate_user_buf,
-};
+use crate::memory::uaccess::{copy_from_user, copy_to_user, copy_to_user_slice, validate_user_buf};
 use crate::process::fd_table::{Fd, FdFlags, ReservedFd};
 use crate::sched::current_work;
 use crate::sync::SpinLock;
@@ -58,7 +57,8 @@ const DRM_CLOEXEC: u32 = OpenFlags::O_CLOEXEC.bits();
 const DRM_RDWR: u32 = OpenFlags::O_RDWR.bits();
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmVersion {
     version_major: i32,
     version_minor: i32,
@@ -73,14 +73,16 @@ struct DrmVersion {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmGetCap {
     capability: u64,
     value: u64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmModeCardRes {
     fb_id_ptr: u64,
     crtc_id_ptr: u64,
@@ -97,7 +99,8 @@ struct DrmModeCardRes {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmModeCreateDumb {
     height: u32,
     width: u32,
@@ -109,7 +112,8 @@ struct DrmModeCreateDumb {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmModeMapDumb {
     handle: u32,
     pad: u32,
@@ -117,27 +121,31 @@ struct DrmModeMapDumb {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmModeDestroyDumb {
     handle: u32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmGemClose {
     handle: u32,
     pad: u32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmGemFlink {
     handle: u32,
     name: u32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmGemOpen {
     name: u32,
     handle: u32,
@@ -145,7 +153,8 @@ struct DrmGemOpen {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct DrmPrimeHandle {
     handle: u32,
     flags: u32,
@@ -166,17 +175,18 @@ const _: () = {
     assert!(size_of::<DrmPrimeHandle>() == 12);
 };
 
-// SAFETY: Every DRM ABI struct above is `#[repr(C)]`, `Copy`, and plain data.
-unsafe impl UserCopyable for DrmVersion {}
-unsafe impl UserCopyable for DrmGetCap {}
-unsafe impl UserCopyable for DrmModeCardRes {}
-unsafe impl UserCopyable for DrmModeCreateDumb {}
-unsafe impl UserCopyable for DrmModeMapDumb {}
-unsafe impl UserCopyable for DrmModeDestroyDumb {}
-unsafe impl UserCopyable for DrmGemClose {}
-unsafe impl UserCopyable for DrmGemFlink {}
-unsafe impl UserCopyable for DrmGemOpen {}
-unsafe impl UserCopyable for DrmPrimeHandle {}
+crate::impl_user_copyable_pod!(
+    DrmVersion,
+    DrmGetCap,
+    DrmModeCardRes,
+    DrmModeCreateDumb,
+    DrmModeMapDumb,
+    DrmModeDestroyDumb,
+    DrmGemClose,
+    DrmGemFlink,
+    DrmGemOpen,
+    DrmPrimeHandle,
+);
 
 struct DumbBuffer {
     map_offset: u64,

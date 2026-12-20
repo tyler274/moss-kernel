@@ -1,8 +1,6 @@
 use crate::{
     fs::syscalls::chmod::clear_suid_sgid_if_needed,
-    memory::uaccess::{
-        UserCopyable, copy_obj_array_from_user, validate_user_buf, validate_user_iovs,
-    },
+    memory::uaccess::{copy_obj_array_from_user, validate_user_buf, validate_user_iovs},
     process::fd_table::Fd,
     sched::syscall_ctx::ProcessCtx,
 };
@@ -17,9 +15,6 @@ pub struct IoVec {
     pub iov_base: UA,
     pub iov_len: usize,
 }
-
-// SAFETY: An IoVec is safe to copy to-and-from userspace.
-unsafe impl UserCopyable for IoVec {}
 
 pub async fn sys_writev(
     ctx: &ProcessCtx,

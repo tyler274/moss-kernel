@@ -1,6 +1,6 @@
 use crate::fs::VFS;
+use crate::memory::uaccess::copy_to_user;
 use crate::memory::uaccess::cstr::UserCStr;
-use crate::memory::uaccess::{UserCopyable, copy_to_user};
 use crate::process::fd_table::Fd;
 use crate::sched::syscall_ctx::ProcessCtx;
 use alloc::sync::Arc;
@@ -18,7 +18,8 @@ type FswordT = i64;
 type FsBlockCntT = u64;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct Fsid {
     val: [i32; 2],
 }
@@ -32,7 +33,8 @@ impl From<u64> for Fsid {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 pub struct StatFs {
     /// Type of filesystem
     f_type: FswordT,
@@ -60,9 +62,7 @@ pub struct StatFs {
     f_spare: [FswordT; 4],
 }
 
-unsafe impl Pod for StatFs {}
-
-unsafe impl UserCopyable for StatFs {}
+crate::impl_user_copyable_pod!(StatFs);
 
 async fn statfs_impl(inode: Arc<dyn Inode>) -> libkernel::error::Result<StatFs> {
     let fs = VFS.get_fs(inode).await?;

@@ -6,12 +6,13 @@ use core::mem::{offset_of, size_of};
 use libkernel::{
     error::{KernelError, Result},
     memory::address::{TUA, UA},
+    pod::Pod,
 };
 
 use crate::{
     fs::syscalls::iov::IoVec,
     memory::uaccess::{
-        UserCopyable, copy_from_user, copy_from_user_slice, copy_obj_array_from_user, copy_to_user,
+        copy_from_user, copy_from_user_slice, copy_obj_array_from_user, copy_to_user,
         copy_to_user_slice,
     },
     net::sops::{RecvFlags, SendFlags},
@@ -28,21 +29,23 @@ const MAX_IOV: usize = 1024;
 const MAX_CONTROL_LEN: usize = 4096;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct UserMsgHdr {
-    pub msg_name: UA,
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+pub struct RawUserMsgHdr {
+    pub msg_name: usize,
     pub msg_namelen: u32,
     pub _pad0: u32,
-    pub msg_iov: TUA<IoVec>,
+    pub msg_iov: usize,
     pub msg_iovlen: usize,
-    pub msg_control: UA,
+    pub msg_control: usize,
     pub msg_controllen: usize,
     pub msg_flags: i32,
     pub _pad1: i32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct UserCMsgHdr {
     cmsg_len: usize,
     cmsg_level: i32,
@@ -50,14 +53,14 @@ struct UserCMsgHdr {
 }
 
 const _: () = {
-    assert!(size_of::<UserMsgHdr>() == 56);
-    assert!(offset_of!(UserMsgHdr, msg_name) == 0);
-    assert!(offset_of!(UserMsgHdr, msg_namelen) == 8);
-    assert!(offset_of!(UserMsgHdr, msg_iov) == 16);
-    assert!(offset_of!(UserMsgHdr, msg_iovlen) == 24);
-    assert!(offset_of!(UserMsgHdr, msg_control) == 32);
-    assert!(offset_of!(UserMsgHdr, msg_controllen) == 40);
-    assert!(offset_of!(UserMsgHdr, msg_flags) == 48);
+    assert!(size_of::<RawUserMsgHdr>() == 56);
+    assert!(offset_of!(RawUserMsgHdr, msg_name) == 0);
+    assert!(offset_of!(RawUserMsgHdr, msg_namelen) == 8);
+    assert!(offset_of!(RawUserMsgHdr, msg_iov) == 16);
+    assert!(offset_of!(RawUserMsgHdr, msg_iovlen) == 24);
+    assert!(offset_of!(RawUserMsgHdr, msg_control) == 32);
+    assert!(offset_of!(RawUserMsgHdr, msg_controllen) == 40);
+    assert!(offset_of!(RawUserMsgHdr, msg_flags) == 48);
 
     assert!(size_of::<UserCMsgHdr>() == 16);
     assert!(offset_of!(UserCMsgHdr, cmsg_len) == 0);
@@ -65,10 +68,10 @@ const _: () = {
     assert!(offset_of!(UserCMsgHdr, cmsg_type) == 12);
 };
 
-// SAFETY: `UserMsgHdr` and `UserCMsgHdr` are `#[repr(C)]` POD layouts matching
-// Linux 64-bit `struct msghdr` and `struct cmsghdr`.
-unsafe impl UserCopyable for UserMsgHdr {}
-unsafe impl UserCopyable for UserCMsgHdr {}
+crate::impl_user_copyable_pod!(RawUserMsgHdr, UserCMsgHdr);
+
+/// Typed kernel view of Linux 64-bit `struct msghdr`.
+pub type UserMsgHdr = RawUserMsgHdr;
 
 #[inline]
 const fn cmsg_align(len: usize) -> usize {
@@ -128,20 +131,22 @@ pub async fn sys_sendmsg(
     }
 
     let iovs = if msg.msg_iovlen > 0 {
-        if msg.msg_iov.is_null() {
+        let msg_iov = TUA::<IoVec>::from_value(msg.msg_iov);
+        if msg_iov.is_null() {
             return Err(KernelError::Fault);
         }
-        copy_obj_array_from_user(msg.msg_iov, msg.msg_iovlen).await?
+        copy_obj_array_from_user(msg_iov, msg.msg_iovlen).await?
     } else {
         Vec::new()
     };
 
     let rights = if msg.msg_controllen > 0 {
-        if msg.msg_control.is_null() {
+        let msg_control = UA::from_value(msg.msg_control);
+        if msg_control.is_null() {
             return Err(KernelError::Fault);
         }
         let mut ctrl = vec![0u8; msg.msg_controllen];
-        copy_from_user_slice(msg.msg_control, &mut ctrl).await?;
+        copy_from_user_slice(msg_control, &mut ctrl).await?;
         parse_scm_rights(ctx, &ctrl)?
     } else {
         Vec::new()
@@ -191,10 +196,11 @@ pub async fn sys_recvmsg(
     }
 
     let iovs = if msg.msg_iovlen > 0 {
-        if msg.msg_iov.is_null() {
+        let msg_iov = TUA::<IoVec>::from_value(msg.msg_iov);
+        if msg_iov.is_null() {
             return Err(KernelError::Fault);
         }
-        copy_obj_array_from_user(msg.msg_iov, msg.msg_iovlen).await?
+        copy_obj_array_from_user(msg_iov, msg.msg_iovlen).await?
     } else {
         Vec::new()
     };
@@ -238,8 +244,9 @@ pub async fn sys_recvmsg(
     let mut out_controllen = 0usize;
 
     if !rights.is_empty() {
+        let msg_control = UA::from_value(msg.msg_control);
         let hdr_len = cmsg_align(size_of::<UserCMsgHdr>());
-        if msg.msg_control.is_null() || msg.msg_controllen < hdr_len + size_of::<i32>() {
+        if msg_control.is_null() || msg.msg_controllen < hdr_len + size_of::<i32>() {
             out_flags |= MSG_CTRUNC;
         } else {
             let max_fds = (msg.msg_controllen - hdr_len) / size_of::<i32>();
@@ -280,7 +287,7 @@ pub async fn sys_recvmsg(
                     let pos = hdr_len + i * size_of::<i32>();
                     out_ctrl[pos..pos + 4].copy_from_slice(&raw_fd.to_ne_bytes());
                 }
-                copy_to_user_slice(&out_ctrl, msg.msg_control).await?;
+                copy_to_user_slice(&out_ctrl, msg_control).await?;
                 out_controllen = total_len;
             }
         }

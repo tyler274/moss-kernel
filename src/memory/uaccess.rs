@@ -165,3 +165,27 @@ unsafe impl<T: UserCopyable, const N: usize> UserCopyable for [T; N] {}
 // Copying a pointer to another pointer which points to a `UserCopyable` type is
 // safe to copy.
 unsafe impl<T: UserCopyable> UserCopyable for TUA<T> {}
+
+// SAFETY: `IoVec` is a `#[repr(C)]` pair of `(UA, usize)` matching POSIX
+// `struct iovec`; both fields are plain integers with no padding or kernel
+// pointers.
+unsafe impl UserCopyable for IoVec {}
+
+/// Implements [`UserCopyable`] for one or more types proven to be `Pod + Copy`
+/// (typically via `#[derive(Pod)]`), keeping the `unsafe impl` centralized in
+/// this audited module.
+#[macro_export]
+macro_rules! impl_user_copyable_pod {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            const _: () = {
+                const fn __assert_pod_copy<T: ::libkernel::pod::Pod + ::core::marker::Copy>() {}
+                __assert_pod_copy::<$ty>();
+            };
+            // SAFETY: The const assertion above enforces `T: Pod + Copy`
+            // (stable `#[repr(C)]`/`#[repr(transparent)]` layout, no padding
+            // bytes, all bit patterns valid, no interior mutability).
+            unsafe impl $crate::memory::uaccess::UserCopyable for $ty {}
+        )+
+    };
+}

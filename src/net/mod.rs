@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use libkernel::error::KernelError;
 use libkernel::memory::address::UA;
+use libkernel::pod::{Pod, as_bytes};
 use libkernel::sync::waker_set::WakerSet;
 use smoltcp::iface::SocketSet;
 use smoltcp::wire::{IpAddress, IpEndpoint};
@@ -80,25 +81,14 @@ impl SockAddr {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
-            SockAddr::In(sain) => unsafe {
-                core::slice::from_raw_parts(
-                    (sain as *const SockAddrIn).cast::<u8>(),
-                    size_of::<SockAddrIn>(),
-                )
-                .to_vec()
-            },
-            SockAddr::Un(saun) => unsafe {
-                core::slice::from_raw_parts(
-                    (saun as *const SockAddrUn).cast::<u8>(),
-                    size_of::<SockAddrUn>(),
-                )
-                .to_vec()
-            },
+            SockAddr::In(sain) => as_bytes(sain).to_vec(),
+            SockAddr::Un(saun) => as_bytes(saun).to_vec(),
         }
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Pod)]
+#[pod(crate = libkernel)]
 #[repr(C, packed)]
 pub struct SockAddrIn {
     family: u16,
@@ -107,15 +97,15 @@ pub struct SockAddrIn {
     zero: [u8; 8],
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Pod)]
+#[pod(crate = libkernel)]
 #[repr(C, packed)]
 pub struct SockAddrUn {
     family: u16,
     path: [u8; 108],
 }
 
-unsafe impl crate::memory::uaccess::UserCopyable for SockAddrIn {}
-unsafe impl crate::memory::uaccess::UserCopyable for SockAddrUn {}
+crate::impl_user_copyable_pod!(SockAddrIn, SockAddrUn);
 
 impl TryFrom<SockAddr> for IpEndpoint {
     type Error = KernelError;

@@ -3,12 +3,12 @@ use crate::{
         VFS,
         syscalls::at::{resolve_at_start_node, resolve_path_flags},
     },
-    memory::uaccess::{UserCopyable, copy_to_user, cstr::UserCStr},
+    memory::uaccess::{copy_to_user, cstr::UserCStr},
     process::fd_table::Fd,
     sched::syscall_ctx::ProcessCtx,
 };
 use core::{ffi::c_char, time::Duration};
-use libkernel::{error::Result, fs::path::Path, memory::address::TUA};
+use libkernel::{error::Result, fs::path::Path, memory::address::TUA, pod::Pod};
 
 use super::AtFlags;
 
@@ -52,7 +52,8 @@ bitflags::bitflags! {
 }
 
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 pub struct StatX {
     pub stx_mask: u32,             // Mask of supported fields
     pub stx_blksize: u32,          // Block size
@@ -85,6 +86,7 @@ pub struct StatX {
     pub stx_atomic_write_segments_max: u32, // Maximum number of segments for atomic writes
     pub stx_dio_read_offset_align: u32,     // Alignment of offset for direct I/O read
     pub stx_atomic_write_unit_max_opt: u32, // Maximum size optimized for atomic writes
+    pub __pad2: u32,                        // Explicit padding before 8-byte aligned __unused1
 
     // Unused
     pub __unused1: u64,
@@ -96,7 +98,8 @@ pub struct StatX {
 }
 
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 pub struct StatXTimestamp {
     pub tv_sec: i64,
     pub tv_nsec: u32,
@@ -113,7 +116,7 @@ impl From<Duration> for StatXTimestamp {
     }
 }
 
-unsafe impl UserCopyable for StatX {}
+crate::impl_user_copyable_pod!(StatX);
 
 pub async fn sys_statx(
     ctx: &ProcessCtx,

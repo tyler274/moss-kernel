@@ -14,6 +14,7 @@
 //!   registers.
 //! - [`typed_io`] — compile-time permission- and bounds-checked register, MSR,
 //!   port I/O, and counter abstractions.
+//! - [`typed_frame`] — page-aligned, zeroed single frames typed as a `Pod` value.
 //! - [`extable`] — x86_64 Ring-0 loads that report `#PF`/`#GP` as `None`
 //!   through the `.__moss_ex_table` exception-fixup section.
 //!
@@ -37,4 +38,5 @@ pub mod dma_typed;
 #[cfg(target_arch = "x86_64")]
 pub mod extable;
 pub mod mmio;
+pub mod typed_frame;
 pub mod typed_io;

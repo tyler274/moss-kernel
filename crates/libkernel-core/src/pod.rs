@@ -43,6 +43,7 @@ unsafe impl Pod for u16 {}
 unsafe impl Pod for u32 {}
 unsafe impl Pod for u64 {}
 unsafe impl Pod for u128 {}
+unsafe impl Pod for usize {}
 unsafe impl Pod for i8 {}
 unsafe impl Pod for i16 {}
 unsafe impl Pod for i32 {}

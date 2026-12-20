@@ -1,6 +1,6 @@
 use crate::{
     fs::syscalls::at::{resolve_at_start_node, resolve_path_flags},
-    memory::uaccess::{UserCopyable, copy_to_user, cstr::UserCStr},
+    memory::uaccess::{copy_to_user, cstr::UserCStr},
     process::fd_table::Fd,
     sched::syscall_ctx::ProcessCtx,
 };
@@ -9,13 +9,15 @@ use libkernel::{
     error::Result,
     fs::{attr::FileAttr, path::Path},
     memory::address::TUA,
+    pod::Pod,
 };
 
 use super::AtFlags;
 
 #[cfg(not(target_arch = "x86_64"))]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 pub struct Stat {
     pub st_dev: u64,        // Device
     pub st_ino: u64,        // File serial number
@@ -41,7 +43,8 @@ pub struct Stat {
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 pub struct Stat {
     pub st_dev: u64,        // Device
     pub st_ino: u64,        // File serial number
@@ -72,7 +75,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Stat, st_atime) == 72);
 };
 
-unsafe impl UserCopyable for Stat {}
+crate::impl_user_copyable_pod!(Stat);
 
 #[cfg(not(target_arch = "x86_64"))]
 impl From<FileAttr> for Stat {

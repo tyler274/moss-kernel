@@ -4,8 +4,9 @@ use core::mem::size_of;
 
 use libkernel::error::{KernelError, Result};
 use libkernel::memory::address::{TUA, UA};
+use libkernel::pod::{Pod, as_bytes};
 
-use crate::memory::uaccess::{UserCopyable, copy_from_user, copy_to_user, copy_to_user_slice};
+use crate::memory::uaccess::{copy_from_user, copy_to_user, copy_to_user_slice};
 use crate::net::SocketLen;
 use crate::process::fd_table::Fd;
 use crate::sched::syscall_ctx::ProcessCtx;
@@ -30,7 +31,8 @@ const SO_DOMAIN: i32 = 39;
 const SO_PASSRIGHTS: i32 = 83;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 struct UCred {
     pid: i32,
     uid: u32,
@@ -41,7 +43,7 @@ const _: () = {
     assert!(size_of::<UCred>() == 12);
 };
 
-unsafe impl UserCopyable for UCred {}
+crate::impl_user_copyable_pod!(UCred);
 
 pub async fn sys_setsockopt(
     ctx: &ProcessCtx,
@@ -142,8 +144,7 @@ pub async fn sys_getsockopt(
                 }
             };
             let copy_len = req_len.min(size_of::<UCred>());
-            let raw =
-                unsafe { core::slice::from_raw_parts((&raw const ucred).cast::<u8>(), copy_len) };
+            let raw = &as_bytes(&ucred)[..copy_len];
             copy_to_user_slice(raw, optval).await?;
             copy_to_user(optlen_ptr, copy_len as SocketLen).await?;
             Ok(0)
