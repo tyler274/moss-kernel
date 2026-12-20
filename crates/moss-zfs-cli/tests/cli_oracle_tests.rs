@@ -1537,7 +1537,7 @@ fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
         run_cli(&[
             "zfs",
             "set",
-            &format!("too:long:property:value={}A", max_val),
+            &format!("too:long:property:value={max_val}A"),
             img_str,
             "tank",
         ])
@@ -1569,7 +1569,7 @@ fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
         run_cli(&[
             "zpool",
             "set",
-            &format!("long:property:value={}A", max_val),
+            &format!("long:property:value={max_val}A"),
             img_str,
         ])
         .is_err()
