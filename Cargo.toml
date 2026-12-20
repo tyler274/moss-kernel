@@ -9,13 +9,23 @@ members = [
     "crates/elysia",
     "crates/libkernel-bpf",
     "crates/libkernel-bpf-jit",
+    "crates/libkernel-clone",
     "crates/libkernel-core",
     "crates/libkernel-cpu",
     "crates/libkernel-epoll",
     "crates/libkernel-fd-table",
+    "crates/libkernel-futex",
+    "crates/libkernel-input",
+    "crates/libkernel-itimer",
+    "crates/libkernel-net-msg",
+    "crates/libkernel-nested-svm",
     "crates/libkernel-pci",
+    "crates/libkernel-prctl",
     "crates/libkernel-proc",
+    "crates/libkernel-sched-state",
     "crates/libkernel-sync",
+    "crates/libkernel-tty",
+    "crates/libkernel-wait",
     "crates/libkernel-memory",
     "crates/libkernel-arch",
     "crates/libkernel-vfs",
@@ -82,10 +92,20 @@ thiserror = { version = "2.0.12", default-features = false }
 tock-registers = "0.10.1"
 tokio = { version = "1.47.1", features = ["full"] }
 
+libkernel-clone = { path = "crates/libkernel-clone" }
 libkernel-core = { path = "crates/libkernel-core" }
 libkernel-cpu = { path = "crates/libkernel-cpu" }
 libkernel-epoll = { path = "crates/libkernel-epoll" }
 libkernel-fd-table = { path = "crates/libkernel-fd-table" }
+libkernel-futex = { path = "crates/libkernel-futex" }
+libkernel-input = { path = "crates/libkernel-input" }
+libkernel-itimer = { path = "crates/libkernel-itimer" }
+libkernel-net-msg = { path = "crates/libkernel-net-msg" }
+libkernel-nested-svm = { path = "crates/libkernel-nested-svm" }
+libkernel-prctl = { path = "crates/libkernel-prctl" }
+libkernel-sched-state = { path = "crates/libkernel-sched-state" }
+libkernel-tty = { path = "crates/libkernel-tty" }
+libkernel-wait = { path = "crates/libkernel-wait" }
 libkernel-inotify = { path = "crates/libkernel-inotify" }
 libkernel-net-unix = { path = "crates/libkernel-net-unix" }
 libkernel-partition = { path = "crates/libkernel-partition" }
@@ -139,8 +159,17 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
+libkernel-clone = { workspace = true }
 libkernel-epoll = { workspace = true }
 libkernel-fd-table = { workspace = true }
+libkernel-futex = { workspace = true }
+libkernel-input = { workspace = true }
+libkernel-itimer = { workspace = true }
+libkernel-net-msg = { workspace = true }
+libkernel-prctl = { workspace = true }
+libkernel-sched-state = { workspace = true }
+libkernel-tty = { workspace = true }
+libkernel-wait = { workspace = true }
 libkernel-fs-anon = { workspace = true }
 libkernel-fs-cgroup = { workspace = true }
 libkernel-fs-dev = { workspace = true }
@@ -195,6 +224,7 @@ arm-pl011-uart = { version = "0.5.0", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 libkernel-iommu = { workspace = true }
+libkernel-nested-svm = { workspace = true }
 libkernel-nvme = { workspace = true }
 libkernel-usb = { workspace = true }
 libkernel-vmm = { workspace = true }

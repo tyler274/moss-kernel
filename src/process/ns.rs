@@ -5,26 +5,13 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use libkernel::error::{KernelError, Result};
 
-use crate::{process::clone::CloneFlags, sched::syscall_ctx::ProcessCtx, sync::SpinLock};
-
-const SUPPORTED_UNSHARE_FLAGS: u32 = CloneFlags::CLONE_FILES.bits()
-    | CloneFlags::CLONE_FS.bits()
-    | CloneFlags::CLONE_SYSVSEM.bits()
-    | CloneFlags::CLONE_NEWNS.bits()
-    | CloneFlags::CLONE_NEWCGROUP.bits()
-    | CloneFlags::CLONE_NEWUTS.bits()
-    | CloneFlags::CLONE_NEWIPC.bits()
-    | CloneFlags::CLONE_NEWUSER.bits()
-    | CloneFlags::CLONE_NEWPID.bits()
-    | CloneFlags::CLONE_NEWNET.bits();
+use crate::sched::syscall_ctx::ProcessCtx;
+use crate::sync::SpinLock;
+use libkernel_clone::{CloneFlags, validate_unshare_flags};
 
 pub async fn sys_unshare(ctx: &ProcessCtx, unshare_flags: u32) -> Result<usize> {
     crate::process::capsicum::check_global(&ctx.shared().process)?;
-    if (unshare_flags & !SUPPORTED_UNSHARE_FLAGS) != 0 {
-        return Err(KernelError::InvalidValue);
-    }
-
-    let flags = CloneFlags::from_bits_truncate(unshare_flags);
+    let flags = validate_unshare_flags(unshare_flags).map_err(|_| KernelError::InvalidValue)?;
     let task = ctx.shared();
 
     if flags.contains(CloneFlags::CLONE_NEWUSER) {

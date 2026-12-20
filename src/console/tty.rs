@@ -24,7 +24,7 @@ use libkernel::{
 };
 use meta::{
     TCGETS, TCGETS2, TCSETS, TCSETS2, TCSETSW, TCSETSW2, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP,
-    TIOCSWINSZ, Termios, Termios2, TermiosOutputFlags, TtyMetadata,
+    TIOCSWINSZ, Termios, Termios2, TtyMetadata,
 };
 
 use super::Console;
@@ -64,23 +64,13 @@ impl Tty {
 
     fn process_and_write_chunk(&mut self, chunk: &[u8]) {
         let termios_flags = self.meta.lock_save_irq().termios.c_oflag;
-
-        if !termios_flags.contains(TermiosOutputFlags::OPOST) {
-            // Raw mode: write the bytes directly with no translation.
-            self.console.write_buf(chunk);
-            return;
-        }
-
-        let translate_newline = termios_flags.contains(TermiosOutputFlags::ONLCR);
-
-        for &byte in chunk.iter() {
-            if translate_newline && byte == b'\n' {
-                self.console.write_char('\r');
-                self.console.write_char('\n');
-            } else {
-                self.console.write_char(byte.into());
-            }
-        }
+        let console = &self.console;
+        libkernel_tty::emit_output(
+            chunk,
+            termios_flags,
+            |raw| console.write_buf(raw),
+            |b| console.write_char(b.into()),
+        );
     }
 }
 

@@ -15,7 +15,6 @@ use crate::{
     sync::SpinLock,
 };
 use alloc::boxed::Box;
-use bitflags::bitflags;
 use core::sync::atomic::AtomicUsize;
 use libkernel::memory::address::TUA;
 use libkernel::{
@@ -23,39 +22,11 @@ use libkernel::{
     memory::address::UA,
     sync::waker_set::WakerSet,
 };
+pub use libkernel_clone::CloneFlags;
+use libkernel_clone::{ClonePlan, CloneTraceKind};
 use ringbuf::Arc;
 
 pub static NUM_FORKS: AtomicUsize = AtomicUsize::new(0);
-
-bitflags! {
-    #[derive(Debug)]
-    pub struct CloneFlags: u32 {
-        const CLONE_VM = 0x100;
-        const CLONE_FS = 0x200;
-        const CLONE_FILES = 0x400;
-        const CLONE_SIGHAND = 0x800;
-        const CLONE_PIDFD = 0x1000;
-        const CLONE_PTRACE = 0x2000;
-        const CLONE_VFORK = 0x4000;
-        const CLONE_PARENT = 0x8000;
-        const CLONE_THREAD = 0x10000;
-        const CLONE_NEWNS = 0x20000;
-        const CLONE_SYSVSEM = 0x40000;
-        const CLONE_SETTLS = 0x80000;
-        const CLONE_PARENT_SETTID = 0x100000;
-        const CLONE_CHILD_CLEARTID = 0x200000;
-        const CLONE_DETACHED = 0x400000;
-        const CLONE_UNTRACED = 0x800000;
-        const CLONE_CHILD_SETTID = 0x01000000;
-        const CLONE_NEWCGROUP = 0x02000000;
-        const CLONE_NEWUTS = 0x04000000;
-        const CLONE_NEWIPC = 0x08000000;
-        const CLONE_NEWUSER = 0x10000000;
-        const CLONE_NEWPID = 0x20000000;
-        const CLONE_NEWNET = 0x40000000;
-        const CLONE_IO = 0x80000000;
-    }
-}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -77,20 +48,13 @@ pub async fn sys_clone(
     child_tidptr: TUA<u32>,
     tls: usize,
 ) -> Result<usize> {
-    let flags = CloneFlags::from_bits_truncate(flags);
+    let plan = ClonePlan::validate(flags, is_valid_clone_tls(tls))
+        .map_err(|_| KernelError::InvalidValue)?;
+    let flags = plan.flags;
 
-    if flags.contains(CloneFlags::CLONE_PIDFD) && flags.contains(CloneFlags::CLONE_PARENT_SETTID) {
-        return Err(KernelError::InvalidValue);
-    }
-
-    if flags.contains(CloneFlags::CLONE_SETTLS) && !is_valid_clone_tls(tls) {
-        return Err(KernelError::InvalidValue);
-    }
-
-    let trace_point = if flags.contains(CloneFlags::CLONE_THREAD) {
-        TracePoint::Clone
-    } else {
-        TracePoint::Fork
+    let trace_point = match plan.trace_kind {
+        CloneTraceKind::Clone => TracePoint::Clone,
+        CloneTraceKind::Fork => TracePoint::Fork,
     };
 
     // TODO: differentiate between `TracePoint::Fork`, `TracePoint::Clone` and

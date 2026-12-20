@@ -8,6 +8,11 @@ use alloc::boxed::Box;
 use core::time::Duration;
 use libkernel::{error::KernelError, memory::address::TUA};
 
+use libkernel_itimer::{
+    ITimerType, alarm_remaining_secs, duration_to_timeval, is_disabled, is_oneshot,
+    timeval_to_duration,
+};
+
 #[derive(Copy, Clone, Debug, Default, libkernel::pod::Pod)]
 #[pod(crate = libkernel)]
 #[repr(C)]
@@ -18,41 +23,12 @@ pub struct TimeVal {
 
 impl TimeVal {
     fn from_duration(d: Duration) -> Self {
-        Self {
-            tv_sec: d.as_secs() as i64,
-            tv_usec: d.subsec_micros() as i64,
-        }
+        let (tv_sec, tv_usec) = duration_to_timeval(d);
+        Self { tv_sec, tv_usec }
     }
 
     fn to_duration(self) -> libkernel::error::Result<Duration> {
-        if self.tv_sec < 0 || self.tv_usec < 0 || self.tv_usec >= 1_000_000 {
-            return Err(KernelError::InvalidValue);
-        }
-        Ok(Duration::new(
-            self.tv_sec as u64,
-            (self.tv_usec as u32) * 1000,
-        ))
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum ITimerType {
-    Real = 0,
-    Virtual = 1,
-    Prof = 2,
-}
-
-impl TryFrom<i32> for ITimerType {
-    type Error = ();
-
-    fn try_from(value: i32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Real),
-            1 => Ok(Self::Virtual),
-            2 => Ok(Self::Prof),
-            _ => Err(()),
-        }
+        timeval_to_duration(self.tv_sec, self.tv_usec).map_err(|_| KernelError::InvalidValue)
     }
 }
 
@@ -66,11 +42,11 @@ pub struct ITimerVal {
 
 impl ITimerVal {
     fn is_disabled(&self) -> bool {
-        self.it_value.tv_sec == 0 && self.it_value.tv_usec == 0
+        is_disabled(self.it_value.tv_sec, self.it_value.tv_usec)
     }
 
     fn is_oneshot(&self) -> bool {
-        self.it_interval.tv_sec == 0 && self.it_interval.tv_usec == 0
+        is_oneshot(self.it_interval.tv_sec, self.it_interval.tv_usec)
     }
 }
 
@@ -211,15 +187,7 @@ pub async fn sys_alarm(ctx: &ProcessCtx, seconds: u32) -> libkernel::error::Resu
 
     let remaining_secs = timers
         .real
-        .map(|t| {
-            let rem = t.next - now_instant;
-            let secs = rem.as_secs();
-            if rem.subsec_nanos() > 0 && secs == 0 {
-                1
-            } else {
-                secs
-            }
-        })
+        .map(|t| alarm_remaining_secs(t.next - now_instant))
         .unwrap_or(0);
 
     if timers.real.is_some() {

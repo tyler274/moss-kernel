@@ -255,7 +255,7 @@ pub fn dispatch_userspace_task(frame: *mut UserCtx) {
 
                             for thr_weak in process.tasks.lock_save_irq().values() {
                                 if let Some(thr) = thr_weak.upgrade() {
-                                    thr.state.try_pending_stop();
+                                    let _ = thr.state.try_pending_stop();
                                 }
                             }
 

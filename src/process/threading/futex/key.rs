@@ -13,9 +13,8 @@ pub enum FutexKey {
 impl FutexKey {
     pub fn new_private(ctx: &ProcessCtx, uaddr: TUA<u32>) -> Result<Self> {
         // Futex words must be 4-byte aligned, matching Linux `get_futex_key`.
-        if !uaddr.value().is_multiple_of(core::mem::size_of::<u32>()) {
-            return Err(KernelError::InvalidValue);
-        }
+        libkernel_futex::check_key_alignment(uaddr.value())
+            .map_err(|_| KernelError::InvalidValue)?;
 
         let pid = ctx.shared().process.tgid.value();
 
@@ -26,9 +25,8 @@ impl FutexKey {
     }
 
     pub fn new_shared(ctx: &ProcessCtx, uaddr: TUA<u32>) -> Result<Self> {
-        if !uaddr.value().is_multiple_of(core::mem::size_of::<u32>()) {
-            return Err(KernelError::InvalidValue);
-        }
+        libkernel_futex::check_key_alignment(uaddr.value())
+            .map_err(|_| KernelError::InvalidValue)?;
         let proc_vm = ctx.shared().vm.shared_vm();
         let mut vm = proc_vm.lock_save_irq();
         let va = VA::from_value(uaddr.value());

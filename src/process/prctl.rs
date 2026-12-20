@@ -10,65 +10,31 @@ use libkernel::proc::caps::CapabilitiesFlags;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use libkernel_security::sud::{PR_SET_SYSCALL_USER_DISPATCH, SudConfig};
 
-const PR_SET_PDEATHSIG: i32 = 1;
-const PR_GET_PDEATHSIG: i32 = 2;
-const PR_GET_DUMPABLE: i32 = 3;
-const PR_SET_DUMPABLE: i32 = 4;
-const PR_CAPBSET_READ: i32 = 23;
-const PR_CAPBSET_DROP: i32 = 24;
-const PR_SET_NAME: i32 = 15;
-const PR_GET_NAME: i32 = 16;
-const PR_GET_SECUREBITS: i32 = 27;
-const PR_GET_SECCOMP: i32 = 21;
-const PR_SET_SECCOMP: i32 = 22;
-const PR_SET_NO_NEW_PRIVS: i32 = 38;
-const PR_GET_NO_NEW_PRIVS: i32 = 39;
-const PR_CAP_AMBIENT: i32 = 47;
-const PR_MOSS_SET_FAULT_POLICY: i32 = 0x4d4f_5353;
-const PR_MOSS_GET_FAULT_POLICY: i32 = 0x4d4f_5354;
-const PR_MOSS_SET_CHECKPOINT: i32 = 0x4d4f_5355;
-const PR_MOSS_SET_PARTITION_QOS: i32 = 0x4d4f_5356;
-const PR_MOSS_PARTITION_ACL: i32 = 0x4d4f_5357;
-const PR_MOSS_SET_CBS_BUDGET: i32 = 0x4d4f_5358;
-const PR_MOSS_SET_CACHE_EXCLUSIVE: i32 = 0x4d4f_5359;
-const PR_MOSS_CAP_ENTER: i32 = 0x4d4f_5360;
-const PR_MOSS_CAP_GETMODE: i32 = 0x4d4f_5361;
-const PR_MOSS_CAP_RIGHTS_LIMIT: i32 = 0x4d4f_5362;
-const PR_MOSS_CAP_IOCTLS_LIMIT: i32 = 0x4d4f_5363;
-const PR_MOSS_CAP_RIGHTS_GET: i32 = 0x4d4f_5364;
-const PR_MOSS_SET_MEMGUARD: i32 = 0x4d4f_5365;
+use libkernel_prctl::{
+    AmbientCapOp, PR_CAP_AMBIENT, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG, PR_GET_SECCOMP, PR_GET_SECUREBITS, PR_MOSS_CAP_ENTER,
+    PR_MOSS_CAP_GETMODE, PR_MOSS_CAP_IOCTLS_LIMIT, PR_MOSS_CAP_RIGHTS_GET,
+    PR_MOSS_CAP_RIGHTS_LIMIT, PR_MOSS_GET_FAULT_POLICY, PR_MOSS_PARTITION_ACL,
+    PR_MOSS_SET_CACHE_EXCLUSIVE, PR_MOSS_SET_CBS_BUDGET, PR_MOSS_SET_CHECKPOINT,
+    PR_MOSS_SET_FAULT_POLICY, PR_MOSS_SET_MEMGUARD, PR_MOSS_SET_PARTITION_QOS, PR_SET_DUMPABLE,
+    PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_SECCOMP, capability_bit_mask,
+    validate_cache_exclusive, validate_dumpable, validate_no_new_privs, validate_pdeathsig,
+};
 
-#[derive(Debug)]
-enum AmbientCapOp {
-    IsSet = 1,
-    Raise = 2,
-    Lower = 3,
-    ClearAll = 4,
-}
-
-impl TryFrom<u64> for AmbientCapOp {
-    type Error = KernelError;
-
-    fn try_from(value: u64) -> Result<Self> {
-        match value {
-            1 => Ok(AmbientCapOp::IsSet),
-            2 => Ok(AmbientCapOp::Raise),
-            3 => Ok(AmbientCapOp::Lower),
-            4 => Ok(AmbientCapOp::ClearAll),
-            _ => Err(KernelError::InvalidValue),
-        }
-    }
+fn cap_flag(what: u64) -> Result<CapabilitiesFlags> {
+    let bit = capability_bit_mask(what).map_err(|_| KernelError::InvalidValue)?;
+    CapabilitiesFlags::from_bits(bit).ok_or(KernelError::InvalidValue)
 }
 
 fn pr_read_capbset(ctx: &ProcessCtx, what: usize) -> Result<usize> {
-    let what = CapabilitiesFlags::from_bits(1u64 << what).ok_or(KernelError::InvalidValue)?;
+    let what = cap_flag(what as u64)?;
     let task = ctx.shared();
     let creds = task.creds.lock_save_irq();
     Ok(creds.caps.bounding().contains(what) as _)
 }
 
 async fn pr_drop_capbset(ctx: &ProcessCtx, what: usize) -> Result<usize> {
-    let what = CapabilitiesFlags::from_bits(1u64 << what).ok_or(KernelError::InvalidValue)?;
+    let what = cap_flag(what as u64)?;
     let task = ctx.shared();
     let mut creds = task.creds.lock_save_irq();
     creds.caps.bounding_mut().remove(what);
@@ -91,7 +57,7 @@ async fn pr_set_name(ctx: &ProcessCtx, str: TUA<c_char>) -> Result<usize> {
 }
 
 async fn pr_cap_ambient(ctx: &ProcessCtx, op: u64, arg1: u64) -> Result<usize> {
-    let op = AmbientCapOp::try_from(op)?;
+    let op = AmbientCapOp::try_from(op).map_err(|_| KernelError::InvalidValue)?;
     let task = ctx.shared();
     match op {
         AmbientCapOp::ClearAll => {
@@ -100,22 +66,19 @@ async fn pr_cap_ambient(ctx: &ProcessCtx, op: u64, arg1: u64) -> Result<usize> {
             Ok(0)
         }
         AmbientCapOp::IsSet => {
-            let what =
-                CapabilitiesFlags::from_bits(1u64 << arg1).ok_or(KernelError::InvalidValue)?;
+            let what = cap_flag(arg1)?;
             let creds = task.creds.lock_save_irq();
             let is_set = creds.caps.ambient().contains(what);
             Ok(is_set as _)
         }
         AmbientCapOp::Lower => {
-            let what =
-                CapabilitiesFlags::from_bits(1u64 << arg1).ok_or(KernelError::InvalidValue)?;
+            let what = cap_flag(arg1)?;
             let mut creds = task.creds.lock_save_irq();
             creds.caps.ambient_mut().remove(what);
             Ok(0)
         }
         AmbientCapOp::Raise => {
-            let what =
-                CapabilitiesFlags::from_bits(1u64 << arg1).ok_or(KernelError::InvalidValue)?;
+            let what = cap_flag(arg1)?;
             let mut creds = task.creds.lock_save_irq();
             if !creds.caps.inheritable().contains(what) {
                 return Err(KernelError::NotPermitted);
@@ -139,9 +102,7 @@ pub async fn sys_prctl(
 ) -> Result<usize> {
     match op {
         PR_SET_PDEATHSIG => {
-            if arg1 > 64 {
-                return Err(KernelError::InvalidValue);
-            }
+            validate_pdeathsig(arg1).map_err(|_| KernelError::InvalidValue)?;
             Ok(0)
         }
         PR_GET_PDEATHSIG => {
@@ -158,10 +119,8 @@ pub async fn sys_prctl(
             .dumpable
             .load(core::sync::atomic::Ordering::Acquire) as usize),
         PR_SET_DUMPABLE => {
-            if arg1 > 1 {
-                return Err(KernelError::InvalidValue);
-            }
-            let state = libkernel_security::ptrace::DumpableState::from_raw(arg1 as u32)
+            let raw = validate_dumpable(arg1).map_err(|_| KernelError::InvalidValue)?;
+            let state = libkernel_security::ptrace::DumpableState::from_raw(raw)
                 .ok_or(KernelError::InvalidValue)?;
             ctx.shared()
                 .dumpable
@@ -190,9 +149,7 @@ pub async fn sys_prctl(
             }
         }
         PR_SET_NO_NEW_PRIVS => {
-            if arg1 != 1 || arg2 != 0 {
-                return Err(KernelError::InvalidValue);
-            }
+            validate_no_new_privs(arg1, arg2).map_err(|_| KernelError::InvalidValue)?;
             ctx.shared()
                 .no_new_privs
                 .store(true, core::sync::atomic::Ordering::Release);
@@ -238,12 +195,11 @@ pub async fn sys_prctl(
         PR_MOSS_SET_CBS_BUDGET => {
             crate::process::partition::configure_partition_cbs(ctx.task(), arg1, arg2)
         }
-        PR_MOSS_SET_CACHE_EXCLUSIVE => match (arg1, arg2 | arg3 | arg4) {
-            (0 | 1, 0) => {
-                crate::process::partition::configure_cache_exclusive(ctx.task(), arg1 == 1)
-            }
-            _ => Err(KernelError::InvalidValue),
-        },
+        PR_MOSS_SET_CACHE_EXCLUSIVE => {
+            let exclusive = validate_cache_exclusive(arg1, arg2, arg3, arg4)
+                .map_err(|_| KernelError::InvalidValue)?;
+            crate::process::partition::configure_cache_exclusive(ctx.task(), exclusive)
+        }
         PR_MOSS_CAP_ENTER => crate::process::capsicum::cap_enter(ctx),
         PR_MOSS_CAP_GETMODE => crate::process::capsicum::cap_getmode(ctx),
         PR_MOSS_CAP_RIGHTS_LIMIT => crate::process::capsicum::cap_rights_limit(ctx, arg1, arg2),

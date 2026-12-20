@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-itimer"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std POSIX interval timer types, TimeVal validation, and alarm rounding arithmetic"
+license = "MIT"
+
+[lints]
+workspace = true

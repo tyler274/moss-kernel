@@ -1,11 +1,17 @@
 //! Nested SVM policy independent of the hardware world switch.
 
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 use libkernel_vmm::{
+    nested::NestedSvmState,
     npt::{
         MAX_NPT_GPA_END, NPT_PAGE_MASK, NPT_PTE_NX, NPT_PTE_PRESENT, NPT_PTE_USER, NPT_PTE_WRITE,
         NptPerm, npt_indices,
     },
     vmcb::{NP_ENABLE_BIT, V_GIF_ENABLE_MASK, V_GIF_MASK, V_INTR_VECTOR_MASK, V_IRQ_MASK, Vmcb},
+    vmexit::VmExitReason,
 };
 
 const LARGE: u64 = 1 << 7;
@@ -13,6 +19,7 @@ const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
+/// Error returned by [`walk`] when translating an L2 GPA through L1's NPT.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WalkError {
     /// L1's NPT did not authorize the access. Supply the architectural NPF code.
@@ -75,6 +82,7 @@ pub fn walk(
 
 /// Install only the access just checked by `walk`. A later write/fetch must
 /// fault and pass both levels of protection again before switching RW <-> RX.
+#[must_use]
 pub fn shadow_leaf(gpa: u64, readonly: bool, error: u64) -> Option<(u64, NptPerm)> {
     let perm = match error & 0x12 {
         0 => NptPerm::RO,
@@ -87,6 +95,7 @@ pub fn shadow_leaf(gpa: u64, readonly: bool, error: u64) -> Option<(u64, NptPerm
 
 /// Only copy guest-owned dynamic state from VMCB02. In particular L0's
 /// intercepts, ASID, bitmap addresses and shadow root must never be exported.
+#[must_use]
 pub fn snapshot(vmcb12: &Vmcb, active: &Vmcb) -> Vmcb {
     let mut out = *vmcb12;
     out.save = active.save;
@@ -106,12 +115,11 @@ pub fn snapshot(vmcb12: &Vmcb, active: &Vmcb) -> Vmcb {
 /// reported to it without emulation. Consult only L1 guest bitmap addresses.
 pub fn intercepted(
     vmcb12: &Vmcb,
-    reason: libkernel_vmm::vmexit::VmExitReason,
+    reason: VmExitReason,
     code: u64,
     msr: u32,
     mut read: impl FnMut(u64) -> Option<u64>,
 ) -> Option<bool> {
-    use libkernel_vmm::vmexit::VmExitReason;
     let c = &vmcb12.control;
     let intercepted = match code {
         0x00..=0x1f => c.intercept_cr_rw,
@@ -156,7 +164,7 @@ pub fn intercepted(
 
 /// Reflect on a copy so a failed guest write never consumes the live L2.
 pub fn reflect<E>(
-    state: &mut libkernel_vmm::nested::NestedSvmState,
+    state: &mut NestedSvmState,
     vmcb12: &Vmcb,
     active: &Vmcb,
     fault: E,
@@ -175,11 +183,11 @@ pub fn reflect<E>(
     Ok(l1)
 }
 
-#[cfg(all(test, not(target_os = "none")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use libkernel_vmm::{
-        nested::{NestedSvmState, SvmFeatures, Vmcb12},
+        nested::{SvmFeatures, Vmcb12},
         vmcb::INTERCEPT_VMRUN,
     };
 
@@ -266,7 +274,6 @@ mod tests {
 
     #[test]
     fn routing_respects_l1_intercepts_and_bitmap_boundaries() {
-        use libkernel_vmm::vmexit::VmExitReason;
         let mut raw = Vmcb::default();
         assert_eq!(
             intercepted(&raw, VmExitReason::Hlt, 0x78, 0, |_| None),

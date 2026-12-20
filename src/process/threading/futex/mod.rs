@@ -21,16 +21,10 @@ pub mod pi;
 mod wait;
 mod waiter;
 
-const FUTEX_WAIT: i32 = 0;
-const FUTEX_WAKE: i32 = 1;
-const FUTEX_LOCK_PI: i32 = 6;
-const FUTEX_UNLOCK_PI: i32 = 7;
-const FUTEX_TRYLOCK_PI: i32 = 8;
-const FUTEX_WAIT_BITSET: i32 = 9;
-const FUTEX_WAKE_BITSET: i32 = 10;
-const FUTEX_LOCK_PI2: i32 = 13;
-const FUTEX_PRIVATE_FLAG: i32 = 128;
-const FUTEX_CLOCK_REALTIME: i32 = 256;
+use libkernel_futex::{
+    FUTEX_LOCK_PI, FUTEX_LOCK_PI2, FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT,
+    FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, FutexError, decode_legacy_op,
+};
 
 type FutexTable = BTreeMap<FutexKey, FutexQueue>;
 
@@ -179,16 +173,15 @@ pub async fn sys_futex(
     _uaddr2: TUA<u32>,
     val3: u32,
 ) -> Result<usize> {
-    let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
-    let use_realtime_clock = op & FUTEX_CLOCK_REALTIME != 0;
+    let decoded = decode_legacy_op(op).map_err(|err| match err {
+        FutexError::InvalidValue => KernelError::InvalidValue,
+        FutexError::NotSupported => KernelError::NotSupported,
+        FutexError::Fault => KernelError::Fault,
+    })?;
+    let cmd = decoded.cmd;
+    let use_realtime_clock = decoded.use_realtime_clock;
 
-    // Linux accepts FUTEX_CLOCK_REALTIME for WAIT_BITSET, LOCK_PI, and LOCK_PI2.
-    // Unsupported clock/op combinations return ENOSYS, not EINVAL.
-    if use_realtime_clock && !matches!(cmd, FUTEX_WAIT_BITSET | FUTEX_LOCK_PI | FUTEX_LOCK_PI2) {
-        return Err(KernelError::NotSupported);
-    }
-
-    let key = if op & FUTEX_PRIVATE_FLAG != 0 {
+    let key = if decoded.private {
         FutexKey::new_private(ctx, uaddr)?
     } else {
         FutexKey::new_shared(ctx, uaddr)?

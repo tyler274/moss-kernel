@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-clone"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Linux clone(2) and unshare(2) flag definitions and validation planner"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-wait"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std wait4/waitid flags, event matching, status encoding, and SIGCHLD si_code helpers"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+
+[lints]
+workspace = true

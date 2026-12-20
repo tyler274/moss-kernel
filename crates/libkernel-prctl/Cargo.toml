@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-prctl"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Linux prctl and PR_MOSS_* option constants and argument validators"
+license = "MIT"
+
+[lints]
+workspace = true

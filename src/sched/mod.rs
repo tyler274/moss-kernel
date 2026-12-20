@@ -79,19 +79,7 @@ per_cpu_shared! {
 /// Default time-slice assigned to runnable tasks.
 const DEFAULT_TIME_SLICE: Duration = Duration::from_millis(4);
 
-/// Fixed-point configuration for virtual-time accounting.
-/// We now use a 65.63 format (65 integer bits, 63 fractional bits) as
-/// recommended by the EEVDF paper to minimise rounding error accumulation.
-pub const VT_FIXED_SHIFT: u32 = 63;
-pub const VT_ONE: u128 = 1u128 << VT_FIXED_SHIFT;
-/// Tolerance used when comparing virtual-time values (see EEVDF, Fixed-Point Arithmetic).
-/// Two virtual-time instants whose integer parts differ by no more than this constant are considered equal.
-pub const VCLOCK_EPSILON: u128 = VT_ONE;
-
-/// Scheduler base weight to ensure tasks always have a strictly positive
-/// scheduling weight. The value is added to a task's priority to obtain its
-/// effective weight (`w_i` in EEVDF paper).
-pub const SCHED_WEIGHT_BASE: i32 = 1024;
+pub use libkernel_sched_state::{SCHED_WEIGHT_BASE, VT_FIXED_SHIFT};
 
 /// Schedule a new task.
 ///

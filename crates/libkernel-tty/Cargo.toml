@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-tty"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std TTY termios flags, ioctl constants, output post-processing, and canonical line cooker"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+
+[lints]
+workspace = true

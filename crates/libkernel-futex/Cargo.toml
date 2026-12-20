@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-futex"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Linux futex and futex2 opcode decoding, flag validation, and deadline classification"
+license = "MIT"
+
+[lints]
+workspace = true

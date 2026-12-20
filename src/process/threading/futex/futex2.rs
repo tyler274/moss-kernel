@@ -19,16 +19,20 @@ use crate::clock::timespec::TimeSpec;
 use crate::memory::uaccess::{copy_from_user, copy_obj_array_from_user};
 use crate::sched::syscall_ctx::ProcessCtx;
 
-const FUTEX2_SIZE_U32: u32 = 0x02;
-const FUTEX2_SIZE_MASK: u32 = 0x03;
-const FUTEX2_PRIVATE: u32 = 0x80;
-const FUTEX2_VALID_MASK: u32 = FUTEX2_SIZE_MASK | FUTEX2_PRIVATE;
+use libkernel_futex::{
+    FUTEX_BITSET_MATCH_ANY, FutexClock, FutexError, validate_futex2_clockid,
+    validate_futex2_requeue_header, validate_futex2_requeue_pair, validate_futex2_uaddr,
+    validate_futex2_wait, validate_futex2_waitv_entry, validate_futex2_waitv_header,
+    validate_futex2_wake,
+};
 
-const FUTEX_WAITV_MAX: usize = 128;
-const FUTEX_BITSET_MATCH_ANY: u64 = 0xffff_ffff;
-
-const CLOCK_REALTIME: u32 = 0;
-const CLOCK_MONOTONIC: u32 = 1;
+fn map_futex_err(err: FutexError) -> KernelError {
+    match err {
+        FutexError::InvalidValue => KernelError::InvalidValue,
+        FutexError::NotSupported => KernelError::NotSupported,
+        FutexError::Fault => KernelError::Fault,
+    }
+}
 
 /// Userspace `struct futex_waitv`.
 #[repr(C)]
@@ -43,34 +47,11 @@ pub struct FutexWaitvUser {
 
 crate::impl_user_copyable_pod!(FutexWaitvUser);
 
-/// Validates a futex2 flags word, returning whether `FUTEX2_PRIVATE` is set.
-///
-/// Only 32-bit futexes are supported (as in Linux today), so any size other
-/// than `FUTEX2_SIZE_U32` is rejected.
-fn check_flags(flags: u32) -> Result<bool> {
-    if flags & !FUTEX2_VALID_MASK != 0 {
-        return Err(KernelError::InvalidValue);
-    }
-
-    if flags & FUTEX2_SIZE_MASK != FUTEX2_SIZE_U32 {
-        return Err(KernelError::InvalidValue);
-    }
-
-    Ok(flags & FUTEX2_PRIVATE != 0)
-}
-
 /// Builds a [`FutexKey`] for a futex2 user address, enforcing the natural
 /// alignment futex2 requires.
 fn make_key(ctx: &ProcessCtx, uaddr: u64, private: bool) -> Result<(FutexKey, TUA<u32>)> {
+    validate_futex2_uaddr(uaddr).map_err(map_futex_err)?;
     let addr = TUA::<u32>::from_value(uaddr as usize);
-
-    if addr.is_null() {
-        return Err(KernelError::Fault);
-    }
-
-    if !uaddr.is_multiple_of(core::mem::size_of::<u32>() as u64) {
-        return Err(KernelError::InvalidValue);
-    }
 
     let key = if private {
         FutexKey::new_private(ctx, addr)?
@@ -84,9 +65,6 @@ fn make_key(ctx: &ProcessCtx, uaddr: u64, private: bool) -> Result<(FutexKey, TU
 /// Parses a futex2 absolute timeout into a clock-tagged [`Deadline`].
 ///
 /// The clockid is only validated when a timeout is supplied, matching Linux.
-/// The deadline keeps its clock so the wait can re-evaluate against the live
-/// clock; a `CLOCK_REALTIME` deadline therefore still fires at the right
-/// wall-clock instant if the clock is stepped during the wait.
 async fn abs_timeout(timeout: TUA<TimeSpec>, clockid: u32) -> Result<Option<Deadline>> {
     if timeout.is_null() {
         return Ok(None);
@@ -94,10 +72,9 @@ async fn abs_timeout(timeout: TUA<TimeSpec>, clockid: u32) -> Result<Option<Dead
 
     let deadline = Duration::from(TimeSpec::copy_from_user(timeout).await?);
 
-    let deadline = match clockid {
-        CLOCK_REALTIME => Deadline::Realtime(deadline),
-        CLOCK_MONOTONIC => Deadline::Monotonic(deadline),
-        _ => return Err(KernelError::InvalidValue),
+    let deadline = match validate_futex2_clockid(clockid).map_err(map_futex_err)? {
+        FutexClock::Realtime => Deadline::Realtime(deadline),
+        FutexClock::Monotonic => Deadline::Monotonic(deadline),
     };
 
     Ok(Some(deadline))
@@ -115,13 +92,7 @@ pub async fn sys_futex_wait(
     timeout: TUA<TimeSpec>,
     clockid: u32,
 ) -> Result<usize> {
-    let private = check_flags(flags)?;
-
-    // Only 32-bit futexes exist, so values and masks must fit in 32 bits and
-    // an empty mask could never be woken.
-    if val > u64::from(u32::MAX) || mask > u64::from(u32::MAX) || mask == 0 {
-        return Err(KernelError::InvalidValue);
-    }
+    let private = validate_futex2_wait(val, mask, flags).map_err(map_futex_err)?;
 
     let timeout = abs_timeout(timeout, clockid).await?;
     let (key, uaddr) = make_key(ctx, uaddr, private)?;
@@ -145,11 +116,7 @@ pub fn sys_futex_wake(
     nr: i32,
     flags: u32,
 ) -> Result<usize> {
-    let private = check_flags(flags)?;
-
-    if mask > u64::from(u32::MAX) || mask == 0 {
-        return Err(KernelError::InvalidValue);
-    }
+    let private = validate_futex2_wake(mask, flags).map_err(map_futex_err)?;
 
     // Waking zero (or fewer) waiters is a no-op; short-circuit before
     // computing the key, which can fault when translating a shared address.
@@ -173,14 +140,7 @@ pub async fn sys_futex_waitv(
     timeout: TUA<TimeSpec>,
     clockid: u32,
 ) -> Result<usize> {
-    // No syscall-level flags are defined.
-    if flags != 0 {
-        return Err(KernelError::InvalidValue);
-    }
-
-    if nr_futexes == 0 || nr_futexes as usize > FUTEX_WAITV_MAX {
-        return Err(KernelError::InvalidValue);
-    }
+    validate_futex2_waitv_header(nr_futexes, flags).map_err(map_futex_err)?;
 
     let timeout = abs_timeout(timeout, clockid).await?;
 
@@ -188,11 +148,9 @@ pub async fn sys_futex_waitv(
 
     let mut waiters = Vec::with_capacity(entries.len());
     for entry in entries {
-        if entry.reserved != 0 || entry.val > u64::from(u32::MAX) {
-            return Err(KernelError::InvalidValue);
-        }
-
-        let private = check_flags(entry.flags)?;
+        let private =
+            validate_futex2_waitv_entry(entry.val, entry.uaddr, entry.flags, entry.reserved)
+                .map_err(map_futex_err)?;
         let (key, uaddr) = make_key(ctx, entry.uaddr, private)?;
 
         waiters.push(ParsedWaiter {
@@ -221,49 +179,27 @@ pub async fn sys_futex_requeue(
     nr_wake: i32,
     nr_requeue: i32,
 ) -> Result<usize> {
-    // No syscall-level flags are defined.
-    if flags != 0 {
-        return Err(KernelError::InvalidValue);
-    }
-
-    // A null waiter array is rejected before any translation (Linux returns
-    // EINVAL here, not EFAULT).
-    if uwaiters.is_null() {
-        return Err(KernelError::InvalidValue);
-    }
-
-    if nr_wake < 0 || nr_requeue < 0 {
-        return Err(KernelError::InvalidValue);
-    }
+    validate_futex2_requeue_header(uwaiters.is_null(), flags, nr_wake, nr_requeue)
+        .map_err(map_futex_err)?;
 
     let entries = copy_obj_array_from_user(uwaiters, 2).await?;
 
-    // Both entries must agree on flags (size/private), matching Linux, which
-    // mandates identical flags until variable-sized futexes land.
-    if entries[0].flags != entries[1].flags {
-        return Err(KernelError::InvalidValue);
-    }
+    let (private, expected) = validate_futex2_requeue_pair(
+        entries[0].flags,
+        entries[0].reserved,
+        entries[0].uaddr,
+        entries[0].val,
+        entries[1].flags,
+        entries[1].reserved,
+        entries[1].uaddr,
+    )
+    .map_err(map_futex_err)?;
 
-    let resolve = |entry: &FutexWaitvUser| -> Result<(FutexKey, TUA<u32>)> {
-        if entry.reserved != 0 {
-            return Err(KernelError::InvalidValue);
-        }
+    let (key1, uaddr1) = make_key(ctx, entries[0].uaddr, private)?;
+    let (key2, _) = make_key(ctx, entries[1].uaddr, private)?;
 
-        let private = check_flags(entry.flags)?;
-        make_key(ctx, entry.uaddr, private)
-    };
-
-    let (key1, uaddr1) = resolve(&entries[0])?;
-    let (key2, _) = resolve(&entries[1])?;
-
-    // `waiters[0].val` is the expected value at `uaddr1`; bail with EAGAIN if
-    // the futex word changed under us before we requeue.
-    let expected = entries[0].val;
-    if expected > u64::from(u32::MAX) {
-        return Err(KernelError::InvalidValue);
-    }
     let curval = copy_from_user(uaddr1).await?;
-    if curval != expected as u32 {
+    if curval != expected {
         return Err(KernelError::TryAgain);
     }
 

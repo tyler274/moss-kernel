@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-nested-svm"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std nested AMD SVM NPT walk, intercept routing, snapshot, and VMEXIT reflection policy"
+license = "MIT"
+
+[dependencies]
+libkernel-vmm = { workspace = true }
+
+[lints]
+workspace = true

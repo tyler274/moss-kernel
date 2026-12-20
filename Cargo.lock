@@ -762,6 +762,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-clone"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
+]
+
+[[package]]
 name = "libkernel-core"
 version = "0.2.2"
 dependencies = [
@@ -900,7 +907,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-futex"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-inotify"
+version = "0.1.0"
+
+[[package]]
+name = "libkernel-input"
 version = "0.1.0"
 
 [[package]]
@@ -911,6 +926,10 @@ dependencies = [
  "libkernel-pci",
  "log",
 ]
+
+[[package]]
+name = "libkernel-itimer"
+version = "0.1.0"
 
 [[package]]
 name = "libkernel-media"
@@ -930,6 +949,17 @@ dependencies = [
  "ringbuf",
  "tokio",
 ]
+
+[[package]]
+name = "libkernel-nested-svm"
+version = "0.1.0"
+dependencies = [
+ "libkernel-vmm",
+]
+
+[[package]]
+name = "libkernel-net-msg"
+version = "0.1.0"
 
 [[package]]
 name = "libkernel-net-unix"
@@ -988,6 +1018,10 @@ dependencies = [
 
 [[package]]
 name = "libkernel-platform"
+version = "0.1.0"
+
+[[package]]
+name = "libkernel-prctl"
 version = "0.1.0"
 
 [[package]]
@@ -1057,6 +1091,13 @@ name = "libkernel-rtl8126"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-sched-state"
+version = "0.1.0"
+dependencies = [
+ "atomic_enum",
+]
+
+[[package]]
 name = "libkernel-security"
 version = "0.2.2"
 dependencies = [
@@ -1083,6 +1124,13 @@ name = "libkernel-ttd"
 version = "0.2.2"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "libkernel-tty"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
 ]
 
 [[package]]
@@ -1119,6 +1167,13 @@ version = "0.2.2"
 dependencies = [
  "loom",
  "proptest",
+]
+
+[[package]]
+name = "libkernel-wait"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
 ]
 
 [[package]]
@@ -1235,6 +1290,7 @@ dependencies = [
  "getargs",
  "libkernel",
  "libkernel-bpf",
+ "libkernel-clone",
  "libkernel-epoll",
  "libkernel-fd-table",
  "libkernel-fs-anon",
@@ -1242,26 +1298,35 @@ dependencies = [
  "libkernel-fs-dev",
  "libkernel-fs-overlay",
  "libkernel-fs-sys",
+ "libkernel-futex",
  "libkernel-inotify",
+ "libkernel-input",
  "libkernel-iommu",
+ "libkernel-itimer",
  "libkernel-media",
+ "libkernel-nested-svm",
+ "libkernel-net-msg",
  "libkernel-net-unix",
  "libkernel-ntsync",
  "libkernel-nvme",
  "libkernel-nvme-core",
  "libkernel-partition",
  "libkernel-perf",
+ "libkernel-prctl",
  "libkernel-proc-fmt",
  "libkernel-ptrace",
  "libkernel-rdma",
  "libkernel-rt",
  "libkernel-rtl8126",
+ "libkernel-sched-state",
  "libkernel-security",
  "libkernel-timerfd",
  "libkernel-ttd",
+ "libkernel-tty",
  "libkernel-usb",
  "libkernel-userfaultfd",
  "libkernel-vmm",
+ "libkernel-wait",
  "libkernel-wireless",
  "libkernel-zswap",
  "log",

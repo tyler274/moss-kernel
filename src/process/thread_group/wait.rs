@@ -8,11 +8,15 @@ use crate::sched::syscall_ctx::ProcessCtx;
 use crate::sync::CondVar;
 use crate::{clock::timespec::TimeSpec, process::Tid};
 use alloc::collections::btree_map::BTreeMap;
-use bitflags::Flags;
 use libkernel::sync::condvar::WakeupType;
 use libkernel::{
     error::{KernelError, Result},
     memory::address::TUA,
+};
+use libkernel_wait::{
+    CLD_CONTINUED, CLD_TRAPPED, ChildEventKind, IdType, WaitFlags, event_matches_wait_flags,
+    siginfo_normal_exit, siginfo_signal_exit, status_continued, status_normal_exit, status_ptrace,
+    status_signal_exit, status_stop, validate_wait4_flags, validate_waitid_flags,
 };
 
 #[repr(C)]
@@ -38,20 +42,6 @@ pub struct RUsage {
 }
 
 crate::impl_user_copyable_pod!(RUsage);
-
-bitflags::bitflags! {
-    #[derive(Clone, Copy, Debug)]
-    pub struct WaitFlags: u32 {
-       const WNOHANG    = 0x00000001;
-       const WSTOPPED   = 0x00000002;
-       const WEXITED    = 0x00000004;
-       const WCONTINUED = 0x00000008;
-       const WNOWAIT    = 0x01000000;
-       const WNOTHREAD  = 0x20000000;
-       const WALL       = 0x40000000;
-       const WCLONE     = 0x80000000;
-    }
-}
 
 /// Linux 64-bit `siginfo_t` layout (128 bytes) for `waitid(2)` / `SIGCHLD`.
 #[repr(C)]
@@ -91,14 +81,6 @@ impl SigInfo {
 
 crate::impl_user_copyable_pod!(SigInfo);
 
-// si_code values for SIGCHLD
-const CLD_EXITED: i32 = 1;
-const CLD_KILLED: i32 = 2;
-const CLD_DUMPED: i32 = 3;
-const CLD_STOPPED: i32 = 4;
-const CLD_TRAPPED: i32 = 5;
-const CLD_CONTINUED: i32 = 6;
-
 #[derive(Clone, Copy, Debug)]
 pub enum ChildState {
     NormalExit { code: u32 },
@@ -127,13 +109,12 @@ enum WaitEvent {
 
 impl ChildState {
     fn matches_wait_flags(&self, flags: WaitFlags) -> bool {
-        match self {
-            ChildState::NormalExit { .. } | ChildState::SignalExit { .. } => {
-                flags.contains(WaitFlags::WEXITED)
-            }
-            ChildState::Stop { .. } => flags.contains(WaitFlags::WSTOPPED),
-            ChildState::Continue => flags.contains(WaitFlags::WCONTINUED),
-        }
+        let kind = match self {
+            ChildState::NormalExit { .. } | ChildState::SignalExit { .. } => ChildEventKind::Exited,
+            ChildState::Stop { .. } => ChildEventKind::Stopped,
+            ChildState::Continue => ChildEventKind::Continued,
+        };
+        event_matches_wait_flags(kind, flags)
     }
 }
 
@@ -288,29 +269,7 @@ pub async fn sys_wait4(
     flags: u32,
     rusage: TUA<RUsage>,
 ) -> Result<usize> {
-    let mut flags = WaitFlags::from_bits_retain(flags);
-
-    if flags.contains_unknown_bits() {
-        return Err(KernelError::InvalidValue);
-    }
-
-    // Check for valid flags.
-    if !flags
-        .difference(
-            WaitFlags::WNOHANG
-                | WaitFlags::WSTOPPED
-                | WaitFlags::WCONTINUED
-                | WaitFlags::WNOTHREAD
-                | WaitFlags::WCLONE
-                | WaitFlags::WALL,
-        )
-        .is_empty()
-    {
-        return Err(KernelError::InvalidValue);
-    }
-
-    // wait4 implies WEXITED.
-    flags.insert(WaitFlags::WEXITED);
+    let flags = validate_wait4_flags(flags).map_err(|_| KernelError::InvalidValue)?;
 
     let task = ctx.shared();
 
@@ -348,27 +307,19 @@ pub async fn sys_wait4(
     if !stat_addr.is_null() {
         match event {
             WaitEvent::Child(ChildState::NormalExit { code }) => {
-                copy_to_user(stat_addr, (code as i32 & 0xff) << 8).await?;
+                copy_to_user(stat_addr, status_normal_exit(code)).await?;
             }
             WaitEvent::Child(ChildState::SignalExit { signal, core }) => {
-                copy_to_user(
-                    stat_addr,
-                    (signal.user_id() as i32) | if core { 0x80 } else { 0x0 },
-                )
-                .await?;
+                copy_to_user(stat_addr, status_signal_exit(signal.user_id() as i32, core)).await?;
             }
             WaitEvent::Child(ChildState::Stop { signal }) => {
-                copy_to_user(stat_addr, ((signal.user_id() as i32) << 8) | 0x7f).await?;
+                copy_to_user(stat_addr, status_stop(signal.user_id() as i32)).await?;
             }
             WaitEvent::Ptrace(TraceTrap { signal, mask }) => {
-                copy_to_user(
-                    stat_addr,
-                    ((signal.user_id() as i32) << 8) | 0x7f | mask << 8,
-                )
-                .await?;
+                copy_to_user(stat_addr, status_ptrace(signal.user_id() as i32, mask)).await?;
             }
             WaitEvent::Child(ChildState::Continue) => {
-                copy_to_user(stat_addr, 0xffff).await?;
+                copy_to_user(stat_addr, status_continued()).await?;
             }
         }
     }
@@ -380,17 +331,6 @@ pub async fn sys_wait4(
     Ok(ret_pid as _)
 }
 
-// idtype for waitid
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(non_camel_case_types)]
-pub enum IdType {
-    P_ALL = 0,
-    P_PID = 1,
-    P_PGID = 2,
-    P_PIDFD = 3,
-}
-
 pub async fn sys_waitid(
     ctx: &ProcessCtx,
     idtype: i32,
@@ -399,33 +339,8 @@ pub async fn sys_waitid(
     options: u32,
     rusage: TUA<RUsage>,
 ) -> Result<usize> {
-    let which = match idtype {
-        0 => IdType::P_ALL,
-        1 => IdType::P_PID,
-        2 => IdType::P_PGID,
-        3 => IdType::P_PIDFD,
-        _ => return Err(KernelError::InvalidValue),
-    };
-
-    let mut flags = WaitFlags::from_bits_retain(options);
-
-    if flags.contains_unknown_bits() {
-        return Err(KernelError::InvalidValue);
-    }
-
-    // Validate options subset allowed for waitid
-    if !flags
-        .difference(
-            WaitFlags::WNOHANG
-                | WaitFlags::WSTOPPED
-                | WaitFlags::WCONTINUED
-                | WaitFlags::WEXITED
-                | WaitFlags::WNOWAIT,
-        )
-        .is_empty()
-    {
-        return Err(KernelError::InvalidValue);
-    }
+    let which = IdType::try_from(idtype).map_err(|_| KernelError::InvalidValue)?;
+    let mut flags = validate_waitid_flags(options).map_err(|_| KernelError::InvalidValue)?;
 
     let task = ctx.shared();
 
@@ -497,15 +412,14 @@ pub async fn sys_waitid(
         siginfo.si_pid = pid;
         match event {
             WaitEvent::Child(ChildState::NormalExit { code }) => {
-                siginfo.si_code = CLD_EXITED;
-                siginfo.si_status = code as i32;
+                (siginfo.si_code, siginfo.si_status) = siginfo_normal_exit(code);
             }
             WaitEvent::Child(ChildState::SignalExit { signal, core }) => {
-                siginfo.si_code = if core { CLD_DUMPED } else { CLD_KILLED };
-                siginfo.si_status = signal.user_id() as i32;
+                (siginfo.si_code, siginfo.si_status) =
+                    siginfo_signal_exit(signal.user_id() as i32, core);
             }
             WaitEvent::Child(ChildState::Stop { signal }) => {
-                siginfo.si_code = CLD_STOPPED;
+                siginfo.si_code = libkernel_wait::CLD_STOPPED;
                 siginfo.si_status = signal.user_id() as i32;
             }
             WaitEvent::Ptrace(TraceTrap { signal, .. }) => {

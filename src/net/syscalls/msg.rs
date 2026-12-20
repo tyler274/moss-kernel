@@ -20,13 +20,10 @@ use crate::{
     sched::syscall_ctx::ProcessCtx,
 };
 
-const SOL_SOCKET: i32 = 1;
-const SCM_RIGHTS: i32 = 1;
-const MSG_CTRUNC: i32 = 0x08;
-const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
-const MAX_SCM_RIGHTS: usize = 253;
-const MAX_IOV: usize = 1024;
-const MAX_CONTROL_LEN: usize = 4096;
+use libkernel_net_msg::{
+    CMSGHDR_SIZE, MSG_CMSG_CLOEXEC, MSG_CTRUNC, encode_scm_rights_cmsg, parse_scm_rights_fds,
+    scm_rights_fd_capacity, validate_recvmsg_iovlen, validate_sendmsg_lens,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod)]
@@ -62,7 +59,7 @@ const _: () = {
     assert!(offset_of!(RawUserMsgHdr, msg_controllen) == 40);
     assert!(offset_of!(RawUserMsgHdr, msg_flags) == 48);
 
-    assert!(size_of::<UserCMsgHdr>() == 16);
+    assert!(size_of::<UserCMsgHdr>() == CMSGHDR_SIZE);
     assert!(offset_of!(UserCMsgHdr, cmsg_len) == 0);
     assert!(offset_of!(UserCMsgHdr, cmsg_level) == 8);
     assert!(offset_of!(UserCMsgHdr, cmsg_type) == 12);
@@ -73,49 +70,16 @@ crate::impl_user_copyable_pod!(RawUserMsgHdr, UserCMsgHdr);
 /// Typed kernel view of Linux 64-bit `struct msghdr`.
 pub type UserMsgHdr = RawUserMsgHdr;
 
-#[inline]
-const fn cmsg_align(len: usize) -> usize {
-    (len + size_of::<usize>() - 1) & !(size_of::<usize>() - 1)
-}
-
 fn parse_scm_rights(ctx: &ProcessCtx, control: &[u8]) -> Result<Vec<PassedFd>> {
-    let mut rights = Vec::new();
-    let mut offset = 0usize;
-    let hdr_len = cmsg_align(size_of::<UserCMsgHdr>());
-
-    while offset + size_of::<UserCMsgHdr>() <= control.len() {
-        let cmsg_len = usize::from_ne_bytes(control[offset..offset + 8].try_into().unwrap());
-        let cmsg_level = i32::from_ne_bytes(control[offset + 8..offset + 12].try_into().unwrap());
-        let cmsg_type = i32::from_ne_bytes(control[offset + 12..offset + 16].try_into().unwrap());
-
-        if cmsg_len < size_of::<UserCMsgHdr>() || offset.saturating_add(cmsg_len) > control.len() {
-            return Err(KernelError::InvalidValue);
-        }
-
-        if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
-            let data_start = offset + hdr_len;
-            if data_start > offset + cmsg_len {
-                return Err(KernelError::InvalidValue);
-            }
-            let data = &control[data_start..offset + cmsg_len];
-            let fd_count = data.len() / size_of::<i32>();
-            if rights.len().saturating_add(fd_count) > MAX_SCM_RIGHTS {
-                return Err(KernelError::InvalidValue);
-            }
-            let fd_table = ctx.shared().fd_table.lock_save_irq();
-            for &chunk in data.as_chunks::<{ size_of::<i32>() }>().0 {
-                let raw_fd = i32::from_ne_bytes(chunk);
-                rights.push(fd_table.get_passed(Fd(raw_fd))?);
-            }
-        }
-
-        let step = cmsg_align(cmsg_len);
-        if step == 0 {
-            break;
-        }
-        offset = offset.saturating_add(step);
+    let raw_fds = parse_scm_rights_fds(control).map_err(|_| KernelError::InvalidValue)?;
+    if raw_fds.is_empty() {
+        return Ok(Vec::new());
     }
-
+    let fd_table = ctx.shared().fd_table.lock_save_irq();
+    let mut rights = Vec::with_capacity(raw_fds.len());
+    for raw_fd in raw_fds {
+        rights.push(fd_table.get_passed(Fd(raw_fd))?);
+    }
     Ok(rights)
 }
 
@@ -126,9 +90,8 @@ pub async fn sys_sendmsg(
     flags: u32,
 ) -> Result<usize> {
     let msg = copy_from_user(msg_ptr).await?;
-    if msg.msg_iovlen > MAX_IOV || msg.msg_controllen > MAX_CONTROL_LEN {
-        return Err(KernelError::InvalidValue);
-    }
+    validate_sendmsg_lens(msg.msg_iovlen, msg.msg_controllen)
+        .map_err(|_| KernelError::InvalidValue)?;
 
     let iovs = if msg.msg_iovlen > 0 {
         let msg_iov = TUA::<IoVec>::from_value(msg.msg_iov);
@@ -191,9 +154,7 @@ pub async fn sys_recvmsg(
     flags: u32,
 ) -> Result<usize> {
     let mut msg = copy_from_user(msg_ptr).await?;
-    if msg.msg_iovlen > MAX_IOV {
-        return Err(KernelError::InvalidValue);
-    }
+    validate_recvmsg_iovlen(msg.msg_iovlen).map_err(|_| KernelError::InvalidValue)?;
 
     let iovs = if msg.msg_iovlen > 0 {
         let msg_iov = TUA::<IoVec>::from_value(msg.msg_iov);
@@ -245,11 +206,16 @@ pub async fn sys_recvmsg(
 
     if !rights.is_empty() {
         let msg_control = UA::from_value(msg.msg_control);
-        let hdr_len = cmsg_align(size_of::<UserCMsgHdr>());
-        if msg_control.is_null() || msg.msg_controllen < hdr_len + size_of::<i32>() {
+        let Some(max_fds) = scm_rights_fd_capacity(msg.msg_controllen) else {
+            out_flags |= MSG_CTRUNC;
+            msg.msg_controllen = out_controllen;
+            msg.msg_flags = out_flags;
+            copy_to_user(msg_ptr, msg).await?;
+            return Ok(total);
+        };
+        if msg_control.is_null() {
             out_flags |= MSG_CTRUNC;
         } else {
-            let max_fds = (msg.msg_controllen - hdr_len) / size_of::<i32>();
             let fit_count = rights.len().min(max_fds);
             if fit_count < rights.len() {
                 out_flags |= MSG_CTRUNC;
@@ -276,19 +242,9 @@ pub async fn sys_recvmsg(
             }
 
             if !installed_fds.is_empty() {
-                let data_bytes = installed_fds.len() * size_of::<i32>();
-                let cmsg_len = hdr_len + data_bytes;
-                let total_len = cmsg_align(cmsg_len).min(msg.msg_controllen);
-                let mut out_ctrl = vec![0u8; total_len];
-                out_ctrl[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
-                out_ctrl[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
-                out_ctrl[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
-                for (i, raw_fd) in installed_fds.iter().enumerate() {
-                    let pos = hdr_len + i * size_of::<i32>();
-                    out_ctrl[pos..pos + 4].copy_from_slice(&raw_fd.to_ne_bytes());
-                }
+                let out_ctrl = encode_scm_rights_cmsg(&installed_fds, msg.msg_controllen);
                 copy_to_user_slice(&out_ctrl, msg_control).await?;
-                out_controllen = total_len;
+                out_controllen = out_ctrl.len();
             }
         }
     }
