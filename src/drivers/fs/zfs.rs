@@ -379,6 +379,13 @@ fn zfs_err_to_kernel(err: ZfsError) -> KernelError {
         ZfsError::OutOfBounds { .. } => FsError::InvalidInput.into(),
         ZfsError::NoSpace => KernelError::NoMemory,
         ZfsError::ReadOnlyDataset => FsError::ReadOnlyFilesystem.into(),
+        ZfsError::IoError(_)
+        | ZfsError::ChecksumMismatch { .. }
+        | ZfsError::BadEckMagic(_)
+        | ZfsError::AllDvasFailed
+        | ZfsError::NoValidLabel
+        | ZfsError::NoValidUberblock
+        | ZfsError::RaidzReconstructionFailed => FsError::Io.into(),
         ZfsError::MissingEncryptionKey | ZfsError::MacVerificationFailed => {
             FsError::PermissionDenied.into()
         }
@@ -1355,9 +1362,16 @@ impl ZfsDriver {
 
 #[cfg(test)]
 mod tests {
-    use super::{ZfsMountOptions, parse_zfs_mount_options};
-    use libkernel::error::KernelError;
+    use super::{ZfsMountOptions, parse_zfs_mount_options, zfs_err_to_kernel};
+    use libkernel::error::{
+        FsError, KernelError,
+        syscall_error::{
+            EACCES, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENOENT, ENOMEM, ENOTDIR, ENOTEMPTY, EROFS,
+            kern_err_to_syscall,
+        },
+    };
     use moss_macros::ktest;
+    use moss_zfs::ZfsError;
 
     #[ktest]
     fn parse_zfs_mount_options_accepts_raidz_ro_and_dataset() {
@@ -1438,6 +1452,55 @@ mod tests {
                 parse_zfs_mount_options(opts),
                 Err(KernelError::OpNotSupported)
             );
+        }
+    }
+
+    #[ktest]
+    fn zfs_err_to_kernel_maps_io_and_checksum_errors_to_eio() {
+        let io_cases = [
+            ZfsError::IoError(-5),
+            ZfsError::ChecksumMismatch {
+                expected: [1, 2, 3, 4],
+                actual: [5, 6, 7, 8],
+            },
+            ZfsError::BadEckMagic(0),
+            ZfsError::AllDvasFailed,
+            ZfsError::NoValidLabel,
+            ZfsError::NoValidUberblock,
+            ZfsError::RaidzReconstructionFailed,
+        ];
+        for err in io_cases {
+            let mapped = zfs_err_to_kernel(err);
+            assert_eq!(mapped, KernelError::Fs(FsError::Io));
+            assert_eq!(kern_err_to_syscall(mapped), EIO);
+        }
+
+        let unchanged_cases = [
+            (ZfsError::PathNotFound, ENOENT),
+            (ZfsError::DatasetNotFound, ENOENT),
+            (ZfsError::SnapshotNotFound, ENOENT),
+            (ZfsError::NotADirectory, ENOTDIR),
+            (ZfsError::NotARegularFile, EISDIR),
+            (ZfsError::NotASymlink, EINVAL),
+            (ZfsError::SymlinkLoop, ELOOP),
+            (ZfsError::AlreadyExists, EEXIST),
+            (ZfsError::DirectoryNotEmpty, ENOTEMPTY),
+            (
+                ZfsError::OutOfBounds {
+                    offset: 0,
+                    len: 1,
+                    device_size: 0,
+                },
+                EINVAL,
+            ),
+            (ZfsError::NoSpace, ENOMEM),
+            (ZfsError::ReadOnlyDataset, EROFS),
+            (ZfsError::MissingEncryptionKey, EACCES),
+            (ZfsError::MacVerificationFailed, EACCES),
+            (ZfsError::InvalidAshift(3), EINVAL),
+        ];
+        for (err, expected_errno) in unchanged_cases {
+            assert_eq!(kern_err_to_syscall(zfs_err_to_kernel(err)), expected_errno);
         }
     }
 }
