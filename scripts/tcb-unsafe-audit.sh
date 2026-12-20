@@ -19,6 +19,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-proc"
     "crates/libkernel-proc-vm"
     "crates/libkernel-riscv64"
+    "crates/libkernel-rtl8126"
     "crates/libkernel-rt"
     "crates/libkernel-ftmr"
     "crates/libkernel-security"

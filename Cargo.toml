@@ -23,6 +23,7 @@ members = [
     "crates/libkernel-media",
     "crates/libkernel-proc-vm",
     "crates/libkernel-riscv64",
+    "crates/libkernel-rtl8126",
     "crates/libkernel-rt",
     "crates/libkernel-ftmr",
     "crates/libkernel-ntsync",
@@ -75,6 +76,7 @@ libkernel-fs-fat32 = { path = "crates/libkernel-fs-fat32" }
 libkernel-fs-squashfs = { path = "crates/libkernel-fs-squashfs" }
 libkernel-fs-tmpfs = { path = "crates/libkernel-fs-tmpfs" }
 libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
+libkernel-rtl8126 = { path = "crates/libkernel-rtl8126" }
 libkernel-vmm = { path = "crates/libkernel-vmm" }
 moss-fw-tables = { path = "crates/moss-fw-tables" }
 moss-ostd = { path = "crates/moss-ostd" }
@@ -102,6 +104,7 @@ libkernel-bpf = { path = "crates/libkernel-bpf" }
 libkernel-perf = { path = "crates/libkernel-perf" }
 libkernel-ntsync = { path = "crates/libkernel-ntsync" }
 libkernel-rdma = { path = "crates/libkernel-rdma" }
+libkernel-rtl8126 = { workspace = true }
 libkernel-rt = { path = "crates/libkernel-rt" }
 libkernel-security = { path = "crates/libkernel-security" }
 libkernel-ttd = { path = "crates/libkernel-ttd" }
