@@ -48,6 +48,7 @@ pub mod virtio;
 mod virtio_hal;
 #[cfg(target_arch = "x86_64")]
 pub mod vmm;
+pub mod wireless;
 
 #[repr(u64)]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]

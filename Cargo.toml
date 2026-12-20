@@ -130,6 +130,7 @@ libkernel-rtl8126 = { workspace = true }
 libkernel-rt = { path = "crates/libkernel-rt" }
 libkernel-security = { path = "crates/libkernel-security" }
 libkernel-ttd = { path = "crates/libkernel-ttd" }
+libkernel-wireless = { path = "crates/libkernel-wireless" }
 libkernel-zswap = { workspace = true }
 moss-macros = { path = "moss-macros" }
 moss-zfs = { path = "crates/moss-zfs" }

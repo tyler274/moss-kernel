@@ -1150,6 +1150,7 @@ dependencies = [
  "libkernel-ttd",
  "libkernel-usb",
  "libkernel-vmm",
+ "libkernel-wireless",
  "libkernel-zswap",
  "log",
  "moss-fw-tables",
