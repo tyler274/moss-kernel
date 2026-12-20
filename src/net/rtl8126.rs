@@ -1258,7 +1258,7 @@ impl<const TX_N: usize, const RX_N: usize, const Q: usize> Rtl8126Core<TX_N, RX_
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
 
