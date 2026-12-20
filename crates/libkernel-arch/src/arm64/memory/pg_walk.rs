@@ -4,13 +4,14 @@ use super::{
     pg_descriptors::L3Descriptor,
     pg_tables::{L0Table, L3Table},
 };
+use crate::pg_ops;
 use libkernel_core::error::{MapError, Result};
 use libkernel_memory::{
     PAGE_SIZE,
     address::{TPA, VA},
     paging::{
-        NullTlbInvalidator, PageAllocator, PageTableEntry, PageTableMapper, PagingContext, PgTable,
-        PgTableArray, TLBInvalidator,
+        NullTlbInvalidator, PageAllocator, PageTableMapper, PagingContext, PgTableArray,
+        TLBInvalidator,
         walk::{
             RecursiveWalker, WalkContext, WalkOperation, validate_allocating_region,
             walk_table_level,
@@ -53,18 +54,7 @@ impl RecursiveWalker<L3Descriptor> for L3Table {
         A: PageAllocator,
         F: FnMut(VA, L3Descriptor) -> L3Descriptor,
     {
-        // SAFETY: `table_pa` is a valid L3 page table PA mapped via `ctx.mapper`.
-        unsafe {
-            ctx.mapper.with_page_table(table_pa, |pgtable| {
-                let table = L3Table::from_ptr(pgtable);
-                for va in region.iter_pages() {
-                    let desc = table.get_desc(va);
-                    if desc.is_valid() {
-                        table.set_desc(va, operation.apply(va, desc), ctx.invalidator);
-                    }
-                }
-            })
-        }
+        pg_ops::walk_leaf_table(table_pa, region, ctx, operation)
     }
 }
 
@@ -178,8 +168,9 @@ mod tests {
     use libkernel_core::error::KernelError;
     use libkernel_memory::PAGE_SIZE;
     use libkernel_memory::address::{PA, VA};
-    use libkernel_memory::paging::PaMapper;
-    use libkernel_memory::paging::permissions::PtePermissions;
+    use libkernel_memory::paging::{
+        PaMapper, PageTableEntry, PgTable, permissions::PtePermissions,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     libkernel_memory::paging::test::block_split_tests!(

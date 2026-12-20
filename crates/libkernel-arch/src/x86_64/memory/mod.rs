@@ -29,8 +29,7 @@ pub const fn is_canonical_va(addr: usize) -> bool {
         assert!(LOWER_HALF_MAX == 0x0000_7FFF_FFFF_FFFF);
         assert!(UPPER_HALF_MIN == 0xFFFF_8000_0000_0000);
     }
-    let signed = addr as i64;
-    ((signed << CANONICAL_SIGN_EXT_BITS) >> CANONICAL_SIGN_EXT_BITS) == signed
+    crate::paging_arch::is_canonical_va_bits(addr as u64, CANONICAL_VA_BITS)
 }
 
 /// Sign-extends bit 47 of a 48-bit x86_64 virtual address into bits `[63:48]`

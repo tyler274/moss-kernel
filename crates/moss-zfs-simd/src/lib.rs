@@ -21,6 +21,7 @@ pub mod aes_gcm;
 pub mod blake3;
 pub mod cpuid;
 pub mod fletcher4;
+pub mod fpu_guard;
 pub mod sha256;
 pub mod verify;
 
@@ -31,10 +32,17 @@ pub use blake3::{
 };
 pub use cpuid::{CpuSimdCaps, XCR0_AVX_MASK, XCR0_AVX512_MASK};
 pub use fletcher4::{fletcher4_byteswap_simd, fletcher4_native_simd, reduce_fletcher4_8lanes};
+#[cfg(any(test, feature = "std"))]
+pub use fpu_guard::with_host_fpu;
+pub use fpu_guard::{FpuGuardToken, GuardedSimdAccel, with_active_kernel_fpu};
 pub use sha256::{sha256_digest_simd, zio_checksum_sha256_simd};
 
 /// Hardware-accelerated [`moss_zfs::ZfsAccel`] backend backed by runtime-probed
 /// `CPUID` + `XGETBV` capabilities ([`CpuSimdCaps`]).
+///
+/// Soft-float kernel callers MUST bind execution to an active
+/// [`FpuGuardToken`] via [`Self::with_guard`] or fail closed to scalar via
+/// [`Self::with_optional_guard`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SimdAccel {
     caps: CpuSimdCaps,
@@ -67,6 +75,22 @@ impl SimdAccel {
     #[must_use]
     pub const fn caps(self) -> CpuSimdCaps {
         self.caps
+    }
+
+    /// Binds this backend to an active [`FpuGuardToken`] lifetime scope.
+    #[must_use]
+    pub const fn with_guard<'a>(self, guard: &'a FpuGuardToken<'a>) -> GuardedSimdAccel<'a> {
+        GuardedSimdAccel::new(self.caps, guard)
+    }
+
+    /// Binds this backend to `guard` when present, or fails closed to scalar
+    /// execution when `guard` is `None`.
+    #[must_use]
+    pub const fn with_optional_guard<'a>(
+        self,
+        guard: Option<&'a FpuGuardToken<'a>>,
+    ) -> GuardedSimdAccel<'a> {
+        GuardedSimdAccel::from_optional_guard(self.caps, guard)
     }
 }
 

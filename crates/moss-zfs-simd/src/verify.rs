@@ -18,6 +18,23 @@ mod kani_proofs {
     use crate::cpuid::{CpuSimdCaps, XCR0_AVX_MASK, XCR0_AVX512_MASK};
     use crate::fletcher4::reduce_fletcher4_8lanes;
 
+    use crate::fpu_guard::GuardedSimdAccel;
+
+    #[kani::proof]
+    fn kani_guarded_simd_accel_fails_closed_without_guard() {
+        let caps = CpuSimdCaps {
+            sse41_ssse3: kani::any(),
+            avx2: kani::any(),
+            avx512_full: kani::any(),
+            sha_ni: kani::any(),
+            aes_ni_pclmul: kani::any(),
+            vaes_avx512: kani::any(),
+        };
+        let accel = GuardedSimdAccel::from_optional_guard(caps, None);
+        assert_eq!(accel.caps(), CpuSimdCaps::scalar());
+        assert!(!accel.is_simd_enabled());
+    }
+
     #[kani::proof]
     fn kani_cpuid_xcr0_gating_sound() {
         let max_leaf: u32 = kani::any();
@@ -323,5 +340,66 @@ mod host_twins {
                 assert!(wiped.iter().all(|&b| b == 0));
             }
         }
+    }
+
+    #[test]
+    fn twin_guarded_simd_accel_trait_parity_and_fail_closed() {
+        use moss_zfs::ZfsAccel;
+
+        let data = b"moss-zfs-simd-guarded-accel-test-payload-64-bytes-0123456789abcd";
+        let salt = [0x3cu8; 32];
+        let key = [0x42u8; 32];
+        let iv = [0x11u8; 12];
+        let aad = b"aad";
+
+        let detected = crate::SimdAccel::detect();
+        let unguarded = detected.with_optional_guard(None);
+        assert_eq!(unguarded.caps(), CpuSimdCaps::scalar());
+        assert!(!unguarded.is_simd_enabled());
+
+        crate::with_host_fpu(|token| {
+            let guarded = detected.with_guard(token);
+            assert_eq!(guarded.caps(), detected.caps());
+
+            assert_eq!(
+                guarded.fletcher4_native(data).unwrap(),
+                unguarded.fletcher4_native(data).unwrap()
+            );
+            assert_eq!(
+                guarded.fletcher4_byteswap(data).unwrap(),
+                unguarded.fletcher4_byteswap(data).unwrap()
+            );
+            assert_eq!(guarded.sha256_digest(data), unguarded.sha256_digest(data));
+            assert_eq!(
+                guarded.zio_checksum_sha256(data),
+                unguarded.zio_checksum_sha256(data)
+            );
+            assert_eq!(guarded.blake3_hash(data), unguarded.blake3_hash(data));
+            assert_eq!(
+                guarded.zio_checksum_blake3_native(&salt, data),
+                unguarded.zio_checksum_blake3_native(&salt, data)
+            );
+            assert_eq!(
+                guarded.zio_checksum_blake3_byteswap(&salt, data),
+                unguarded.zio_checksum_blake3_byteswap(&salt, data)
+            );
+
+            let mut ct_g = vec![0u8; data.len()];
+            let mut ct_u = vec![0u8; data.len()];
+            let tag_g = guarded
+                .aes_gcm_encrypt(&key, &iv, aad, data, &mut ct_g)
+                .unwrap();
+            let tag_u = unguarded
+                .aes_gcm_encrypt(&key, &iv, aad, data, &mut ct_u)
+                .unwrap();
+            assert_eq!(ct_g, ct_u);
+            assert_eq!(tag_g, tag_u);
+
+            let mut pt = vec![0u8; data.len()];
+            guarded
+                .aes_gcm_decrypt(&key, &iv, aad, &ct_g, &tag_g, &mut pt)
+                .unwrap();
+            assert_eq!(&pt[..], &data[..]);
+        });
     }
 }

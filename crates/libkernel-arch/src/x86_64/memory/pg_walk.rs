@@ -1,4 +1,5 @@
 //! Page table walking and per-entry modification.
+use crate::pg_ops;
 use crate::x86_64::memory::pg_tables::X86PgTableRoot;
 use libkernel_core::error::{MapError, Result};
 use libkernel_memory::{
@@ -6,7 +7,7 @@ use libkernel_memory::{
     address::{Address, Physical, TPA, VA},
     paging::{
         NullTlbInvalidator, PaMapper, PageAllocator, PageTableEntry, PageTableMapper,
-        PagingContext, PgTable, PgTableArray, TLBInvalidator, TableMapper,
+        PagingContext, PgTableArray, TLBInvalidator, TableMapper,
         permissions::PtePermissions,
         walk::{
             RecursiveWalker, Translatable, Translator, WalkContext, WalkOperation,
@@ -66,18 +67,7 @@ impl RecursiveWalker<PTE> for PTable {
         A: PageAllocator,
         F: FnMut(VA, PTE) -> PTE,
     {
-        // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
-        unsafe {
-            ctx.mapper.with_page_table(table_pa, |pgtable| {
-                let table = Self::from_ptr(pgtable);
-                for va in region.iter_pages() {
-                    let desc = table.get_desc(va);
-                    if desc.is_valid() {
-                        table.set_desc(va, operation.apply(va, desc), ctx.invalidator);
-                    }
-                }
-            })
-        }
+        pg_ops::walk_leaf_table(table_pa, region, ctx, operation)
     }
 }
 
@@ -218,12 +208,7 @@ macro_rules! impl_root_translator {
                     va: Address<M, ()>,
                     ctx: &mut WalkContext<PM, I>,
                 ) -> libkernel_core::error::Result<Option<(Address<M::TransTyp, ()>, usize, PtePermissions)>> {
-                    // SAFETY: `table_pa` is a valid page table PA mapped via `ctx.mapper`.
-                    let desc = unsafe {
-                        ctx.mapper.with_page_table(table_pa, |pgtable| {
-                            Self::from_ptr(pgtable).get_desc(VA::from_value(va.value()))
-                        })?
-                    };
+                    let desc = pg_ops::read_desc_at(table_pa, va, ctx)?;
                     // PML4 entries can't map pages directly.
                     match desc.next_table_address() {
                         Some(next_pa) => {
@@ -248,12 +233,7 @@ impl Translator for PTable {
         ctx: &mut WalkContext<PM, I>,
     ) -> libkernel_core::error::Result<Option<(Address<M::TransTyp, ()>, usize, PtePermissions)>>
     {
-        // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
-        let desc = unsafe {
-            ctx.mapper.with_page_table(table_pa, |pgtable| {
-                Self::from_ptr(pgtable).get_desc(VA::from_value(va.value()))
-            })?
-        };
+        let desc = pg_ops::read_desc_at(table_pa, va, ctx)?;
 
         match desc.mapped_address() {
             Some(pa) => Ok(Some((
@@ -308,7 +288,7 @@ mod tests {
     use libkernel_memory::{
         PAGE_SIZE,
         address::{PA, VA},
-        paging::{PaMapper, permissions::PtePermissions},
+        paging::{PaMapper, PgTable, permissions::PtePermissions},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 

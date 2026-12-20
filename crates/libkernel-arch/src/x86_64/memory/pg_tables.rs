@@ -1,65 +1,20 @@
 //! x86_64 page table structures, levels, and mapping logic.
 
-use super::{
-    is_canonical_va_range,
-    pg_descriptors::{MemoryType, PDE, PDPE, PML4E, PTE},
-};
-use libkernel_core::error::{MapError, Result};
+use super::pg_descriptors::{MemoryType, PDE, PDPE, PML4E, PTE};
+use crate::paging_arch::X86_64Paging;
+use crate::pg_ops::{self, define_pgtable};
+use libkernel_core::error::Result;
 use libkernel_memory::{
     PAGE_SIZE,
-    address::{Address, GuestPhysical, GuestVirtual, MemKind, Physical, TPA, TVA, VA, Virtual},
+    address::{Address, GuestPhysical, GuestVirtual, MemKind, Physical, TPA, VA, Virtual},
     paging::{
-        NullTlbInvalidator, PaMapper, PageAllocator, PageTableEntry, PageTableMapper,
-        PagingContext, PgTable, PgTableArray, TLBInvalidator, TableMapper, TableMapperTable,
+        PaMapper, PageAllocator, PageTableEntry, PageTableMapper, PagingContext, PgTable,
+        PgTableArray, TLBInvalidator, TableMapper, TableMapperTable,
         permissions::PtePermissions,
         walk::{RecursiveWalker, Translatable, Translator},
     },
     region::{MemoryRegion, PhysMemoryRegion},
 };
-
-macro_rules! impl_pgtable {
-    ($(#[$outer:meta])* $table:ident, desc: $desc_type:ident) => {
-        #[derive(Clone, Copy)]
-        $(#[$outer])*
-        pub struct $table {
-            base: *mut u64,
-        }
-
-        impl PgTable for $table {
-            type Descriptor = $desc_type;
-
-            fn from_ptr(ptr: TVA<PgTableArray<Self>>) -> Self {
-                Self {
-                    base: ptr.as_ptr_mut().cast(),
-                }
-            }
-
-            fn to_raw_ptr(self) -> *mut u64 {
-                self.base
-            }
-
-            fn get_idx(self, idx: usize) -> Self::Descriptor {
-                debug_assert!(idx < Self::DESCRIPTORS_PER_PAGE);
-                // SAFETY: `self.base` points to a mapped 4 KiB page table of `DESCRIPTORS_PER_PAGE` u64 entries and `idx` is in bounds.
-                let raw = unsafe { self.base.add(idx).read_volatile() };
-                Self::Descriptor::from_raw(raw)
-            }
-
-            fn get_desc(self, va: VA) -> Self::Descriptor {
-                self.get_idx(Self::pg_index(va))
-            }
-
-            fn set_desc(self, va: VA, desc: Self::Descriptor, invalidator: &impl TLBInvalidator) {
-                // SAFETY: `self.base` points to a mapped 4 KiB page table and `Self::pg_index(va)` is in bounds.
-                unsafe {
-                    libkernel_memory::paging::update_descriptor(
-                        self.base.add(Self::pg_index(va)), va, desc, invalidator,
-                    )
-                };
-            }
-        }
-    };
-}
 
 /// A trait for types that can represent the root of an x86_64 page table
 /// hierarchy.
@@ -72,7 +27,7 @@ pub trait X86PgTableRoot<M: Translatable>:
     const REQUIRES_CANONICAL_ADDRESS: bool;
 }
 
-impl_pgtable!(
+define_pgtable!(
     /// PML4 page table (512 GiB per entry).
     PML4Table,
     desc: PML4E
@@ -86,7 +41,7 @@ impl X86PgTableRoot<GuestVirtual> for PML4Table {
     const REQUIRES_CANONICAL_ADDRESS: bool = true;
 }
 
-impl_pgtable!(
+define_pgtable!(
     /// Nested PML4 page table (512 GiB per entry).
     NestedPML4Table,
     desc: PML4E
@@ -96,17 +51,17 @@ impl X86PgTableRoot<GuestPhysical> for NestedPML4Table {
     const REQUIRES_CANONICAL_ADDRESS: bool = false;
 }
 
-impl_pgtable!(
+define_pgtable!(
     /// PDP page table (1 GiB per entry).
     PDPTable, desc: PDPE
 );
 
-impl_pgtable!(
+define_pgtable!(
     /// PDP page table (2 MiB per entry).
     PDTable, desc: PDE
 );
 
-impl_pgtable!(
+define_pgtable!(
     /// page table (4 kiB per entry).
     PTable, desc: PTE
 );
@@ -222,30 +177,11 @@ where
     M: Translatable<TransTyp = Physical>,
     R: X86PgTableRoot<M>,
 {
-    if attrs.phys.size() != attrs.virt.size() {
-        Err(MapError::SizeMismatch)?;
-    }
-
-    if attrs.phys.size() < PAGE_SIZE {
-        Err(MapError::TooSmall)?;
-    }
-
-    if !attrs.phys.is_page_aligned() {
-        Err(MapError::PhysNotAligned)?;
-    }
-
-    if !attrs.virt.is_page_aligned() {
-        Err(MapError::VirtNotAligned)?;
-    }
-
-    // x86_64 canonical address check: bits [63:48] must be a sign-extension of
-    // bit 47 for the entire mapped range (never crossing the non-canonical hole
-    // or wrapping `usize::MAX`).
-    if R::REQUIRES_CANONICAL_ADDRESS
-        && !is_canonical_va_range(attrs.virt.start_address().value(), attrs.virt.size())
-    {
-        Err(MapError::NonCanonicalAddress)?;
-    }
+    pg_ops::validate_map_range::<X86_64Paging, M>(
+        attrs.phys,
+        attrs.virt,
+        R::REQUIRES_CANONICAL_ADDRESS,
+    )?;
 
     while attrs.virt.size() > 0 {
         // SAFETY: For the implementing the logic of walking the page tables,
@@ -290,41 +226,7 @@ where
     I: TLBInvalidator,
     S: MemKind,
 {
-    if L::Descriptor::could_map(phys_region, va) {
-        // SAFETY: `table` is a valid page table PA mapped via `ctx.mapper` for exclusive update.
-        unsafe {
-            // Before creating a new mapping, check if one already exists.
-            if ctx
-                .mapper
-                .with_page_table(table, |tbl| L::from_ptr(tbl).get_desc(va))?
-                .is_valid()
-            {
-                // A valid descriptor (either block or table) already exists.
-                return Err(MapError::AlreadyMapped)?;
-            }
-
-            // The slot is empty, so we can create the new mapping.
-            ctx.mapper.with_page_table(table, |tbl| {
-                L::from_ptr(tbl).set_desc(
-                    va,
-                    L::Descriptor::new_map_pa(
-                        phys_region.start_address(),
-                        attrs.mem_type,
-                        attrs.perms,
-                    ),
-                    // The slot is verified empty and the descriptor store is
-                    // itself single-copy atomic, so there is neither a stale
-                    // translation to invalidate nor an ordering another core
-                    // must observe.
-                    &NullTlbInvalidator {},
-                );
-            })?;
-        }
-
-        Ok(Some(1 << (L::Descriptor::MAP_SHIFT - 12)))
-    } else {
-        Ok(None)
-    }
+    pg_ops::try_map_pa(table, va, phys_region, attrs.mem_type, attrs.perms, ctx)
 }
 
 pub(super) fn map_at_level<L, PA, PM, I>(
@@ -338,51 +240,7 @@ where
     PM: PageTableMapper,
     I: TLBInvalidator,
 {
-    // SAFETY: `table` is a valid page table PA mapped via `ctx.mapper`.
-    unsafe {
-        let desc = ctx
-            .mapper
-            .with_page_table(table, |pgtable| L::from_ptr(pgtable).get_desc(va))?;
-
-        // It's already a valid table pointing to the next level. We can reuse
-        // it.
-        if let Some(pa) = desc.next_table_address() {
-            return Ok(TPA::from_value(pa.value()));
-        }
-
-        // It's a valid descriptor, but not for a table (i.e., it's a
-        // block/page). This is a conflict. We cannot replace a block mapping
-        // with a table.
-        if desc.is_valid() {
-            return Err(MapError::AlreadyMapped)?;
-        }
-
-        // The descriptor is invalid (zero). We can create a new table.
-        let new_pa = ctx
-            .allocator
-            .allocate_page_table::<<L::Descriptor as TableMapper>::NextLevel>()?;
-
-        // Zero out the new table before use.
-        ctx.mapper.with_page_table(new_pa, |new_pgtable| {
-            core::ptr::write_bytes(new_pgtable.as_ptr_mut() as *mut _ as *mut u8, 0, PAGE_SIZE);
-        })?;
-
-        // Set the descriptor at the current level to point to the new table.
-        ctx.mapper.with_page_table(table, |pgtable| {
-            L::from_ptr(pgtable).set_desc(
-                va,
-                L::Descriptor::new_next_table(new_pa),
-                // There is nothing to invalidate here (the slot was verified
-                // empty), but the invalidator's prepare() orders the zero-fill
-                // above ahead of this link. Without it, a walker on another
-                // core following a speculatively fetched link could observe the
-                // new table page before its contents.
-                ctx.invalidator,
-            );
-        })?;
-
-        Ok(new_pa)
-    }
+    pg_ops::map_at_level(table, va, ctx)
 }
 
 #[cfg(test)]
@@ -390,7 +248,7 @@ where
 pub mod tests {
     use super::*;
     use crate::x86_64::memory::pg_walk::walk_and_modify_region;
-    use libkernel_core::error::KernelError;
+    use libkernel_core::error::{KernelError, MapError};
     use libkernel_memory::{
         address::{PA, VA},
         paging::{

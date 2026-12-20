@@ -1,17 +1,16 @@
 //! Utilities for tearing down and freeing page table hierarchies.
 
 use super::canonicalize_va;
-use super::pg_descriptors::PML4E;
-use super::pg_tables::{PDPTable, PML4Table, PTable};
+use super::pg_tables::{PML4Table, PTable};
+use crate::pg_ops;
 use libkernel_core::error::Result;
-use libkernel_memory::paging::{TLBInvalidator, TableMapper};
-use libkernel_memory::region::{PhysMemoryRegion, VirtMemoryRegion};
+use libkernel_memory::paging::TLBInvalidator;
+use libkernel_memory::region::PhysMemoryRegion;
 use libkernel_memory::{
-    PAGE_SIZE,
     address::{TPA, VA},
     paging::{
-        PaMapper, PageTableEntry, PageTableMapper, PgTable, PgTableArray,
-        tear_down::{EntryKind, RecursiveTeardownWalker, TeardownAction, TeardownEntry},
+        PageTableMapper, PgTableArray,
+        tear_down::{RecursiveTeardownWalker, TeardownAction, TeardownEntry},
         walk::WalkContext,
     },
 };
@@ -32,57 +31,7 @@ impl RecursiveTeardownWalker for PTable {
         Control: FnMut(&TeardownEntry) -> TeardownAction,
         Dealloc: FnMut(PhysMemoryRegion),
     {
-        let mut cursor = 0;
-
-        loop {
-            // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
-            let next_item = unsafe {
-                ctx.mapper.with_page_table(table_pa, |pgtable| {
-                    let table = PTable::from_ptr(pgtable);
-                    for i in cursor..Self::DESCRIPTORS_PER_PAGE {
-                        if let Some(addr) = table.get_idx(i).mapped_address() {
-                            return Some((i, addr));
-                        }
-                    }
-                    None
-                })?
-            };
-
-            match next_item {
-                Some((found_idx, addr)) => {
-                    let entry_va =
-                        base_va.add_bytes(found_idx << <PTable as PgTable>::Descriptor::MAP_SHIFT);
-                    let entry = TeardownEntry {
-                        kind: EntryKind::Mapping(VirtMemoryRegion::new(entry_va, PAGE_SIZE)),
-                        depth,
-                        region: PhysMemoryRegion::new(addr, PAGE_SIZE),
-                    };
-                    let action = control(&entry);
-
-                    if !matches!(action, TeardownAction::Skip) {
-                        // Clear the leaf PTE before releasing the data frame.
-                        if matches!(action, TeardownAction::FreeAndClear) {
-                            // SAFETY: `table_pa` is a valid leaf page table PA mapped via `ctx.mapper`.
-                            unsafe {
-                                ctx.mapper.with_page_table(table_pa, |pgtable| {
-                                    PTable::from_ptr(pgtable).set_desc(
-                                        entry_va,
-                                        Self::Descriptor::invalid(),
-                                        ctx.invalidator,
-                                    );
-                                })?;
-                            }
-                        }
-                        deallocator(entry.region);
-                    }
-
-                    cursor = found_idx + 1;
-                }
-                None => break,
-            }
-        }
-
-        Ok(())
+        pg_ops::tear_down_leaf_table(table_pa, ctx, base_va, depth, control, deallocator)
     }
 }
 
@@ -115,8 +64,8 @@ impl RecursiveTeardownWalker for PTable {
 pub fn tear_down_address_space<Control, Dealloc, PM, I>(
     pml4_table: TPA<PgTableArray<PML4Table>>,
     ctx: &mut WalkContext<PM, I>,
-    mut control: Control,
-    mut deallocator: Dealloc,
+    control: Control,
+    deallocator: Dealloc,
 ) -> Result<()>
 where
     PM: PageTableMapper,
@@ -124,77 +73,7 @@ where
     Control: FnMut(&TeardownEntry) -> TeardownAction,
     Dealloc: FnMut(PhysMemoryRegion),
 {
-    let mut cursor = 0;
-
-    loop {
-        // SAFETY: `pml4_table` is a valid PML4 page table PA mapped via `ctx.mapper`.
-        let next_item = unsafe {
-            ctx.mapper.with_page_table(pml4_table, |pml4_tbl| {
-                let table = PML4Table::from_ptr(pml4_tbl);
-                for i in cursor..512 {
-                    if let Some(addr) = table.get_idx(i).next_table_address() {
-                        return Some((i, addr));
-                    }
-                }
-                None
-            })?
-        };
-
-        match next_item {
-            Some((idx, pdp_addr)) => {
-                // Sign-extend bit 47 so upper-half entries (idx >= 256) report
-                // canonical VAs (0xFFFF_8000_...) to both `control` and `TLBInvalidator`.
-                let entry_va = VA::from_value(canonicalize_va(idx << PML4E::MAP_SHIFT));
-                let entry = TeardownEntry {
-                    kind: EntryKind::IntermediateTable,
-                    depth: 1,
-                    region: PhysMemoryRegion::new(pdp_addr.to_untyped(), PAGE_SIZE),
-                };
-                let action = control(&entry);
-
-                if !matches!(action, TeardownAction::Skip) {
-                    PDPTable::tear_down(
-                        pdp_addr,
-                        ctx,
-                        entry_va,
-                        1,
-                        &mut control,
-                        &mut deallocator,
-                    )?;
-
-                    if matches!(action, TeardownAction::FreeAndClear) {
-                        // SAFETY: `pml4_table` is a valid PML4 page table PA mapped via `ctx.mapper`.
-                        unsafe {
-                            ctx.mapper.with_page_table(pml4_table, |pml4_tbl| {
-                                PML4Table::from_ptr(pml4_tbl).set_desc(
-                                    entry_va,
-                                    PML4E::invalid(),
-                                    ctx.invalidator,
-                                );
-                            })?;
-                        }
-                    }
-
-                    deallocator(entry.region);
-                }
-
-                cursor = idx + 1;
-            }
-            None => break,
-        }
-    }
-
-    // Offer the root table frame to the caller.
-    let root_entry = TeardownEntry {
-        kind: EntryKind::RootTable,
-        depth: 0,
-        region: PhysMemoryRegion::new(pml4_table.to_untyped(), PAGE_SIZE),
-    };
-    if !matches!(control(&root_entry), TeardownAction::Skip) {
-        deallocator(root_entry.region);
-    }
-
-    Ok(())
+    pg_ops::tear_down_root_table(pml4_table, ctx, canonicalize_va, control, deallocator)
 }
 
 #[cfg(test)]
@@ -207,7 +86,7 @@ mod tests {
     use libkernel_memory::{
         PAGE_SIZE,
         address::{PA, VA},
-        paging::permissions::PtePermissions,
+        paging::{permissions::PtePermissions, tear_down::EntryKind},
         region::{PhysMemoryRegion, VirtMemoryRegion},
     };
     use std::collections::HashMap;
