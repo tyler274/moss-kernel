@@ -1,19 +1,19 @@
 //! Firecracker / Xen PVH `hvm_start_info` boot protocol parser.
 //!
 //! Reference: Xen `include/public/arch-x86/hvm/start_info.h` and Firecracker's
-//! `linux-loader` PVH direct ELF boot contract.
+//! `linux-loader` PVH direct ELF boot contract. All wire decoding is delegated
+//! to the pure-safe `#![forbid(unsafe_code)]` [`moss_fw_tables::pvh`] module.
 
 use core::cell::SyncUnsafeCell;
-use core::mem::offset_of;
+use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use libkernel::error::{KernelError, Result};
-
-/// Expected magic value in `HvmStartInfo::magic` (`"xEn3"` little-endian).
-pub const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
-
-/// E820 / PVH memory-map entry type for usable RAM.
-pub const HVM_MEMMAP_TYPE_RAM: u32 = 1;
+use moss_fw_tables::pvh::{
+    HVM_MEMMAP_ENTRY_LEN, HVM_MODLIST_ENTRY_LEN, HVM_START_INFO_LEN, MOSS_BOOT_KEY_HANDOFF_LEN,
+    parse_boot_key_handoff, parse_hvm_start_info, parse_memmap_entry, parse_modlist_entry,
+};
+pub use moss_fw_tables::pvh::{HVM_MEMMAP_TYPE_RAM, HvmMemmapEntry, MossBootKeyHandoff};
 
 /// Optional `HvmStartInfo::flags` bit set when handed off from Moss's UEFI EFI-stub (`moss-uefi`).
 pub const MOSS_BOOT_FLAG_UEFI: u32 = 1 << 0;
@@ -21,88 +21,31 @@ pub const MOSS_BOOT_FLAG_UEFI: u32 = 1 << 0;
 /// Optional `HvmStartInfo::flags` bit indicating `modlist[0]` carries a `MossBootKeyHandoff`.
 pub const MOSS_BOOT_FLAG_BOOT_KEY: u32 = 1 << 1;
 
-/// PVH `hvm_modlist_entry` (32 bytes, matches Xen PVH and `moss-uefi`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HvmModlistEntry {
-    pub paddr: u64,
-    pub size: u64,
-    pub cmdline_paddr: u64,
-    pub reserved: u64,
-}
-
-/// Early-boot TPM2-unsealed root-key handoff record (64 bytes, matches `moss-uefi`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MossBootKeyHandoff {
-    pub magic: u64,
-    pub version: u32,
-    pub flags: u32,
-    pub key_len: u32,
-    pub tpm_handle: u32,
-    pub tpm_rc: u32,
-    pub reserved: u32,
-    pub key: [u8; 32],
-}
-
-impl MossBootKeyHandoff {
-    pub const fn empty() -> Self {
-        Self {
-            magic: 0,
-            version: 0,
-            flags: 0,
-            key_len: 0,
-            tpm_handle: 0,
-            tpm_rc: 0,
-            reserved: 0,
-            key: [0u8; 32],
-        }
-    }
-}
-
 /// Maximum number of PVH memory-map entries copied during early boot.
 pub const MAX_MEMMAP_ENTRIES: usize = 128;
 
 /// Maximum kernel command-line length copied during early boot.
 pub const MAX_CMDLINE_LEN: usize = 2048;
 
-/// Xen/Firecracker PVH `hvm_start_info` structure passed in physical `EBX` at `_start32`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct HvmStartInfo {
-    pub magic: u32,
-    pub version: u32,
-    pub flags: u32,
-    pub nr_modules: u32,
-    pub modlist_paddr: u64,
-    pub cmdline_paddr: u64,
-    pub rsdp_paddr: u64,
-    pub memmap_paddr: u64,
-    pub memmap_entries: u32,
-    pub reserved: u32,
-}
+/// Upper bound of the early bootstrap 4 GiB identity mapping (`start.S` `PML4[0]`).
+const EARLY_IDENTITY_LIMIT: usize = 0x1_0000_0000;
 
-/// PVH `hvm_memmap_table_entry` describing one physical address range.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HvmMemmapEntry {
-    pub addr: u64,
-    pub size: u64,
-    pub entry_type: u32,
-    pub reserved: u32,
-}
+const EMPTY_BOOT_KEY: MossBootKeyHandoff = MossBootKeyHandoff {
+    magic: 0,
+    version: 0,
+    flags: 0,
+    key_len: 0,
+    tpm_handle: 0,
+    tpm_rc: 0,
+    reserved: 0,
+    key: [0u8; 32],
+};
 
 const _: () = {
-    assert!(size_of::<HvmStartInfo>() == 56);
-    assert!(offset_of!(HvmStartInfo, magic) == 0);
-    assert!(offset_of!(HvmStartInfo, cmdline_paddr) == 24);
-    assert!(offset_of!(HvmStartInfo, rsdp_paddr) == 32);
-    assert!(offset_of!(HvmStartInfo, memmap_paddr) == 40);
-    assert!(offset_of!(HvmStartInfo, memmap_entries) == 48);
-    assert!(size_of::<HvmMemmapEntry>() == 24);
-    assert!(size_of::<HvmModlistEntry>() == 32);
-    assert!(size_of::<MossBootKeyHandoff>() == 64);
-    assert!(offset_of!(MossBootKeyHandoff, key) == 32);
+    assert!(HVM_START_INFO_LEN == 56);
+    assert!(HVM_MEMMAP_ENTRY_LEN == 24);
+    assert!(HVM_MODLIST_ENTRY_LEN == 32);
+    assert!(MOSS_BOOT_KEY_HANDOFF_LEN == 64);
 };
 
 /// Parsed, higher-half-resident snapshot of PVH boot metadata.
@@ -164,8 +107,34 @@ impl PvhBootInfo {
 static PVH_INFO_READY: AtomicBool = AtomicBool::new(false);
 static PVH_INFO: SyncUnsafeCell<PvhBootInfo> = SyncUnsafeCell::new(PvhBootInfo::empty());
 static BOOT_KEY_PRESENT: AtomicBool = AtomicBool::new(false);
-static BOOT_KEY_HANDOFF: SyncUnsafeCell<MossBootKeyHandoff> =
-    SyncUnsafeCell::new(MossBootKeyHandoff::empty());
+static BOOT_KEY_HANDOFF: SyncUnsafeCell<MossBootKeyHandoff> = SyncUnsafeCell::new(EMPTY_BOOT_KEY);
+
+#[inline]
+fn range_in_early_identity(pa: usize, len: usize) -> bool {
+    pa != 0
+        && len > 0
+        && pa
+            .checked_add(len)
+            .is_some_and(|end| end <= EARLY_IDENTITY_LIMIT)
+}
+
+/// Copies `dst.len()` volatile bytes from early identity-mapped physical memory.
+///
+/// # Safety
+/// Must only be called while `[0, EARLY_IDENTITY_LIMIT)` is identity-mapped
+/// and `pa` references readable boot metadata.
+unsafe fn read_phys_bytes(pa: usize, dst: &mut [u8]) -> bool {
+    if !range_in_early_identity(pa, dst.len()) {
+        return false;
+    }
+    let src = ptr::with_exposed_provenance::<u8>(pa);
+    for (i, slot) in dst.iter_mut().enumerate() {
+        // SAFETY: `range_in_early_identity` bounds `pa + i < EARLY_IDENTITY_LIMIT`
+        // without overflow, and caller guarantees the early boot range is readable.
+        *slot = unsafe { src.add(i).read_volatile() };
+    }
+    true
+}
 
 /// Overwrites memory bytes using volatile writes so the compiler cannot elide zeroization.
 ///
@@ -173,29 +142,27 @@ static BOOT_KEY_HANDOFF: SyncUnsafeCell<MossBootKeyHandoff> =
 /// `ptr` must be valid for writes of `len` bytes.
 unsafe fn volatile_zeroize(ptr: *mut u8, len: usize) {
     for i in 0..len {
-        unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
+        // SAFETY: Caller guarantees `ptr..ptr.add(len)` is writable.
+        unsafe { ptr::write_volatile(ptr.add(i), 0) };
     }
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// Parses `hvm_start_info` at physical address `pvh_start_info_pa` while the
-/// early 1 GiB identity mapping is still active, storing a higher-half copy in
+/// early 4 GiB identity mapping is still active, storing a higher-half copy in
 /// `PVH_INFO`.
 ///
 /// # Safety
-/// Must be called once during early single-core boot while `[0, 1 GiB)` is
+/// Must be called once during early single-core boot while `[0, 4 GiB)` is
 /// identity-mapped.
 pub unsafe fn parse_and_store(pvh_start_info_pa: usize) -> Result<&'static PvhBootInfo> {
-    if pvh_start_info_pa == 0 {
+    let mut info_buf = [0u8; HVM_START_INFO_LEN];
+    // SAFETY: Caller guarantees `[0, EARLY_IDENTITY_LIMIT)` is identity-mapped during early boot.
+    if !unsafe { read_phys_bytes(pvh_start_info_pa, &mut info_buf) } {
         return Err(KernelError::InvalidValue);
     }
 
-    // SAFETY: Identity map covers low physical RAM where Firecracker places PVH tables.
-    let raw_info = unsafe { core::ptr::read_unaligned(pvh_start_info_pa as *const HvmStartInfo) };
-
-    if raw_info.magic != XEN_HVM_START_MAGIC_VALUE {
-        return Err(KernelError::InvalidValue);
-    }
+    let raw_info = parse_hvm_start_info(&info_buf).map_err(|_| KernelError::InvalidValue)?;
 
     let mut parsed = PvhBootInfo::empty();
     parsed.version = raw_info.version;
@@ -204,29 +171,52 @@ pub unsafe fn parse_and_store(pvh_start_info_pa: usize) -> Result<&'static PvhBo
     parsed.start_info_paddr = pvh_start_info_pa;
 
     // Copy memory map table if version >= 1 and memmap_paddr is present.
-    if raw_info.version >= 1 && raw_info.memmap_paddr != 0 && raw_info.memmap_entries > 0 {
-        parsed.memmap_paddr = raw_info.memmap_paddr as usize;
+    if raw_info.version >= 1
+        && raw_info.memmap_paddr != 0
+        && raw_info.memmap_entries > 0
+        && let Ok(memmap_pa) = usize::try_from(raw_info.memmap_paddr)
+    {
+        parsed.memmap_paddr = memmap_pa;
         let count = (raw_info.memmap_entries as usize).min(MAX_MEMMAP_ENTRIES);
-        let base_ptr = raw_info.memmap_paddr as *const HvmMemmapEntry;
+        let mut entry_buf = [0u8; HVM_MEMMAP_ENTRY_LEN];
+        let mut written = 0usize;
         for (i, slot) in parsed.memmap.iter_mut().enumerate().take(count) {
-            *slot = unsafe { core::ptr::read_unaligned(base_ptr.add(i)) };
+            let Some(off) = i.checked_mul(HVM_MEMMAP_ENTRY_LEN) else {
+                break;
+            };
+            let Some(entry_pa) = memmap_pa.checked_add(off) else {
+                break;
+            };
+            // SAFETY: Early boot identity map covers boot tables within `EARLY_IDENTITY_LIMIT`.
+            if !unsafe { read_phys_bytes(entry_pa, &mut entry_buf) } {
+                break;
+            }
+            let Ok(entry) = parse_memmap_entry(&entry_buf) else {
+                break;
+            };
+            *slot = entry;
+            written += 1;
         }
-        parsed.memmap_len = count;
+        parsed.memmap_len = written;
     }
 
     // Copy NUL-terminated kernel command line if present.
-    if raw_info.cmdline_paddr != 0 {
-        parsed.cmdline_paddr = raw_info.cmdline_paddr as usize;
-        let mut ptr = raw_info.cmdline_paddr as *const u8;
-        let mut len = 0;
+    if raw_info.cmdline_paddr != 0
+        && let Ok(cmdline_pa) = usize::try_from(raw_info.cmdline_paddr)
+    {
+        parsed.cmdline_paddr = cmdline_pa;
+        let mut len = 0usize;
+        let mut byte = [0u8; 1];
         while len < MAX_CMDLINE_LEN {
-            let b = unsafe { ptr.read() };
-            if b == 0 {
+            let Some(addr) = cmdline_pa.checked_add(len) else {
+                break;
+            };
+            // SAFETY: Early boot identity map covers the command-line buffer within bounds.
+            if !unsafe { read_phys_bytes(addr, &mut byte) } || byte[0] == 0 {
                 break;
             }
-            parsed.cmdline[len] = b;
+            parsed.cmdline[len] = byte[0];
             len += 1;
-            ptr = unsafe { ptr.add(1) };
         }
         parsed.cmdline_len = len;
     }
@@ -235,18 +225,29 @@ pub unsafe fn parse_and_store(pvh_start_info_pa: usize) -> Result<&'static PvhBo
     if (raw_info.flags & MOSS_BOOT_FLAG_BOOT_KEY) != 0
         && raw_info.nr_modules >= 1
         && raw_info.modlist_paddr != 0
+        && let Ok(modlist_pa) = usize::try_from(raw_info.modlist_paddr)
     {
+        let mut mod_buf = [0u8; HVM_MODLIST_ENTRY_LEN];
         // SAFETY: Identity map covers low physical RAM where `moss-uefi` placed the modlist.
-        let mod_entry =
-            unsafe { core::ptr::read_unaligned(raw_info.modlist_paddr as *const HvmModlistEntry) };
-        if mod_entry.paddr != 0 && mod_entry.size >= size_of::<MossBootKeyHandoff>() as u64 {
-            let key_ptr = mod_entry.paddr as *mut MossBootKeyHandoff;
+        if unsafe { read_phys_bytes(modlist_pa, &mut mod_buf) }
+            && let Ok(mod_entry) = parse_modlist_entry(&mod_buf)
+            && mod_entry.paddr != 0
+            && mod_entry.size >= MOSS_BOOT_KEY_HANDOFF_LEN as u64
+            && let Ok(key_pa) = usize::try_from(mod_entry.paddr)
+        {
+            let mut key_buf = [0u8; MOSS_BOOT_KEY_HANDOFF_LEN];
             // SAFETY: Single-core early boot before `BOOT_KEY_PRESENT` is published.
-            let handoff = unsafe { core::ptr::read_unaligned(key_ptr) };
-            // SAFETY: Wipe the low-memory handoff record immediately so key bytes cannot linger.
-            unsafe { volatile_zeroize(key_ptr as *mut u8, size_of::<MossBootKeyHandoff>()) };
-            unsafe { BOOT_KEY_HANDOFF.get().write(handoff) };
-            BOOT_KEY_PRESENT.store(true, Ordering::Release);
+            if unsafe { read_phys_bytes(key_pa, &mut key_buf) }
+                && let Ok(handoff) = parse_boot_key_handoff(&key_buf)
+            {
+                let key_ptr = ptr::with_exposed_provenance_mut::<u8>(key_pa);
+                // SAFETY: `read_phys_bytes` verified `[key_pa, key_pa + 64)` lies within the
+                // writable early-boot identity map; wipe immediately so key bytes cannot linger.
+                unsafe { volatile_zeroize(key_ptr, MOSS_BOOT_KEY_HANDOFF_LEN) };
+                // SAFETY: Single-core early boot before `BOOT_KEY_PRESENT` is published.
+                unsafe { BOOT_KEY_HANDOFF.get().write(handoff) };
+                BOOT_KEY_PRESENT.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -256,6 +257,7 @@ pub unsafe fn parse_and_store(pvh_start_info_pa: usize) -> Result<&'static PvhBo
     }
     PVH_INFO_READY.store(true, Ordering::Release);
 
+    // SAFETY: `PVH_INFO` is immutable once `PVH_INFO_READY` is published.
     Ok(unsafe { &*PVH_INFO.get() })
 }
 
@@ -291,10 +293,10 @@ pub fn take_boot_key() -> Option<MossBootKeyHandoff> {
     if !BOOT_KEY_PRESENT.swap(false, Ordering::AcqRel) {
         return None;
     }
-    // SAFETY: Exclusive access granted by the `swap(false)` above.
     let ptr = BOOT_KEY_HANDOFF.get();
-    let handoff = unsafe { core::ptr::read(ptr) };
+    // SAFETY: Exclusive access granted by the `swap(false)` above.
+    let handoff = unsafe { ptr::read(ptr) };
     // SAFETY: Zeroize the static handoff slot immediately after taking ownership.
-    unsafe { volatile_zeroize(ptr as *mut u8, size_of::<MossBootKeyHandoff>()) };
+    unsafe { volatile_zeroize(ptr.cast::<u8>(), MOSS_BOOT_KEY_HANDOFF_LEN) };
     Some(handoff)
 }
