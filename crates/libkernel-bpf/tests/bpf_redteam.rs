@@ -1155,3 +1155,47 @@ fn redteam_lsm_scx_rt_isolation_stream_read_and_jit_gate_probes() {
         Ok(false)
     );
 }
+
+#[test]
+fn redteam_verifier_rejects_fallthrough_without_exit() {
+    use libkernel_bpf::IsaError;
+
+    // Single instruction falling off the end of bytecode (no EXIT) must return Err, never panic.
+    let single = [BpfInsn::new(
+        BPF_ALU64 | BPF_MOV | BPF_K,
+        BPF_REG_0,
+        0,
+        0,
+        1,
+    )];
+    let err = verify(&single, &VerifierConfig::default()).unwrap_err();
+    assert_eq!(err.pc, 1);
+    assert_eq!(
+        err.kind,
+        VerifyErrorKind::Isa(IsaError::InvalidJumpTarget { pc: 1, target: 1 })
+    );
+
+    // Multi-instruction linear sequence without EXIT must also fail cleanly.
+    let pair = [
+        BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, 1),
+        BpfInsn::new(BPF_ALU64 | BPF_ADD | BPF_K, BPF_REG_0, 0, 0, 2),
+    ];
+    let err = verify(&pair, &VerifierConfig::default()).unwrap_err();
+    assert_eq!(err.pc, 2);
+    assert_eq!(
+        err.kind,
+        VerifyErrorKind::Isa(IsaError::InvalidJumpTarget { pc: 2, target: 2 })
+    );
+
+    // Wide LD_IMM64 (opcode 0x18) + tail without EXIT must fail cleanly at pc 2.
+    let wide = [
+        BpfInsn::new(0x18, BPF_REG_0, 0, 0, 0x1234),
+        BpfInsn::new(0x00, 0, 0, 0, 0),
+    ];
+    let err = verify(&wide, &VerifierConfig::default()).unwrap_err();
+    assert_eq!(err.pc, 2);
+    assert_eq!(
+        err.kind,
+        VerifyErrorKind::Isa(IsaError::InvalidJumpTarget { pc: 2, target: 2 })
+    );
+}

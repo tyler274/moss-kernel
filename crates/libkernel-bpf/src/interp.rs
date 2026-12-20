@@ -418,7 +418,13 @@ pub fn execute<D: KfuncDispatcher>(
 
         match class {
             BPF_LD => {
-                let tail = insns[pc + 1];
+                let tail =
+                    *insns
+                        .get(pc + 1)
+                        .ok_or(InterpError::Isa(IsaError::InvalidJumpTarget {
+                            pc,
+                            target: (pc + 1) as i64,
+                        }))?;
                 let imm64 = ((insn.imm as u32) as u64) | (((tail.imm as u32) as u64) << 32);
                 regs[dst] = RegValue::Scalar(imm64);
                 pc += 2;

@@ -677,7 +677,15 @@ pub fn verify(insns: &[BpfInsn], cfg: &VerifierConfig) -> Result<VerifiedProgram
         }
 
         let pc = state.pc;
-        let insn = insns[pc];
+        let insn = *insns.get(pc).ok_or_else(|| {
+            state.err(
+                VerifyErrorKind::Isa(IsaError::InvalidJumpTarget {
+                    pc,
+                    target: pc as i64,
+                }),
+                format!("program fell through past end of bytecode at pc {pc}"),
+            )
+        })?;
         let class = insn.class();
         let dst = insn.dst_reg() as usize;
         let src = insn.src_reg() as usize;
@@ -685,7 +693,15 @@ pub fn verify(insns: &[BpfInsn], cfg: &VerifierConfig) -> Result<VerifiedProgram
         match class {
             BPF_LD => {
                 // Already validated as wide LD_IMM64.
-                let tail = insns[pc + 1];
+                let tail = *insns.get(pc + 1).ok_or_else(|| {
+                    state.err(
+                        VerifyErrorKind::Isa(IsaError::InvalidJumpTarget {
+                            pc,
+                            target: (pc + 1) as i64,
+                        }),
+                        format!("truncated wide LD_IMM64 at pc {pc}"),
+                    )
+                })?;
                 let imm64 = ((insn.imm as u32) as u64) | (((tail.imm as u32) as u64) << 32);
                 state.regs[dst] = RegSnapshot {
                     ty: RegType::Scalar,
