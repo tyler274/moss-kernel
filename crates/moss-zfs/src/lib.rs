@@ -140,7 +140,7 @@ pub use spacemap::{
     decode_spacemap_stream, decode_spacemap_word_pair, encode_sm_debug, encode_sm1, encode_sm2,
 };
 pub use txg::{
-    AtomicTxgCrashModel, CloneCommitSummary, DatasetCreateSummary, DestroySummary,
+    AtomicTxgCrashModel, CloneCommitSummary, DatasetCreateSummary, DestroySummary, HoldSummary,
     KeyChangeSummary, PromoteSummary, RenameSummary, RollbackCommitSummary, SnapshotCommitSummary,
     TxgCommitSummary, TxgCrashStage, ZfsDatasetWriter, ZilReplaySummary, should_free_replaced_bp,
 };

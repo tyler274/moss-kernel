@@ -932,6 +932,7 @@ pub struct DslDatasetPhys {
     pub bp: Blkptr,
     pub next_clones_obj: u64,
     pub props_obj: u64,
+    pub userrefs_obj: u64,
 }
 
 impl DslDatasetPhys {
@@ -957,6 +958,7 @@ impl DslDatasetPhys {
         bp_raw.copy_from_slice(&bonus[128..128 + BLKPTR_SIZE]);
         let next_clones_obj = if bonus.len() >= 264 { u64_at(256) } else { 0 };
         let props_obj = if bonus.len() >= 272 { u64_at(264) } else { 0 };
+        let userrefs_obj = if bonus.len() >= 280 { u64_at(272) } else { 0 };
         Ok(Self {
             dir_obj: u64_at(0),
             prev_snap_obj: u64_at(8),
@@ -977,6 +979,7 @@ impl DslDatasetPhys {
             bp: Blkptr::from_bytes(&bp_raw, endian),
             next_clones_obj,
             props_obj,
+            userrefs_obj,
         })
     }
 

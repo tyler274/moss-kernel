@@ -6,8 +6,8 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
 use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream, validate_recursive_drr_stream};
 use moss_zfs_ioctl::{
-    CloneReq, DatasetCreateReq, DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, PromoteReq,
-    RenameReq, SnapshotReq, ZfsIoctlRequest,
+    CloneReq, DatasetCreateReq, DevZfsTransportCodec, HoldReq, KeyFormat, LoadKeyReq, MountReq,
+    PromoteReq, RenameReq, SnapshotReq, ZfsIoctlRequest,
 };
 
 use crate::key::SecretKeyMaterial;
@@ -2001,11 +2001,11 @@ fn cmd_rename(parsed: RenameArgs, out: &mut dyn Write) -> Result<(), String> {
     }
 }
 
-fn cmd_hold(parsed: KeyPosArgs, _out: &mut dyn Write, is_hold: bool) -> Result<(), String> {
-    let _key_mat = parsed.key.material()?;
+fn cmd_hold(parsed: KeyPosArgs, out: &mut dyn Write, is_hold: bool) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
     let pos = parsed.pos;
     let verb = if is_hold { "hold" } else { "release" };
-    if pos.len() < 3 {
+    if pos.len() != 3 {
         return Err(format!(
             "usage: zfs {verb} [--key <file>|--passphrase <pw>] <tag> <pool.img> <dataset@snap>"
         ));
@@ -2016,48 +2016,75 @@ fn cmd_hold(parsed: KeyPosArgs, _out: &mut dyn Write, is_hold: bool) -> Result<(
     if tag.is_empty() || tag.contains('@') || tag.contains('/') {
         return Err(format!("invalid hold tag `{tag}`"));
     }
-    let (ds_name, snap_name) = spec
-        .split_once('@')
-        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+    let (ds_name, snap_name) = validate_snapshot_spec(spec)?;
+    let req = if is_hold {
+        ZfsIoctlRequest::Hold(HoldReq {
+            snap_name: spec.clone(),
+            tag: tag.clone(),
+        })
+    } else {
+        ZfsIoctlRequest::Release(HoldReq {
+            snap_name: spec.clone(),
+            tag: tag.clone(),
+        })
+    };
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0).map_err(|e| {
+        format!(
+            "invalid ZFS_IOC_{} request `{spec}`: {e:?}",
+            verb.to_uppercase()
+        )
+    })?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_{}: {e:?}", verb.to_uppercase()))?;
 
-    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
-    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
-    let snaps = pool
-        .list_snapshots(ds_name)
-        .map_err(|e| format!("list snapshots `{ds_name}`: {e}"))?;
-    if !snaps.iter().any(|s| s.name == snap_name) {
-        return Err(format!("snapshot `{spec}` not found"));
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let mut writer = match key_mat.as_dataset_key() {
+        DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
+        key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
     }
-    Err(format!(
-        "{verb} `{tag}` on `{spec}` is not yet supported by moss_zfs::ZfsDatasetWriter"
-    ))
+    .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
+    let summary = if is_hold {
+        writer.hold_snapshot(snap_name, tag)
+    } else {
+        writer.release_snapshot(snap_name, tag)
+    }
+    .map_err(|e| format!("cannot {verb} `{tag}` on `{spec}`: {e}"))?;
+    let _ = writeln!(
+        out,
+        "{verb} {tag} on {spec} (txg={}, holds={})",
+        summary.txg_summary.committed_txg, summary.hold_count
+    );
+    Ok(())
 }
 
 fn cmd_holds(parsed: HoldsArgs, out: &mut dyn Write) -> Result<(), String> {
     let scripted = parsed.scripted;
     let _key_mat = parsed.key.material()?;
     let pos = parsed.pos;
-    if pos.len() < 2 {
+    if pos.len() != 2 {
         return Err(String::from(
             "usage: zfs holds [-H] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
         ));
     }
     let img = &pos[0];
     let spec = &pos[1];
-    let (ds_name, snap_name) = spec
-        .split_once('@')
-        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+    let (ds_name, snap_name) = validate_snapshot_spec(spec)?;
+    let req = ZfsIoctlRequest::GetHolds(spec.clone());
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("invalid ZFS_IOC_GET_HOLDS request `{spec}`: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_GET_HOLDS: {e:?}"))?;
 
     let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
-    let snaps = pool
-        .list_snapshots(ds_name)
-        .map_err(|e| format!("list snapshots `{ds_name}`: {e}"))?;
-    if !snaps.iter().any(|s| s.name == snap_name) {
-        return Err(format!("snapshot `{spec}` not found"));
-    }
+    let holds = pool
+        .list_holds(ds_name, snap_name)
+        .map_err(|e| format!("list holds `{spec}`: {e}"))?;
     if !scripted {
         let _ = writeln!(out, "NAME\tTAG\tTIMESTAMP");
+    }
+    for (tag, ts) in holds {
+        let _ = writeln!(out, "{spec}\t{tag}\t{ts}");
     }
     Ok(())
 }

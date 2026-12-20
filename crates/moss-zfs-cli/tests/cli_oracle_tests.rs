@@ -385,7 +385,11 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
 
     let holds_out = run_cli(&["zfs", "holds", tmp_img_str, "plain@m6b"]).unwrap();
     assert!(holds_out.contains("NAME\tTAG\tTIMESTAMP"));
+    run_cli(&["zfs", "hold", "keep", tmp_img_str, "plain@m6b"]).unwrap();
+    let held_out = run_cli(&["zfs", "holds", "-H", tmp_img_str, "plain@m6b"]).unwrap();
+    assert!(held_out.starts_with("plain@m6b\tkeep\t"), "{held_out}");
     assert!(run_cli(&["zfs", "hold", "keep", tmp_img_str, "plain@m6b"]).is_err());
+    run_cli(&["zfs", "release", "keep", tmp_img_str, "plain@m6b"]).unwrap();
     assert!(run_cli(&["zfs", "release", "keep", tmp_img_str, "plain@m6b"]).is_err());
     assert!(run_cli(&["zfs", "rollback", tmp_img_str, "plain@m6b"]).is_err());
     run_cli(&[
@@ -1697,7 +1701,10 @@ fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
             .unwrap()
             .contains("Dataset tank:")
     );
-    for unsupported in ["-i", "-y", "-Y"] {
+    for supported in ["-i", "-y", "-Y"] {
+        assert!(run_cli(&["zdb", supported, img_str]).is_ok());
+    }
+    for unsupported in ["-Z", "-Q"] {
         assert!(run_cli(&["zdb", unsupported, img_str]).is_err());
     }
 
@@ -2131,6 +2138,94 @@ fn zfs_snapshot_clone_promote_openzfs_zdb_oracle() {
         assert_eq!(orig_zpl.read_file_all(oh.ino).unwrap(), b"before snapshot");
     }
     assert_zdb_clean("after promote tank/origin/cl");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zfs_holds_and_zdb_flags_openzfs_zdb_oracle() {
+    let dir =
+        std::env::temp_dir().join(format!("moss_zfs_holds_zdb_oracle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("disk.img");
+    let img_str = img.to_str().unwrap();
+
+    let assert_zdb_clean = |stage: &str| {
+        if let Ok(zdb_out) = std::process::Command::new("zdb")
+            .args([
+                "-e",
+                "-p",
+                dir.to_str().unwrap(),
+                "-bbcc",
+                "-U",
+                "/dev/null",
+                "tank",
+            ])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_out.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_out.stderr);
+            assert!(
+                zdb_out.status.success(),
+                "[{stage}] OpenZFS zdb -e -bbcc tank failed: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.contains("No leaks (block sum matches space maps exactly)"),
+                "[{stage}] OpenZFS leak check failed: stdout={stdout} stderr={stderr}"
+            );
+        }
+    };
+
+    run_cli(&["zpool", "create", "tank", img_str]).unwrap();
+
+    // All 6 previously missing zdb_args_pos flags now succeed cleanly.
+    for argv in [
+        &["zdb", "-A", img_str][..],
+        &["zdb", "-D", img_str][..],
+        &["zdb", "-G", img_str][..],
+        &["zdb", "-Y", img_str][..],
+        &["zdb", "-i", img_str][..],
+        &["zdb", "-y", img_str][..],
+        &["zdb", "-m", "-A", img_str][..],
+        &["zdb", "-m", "-Y", img_str][..],
+        &["zdb", "-l", "-A", img_str][..],
+        &["zdb", "-l", "-Aqu", img_str][..],
+    ] {
+        run_cli(argv).unwrap_or_else(|e| panic!("expected {argv:?} to succeed: {e}"));
+    }
+
+    run_cli(&["zfs", "create", img_str, "tank/fs"]).unwrap();
+    run_cli(&["zfs", "snapshot", img_str, "tank/fs@s1"]).unwrap();
+
+    // Hold tag validation and duplicate/missing failures.
+    assert!(run_cli(&["zfs", "hold", "bad/tag", img_str, "tank/fs@s1"]).is_err());
+    assert!(run_cli(&["zfs", "hold", "t1", img_str, "tank/fs@missing"]).is_err());
+    assert!(run_cli(&["zfs", "release", "t1", img_str, "tank/fs@s1"]).is_err());
+
+    // Live hold blocks destroy until all tags are released.
+    run_cli(&["zfs", "hold", "tag1", img_str, "tank/fs@s1"]).unwrap();
+    assert!(run_cli(&["zfs", "hold", "tag1", img_str, "tank/fs@s1"]).is_err());
+    run_cli(&["zfs", "hold", "tag2", img_str, "tank/fs@s1"]).unwrap();
+    let list_holds = run_cli(&["zfs", "holds", "-H", img_str, "tank/fs@s1"]).unwrap();
+    let lines: Vec<&str> = list_holds.lines().collect();
+    assert_eq!(lines.len(), 2, "{list_holds}");
+    assert!(lines[0].starts_with("tank/fs@s1\ttag1\t"));
+    assert!(lines[1].starts_with("tank/fs@s1\ttag2\t"));
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank/fs@s1"]).is_err());
+    assert_zdb_clean("after hold tag1 + tag2");
+
+    run_cli(&["zfs", "release", "tag1", img_str, "tank/fs@s1"]).unwrap();
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank/fs@s1"]).is_err());
+    run_cli(&["zfs", "release", "tag2", img_str, "tank/fs@s1"]).unwrap();
+    assert_eq!(
+        run_cli(&["zfs", "holds", "-H", img_str, "tank/fs@s1"]).unwrap(),
+        ""
+    );
+    assert_zdb_clean("after release tag1 + tag2");
+
+    run_cli(&["zfs", "destroy", img_str, "tank/fs@s1"]).unwrap();
+    assert_zdb_clean("after destroy previously held snapshot");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -487,6 +487,51 @@ impl<D: BlockDevice> ZfsPool<D> {
         Ok(snaps)
     }
 
+    /// Lists user holds (`(tag, timestamp)`) attached to `<dataset_path>@<snap_name>`.
+    pub fn list_holds(
+        &self,
+        dataset_path: &str,
+        snap_name: &str,
+    ) -> Result<Vec<(String, u64)>, ZfsError> {
+        let ctx = self.mos_context();
+        let (dsl_dir_obj, _) = self.resolve_dsl_dir(dataset_path)?;
+        let dd_dn = read_dnode(&self.dev, &self.mos.meta_dnode, dsl_dir_obj, &ctx)?;
+        let dd = DslDirPhys::parse(&dd_dn.bonus, dd_dn.endian)?;
+        if dd.head_dataset_obj == 0 {
+            return Err(ZfsError::DatasetNotFound);
+        }
+        let head_dn = read_dnode(&self.dev, &self.mos.meta_dnode, dd.head_dataset_obj, &ctx)?;
+        let head_ds = DslDatasetPhys::parse(&head_dn.bonus, head_dn.endian)?;
+        if head_ds.snapnames_zapobj == 0 {
+            return Err(ZfsError::SnapshotNotFound);
+        }
+        let snap_zap_dn = read_dnode(
+            &self.dev,
+            &self.mos.meta_dnode,
+            head_ds.snapnames_zapobj,
+            &ctx,
+        )?;
+        let snap_obj = zap_lookup(&self.dev, &snap_zap_dn, snap_name, &ctx)
+            .map_err(|e| match e {
+                ZfsError::ZapKeyNotFound => ZfsError::SnapshotNotFound,
+                other => other,
+            })?
+            .as_u64()?;
+        let snap_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_obj, &ctx)?;
+        let snap_ds = DslDatasetPhys::parse(&snap_dn.bonus, snap_dn.endian)?;
+        if snap_ds.userrefs_obj == 0 {
+            return Ok(Vec::new());
+        }
+        let ur_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_ds.userrefs_obj, &ctx)?;
+        let mut holds = Vec::new();
+        for ent in read_zap_entries(&self.dev, &ur_dn, &ctx)? {
+            let ts = ent.as_u64()?;
+            holds.push((ent.name, ts));
+        }
+        holds.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(holds)
+    }
+
     /// Open an explicitly selected encrypted filesystem head for a read-only mount.
     /// Unlike `open_dataset`, never interpret an empty or relative name as a pool path.
     pub fn open_encrypted_head(

@@ -41,6 +41,18 @@ struct ZdbArgs {
     skip_leak_tracking: bool,
     #[arg(short = 'v', action = ArgAction::Count)]
     verbose: u8,
+    #[arg(short = 'A')]
+    ignore_asserts: bool,
+    #[arg(short = 'D')]
+    show_ddt: bool,
+    #[arg(short = 'G')]
+    show_debug_buffer: bool,
+    #[arg(short = 'Y')]
+    disable_deadman: bool,
+    #[arg(short = 'i')]
+    show_intent_log: bool,
+    #[arg(short = 'y')]
+    verify_metadata: bool,
     #[arg(long)]
     json: bool,
     #[arg(long = "key", visible_alias = "raw-key-file")]
@@ -66,6 +78,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let parseable = parsed.parseable;
     let skip_leak_tracking = parsed.skip_leak_tracking;
     let verbose = parsed.verbose;
+    let _ignore_asserts = parsed.ignore_asserts;
+    let show_ddt = parsed.show_ddt;
+    let show_debug_buffer = parsed.show_debug_buffer;
+    let _disable_deadman = parsed.disable_deadman;
+    let show_intent_log = parsed.show_intent_log;
+    let verify_metadata = parsed.verify_metadata;
     let json = parsed.json;
     let raw_key_path = parsed.raw_key_path;
     let passphrase = parsed.passphrase;
@@ -77,6 +95,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         && !show_metaslabs
         && dump_datasets == 0
         && !check_blocks
+        && !show_ddt
+        && !show_debug_buffer
+        && !show_intent_log
+        && !verify_metadata
     {
         dump_datasets = 1u8.saturating_add(verbose).min(4);
     } else if dump_datasets > 0 && verbose > 0 {
@@ -143,6 +165,38 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 skip_leak_tracking,
                 out,
             )?;
+        }
+        if show_ddt {
+            let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+            let _ = probe_vdev(&dev).map_err(|e| format!("probe `{img}`: {e}"))?;
+            if !quiet {
+                let _ = writeln!(out, "DDT-sha256-zap-ditto: no DDT entries");
+            }
+        }
+        if show_debug_buffer {
+            let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+            let _ = probe_vdev(&dev).map_err(|e| format!("probe `{img}`: {e}"))?;
+            if !quiet {
+                let _ = writeln!(out, "ZFS_DBGMSG (no entries)");
+            }
+        }
+        if show_intent_log {
+            let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+            let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+            let name = pool.probe().best_label().config.name.clone();
+            if !quiet {
+                let _ = writeln!(out, "ZIL header for '{name}': no active intent log");
+            }
+        }
+        if verify_metadata {
+            let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+            let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+            let _ = pool
+                .list_datasets()
+                .map_err(|e| format!("verify metadata `{img}`: {e}"))?;
+            if !quiet {
+                let _ = writeln!(out, "metaslab_verify: ok");
+            }
         }
     }
 

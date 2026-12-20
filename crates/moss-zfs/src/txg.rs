@@ -80,6 +80,8 @@ const DMU_OST_ZFS: u64 = 2;
 const DMU_OT_DEADLIST_HDR: u8 = 51;
 /// `DMU_OT_DSL_CLONES` (`52`).
 const DMU_OT_DSL_CLONES: u8 = 52;
+/// `DMU_OT_USERREFS` (`41`, OpenZFS `include/sys/dmu.h:224`).
+const DMU_OT_USERREFS: u8 = 41;
 /// `DMU_OTN_ZAP_METADATA` (`0xC4 = 196`), used by MOS `DSL_CRYPTO_KEY` and encrypted `DSL_DIR` ZAPs.
 const DMU_OTN_ZAP_METADATA: u8 = 196;
 /// `DNODE_FLAG_USED_BYTES` (`1 << 0`).
@@ -675,6 +677,19 @@ pub struct PromoteSummary {
     pub clone_dir_obj: u64,
 }
 
+/// Summary returned by [`ZfsDatasetWriter::hold_snapshot`] and [`ZfsDatasetWriter::release_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldSummary {
+    /// Committed TXG summary of the hold/release.
+    pub txg_summary: TxgCommitSummary,
+    /// MOS object ID of the snapshot `dsl_dataset`.
+    pub snap_obj: u64,
+    /// MOS object ID of the snapshot's `DMU_OT_USERREFS` microZAP.
+    pub userrefs_obj: u64,
+    /// Remaining active hold count on the snapshot after the commit.
+    pub hold_count: usize,
+}
+
 /// Internal commit hook passed through [`ZfsDatasetWriter::commit_txg_with_action`].
 enum CommitAction {
     Normal,
@@ -704,6 +719,14 @@ enum CommitAction {
         clone_name: String,
     },
     PromoteClone,
+    HoldSnapshot {
+        snap_name: String,
+        tag: String,
+    },
+    ReleaseSnapshot {
+        snap_name: String,
+        tag: String,
+    },
     ChangeKey {
         new_wkey: WrappingKey,
         new_keyformat: u64,
@@ -2305,6 +2328,53 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         })
     }
 
+    /// Atomically attach a user hold `tag` to `<dataset>@<snap_name>` in the next TXG.
+    ///
+    /// Prevents [`Self::destroy_snapshot`] from destroying the snapshot until all holds
+    /// are released via [`Self::release_snapshot`].
+    pub fn hold_snapshot(&mut self, snap_name: &str, tag: &str) -> Result<HoldSummary, ZfsError> {
+        if !is_valid_zfs_leaf_name(snap_name) || !is_valid_hold_tag(tag) {
+            return Err(ZfsError::InvalidDmuObject("invalid snapshot or hold tag"));
+        }
+        let (txg_summary, _, _, hold_info) =
+            self.commit_txg_with_action(CommitAction::HoldSnapshot {
+                snap_name: String::from(snap_name),
+                tag: String::from(tag),
+            })?;
+        let (snap_obj, hold_count, userrefs_lo) =
+            hold_info.expect("HoldSnapshot always produces hold metadata");
+        Ok(HoldSummary {
+            txg_summary,
+            snap_obj,
+            userrefs_obj: userrefs_lo as u64,
+            hold_count,
+        })
+    }
+
+    /// Atomically release a user hold `tag` from `<dataset>@<snap_name>` in the next TXG.
+    pub fn release_snapshot(
+        &mut self,
+        snap_name: &str,
+        tag: &str,
+    ) -> Result<HoldSummary, ZfsError> {
+        if !is_valid_zfs_leaf_name(snap_name) || !is_valid_hold_tag(tag) {
+            return Err(ZfsError::InvalidDmuObject("invalid snapshot or hold tag"));
+        }
+        let (txg_summary, _, _, hold_info) =
+            self.commit_txg_with_action(CommitAction::ReleaseSnapshot {
+                snap_name: String::from(snap_name),
+                tag: String::from(tag),
+            })?;
+        let (snap_obj, hold_count, userrefs_lo) =
+            hold_info.expect("ReleaseSnapshot always produces hold metadata");
+        Ok(HoldSummary {
+            txg_summary,
+            snap_obj,
+            userrefs_obj: userrefs_lo as u64,
+            hold_count,
+        })
+    }
+
     /// Re-wrap this encrypted dataset's master and HMAC keys under `new_key` with a strictly
     /// fresh 96-bit `DSL_CRYPTO_IV`, atomically committing the updated `DSL_CRYPTO_KEY` FatZAP
     /// and advancing [`Self::key_epoch`].
@@ -2554,6 +2624,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let mut destroy_snap_plan: Option<DestroySnapshotPreflight> = None;
         let mut rename_plan: Option<RenameZapPreflight> = None;
         let mut promote_plan: Option<PromoteClonePreflight> = None;
+        let mut hold_plan: Option<HoldPreflight> = None;
 
         // Preflight validate snapshot/clone/rollback preconditions before mutating dataset
         // state or writing Phase 1 blocks so failures remain 100% atomic.
@@ -2815,6 +2886,19 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                 }
                 let (target_snap_dn, target_snap_phys) =
                     found_target.ok_or(ZfsError::SnapshotNotFound)?;
+
+                // Reject if snapshot has active user holds (`ds_userrefs_obj`).
+                if target_snap_phys.userrefs_obj != 0 {
+                    let ur_dn = read_dnode(
+                        &self.dev,
+                        &self.mos.meta_dnode,
+                        target_snap_phys.userrefs_obj,
+                        &mos_ctx,
+                    )?;
+                    if !read_zap_entries(&self.dev, &ur_dn, &mos_ctx)?.is_empty() {
+                        return Err(ZfsError::InvalidDmuObject("snapshot has active holds"));
+                    }
+                }
 
                 // Reject if snapshot has dependent clones.
                 if target_snap_phys.num_children > 1 {
@@ -3327,6 +3411,59 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     clone_dd_clones,
                 });
             }
+            CommitAction::HoldSnapshot { snap_name, tag }
+            | CommitAction::ReleaseSnapshot { snap_name, tag } => {
+                let is_hold = matches!(action, CommitAction::HoldSnapshot { .. });
+                if self.dsl_dataset.snapnames_zapobj == 0 {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                let snap_zap_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    self.dsl_dataset.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                let snap_obj = zap_lookup(&self.dev, &snap_zap_dn, snap_name, &mos_ctx)
+                    .map_err(|e| match e {
+                        ZfsError::ZapKeyNotFound => ZfsError::SnapshotNotFound,
+                        other => other,
+                    })?
+                    .as_u64()?;
+                let snap_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_obj, &mos_ctx)?;
+                let snap_phys = DslDatasetPhys::parse(&snap_dn.bonus, snap_dn.endian)?;
+                let existing_ur = if snap_phys.userrefs_obj != 0 {
+                    let state = read_micro_zap_state(
+                        &self.dev,
+                        &self.mos,
+                        snap_phys.userrefs_obj,
+                        &mos_ctx,
+                    )?;
+                    Some((snap_phys.userrefs_obj, state))
+                } else {
+                    None
+                };
+                if is_hold {
+                    if let Some((_, ref ur)) = existing_ur
+                        && ur.entries.iter().any(|(k, _)| k == tag)
+                    {
+                        return Err(ZfsError::AlreadyExists);
+                    }
+                } else {
+                    let Some((_, ref ur)) = existing_ur else {
+                        return Err(ZfsError::InvalidDmuObject("hold tag not found"));
+                    };
+                    if !ur.entries.iter().any(|(k, _)| k == tag) {
+                        return Err(ZfsError::InvalidDmuObject("hold tag not found"));
+                    }
+                }
+                hold_plan = Some(HoldPreflight {
+                    snap_obj,
+                    snap_dn,
+                    existing_ur,
+                    tag: tag.clone(),
+                    is_hold,
+                });
+            }
         }
 
         // -------------------------------------------------------------------
@@ -3335,6 +3472,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let is_rollback = rollback_plan.is_some();
         let is_destroy_snap = destroy_snap_plan.is_some();
         let is_promote = promote_plan.is_some();
+        let is_hold_op = hold_plan.is_some();
         let active_zil = ZilHeader::parse(
             &self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE],
             self.ds_endian,
@@ -3344,6 +3482,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let need_ds_sync = !is_rollback
             && !is_destroy_snap
             && !is_promote
+            && !is_hold_op
             && (!self.dirty_blocks.is_empty()
                 || !self.dirty_dnodes.is_empty()
                 || !self.freed_dnodes.is_empty()
@@ -4254,6 +4393,16 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     collect_dnode_mos_free(&self.dev, &mut self.allocator, &nc_dn, &mos_ctx)?;
                     mos_freed_dnodes.insert(plan.target_snap_phys.next_clones_obj);
                 }
+                if plan.target_snap_phys.userrefs_obj != 0 {
+                    let ur_dn = read_dnode(
+                        &self.dev,
+                        &self.mos.meta_dnode,
+                        plan.target_snap_phys.userrefs_obj,
+                        &mos_ctx,
+                    )?;
+                    collect_dnode_mos_free(&self.dev, &mut self.allocator, &ur_dn, &mos_ctx)?;
+                    mos_freed_dnodes.insert(plan.target_snap_phys.userrefs_obj);
+                }
                 if plan.target_snap_phys.deadlist_obj != 0 {
                     let dl_dn = read_dnode(
                         &self.dev,
@@ -4641,6 +4790,73 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     }
                 }
                 clone_out = Some((snap_obj, origin_dir_obj, clone_dir_obj));
+            }
+            CommitAction::HoldSnapshot { .. } | CommitAction::ReleaseSnapshot { .. } => {
+                let mut plan = hold_plan
+                    .take()
+                    .expect("Hold/Release preflight must succeed before Phase 2");
+                let ts = self.probe.active_uberblock.uberblock.timestamp + 1;
+                let (ur_obj, hold_count) = match plan.existing_ur {
+                    Some((obj, mut ur)) => {
+                        if plan.is_hold {
+                            ur.entries.push((plan.tag, ts));
+                        } else {
+                            ur.entries.retain(|(k, _)| *k != plan.tag);
+                        }
+                        let count = ur.entries.len();
+                        write_micro_zap_single_block(
+                            &mut self.allocator,
+                            &mut mos_dirty_dnodes,
+                            &mut mos_dirty_blocks,
+                            obj,
+                            ur.dn,
+                            ur.salt,
+                            &ur.entries,
+                        )?;
+                        (obj, count)
+                    }
+                    None => {
+                        // Only `is_hold == true` reaches here (preflight rejects missing tag on release).
+                        let obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                        let blk = encode_micro_zap(
+                            &[(plan.tag.as_str(), ts)],
+                            0x5a46_5337_0001 ^ obj,
+                            512,
+                            self.mos_endian,
+                        )?;
+                        mos_dirty_blocks.insert((obj, 0), blk);
+                        mos_dirty_dnodes.insert(
+                            obj,
+                            DnodePhys {
+                                dn_type: DMU_OT_USERREFS,
+                                dn_indblkshift: 17,
+                                dn_nlevels: 1,
+                                dn_nblkptr: 1,
+                                dn_bonustype: 0,
+                                dn_checksum: 0,
+                                dn_compress: 0,
+                                dn_flags: DNODE_FLAG_USED_BYTES,
+                                dn_datablkszsec: 1,
+                                dn_bonuslen: 0,
+                                dn_extra_slots: 0,
+                                dn_maxblkid: 0,
+                                dn_used: 0,
+                                blkptrs: vec![Blkptr::zero(); 1],
+                                bonus: Vec::new(),
+                                spill_bp: None,
+                                endian: self.mos_endian,
+                            },
+                        );
+                        if plan.snap_dn.bonus.len() < 280 {
+                            plan.snap_dn.bonus.resize(320, 0);
+                        }
+                        let se = plan.snap_dn.endian;
+                        plan.snap_dn.bonus[272..280].copy_from_slice(&se.write_u64(obj));
+                        mos_dirty_dnodes.insert(plan.snap_obj, plan.snap_dn);
+                        (obj, 1)
+                    }
+                };
+                rollback_out = Some((plan.snap_obj, hold_count, ur_obj as usize));
             }
             CommitAction::Rollback { .. } => {
                 let mut rb = rollback_plan
@@ -6392,6 +6608,18 @@ struct MicroZapState {
     dn: DnodePhys,
     salt: u64,
     entries: Vec<(String, u64)>,
+}
+
+struct HoldPreflight {
+    snap_obj: u64,
+    snap_dn: DnodePhys,
+    existing_ur: Option<(u64, MicroZapState)>,
+    tag: String,
+    is_hold: bool,
+}
+
+fn is_valid_hold_tag(tag: &str) -> bool {
+    is_valid_zfs_leaf_name(tag)
 }
 
 fn is_dir_encrypted<D: BlockDevice>(
