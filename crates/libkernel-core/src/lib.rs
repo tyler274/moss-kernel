@@ -7,8 +7,14 @@
 #![cfg_attr(not(test), no_std)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub mod driver;
 pub mod error;
+pub mod path;
+#[cfg(feature = "alloc")]
+pub mod pathbuf;
 pub mod pod;
 
 /// The system page size in bytes (4 KiB).
