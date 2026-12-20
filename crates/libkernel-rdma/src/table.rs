@@ -481,6 +481,16 @@ impl<const N: usize> ResourceTable<N> {
         self.rebind(mw, Some(binding))
     }
 
+    /// Returns a cloned [`DmaGate`] handle for a live memory region, e.g. to bind
+    /// a `dma-buf` `move_notify` eviction callback.
+    pub fn mr_gate(&self, mr: Handle<kind::Mr>) -> Result<Arc<DmaGate>, RdmaError> {
+        let entry = self.entry(mr)?;
+        let Payload::Mr(mr_entry) = &entry.payload else {
+            unreachable!("Mr entry without Mr payload");
+        };
+        Ok(Arc::clone(mr_entry.region.gate()))
+    }
+
     /// Invalidates a window's binding. Returns the window's new handle.
     pub fn invalidate_mw(&mut self, mw: Handle<kind::Mw>) -> Result<Handle<kind::Mw>, RdmaError> {
         self.entry(mw)?;

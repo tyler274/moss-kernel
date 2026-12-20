@@ -451,3 +451,51 @@ fn kani_dmabuf_mr_range_and_offset_no_overflow() {
         expected_ok
     );
 }
+
+/// Zero-`assume` proof: `validate_modify_srq` rejects unknown attribute mask bits,
+/// out-of-range `max_wr`, shrinking below queued WRs, and `srq_limit > effective_max_wr`.
+#[kani::proof]
+fn kani_modify_srq_bounds_and_mask_enforced() {
+    use crate::loopback::{IB_SRQ_LIMIT, IB_SRQ_MAX_WR, MAX_SRQ_WR, validate_modify_srq};
+    let attr_mask: u32 = kani::any();
+    let cur_max_wr: u32 = kani::any();
+    let cur_limit: u32 = kani::any();
+    let queued_len: usize = kani::any();
+    let new_max_wr: u32 = kani::any();
+    let new_limit: u32 = kani::any();
+    let res = validate_modify_srq(
+        attr_mask, cur_max_wr, cur_limit, queued_len, new_max_wr, new_limit,
+    );
+    match res {
+        Ok((eff_max, eff_lim)) => {
+            assert!(attr_mask & !(IB_SRQ_MAX_WR | IB_SRQ_LIMIT) == 0);
+            if attr_mask & IB_SRQ_MAX_WR != 0 {
+                assert!(eff_max == new_max_wr);
+                assert!(eff_max >= 1 && eff_max <= MAX_SRQ_WR);
+                assert!((eff_max as usize) >= queued_len);
+            } else {
+                assert!(eff_max == cur_max_wr);
+            }
+            if attr_mask & IB_SRQ_LIMIT != 0 {
+                assert!(eff_lim == new_limit);
+                assert!(eff_lim <= eff_max);
+            } else {
+                assert!(eff_lim == cur_limit);
+            }
+        }
+        Err(_) => {
+            let bad_mask = attr_mask & !(IB_SRQ_MAX_WR | IB_SRQ_LIMIT) != 0;
+            let bad_max = (attr_mask & IB_SRQ_MAX_WR != 0)
+                && (new_max_wr == 0
+                    || new_max_wr > MAX_SRQ_WR
+                    || (new_max_wr as usize) < queued_len);
+            let eff_max = if attr_mask & IB_SRQ_MAX_WR != 0 {
+                new_max_wr
+            } else {
+                cur_max_wr
+            };
+            let bad_lim = (attr_mask & IB_SRQ_LIMIT != 0) && new_limit > eff_max;
+            assert!(bad_mask || bad_max || bad_lim);
+        }
+    }
+}

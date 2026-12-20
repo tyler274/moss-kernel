@@ -29,17 +29,19 @@ use crate::loopback::{
     PreparedSend, PreparedWr, QpState, RecvWr, RethHeader, RoceFrame, RoceOpcode, SrqState,
     WC_SIZE, WorkCompletion, decode_recv_wrs, decode_send_wrs, is_valid_qp_transition,
     poll_cq_max_wc, qp_allows_post_recv, qp_allows_post_send, required_remote_access,
+    validate_modify_srq,
 };
-use crate::pin::{PinSource, PinnedRegion};
+use crate::pin::{DmaGate, PinSource, PinnedRegion};
 use crate::quota::{MemlockAccount, PAGE_SIZE, PinCharge, PinLimits};
 use crate::sge::{IovaRange, MAX_SGE};
 use crate::table::ResourceTable;
 use crate::uapi::{
     AllocPdResp, Command, CreateCqReq, CreateCqResp, CreateQpReq, CreateQpResp, CreateSrqReq,
     CreateSrqResp, DestroyCqResp, DestroyQpResp, DestroySrqResp, GetContextResp, ModifyQpReq,
-    PollCqRespHdr, PostRecvReq, PostRecvResp, PostSendReq, PostSendResp, QueryDeviceResp,
-    QueryPortResp, RegDmabufMrReq, RegDmabufMrResp, RegMrReq, RegMrResp, UverbsError, WriteCmd,
-    response_copy, validate_dmabuf_range,
+    ModifySrqReq, PollCqRespHdr, PostRecvReq, PostRecvResp, PostSendReq, PostSendResp,
+    QueryDeviceResp, QueryPortResp, QueryQpReq, QueryQpResp, QuerySrqResp, RegDmabufMrReq,
+    RegDmabufMrResp, RegMrReq, RegMrResp, UverbsError, WriteCmd, response_copy,
+    validate_dmabuf_range,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -687,6 +689,16 @@ impl UverbsFile {
         self.dmabuf_mr_ids.contains_key(&handle)
     }
 
+    /// Returns the cloned [`DmaGate`] for a live `dma-buf`-backed MR so the kernel can
+    /// bind a `DmaBuf::move_notify` eviction callback.
+    pub fn dmabuf_mr_gate(&self, handle: u32) -> Result<Arc<DmaGate>, UverbsError> {
+        if !self.dmabuf_mr_ids.contains_key(&handle) {
+            return Err(UverbsError::NoEnt);
+        }
+        let key = self.require_kind(handle, ObjectKind::Mr)?;
+        Ok(self.table.mr_gate(Handle::<kind::Mr>::from_key(key))?)
+    }
+
     /// Registers a `dma-buf`-backed memory region identified by `dmabuf_id` and
     /// `dmabuf_size`, enforcing `RT-M3` `RLIMIT_MEMLOCK` (unless `CAP_IPC_LOCK` is held)
     /// and the partition [`ArenaQuota`].
@@ -824,6 +836,64 @@ impl UverbsFile {
         self.table.destroy(srq)?;
         let events_reported = self.srqs.remove(&handle).map_or(0, |st| st.events_reported);
         Ok(DestroySrqResp { events_reported })
+    }
+
+    /// Modifies attributes (`IB_SRQ_MAX_WR`, `IB_SRQ_LIMIT`) on a live SRQ.
+    pub fn modify_srq(&mut self, req: &ModifySrqReq) -> Result<(), UverbsError> {
+        self.context()?;
+        self.require_kind(req.srq_handle, ObjectKind::Srq)?;
+        let srq = self
+            .srqs
+            .get_mut(&req.srq_handle)
+            .ok_or(UverbsError::NoEnt)?;
+        let (max_wr, srq_limit) = validate_modify_srq(
+            req.attr_mask,
+            srq.max_wr,
+            srq.srq_limit,
+            srq.recv_queue.len(),
+            req.max_wr,
+            req.srq_limit,
+        )?;
+        srq.max_wr = max_wr;
+        srq.srq_limit = srq_limit;
+        Ok(())
+    }
+
+    /// Queries the current configuration of a live SRQ.
+    pub fn query_srq(&self, srq_handle: u32) -> Result<QuerySrqResp, UverbsError> {
+        self.context()?;
+        self.require_kind(srq_handle, ObjectKind::Srq)?;
+        let srq = self.srqs.get(&srq_handle).ok_or(UverbsError::NoEnt)?;
+        Ok(QuerySrqResp {
+            max_wr: srq.max_wr,
+            max_sge: srq.max_sge,
+            srq_limit: srq.srq_limit,
+            reserved: 0,
+        })
+    }
+
+    /// Queries the current state and attributes of a live QP.
+    pub fn query_qp(&self, req: &QueryQpReq) -> Result<QueryQpResp, UverbsError> {
+        self.context()?;
+        self.require_kind(req.qp_handle, ObjectKind::Qp)?;
+        let qp = self.qps.get(&req.qp_handle).ok_or(UverbsError::NoEnt)?;
+        Ok(QueryQpResp {
+            max_send_wr: qp.max_send_wr,
+            max_recv_wr: qp.max_recv_wr,
+            max_send_sge: qp.max_send_sge,
+            max_recv_sge: qp.max_recv_sge,
+            max_inline_data: qp.max_inline_data,
+            qkey: qp.qkey,
+            rq_psn: qp.rq_psn,
+            sq_psn: qp.sq_psn,
+            dest_qp_num: qp.dest_qpn,
+            qp_access_flags: qp.qp_access_flags,
+            qp_state: qp.state,
+            cur_qp_state: qp.state,
+            port_num: qp.port_num,
+            sq_sig_all: u8::from(qp.sq_sig_all),
+            ..QueryQpResp::default()
+        })
     }
 
     /// Posts receive work requests to a shared receive queue.
@@ -1300,7 +1370,19 @@ impl UverbsFile {
             send_cq,
             recv_cq,
             wrs: prepared,
+            popped_recvs,
         })
+    }
+
+    /// Aborts an in-flight [`PreparedSend`] after an async copy or ICRC failure,
+    /// dropping all held `DmaTicket`s and re-queueing any popped receive WRs at the
+    /// front of their peer QP or SRQ in original FIFO order.
+    pub fn abort_post_send(&mut self, prepared: PreparedSend) {
+        let PreparedSend {
+            wrs, popped_recvs, ..
+        } = prepared;
+        drop(wrs);
+        self.restore_recvs(popped_recvs);
     }
 
     /// Commits completions for a [`PreparedSend`] after loopback payload copies finish,
@@ -1525,6 +1607,24 @@ impl UverbsFile {
             Command::ModifyQp { req, .. } => {
                 self.modify_qp(dev, &req)?;
                 Outcome::Done
+            }
+            Command::QueryQp { req, .. } => {
+                let resp = self.query_qp(&req)?;
+                Outcome::Reply {
+                    reply: Reply::new(req.response, &resp.encode(), core_out),
+                    undo: None,
+                }
+            }
+            Command::ModifySrq { req, .. } => {
+                self.modify_srq(&req)?;
+                Outcome::Done
+            }
+            Command::QuerySrq { req, .. } => {
+                let resp = self.query_srq(req.srq_handle)?;
+                Outcome::Reply {
+                    reply: Reply::new(req.response, &resp.encode(), core_out),
+                    undo: None,
+                }
             }
             Command::DestroyQp {
                 response,

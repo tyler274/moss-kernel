@@ -11,6 +11,7 @@ use alloc::{
     boxed::Box,
     collections::BTreeMap,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use async_trait::async_trait;
 use core::mem::{align_of, size_of};
@@ -79,6 +80,9 @@ pub struct NvidiaGemMeta {
     pub fourcc: u32,
 }
 
+/// Callback invoked when an exporter evicts or moves a [`DmaBuf`]'s backing pages.
+pub type MoveNotifyFn = Arc<dyn Fn() + Send + Sync>;
+
 /// Pages shared through one exported dma-buf.
 pub struct DmaBuf {
     backing: Arc<SharedAnon>,
@@ -86,6 +90,8 @@ pub struct DmaBuf {
     #[allow(dead_code)] // Read via `DmaBuf::origin` by `nvidia-drm` PRIME importers.
     origin: DmaBufOrigin,
     file_id: AtomicU64,
+    next_listener_id: AtomicU64,
+    move_listeners: SpinLock<BTreeMap<u64, MoveNotifyFn>>,
 }
 
 impl DmaBuf {
@@ -100,6 +106,44 @@ impl DmaBuf {
     #[allow(dead_code)] // Public metadata accessor for `nvidia-drm` PRIME importers.
     pub fn origin(&self) -> DmaBufOrigin {
         self.origin
+    }
+
+    /// Registers an eviction callback fired by [`DmaBuf::move_notify`].
+    /// Returns a unique listener token for [`DmaBuf::unregister_move_notify`].
+    pub fn register_move_notify(&self, cb: MoveNotifyFn) -> u64 {
+        let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
+        self.move_listeners.lock_save_irq().insert(id, cb);
+        id
+    }
+
+    /// Removes a previously registered eviction callback.
+    pub fn unregister_move_notify(&self, id: u64) -> bool {
+        self.move_listeners.lock_save_irq().remove(&id).is_some()
+    }
+
+    /// Notifies all registered importers that backing storage is moving or being evicted.
+    ///
+    /// Clones callback handles and drops `move_listeners` before invoking any callback
+    /// so importers (such as RDMA `DmaGate::revoke`) cannot deadlock on lock nesting.
+    #[allow(dead_code)] // Triggered by exporters on eviction and exercised by tests.
+    pub fn move_notify(&self) -> usize {
+        let callbacks: Vec<MoveNotifyFn> = self
+            .move_listeners
+            .lock_save_irq()
+            .values()
+            .cloned()
+            .collect();
+        let count = callbacks.len();
+        for cb in callbacks {
+            cb();
+        }
+        count
+    }
+
+    /// Number of currently registered `move_notify` listeners.
+    #[allow(dead_code)]
+    pub fn move_listener_count(&self) -> usize {
+        self.move_listeners.lock_save_irq().len()
     }
 }
 
@@ -201,6 +245,8 @@ pub fn export_with_origin(
         size,
         origin,
         file_id: AtomicU64::new(0),
+        next_listener_id: AtomicU64::new(1),
+        move_listeners: SpinLock::new(BTreeMap::new()),
     });
     let weak = Arc::downgrade(&buf);
     let file = Arc::new(OpenFile::new(

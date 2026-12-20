@@ -137,6 +137,42 @@ pub const IB_QP_RQ_PSN: u32 = 1 << 12;
 /// `IB_QP_SQ_PSN` attribute mask bit.
 pub const IB_QP_SQ_PSN: u32 = 1 << 15;
 
+/// `IB_SRQ_MAX_WR` attribute mask bit for `MODIFY_SRQ`.
+pub const IB_SRQ_MAX_WR: u32 = 1 << 0;
+/// `IB_SRQ_LIMIT` attribute mask bit for `MODIFY_SRQ`.
+pub const IB_SRQ_LIMIT: u32 = 1 << 1;
+
+/// Validates `MODIFY_SRQ` attributes and returns the resulting `(max_wr, srq_limit)`.
+pub const fn validate_modify_srq(
+    attr_mask: u32,
+    cur_max_wr: u32,
+    cur_limit: u32,
+    queued_len: usize,
+    new_max_wr: u32,
+    new_limit: u32,
+) -> Result<(u32, u32), RdmaError> {
+    if attr_mask & !(IB_SRQ_MAX_WR | IB_SRQ_LIMIT) != 0 {
+        return Err(RdmaError::InvalidArgument);
+    }
+    let eff_max_wr = if attr_mask & IB_SRQ_MAX_WR != 0 {
+        if new_max_wr == 0 || new_max_wr > MAX_SRQ_WR || (new_max_wr as usize) < queued_len {
+            return Err(RdmaError::InvalidArgument);
+        }
+        new_max_wr
+    } else {
+        cur_max_wr
+    };
+    let eff_limit = if attr_mask & IB_SRQ_LIMIT != 0 {
+        if new_limit > eff_max_wr {
+            return Err(RdmaError::InvalidArgument);
+        }
+        new_limit
+    } else {
+        cur_limit
+    };
+    Ok((eff_max_wr, eff_limit))
+}
+
 /// Checks whether transitioning a QP from `cur` to `next` is legal under the InfiniBand
 /// QP state machine (any valid state may transition to `RESET` or `ERR`).
 pub const fn is_valid_qp_transition(cur: u8, next: u8) -> bool {
@@ -978,6 +1014,9 @@ pub struct PreparedSend {
     pub recv_cq: Handle<kind::Cq>,
     /// Validated work requests in submission order.
     pub wrs: Vec<PreparedWr>,
+    /// Receive WRs popped from peer QP/SRQ queues, saved so an async copy fault
+    /// can restore them cleanly via `UverbsFile::abort_post_send`.
+    pub popped_recvs: Vec<(u32, Option<u32>, RecvWr)>,
 }
 
 /// Required remote access bit for an RDMA opcode, or `None` for non-RDMA send opcodes.

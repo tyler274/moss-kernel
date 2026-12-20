@@ -1570,3 +1570,206 @@ fn reg_dmabuf_mr_enforces_range_quotas_undo_dereg_and_teardown() {
     assert_eq!(memlock.pinned_pages(), 0);
     assert_eq!(partition.stats().live_bytes, 0);
 }
+
+#[test]
+fn query_qp_modify_srq_query_srq_and_abort_post_send_requeue() {
+    use crate::access::Access;
+    use crate::loopback::{
+        IB_QP_DEST_QPN, IB_QP_STATE, IB_QPS_INIT, IB_QPS_RESET, IB_QPS_RTS, IB_QPT_RC,
+        IB_SEND_SIGNALED, IB_SRQ_LIMIT, IB_SRQ_MAX_WR, IB_WC_RECV, IB_WR_SEND,
+    };
+    use crate::pin::PinPhase;
+    use crate::uapi::{CMD_MODIFY_SRQ, CMD_QUERY_QP, CMD_QUERY_SRQ, RegDmabufMrReq};
+
+    let mut file = new_file();
+    get_context(&mut file).unwrap();
+    let pd = alloc_pd(&mut file);
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_cq_cmd(8, -1)).unwrap() else {
+        panic!();
+    };
+    let cq = u32_le(&reply.bytes, 0);
+    let rw = (Access::LOCAL_WRITE | Access::REMOTE_READ | Access::REMOTE_WRITE).bits();
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &reg_mr_cmd(pd, 0x10_0000, 4096, 0, rw)).unwrap()
+    else {
+        panic!();
+    };
+    let mr = u32_le(&reply.bytes, 0);
+
+    // QUERY_QP reflects initial RESET state, then RTS + dest_qpn after transition.
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &create_qp_cmd(pd, cq, cq, IB_QPT_RC, 0)).unwrap()
+    else {
+        panic!();
+    };
+    let qp1 = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &create_qp_cmd(pd, cq, cq, IB_QPT_RC, 0)).unwrap()
+    else {
+        panic!();
+    };
+    let qp2 = u32_le(&reply.bytes, 0);
+    let qpn2 = u32_le(&reply.bytes, 4);
+
+    let query_qp = |f: &mut UverbsFile, qp: u32| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&RESP.to_le_bytes());
+        b.extend_from_slice(&qp.to_le_bytes());
+        b.extend_from_slice(&(IB_QP_STATE | IB_QP_DEST_QPN).to_le_bytes());
+        let Outcome::Reply { reply, .. } = run(f, &write(CMD_QUERY_QP, 32, &b)).unwrap() else {
+            panic!();
+        };
+        reply.bytes
+    };
+    assert_eq!(query_qp(&mut file, qp1)[108], IB_QPS_RESET);
+    transition_to_rts(&mut file, qp1, qpn2);
+    transition_to_rts(&mut file, qp2, 0);
+    let q_bytes = query_qp(&mut file, qp1);
+    assert_eq!(q_bytes[108], IB_QPS_RTS);
+    assert_eq!(u32_le(&q_bytes, 96), qpn2);
+    assert_eq!(q_bytes[116], 1);
+
+    // SRQ MODIFY_SRQ / QUERY_SRQ lifecycle + negative bounds checks.
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_srq_cmd(pd, 8, 4)).unwrap() else {
+        panic!();
+    };
+    let srq = u32_le(&reply.bytes, 0);
+    let modify_srq = |f: &mut UverbsFile, mask: u32, max_wr: u32, limit: u32| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&srq.to_le_bytes());
+        b.extend_from_slice(&mask.to_le_bytes());
+        b.extend_from_slice(&max_wr.to_le_bytes());
+        b.extend_from_slice(&limit.to_le_bytes());
+        run(f, &write(CMD_MODIFY_SRQ, 0, &b))
+    };
+    let query_srq = |f: &mut UverbsFile| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&RESP.to_le_bytes());
+        b.extend_from_slice(&srq.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        let Outcome::Reply { reply, .. } = run(f, &write(CMD_QUERY_SRQ, 4, &b)).unwrap() else {
+            panic!();
+        };
+        (
+            u32_le(&reply.bytes, 0),
+            u32_le(&reply.bytes, 4),
+            u32_le(&reply.bytes, 8),
+        )
+    };
+    assert_eq!(query_srq(&mut file), (8, 4, 0));
+    modify_srq(&mut file, IB_SRQ_MAX_WR | IB_SRQ_LIMIT, 16, 4).unwrap();
+    assert_eq!(query_srq(&mut file), (16, 4, 4));
+    assert_eq!(
+        modify_srq(&mut file, 1 << 7, 16, 4).unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        modify_srq(&mut file, IB_SRQ_LIMIT, 0, 17).unwrap_err(),
+        UverbsError::Inval
+    );
+
+    // Post 2 recv WRs on qp2, prepare POST_SEND, abort it, and confirm FIFO restoration.
+    assert!(
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_RECV, qp2, 0x111, &[(0x10_0000, 64, mr)])
+        )
+        .is_ok()
+    );
+    assert!(
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_RECV, qp2, 0x222, &[(0x10_0000, 64, mr)])
+        )
+        .is_ok()
+    );
+    let Outcome::PostSend(prep) = run(
+        &mut file,
+        &post_send_cmd(
+            qp1,
+            0xaa,
+            IB_WR_SEND,
+            IB_SEND_SIGNALED,
+            0,
+            (0, 0),
+            &[(0x10_0000, 16, mr)],
+        ),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(prep.popped_recvs.len(), 1);
+    assert_eq!(prep.popped_recvs[0].2.wr_id, 0x111);
+    file.abort_post_send(prep);
+
+    // Next POST_SEND must match 0x111 (not 0x222), proving FIFO re-queue.
+    let Outcome::PostSend(prep2) = run(
+        &mut file,
+        &post_send_cmd(
+            qp1,
+            0xbb,
+            IB_WR_SEND,
+            IB_SEND_SIGNALED,
+            0,
+            (0, 0),
+            &[(0x10_0000, 16, mr)],
+        ),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    file.complete_post_send(prep2).unwrap();
+    let (_, wcs) = file.poll_cq(cq, 4, RESP, 8 + 4 * 48).unwrap();
+    let recv_wc = wcs.iter().find(|w| w.opcode == IB_WC_RECV).unwrap();
+    assert_eq!(recv_wc.wr_id, 0x111);
+
+    // Shrinking SRQ below queued count is rejected.
+    let Outcome::Reply { reply, .. } = run(
+        &mut file,
+        &create_qp_with_srq_cmd(pd, cq, cq, srq, IB_QPT_RC),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    let qp_srq = u32_le(&reply.bytes, 0);
+    run(
+        &mut file,
+        &modify_qp_cmd(qp_srq, IB_QP_STATE, IB_QPS_INIT, 0, 0),
+    )
+    .unwrap();
+    for i in 0..2u64 {
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_SRQ_RECV, srq, i + 1, &[(0x10_0000, 32, mr)]),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        modify_srq(&mut file, IB_SRQ_MAX_WR, 1, 0).unwrap_err(),
+        UverbsError::Inval
+    );
+
+    // dma-buf MR gate handle revokes monotonically (simulating DmaBuf::move_notify).
+    let dmr = file
+        .reg_dmabuf_mr(
+            &RegDmabufMrReq {
+                offset: 0,
+                length: 4096,
+                iova: 0x40_0000,
+                pd_handle: pd,
+                fd: 3,
+                access_flags: rw,
+                reserved: 0,
+            },
+            77,
+            4096,
+        )
+        .unwrap();
+    assert!(file.dmabuf_mr_gate(mr).is_err());
+    let gate = file.dmabuf_mr_gate(dmr.mr_handle).unwrap();
+    assert_eq!(gate.phase(), PinPhase::Mapped);
+    assert!(gate.revoke());
+    assert_eq!(gate.phase(), PinPhase::Revoking);
+    assert!(gate.try_begin_dma().is_err());
+    assert!(file.check_invariants());
+}

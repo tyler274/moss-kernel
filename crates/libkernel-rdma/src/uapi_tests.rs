@@ -5,10 +5,12 @@ extern crate alloc;
 use crate::uapi::{
     AllocPdResp, CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_CREATE_SRQ, CMD_DEALLOC_PD,
     CMD_DEREG_MR, CMD_DESTROY_CQ, CMD_DESTROY_QP, CMD_DESTROY_SRQ, CMD_EX_REG_DMABUF_MR,
-    CMD_FLAG_EXTENDED, CMD_GET_CONTEXT, CMD_MODIFY_QP, CMD_POLL_CQ, CMD_POST_RECV, CMD_POST_SEND,
-    CMD_POST_SRQ_RECV, CMD_QUERY_DEVICE, CMD_QUERY_PORT, CMD_REG_MR, CmdHdr, Command, ExCmdHdr,
-    GetContextResp, Lengths, QueryDeviceResp, QueryPortResp, RegDmabufMrReq, RegDmabufMrResp,
-    ResponseCopy, Udata, UverbsError, decode_write, method, response_copy, verify_ex,
+    CMD_FLAG_EXTENDED, CMD_GET_CONTEXT, CMD_MODIFY_QP, CMD_MODIFY_SRQ, CMD_POLL_CQ, CMD_POST_RECV,
+    CMD_POST_SEND, CMD_POST_SRQ_RECV, CMD_QUERY_DEVICE, CMD_QUERY_PORT, CMD_QUERY_QP,
+    CMD_QUERY_SRQ, CMD_REG_MR, CmdHdr, Command, ExCmdHdr, GetContextResp, Lengths, ModifySrqReq,
+    QueryDeviceResp, QueryPortResp, QueryQpReq, QueryQpResp, QuerySrqReq, QuerySrqResp,
+    RegDmabufMrReq, RegDmabufMrResp, ResponseCopy, Udata, UverbsError, decode_write, method,
+    response_copy, verify_ex,
 };
 use alloc::vec::Vec;
 
@@ -558,6 +560,106 @@ fn decodes_ex_reg_dmabuf_mr_and_rejects_bad_headers() {
     assert_eq!(
         resp.encode(),
         [0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0, 0, 0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn decodes_query_qp_modify_srq_and_query_srq() {
+    // QUERY_QP
+    let mut b = Vec::new();
+    b.extend_from_slice(&RESP.to_le_bytes());
+    b.extend_from_slice(&12u32.to_le_bytes());
+    b.extend_from_slice(&0x8021u32.to_le_bytes());
+    let binding = write(CMD_QUERY_QP, 32, &b);
+    let cmd = decode_write(&binding).unwrap();
+    assert_eq!(cmd.core_out, 128);
+    assert_eq!(
+        cmd.command,
+        Command::QueryQp {
+            req: QueryQpReq {
+                response: RESP,
+                qp_handle: 12,
+                attr_mask: 0x8021,
+            },
+            udata: Udata {
+                inbuf: &[],
+                outlen: 0,
+            },
+        }
+    );
+
+    let qqp_resp = QueryQpResp {
+        max_send_wr: 16,
+        dest_qp_num: 42,
+        qp_state: 3,
+        port_num: 1,
+        sq_sig_all: 1,
+        ..QueryQpResp::default()
+    };
+    let enc = qqp_resp.encode();
+    assert_eq!(enc.len(), 128);
+    assert_eq!(u32::from_le_bytes(enc[64..68].try_into().unwrap()), 16);
+    assert_eq!(u32::from_le_bytes(enc[96..100].try_into().unwrap()), 42);
+    assert_eq!(enc[108], 3);
+    assert_eq!(enc[116], 1);
+    assert_eq!(enc[122], 1);
+
+    // MODIFY_SRQ
+    let mut b = Vec::new();
+    b.extend_from_slice(&7u32.to_le_bytes());
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&32u32.to_le_bytes());
+    b.extend_from_slice(&4u32.to_le_bytes());
+    let binding = write(CMD_MODIFY_SRQ, 0, &b);
+    let cmd = decode_write(&binding).unwrap();
+    assert_eq!(cmd.core_out, 0);
+    assert_eq!(
+        cmd.command,
+        Command::ModifySrq {
+            req: ModifySrqReq {
+                srq_handle: 7,
+                attr_mask: 3,
+                max_wr: 32,
+                srq_limit: 4,
+            },
+            udata: Udata {
+                inbuf: &[],
+                outlen: 0,
+            },
+        }
+    );
+
+    // QUERY_SRQ
+    let mut b = Vec::new();
+    b.extend_from_slice(&RESP.to_le_bytes());
+    b.extend_from_slice(&7u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    let binding = write(CMD_QUERY_SRQ, 4, &b);
+    let cmd = decode_write(&binding).unwrap();
+    assert_eq!(cmd.core_out, 16);
+    assert_eq!(
+        cmd.command,
+        Command::QuerySrq {
+            req: QuerySrqReq {
+                response: RESP,
+                srq_handle: 7,
+                reserved: 0,
+            },
+            udata: Udata {
+                inbuf: &[],
+                outlen: 0,
+            },
+        }
+    );
+    let qsrq = QuerySrqResp {
+        max_wr: 32,
+        max_sge: 4,
+        srq_limit: 5,
+        reserved: 0,
+    };
+    assert_eq!(
+        qsrq.encode(),
+        [32, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
     );
 }
 

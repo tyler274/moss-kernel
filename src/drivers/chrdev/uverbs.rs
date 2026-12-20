@@ -269,8 +269,9 @@ impl FileOps for AsyncEventFile {
 struct UverbsFileOps {
     dev: Arc<UverbsDevice>,
     file: UverbsFile,
-    /// Retains exported `dma-buf` objects across user fd closes while their MRs remain live.
-    dmabuf_refs: BTreeMap<u32, Arc<DmaBuf>>,
+    /// Retains exported `dma-buf` objects and their `move_notify` listener IDs across
+    /// user fd closes while their MRs remain live.
+    dmabuf_refs: BTreeMap<u32, (Arc<DmaBuf>, u64)>,
 }
 
 /// The async event fd of one `GET_CONTEXT`, reserved in the caller's fd table and installed
@@ -321,17 +322,19 @@ impl UverbsFileOps {
 
     async fn finish_post_send(&mut self, prepared: PreparedSend) -> Result<()> {
         let mut bounce = vec![0u8; LOOPBACK_CHUNK_SIZE];
+        let mut copy_err: Option<KernelError> = None;
         for wr in &prepared.wrs {
             // Re-verify RoCEv2 header invariant CRC before executing the loopback copy.
             if compute_icrc(wr.frame.bth, wr.frame.reth, &[]) != wr.frame.icrc {
-                return Err(KernelError::InvalidValue);
+                copy_err = Some(KernelError::InvalidValue);
+                break;
             }
-            match &wr.copy_op {
+            let res = match &wr.copy_op {
                 LoopbackCopyOp::SendOnly { local } => {
-                    verify_send_sges_readable(&self.file, local, &mut bounce).await?;
+                    verify_send_sges_readable(&self.file, local, &mut bounce).await
                 }
                 LoopbackCopyOp::SendRecv { local, recv } => {
-                    copy_sges_to_sges(&self.file, local, recv, &mut bounce).await?;
+                    copy_sges_to_sges(&self.file, local, recv, &mut bounce).await
                 }
                 LoopbackCopyOp::RdmaWrite {
                     local,
@@ -339,7 +342,7 @@ impl UverbsFileOps {
                     remote_rkey,
                 } => {
                     copy_sges_to_remote(&self.file, local, *remote_addr, *remote_rkey, &mut bounce)
-                        .await?;
+                        .await
                 }
                 LoopbackCopyOp::RdmaRead {
                     local,
@@ -347,9 +350,17 @@ impl UverbsFileOps {
                     remote_rkey,
                 } => {
                     copy_remote_to_sges(&self.file, local, *remote_addr, *remote_rkey, &mut bounce)
-                        .await?;
+                        .await
                 }
+            };
+            if let Err(err) = res {
+                copy_err = Some(err);
+                break;
             }
+        }
+        if let Some(err) = copy_err {
+            self.file.abort_post_send(prepared);
+            return Err(err);
         }
         let reply = self.file.complete_post_send(prepared).map_err(errno)?;
         copy_reply(&reply).await
@@ -413,6 +424,16 @@ impl FileOps for UverbsFileOps {
                 .file
                 .reg_dmabuf_mr(&req, dmabuf_id, dmabuf.size())
                 .map_err(errno)?;
+            let gate = match self.file.dmabuf_mr_gate(resp.mr_handle) {
+                Ok(gate) => gate,
+                Err(err) => {
+                    self.file.undo(UndoObject::Mr(resp.mr_handle));
+                    return Err(errno(err));
+                }
+            };
+            let listener_id = dmabuf.register_move_notify(Arc::new(move || {
+                let _ = gate.revoke();
+            }));
             let encoded = resp.encode();
             let plan = response_copy(encoded.len(), cmd.core_out);
             let reply = Reply {
@@ -421,10 +442,12 @@ impl FileOps for UverbsFileOps {
                 zero: plan.zero,
             };
             if let Err(err) = copy_reply(&reply).await {
+                dmabuf.unregister_move_notify(listener_id);
                 self.file.undo(UndoObject::Mr(resp.mr_handle));
                 return Err(err);
             }
-            self.dmabuf_refs.insert(resp.mr_handle, dmabuf);
+            self.dmabuf_refs
+                .insert(resp.mr_handle, (dmabuf, listener_id));
             return Ok(count);
         }
 
@@ -445,8 +468,10 @@ impl FileOps for UverbsFileOps {
             }
             Outcome::PostSend(prepared) => self.finish_post_send(prepared).await?,
             Outcome::Done => {
-                if let Some(mr_handle) = dereg_handle {
-                    self.dmabuf_refs.remove(&mr_handle);
+                if let Some(mr_handle) = dereg_handle
+                    && let Some((dmabuf, listener_id)) = self.dmabuf_refs.remove(&mr_handle)
+                {
+                    dmabuf.unregister_move_notify(listener_id);
                 }
             }
         }
@@ -459,7 +484,9 @@ impl FileOps for UverbsFileOps {
 
     async fn release(&mut self, _ctx: &FileCtx) -> Result<()> {
         self.file.teardown();
-        self.dmabuf_refs.clear();
+        for (_mr, (dmabuf, listener_id)) in core::mem::take(&mut self.dmabuf_refs) {
+            dmabuf.unregister_move_notify(listener_id);
+        }
         Ok(())
     }
 }

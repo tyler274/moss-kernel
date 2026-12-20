@@ -37,6 +37,8 @@ pub const CMD_DESTROY_CQ: u32 = 20;
 pub const CMD_POLL_CQ: u32 = 21;
 /// `IB_USER_VERBS_CMD_CREATE_QP`.
 pub const CMD_CREATE_QP: u32 = 23;
+/// `IB_USER_VERBS_CMD_QUERY_QP`.
+pub const CMD_QUERY_QP: u32 = 24;
 /// `IB_USER_VERBS_CMD_MODIFY_QP`.
 pub const CMD_MODIFY_QP: u32 = 25;
 /// `IB_USER_VERBS_CMD_DESTROY_QP`.
@@ -47,6 +49,10 @@ pub const CMD_POST_SEND: u32 = 27;
 pub const CMD_POST_RECV: u32 = 28;
 /// `IB_USER_VERBS_CMD_CREATE_SRQ`.
 pub const CMD_CREATE_SRQ: u32 = 31;
+/// `IB_USER_VERBS_CMD_MODIFY_SRQ`.
+pub const CMD_MODIFY_SRQ: u32 = 32;
+/// `IB_USER_VERBS_CMD_QUERY_SRQ`.
+pub const CMD_QUERY_SRQ: u32 = 33;
 /// `IB_USER_VERBS_CMD_DESTROY_SRQ`.
 pub const CMD_DESTROY_SRQ: u32 = 34;
 /// `IB_USER_VERBS_CMD_POST_SRQ_RECV`.
@@ -656,6 +662,85 @@ pub struct DestroySrqReq {
     pub reserved: u32,
 }
 
+/// `struct ib_uverbs_query_qp` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct QueryQpReq {
+    pub response: u64,
+    pub qp_handle: u32,
+    pub attr_mask: u32,
+}
+
+/// `struct ib_uverbs_query_qp_resp` (128 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct QueryQpResp {
+    pub dest: QpDest,
+    pub alt_dest: QpDest,
+    pub max_send_wr: u32,
+    pub max_recv_wr: u32,
+    pub max_send_sge: u32,
+    pub max_recv_sge: u32,
+    pub max_inline_data: u32,
+    pub qkey: u32,
+    pub rq_psn: u32,
+    pub sq_psn: u32,
+    pub dest_qp_num: u32,
+    pub qp_access_flags: u32,
+    pub pkey_index: u16,
+    pub alt_pkey_index: u16,
+    pub qp_state: u8,
+    pub cur_qp_state: u8,
+    pub path_mtu: u8,
+    pub path_mig_state: u8,
+    pub sq_draining: u8,
+    pub max_rd_atomic: u8,
+    pub max_dest_rd_atomic: u8,
+    pub min_rnr_timer: u8,
+    pub port_num: u8,
+    pub timeout: u8,
+    pub retry_cnt: u8,
+    pub rnr_retry: u8,
+    pub alt_port_num: u8,
+    pub alt_timeout: u8,
+    pub sq_sig_all: u8,
+    pub reserved: [u8; 5],
+}
+
+/// `struct ib_uverbs_modify_srq` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct ModifySrqReq {
+    pub srq_handle: u32,
+    pub attr_mask: u32,
+    pub max_wr: u32,
+    pub srq_limit: u32,
+}
+
+/// `struct ib_uverbs_query_srq` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct QuerySrqReq {
+    pub response: u64,
+    pub srq_handle: u32,
+    pub reserved: u32,
+}
+
+/// `struct ib_uverbs_query_srq_resp` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct QuerySrqResp {
+    pub max_wr: u32,
+    pub max_sge: u32,
+    pub srq_limit: u32,
+    pub reserved: u32,
+}
+
 /// `struct ib_uverbs_destroy_srq_resp` (4 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -773,6 +858,22 @@ const _: () = {
     assert!(offset_of!(ModifyQpReq, cur_qp_state) == 97);
     assert!(offset_of!(ModifyQpReq, port_num) == 104);
     assert!(offset_of!(ModifyQpReq, reserved) == 110);
+    assert!(size_of::<QueryQpReq>() == 16);
+    assert!(offset_of!(QueryQpReq, qp_handle) == 8);
+    assert!(offset_of!(QueryQpReq, attr_mask) == 12);
+    assert!(size_of::<QueryQpResp>() == 128);
+    assert!(offset_of!(QueryQpResp, max_send_wr) == 64);
+    assert!(offset_of!(QueryQpResp, dest_qp_num) == 96);
+    assert!(offset_of!(QueryQpResp, qp_state) == 108);
+    assert!(offset_of!(QueryQpResp, port_num) == 116);
+    assert!(offset_of!(QueryQpResp, sq_sig_all) == 122);
+    assert!(offset_of!(QueryQpResp, reserved) == 123);
+    assert!(size_of::<ModifySrqReq>() == 16);
+    assert!(offset_of!(ModifySrqReq, srq_limit) == 12);
+    assert!(size_of::<QuerySrqReq>() == 16);
+    assert!(offset_of!(QuerySrqReq, srq_handle) == 8);
+    assert!(size_of::<QuerySrqResp>() == 16);
+    assert!(offset_of!(QuerySrqResp, srq_limit) == 8);
     assert!(size_of::<PostRecvReq>() == 24);
     assert!(offset_of!(PostRecvReq, handle) == 8);
     assert!(offset_of!(PostRecvReq, wr_count) == 12);
@@ -847,11 +948,14 @@ pub const fn method(command: u32) -> Result<Method, UverbsError> {
         CMD_DESTROY_CQ => Ok(legacy(16, 8, false)),
         CMD_POLL_CQ => Ok(legacy(16, 8, false)),
         CMD_CREATE_QP => Ok(legacy(56, 32, true)),
+        CMD_QUERY_QP => Ok(legacy(16, 128, true)),
         CMD_MODIFY_QP => Ok(legacy(112, 0, true)),
         CMD_DESTROY_QP => Ok(legacy(16, 4, false)),
         CMD_POST_SEND => Ok(legacy(24, 4, false)),
         CMD_POST_RECV => Ok(legacy(24, 4, false)),
         CMD_CREATE_SRQ => Ok(legacy(32, 16, true)),
+        CMD_MODIFY_SRQ => Ok(legacy(16, 0, true)),
+        CMD_QUERY_SRQ => Ok(legacy(16, 16, true)),
         CMD_DESTROY_SRQ => Ok(legacy(16, 4, false)),
         CMD_POST_SRQ_RECV => Ok(legacy(24, 4, false)),
         _ => Err(UverbsError::OpNotSupp),
@@ -1057,6 +1161,27 @@ pub enum Command<'a> {
     ModifyQp {
         /// Parsed request fields.
         req: ModifyQpReq,
+        /// Provider data.
+        udata: Udata<'a>,
+    },
+    /// `IB_USER_VERBS_CMD_QUERY_QP`.
+    QueryQp {
+        /// Parsed request fields.
+        req: QueryQpReq,
+        /// Provider data.
+        udata: Udata<'a>,
+    },
+    /// `IB_USER_VERBS_CMD_MODIFY_SRQ`.
+    ModifySrq {
+        /// Parsed request fields.
+        req: ModifySrqReq,
+        /// Provider data.
+        udata: Udata<'a>,
+    },
+    /// `IB_USER_VERBS_CMD_QUERY_SRQ`.
+    QuerySrq {
+        /// Parsed request fields.
+        req: QuerySrqReq,
         /// Provider data.
         udata: Udata<'a>,
     },
@@ -1309,6 +1434,52 @@ pub fn decode_write(buf: &[u8]) -> Result<WriteCmd<'_>, UverbsError> {
             Command::DestroyQp {
                 response: u64_at(&b, 0),
                 qp_handle: u32_at(&b, 8),
+            }
+        }
+        CMD_QUERY_QP => {
+            let b = take_request::<16>(&mut src, len.core_in)?;
+            let udata = Udata {
+                inbuf: src.take_bytes(len.driver_in)?,
+                outlen: len.driver_out,
+            };
+            Command::QueryQp {
+                req: QueryQpReq {
+                    response: u64_at(&b, 0),
+                    qp_handle: u32_at(&b, 8),
+                    attr_mask: u32_at(&b, 12),
+                },
+                udata,
+            }
+        }
+        CMD_MODIFY_SRQ => {
+            let b = take_request::<16>(&mut src, len.core_in)?;
+            let udata = Udata {
+                inbuf: src.take_bytes(len.driver_in)?,
+                outlen: len.driver_out,
+            };
+            Command::ModifySrq {
+                req: ModifySrqReq {
+                    srq_handle: u32_at(&b, 0),
+                    attr_mask: u32_at(&b, 4),
+                    max_wr: u32_at(&b, 8),
+                    srq_limit: u32_at(&b, 12),
+                },
+                udata,
+            }
+        }
+        CMD_QUERY_SRQ => {
+            let b = take_request::<16>(&mut src, len.core_in)?;
+            let udata = Udata {
+                inbuf: src.take_bytes(len.driver_in)?,
+                outlen: len.driver_out,
+            };
+            Command::QuerySrq {
+                req: QuerySrqReq {
+                    response: u64_at(&b, 0),
+                    srq_handle: u32_at(&b, 8),
+                    reserved: u32_at(&b, 12),
+                },
+                udata,
             }
         }
         CMD_MODIFY_QP => {
@@ -1615,6 +1786,76 @@ impl DestroySrqResp {
     /// Wire encoding.
     pub fn encode(&self) -> [u8; 4] {
         self.events_reported.to_le_bytes()
+    }
+}
+
+impl QuerySrqResp {
+    /// Wire encoding.
+    pub fn encode(&self) -> [u8; 16] {
+        Out::<16>::new()
+            .put(&self.max_wr.to_le_bytes())
+            .put(&self.max_sge.to_le_bytes())
+            .put(&self.srq_limit.to_le_bytes())
+            .put(&self.reserved.to_le_bytes())
+            .finish()
+    }
+}
+
+impl QueryQpResp {
+    /// Wire encoding.
+    pub fn encode(&self) -> [u8; 128] {
+        let mut out = Out::<128>::new();
+        for dest in [self.dest, self.alt_dest] {
+            out.put(&dest.dgid)
+                .put(&dest.flow_label.to_le_bytes())
+                .put(&dest.dlid.to_le_bytes())
+                .put(&dest.reserved.to_le_bytes())
+                .put(&[
+                    dest.sgid_index,
+                    dest.hop_limit,
+                    dest.traffic_class,
+                    dest.sl,
+                    dest.src_path_bits,
+                    dest.static_rate,
+                    dest.is_global,
+                    dest.port_num,
+                ]);
+        }
+        for v in [
+            self.max_send_wr,
+            self.max_recv_wr,
+            self.max_send_sge,
+            self.max_recv_sge,
+            self.max_inline_data,
+            self.qkey,
+            self.rq_psn,
+            self.sq_psn,
+            self.dest_qp_num,
+            self.qp_access_flags,
+        ] {
+            out.put(&v.to_le_bytes());
+        }
+        out.put(&self.pkey_index.to_le_bytes())
+            .put(&self.alt_pkey_index.to_le_bytes())
+            .put(&[
+                self.qp_state,
+                self.cur_qp_state,
+                self.path_mtu,
+                self.path_mig_state,
+                self.sq_draining,
+                self.max_rd_atomic,
+                self.max_dest_rd_atomic,
+                self.min_rnr_timer,
+                self.port_num,
+                self.timeout,
+                self.retry_cnt,
+                self.rnr_retry,
+                self.alt_port_num,
+                self.alt_timeout,
+                self.sq_sig_all,
+            ])
+            .put(&self.reserved)
+            .finish()
     }
 }
 

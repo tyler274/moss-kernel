@@ -15,15 +15,50 @@ const CMD_CREATE_CQ: u32 = 18;
 const CMD_DESTROY_CQ: u32 = 20;
 const CMD_POLL_CQ: u32 = 21;
 const CMD_CREATE_QP: u32 = 23;
+const CMD_QUERY_QP: u32 = 24;
 const CMD_MODIFY_QP: u32 = 25;
 const CMD_DESTROY_QP: u32 = 26;
 const CMD_POST_SEND: u32 = 27;
 const CMD_POST_RECV: u32 = 28;
 const CMD_CREATE_SRQ: u32 = 31;
+const CMD_MODIFY_SRQ: u32 = 32;
+const CMD_QUERY_SRQ: u32 = 33;
 const CMD_DESTROY_SRQ: u32 = 34;
 const CMD_POST_SRQ_RECV: u32 = 35;
 const CMD_FLAG_EXTENDED: u32 = 0x8000_0000;
 const CMD_EX_REG_DMABUF_MR: u32 = CMD_FLAG_EXTENDED | 0x45;
+
+const IB_SRQ_MAX_WR: u32 = 1 << 0;
+const IB_SRQ_LIMIT: u32 = 1 << 1;
+
+const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::Ioctl = 0xC00C_642Du32 as libc::Ioctl;
+const DRM_IOCTL_MODE_CREATE_DUMB: libc::Ioctl = 0xC020_64B2u32 as libc::Ioctl;
+const DRM_IOCTL_MODE_DESTROY_DUMB: libc::Ioctl = 0xC004_64B4u32 as libc::Ioctl;
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeCreateDumb {
+    height: u32,
+    width: u32,
+    bpp: u32,
+    flags: u32,
+    handle: u32,
+    pitch: u32,
+    size: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+struct DrmModeDestroyDumb {
+    handle: u32,
+}
 
 const IB_ACCESS_LOCAL_WRITE: u32 = 1 << 0;
 const IB_ACCESS_REMOTE_WRITE: u32 = 1 << 1;
@@ -852,12 +887,45 @@ fn test_uverbs_mr_cq_qp_modify_post_send_recv_srq_loopback() {
     }
     assert_eq!(got, pattern);
 
-    // 3. SRQ-backed QP receive loopback.
+    // 3. SRQ-backed QP receive loopback + MODIFY_SRQ / QUERY_SRQ + QUERY_QP.
     let srq = create_srq(fd, pd, 8, 4).unwrap();
+    let mut qsrq = [0u8; 16];
+    let mut qsrq_body = resp_body(&mut qsrq);
+    qsrq_body.extend_from_slice(&srq.to_le_bytes());
+    qsrq_body.extend_from_slice(&0u32.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_QUERY_SRQ, 4, &qsrq_body)).unwrap();
+    assert_eq!(u32_le(&qsrq, 0), 8);
+    assert_eq!(u32_le(&qsrq, 4), 4);
+    assert_eq!(u32_le(&qsrq, 8), 0);
+
+    let mut msrq = Vec::new();
+    msrq.extend_from_slice(&srq.to_le_bytes());
+    msrq.extend_from_slice(&(IB_SRQ_MAX_WR | IB_SRQ_LIMIT).to_le_bytes());
+    msrq.extend_from_slice(&16u32.to_le_bytes());
+    msrq.extend_from_slice(&3u32.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_MODIFY_SRQ, 0, &msrq)).unwrap();
+    let mut qsrq2 = [0u8; 16];
+    let mut qsrq2_body = resp_body(&mut qsrq2);
+    qsrq2_body.extend_from_slice(&srq.to_le_bytes());
+    qsrq2_body.extend_from_slice(&0u32.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_QUERY_SRQ, 4, &qsrq2_body)).unwrap();
+    assert_eq!(u32_le(&qsrq2, 0), 16);
+    assert_eq!(u32_le(&qsrq2, 8), 3);
+
     let (qp_srq, qpn_srq) = create_qp(fd, pd, send_cq, recv_cq, Some(srq)).unwrap();
     assert_eq!(destroy_srq(fd, srq), Err(libc::EBUSY));
     transition_qp_to_rts(fd, qp_srq, 0);
     modify_qp(fd, qp1, IB_QP_DEST_QPN, IB_QPS_RTS, qpn_srq).unwrap();
+
+    let mut qqp = [0u8; 128];
+    let mut qqp_body = resp_body(&mut qqp);
+    qqp_body.extend_from_slice(&qp1.to_le_bytes());
+    qqp_body.extend_from_slice(&(IB_QP_STATE | IB_QP_DEST_QPN).to_le_bytes());
+    write_cmd(fd, &cmd(CMD_QUERY_QP, 32, &qqp_body)).unwrap();
+    assert_eq!(qqp[108], IB_QPS_RTS, "QUERY_QP state RTS");
+    assert_eq!(u32_le(&qqp, 96), qpn_srq, "QUERY_QP dest_qp_num");
+    assert_eq!(qqp[116], 1, "QUERY_QP port_num");
+
     post_recv_cmd(fd, CMD_POST_SRQ_RECV, srq, 0x301, rx_addr + 256, 32, rx_mr).unwrap();
     post_send_one(fd, qp1, 0x104, IB_WR_SEND, 0, (0, 0), (tx_addr, 32, tx_mr)).unwrap();
     let rcq_srq = poll_cq(fd, recv_cq, 4);
@@ -876,6 +944,49 @@ fn test_uverbs_mr_cq_qp_modify_post_send_recv_srq_loopback() {
     assert_eq!(reg_dmabuf_mr(fd, pd, null_fd, 4096), Err(libc::EINVAL));
     assert_eq!(reg_dmabuf_mr(fd, pd, -1, 4096), Err(libc::EINVAL));
     unsafe { libc::close(null_fd) };
+
+    // 5. Positive live CMD_EX_REG_DMABUF_MR check against an exported DRM PRIME dma-buf fd.
+    let card_fd = unsafe { libc::open(c"/dev/dri/card0".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    assert!(card_fd >= 0, "open /dev/dri/card0 for dma-buf export");
+    let mut dumb = DrmModeCreateDumb {
+        width: 64,
+        height: 64,
+        bpp: 32,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { libc::ioctl(card_fd, DRM_IOCTL_MODE_CREATE_DUMB, &raw mut dumb) },
+        0
+    );
+    assert!(dumb.size >= 4096);
+    let mut prime = DrmPrimeHandle {
+        handle: dumb.handle,
+        flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+        fd: -1,
+    };
+    assert_eq!(
+        unsafe { libc::ioctl(card_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &raw mut prime) },
+        0
+    );
+    assert!(prime.fd >= 0);
+    // Oversized length fails closed with EINVAL.
+    assert_eq!(
+        reg_dmabuf_mr(fd, pd, prime.fd, dumb.size + 4096),
+        Err(libc::EINVAL)
+    );
+    let dmabuf_mr = reg_dmabuf_mr(fd, pd, prime.fd, 4096).unwrap();
+    // Closing the exported fd keeps the dma-buf alive while the MR is registered.
+    unsafe { libc::close(prime.fd) };
+    assert_eq!(dealloc_pd(fd, pd), Err(libc::EBUSY));
+    dereg_mr(fd, dmabuf_mr).unwrap();
+    let destroy = DrmModeDestroyDumb {
+        handle: dumb.handle,
+    };
+    assert_eq!(
+        unsafe { libc::ioctl(card_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &raw const destroy) },
+        0
+    );
+    unsafe { libc::close(card_fd) };
 
     // Tear down in DAG order.
     destroy_qp(fd, qp_srq).unwrap();
