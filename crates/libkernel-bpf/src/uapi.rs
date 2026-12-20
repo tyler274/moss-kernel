@@ -19,6 +19,16 @@ pub const MAX_BPF_LOG_SIZE: u32 = 16 * 1024 * 1024;
 pub const BPF_COMMON_ATTR_SIZE_V1: usize = 24;
 /// Minimum byte length of `BPF_MAP_CREATE` attributes we parse.
 pub const BPF_MAP_CREATE_ATTR_SIZE_V1: usize = 72;
+/// Base v1 byte size of `BPF_MAP_{LOOKUP,UPDATE,DELETE}_ELEM` / `BPF_MAP_GET_NEXT_KEY` attributes.
+pub const BPF_MAP_ELEM_ATTR_SIZE_V1: usize = 32;
+/// Base v1 byte size of `BPF_PROG_LOAD` attributes (`prog_type`..=`attach_prog_fd`).
+pub const BPF_PROG_LOAD_ATTR_SIZE_V1: usize = 80;
+/// Base v1 byte size of `BPF_TOKEN_CREATE` attributes (`flags`, `bpffs_fd`).
+pub const BPF_TOKEN_CREATE_ATTR_SIZE_V1: usize = 8;
+/// Base v1 byte size of `BPF_LINK_CREATE` attributes (`prog_fd`..=`target_btf_id`).
+pub const BPF_LINK_CREATE_ATTR_SIZE_V1: usize = 24;
+/// Maximum number of 8-byte eBPF instructions accepted in a single `BPF_PROG_LOAD`.
+pub const MAX_BPF_PROG_INSNS: u32 = 16_384;
 /// Fixed object name length (`BPF_OBJ_NAME_LEN`).
 pub const BPF_OBJ_NAME_LEN: usize = 16;
 
@@ -518,5 +528,366 @@ impl BpfSyscallRequest {
             attr_size,
             common,
         })
+    }
+}
+
+/// Decoded `BPF_MAP_{LOOKUP,UPDATE,DELETE}_ELEM` and `BPF_MAP_GET_NEXT_KEY` attribute prefix.
+///
+/// Matches Linux `uapi/linux/bpf.h` layout:
+/// - `0..4`: `map_fd` (`u32`)
+/// - `4..8`: padding (must be `0`)
+/// - `8..16`: `key` (`u64` user pointer)
+/// - `16..24`: `value_or_next_key` (`u64` user pointer)
+/// - `24..32`: `flags` (`u64`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfMapElemAttr {
+    /// Target BPF map file descriptor.
+    pub map_fd: u32,
+    /// Userspace pointer to key bytes (`0` allowed only for `BPF_MAP_GET_NEXT_KEY`).
+    pub key: u64,
+    /// Userspace pointer to value or `next_key` buffer (`0` required for `BPF_MAP_DELETE_ELEM`).
+    pub value_or_next_key: u64,
+    /// Operation flags (`BPF_ANY` / `BPF_NOEXIST` / `BPF_EXIST` for update; `0` otherwise).
+    pub flags: u64,
+}
+
+impl BpfMapElemAttr {
+    fn decode_raw(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_MAP_ELEM_ATTR_SIZE_V1)?;
+        let map_fd = read_u32_le_zero_ext(prefix, 0);
+        let pad = read_u32_le_zero_ext(prefix, 4);
+        let key = read_u64_le_zero_ext(prefix, 8);
+        let value_or_next_key = read_u64_le_zero_ext(prefix, 16);
+        let flags = read_u64_le_zero_ext(prefix, 24);
+        if pad != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(Self {
+            map_fd,
+            key,
+            value_or_next_key,
+            flags,
+        })
+    }
+
+    /// Decode and validate attributes for `BPF_MAP_LOOKUP_ELEM`.
+    pub fn decode_lookup(raw: &[u8]) -> Result<Self, BpfError> {
+        let attr = Self::decode_raw(raw)?;
+        if attr.key == 0 || attr.value_or_next_key == 0 || attr.flags != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(attr)
+    }
+
+    /// Decode and validate attributes for `BPF_MAP_UPDATE_ELEM`.
+    pub fn decode_update(raw: &[u8]) -> Result<Self, BpfError> {
+        let attr = Self::decode_raw(raw)?;
+        if attr.key == 0
+            || attr.value_or_next_key == 0
+            || !matches!(attr.flags, BPF_ANY | BPF_NOEXIST | BPF_EXIST)
+        {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(attr)
+    }
+
+    /// Decode and validate attributes for `BPF_MAP_DELETE_ELEM`.
+    pub fn decode_delete(raw: &[u8]) -> Result<Self, BpfError> {
+        let attr = Self::decode_raw(raw)?;
+        if attr.key == 0 || attr.value_or_next_key != 0 || attr.flags != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(attr)
+    }
+
+    /// Decode and validate attributes for `BPF_MAP_GET_NEXT_KEY`.
+    pub fn decode_get_next_key(raw: &[u8]) -> Result<Self, BpfError> {
+        let attr = Self::decode_raw(raw)?;
+        if attr.value_or_next_key == 0 || attr.flags != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(attr)
+    }
+
+    /// Encode this attribute into its 32-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_MAP_ELEM_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_MAP_ELEM_ATTR_SIZE_V1];
+        let fd = self.map_fd.to_le_bytes();
+        let k = self.key.to_le_bytes();
+        let v = self.value_or_next_key.to_le_bytes();
+        let f = self.flags.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = fd[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 8 {
+            out[8 + i] = k[i];
+            out[16 + i] = v[i];
+            out[24 + i] = f[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Decoded `BPF_PROG_LOAD` attribute prefix (`80` bytes).
+///
+/// Wire offsets match Linux `uapi/linux/bpf.h`:
+/// - `0..4`: `prog_type` (`u32`)
+/// - `4..8`: `insn_cnt` (`u32`)
+/// - `8..16`: `insns` (`u64` user pointer)
+/// - `16..24`: `license` (`u64` user pointer)
+/// - `24..28`: `log_level` (`u32`)
+/// - `28..32`: `log_size` (`u32`)
+/// - `32..40`: `log_buf` (`u64` user pointer)
+/// - `40..44`: `kern_version` (`u32`)
+/// - `44..48`: `prog_flags` (`u32`, must be `0` in v1)
+/// - `48..64`: `prog_name` (`[u8; 16]`)
+/// - `64..68`: `prog_ifindex` (`u32`, must be `0` in v1)
+/// - `68..72`: `expected_attach_type` (`u32`)
+/// - `72..76`: `attach_btf_id` (`u32`)
+/// - `76..80`: `attach_prog_fd` (`u32`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfProgLoadAttr {
+    /// Linux `enum bpf_prog_type` discriminant.
+    pub prog_type: u32,
+    /// Number of 8-byte eBPF instructions (`1..=MAX_BPF_PROG_INSNS`).
+    pub insn_cnt: u32,
+    /// Userspace pointer to instruction array.
+    pub insns: u64,
+    /// Userspace pointer to NUL-terminated license string (`0` if omitted).
+    pub license: u64,
+    /// Verifier log verbosity bitmask (must fit [`BPF_LOG_LEVEL_MASK`]).
+    pub log_level: u32,
+    /// Verifier log buffer length in bytes (`0` when `log_buf == 0`).
+    pub log_size: u32,
+    /// Userspace pointer to verifier log buffer (`0` when unused).
+    pub log_buf: u64,
+    /// Target kernel version hint.
+    pub kern_version: u32,
+    /// Program load flags (must be `0` in v1).
+    pub prog_flags: u32,
+    /// NUL-terminated program name (`BPF_OBJ_NAME_LEN` bytes).
+    pub prog_name: [u8; BPF_OBJ_NAME_LEN],
+    /// Optional network interface index (must be `0` in v1).
+    pub prog_ifindex: u32,
+    /// Expected attach type discriminant.
+    pub expected_attach_type: u32,
+    /// Optional attach BTF type ID.
+    pub attach_btf_id: u32,
+    /// Optional attach target program FD.
+    pub attach_prog_fd: u32,
+}
+
+impl BpfProgLoadAttr {
+    /// Decode and validate a `BPF_PROG_LOAD` attribute buffer.
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_PROG_LOAD_ATTR_SIZE_V1)?;
+        let prog_type = read_u32_le_zero_ext(prefix, 0);
+        let insn_cnt = read_u32_le_zero_ext(prefix, 4);
+        let insns = read_u64_le_zero_ext(prefix, 8);
+        let license = read_u64_le_zero_ext(prefix, 16);
+        let log_level = read_u32_le_zero_ext(prefix, 24);
+        let log_size = read_u32_le_zero_ext(prefix, 28);
+        let log_buf = read_u64_le_zero_ext(prefix, 32);
+        let kern_version = read_u32_le_zero_ext(prefix, 40);
+        let prog_flags = read_u32_le_zero_ext(prefix, 44);
+        let mut prog_name = [0u8; BPF_OBJ_NAME_LEN];
+        if prefix.len() > 48 {
+            let avail = prefix.len() - 48;
+            let take = if avail < BPF_OBJ_NAME_LEN {
+                avail
+            } else {
+                BPF_OBJ_NAME_LEN
+            };
+            prog_name[..take].copy_from_slice(&prefix[48..48 + take]);
+        }
+        let prog_ifindex = read_u32_le_zero_ext(prefix, 64);
+        let expected_attach_type = read_u32_le_zero_ext(prefix, 68);
+        let attach_btf_id = read_u32_le_zero_ext(prefix, 72);
+        let attach_prog_fd = read_u32_le_zero_ext(prefix, 76);
+
+        let attr = Self {
+            prog_type,
+            insn_cnt,
+            insns,
+            license,
+            log_level,
+            log_size,
+            log_buf,
+            kern_version,
+            prog_flags,
+            prog_name,
+            prog_ifindex,
+            expected_attach_type,
+            attach_btf_id,
+            attach_prog_fd,
+        };
+        attr.validate()?;
+        Ok(attr)
+    }
+
+    /// Validate v1 `BPF_PROG_LOAD` invariants.
+    pub const fn validate(&self) -> Result<(), BpfError> {
+        if self.insn_cnt == 0 || self.insn_cnt > MAX_BPF_PROG_INSNS || self.insns == 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        if self.prog_flags != 0 || self.prog_ifindex != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        if (self.log_level & !BPF_LOG_LEVEL_MASK) != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        if self.log_size > MAX_BPF_LOG_SIZE {
+            return Err(BpfError::InvalidArg);
+        }
+        if (self.log_buf == 0) != (self.log_size == 0) {
+            return Err(BpfError::InvalidArg);
+        }
+        if self.log_level != 0 && self.log_buf == 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(())
+    }
+
+    /// Encode this attribute into its 80-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_PROG_LOAD_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_PROG_LOAD_ATTR_SIZE_V1];
+        let pt = self.prog_type.to_le_bytes();
+        let ic = self.insn_cnt.to_le_bytes();
+        let ins = self.insns.to_le_bytes();
+        let lic = self.license.to_le_bytes();
+        let ll = self.log_level.to_le_bytes();
+        let ls = self.log_size.to_le_bytes();
+        let lb = self.log_buf.to_le_bytes();
+        let kv = self.kern_version.to_le_bytes();
+        let pf = self.prog_flags.to_le_bytes();
+        let pi = self.prog_ifindex.to_le_bytes();
+        let eat = self.expected_attach_type.to_le_bytes();
+        let btf = self.attach_btf_id.to_le_bytes();
+        let apf = self.attach_prog_fd.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = pt[i];
+            out[4 + i] = ic[i];
+            out[24 + i] = ll[i];
+            out[28 + i] = ls[i];
+            out[40 + i] = kv[i];
+            out[44 + i] = pf[i];
+            out[64 + i] = pi[i];
+            out[68 + i] = eat[i];
+            out[72 + i] = btf[i];
+            out[76 + i] = apf[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 8 {
+            out[8 + i] = ins[i];
+            out[16 + i] = lic[i];
+            out[32 + i] = lb[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < BPF_OBJ_NAME_LEN {
+            out[48 + i] = self.prog_name[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Decoded `BPF_TOKEN_CREATE` attribute prefix (`8` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfTokenCreateAttr {
+    /// Reserved flags (must be `0` in v1).
+    pub flags: u32,
+    /// `bpffs` mount or parent token file descriptor.
+    pub bpffs_fd: u32,
+}
+
+impl BpfTokenCreateAttr {
+    /// Decode and validate a `BPF_TOKEN_CREATE` attribute buffer.
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_TOKEN_CREATE_ATTR_SIZE_V1)?;
+        let flags = read_u32_le_zero_ext(prefix, 0);
+        let bpffs_fd = read_u32_le_zero_ext(prefix, 4);
+        if flags != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(Self { flags, bpffs_fd })
+    }
+
+    /// Encode this attribute into its 8-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_TOKEN_CREATE_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_TOKEN_CREATE_ATTR_SIZE_V1];
+        let f = self.flags.to_le_bytes();
+        let fd = self.bpffs_fd.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = f[i];
+            out[4 + i] = fd[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Decoded `BPF_LINK_CREATE` attribute prefix (`24` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfLinkCreateAttr {
+    /// Verified BPF program file descriptor.
+    pub prog_fd: u32,
+    /// Target object FD (or `ifindex` for net hooks).
+    pub target_fd: u32,
+    /// Linux `enum bpf_attach_type` discriminant.
+    pub attach_type: u32,
+    /// Link flags (must be `0` in v1).
+    pub flags: u32,
+    /// Optional target BTF type ID (`0` when unset).
+    pub target_btf_id: u32,
+}
+
+impl BpfLinkCreateAttr {
+    /// Decode and validate a `BPF_LINK_CREATE` attribute buffer.
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_LINK_CREATE_ATTR_SIZE_V1)?;
+        let prog_fd = read_u32_le_zero_ext(prefix, 0);
+        let target_fd = read_u32_le_zero_ext(prefix, 4);
+        let attach_type = read_u32_le_zero_ext(prefix, 8);
+        let flags = read_u32_le_zero_ext(prefix, 12);
+        let target_btf_id = read_u32_le_zero_ext(prefix, 16);
+        let pad = read_u32_le_zero_ext(prefix, 20);
+        if flags != 0 || pad != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(Self {
+            prog_fd,
+            target_fd,
+            attach_type,
+            flags,
+            target_btf_id,
+        })
+    }
+
+    /// Encode this attribute into its 24-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_LINK_CREATE_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_LINK_CREATE_ATTR_SIZE_V1];
+        let pf = self.prog_fd.to_le_bytes();
+        let tf = self.target_fd.to_le_bytes();
+        let at = self.attach_type.to_le_bytes();
+        let fl = self.flags.to_le_bytes();
+        let btf = self.target_btf_id.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = pf[i];
+            out[4 + i] = tf[i];
+            out[8 + i] = at[i];
+            out[12 + i] = fl[i];
+            out[16 + i] = btf[i];
+            i += 1;
+        }
+        out
     }
 }

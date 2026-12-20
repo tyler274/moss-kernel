@@ -17,8 +17,11 @@ use crate::stream::{
 };
 use crate::uapi::{
     BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_F_NO_PREALLOC, BPF_F_RDONLY_PROG,
-    BPF_F_WRONLY_PROG, BPF_NOEXIST, BPF_OBJ_NAME_LEN, BpfCmd, BpfCommonAttr, BpfError,
-    BpfMapCreateAttr, BpfMapType, BpfSyscallRequest, MAX_BPF_ATTR_SIZE, validate_extensible_attr,
+    BPF_F_WRONLY_PROG, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST,
+    BPF_OBJ_NAME_LEN, BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd,
+    BpfCommonAttr, BpfError, BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType,
+    BpfProgLoadAttr, BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, MAX_BPF_PROG_INSNS,
+    validate_extensible_attr,
 };
 
 fn mk_attr(
@@ -594,4 +597,184 @@ fn ringbuf_wraparound_and_saturation_accounting() {
     assert_eq!(rb.reserve(1), Err(BpfError::Again));
     assert_eq!(rb.dropped_count(), 1);
     assert_eq!(rb.consume().unwrap(), Some(vec![0xAA; 24]));
+}
+
+#[test]
+fn uapi_elem_prog_token_link_attr_roundtrip_and_validation() {
+    // 1. BpfMapElemAttr roundtrips & per-op contracts.
+    let elem = BpfMapElemAttr {
+        map_fd: 7,
+        key: 0x1000,
+        value_or_next_key: 0x2000,
+        flags: BPF_NOEXIST,
+    };
+    let elem_raw = elem.encode_le();
+    assert_eq!(elem_raw.len(), BPF_MAP_ELEM_ATTR_SIZE_V1);
+    assert_eq!(BpfMapElemAttr::decode_update(&elem_raw), Ok(elem));
+    assert_eq!(
+        BpfMapElemAttr::decode_lookup(&elem_raw),
+        Err(BpfError::InvalidArg)
+    );
+    assert_eq!(
+        BpfMapElemAttr::decode_delete(&elem_raw),
+        Err(BpfError::InvalidArg)
+    );
+    assert_eq!(
+        BpfMapElemAttr::decode_get_next_key(&elem_raw),
+        Err(BpfError::InvalidArg)
+    );
+
+    let lookup_attr = BpfMapElemAttr {
+        map_fd: 7,
+        key: 0x1000,
+        value_or_next_key: 0x2000,
+        flags: 0,
+    };
+    assert_eq!(
+        BpfMapElemAttr::decode_lookup(&lookup_attr.encode_le()),
+        Ok(lookup_attr)
+    );
+    let next_first = BpfMapElemAttr {
+        map_fd: 7,
+        key: 0,
+        value_or_next_key: 0x2000,
+        flags: 0,
+    };
+    assert_eq!(
+        BpfMapElemAttr::decode_get_next_key(&next_first.encode_le()),
+        Ok(next_first)
+    );
+    assert_eq!(
+        BpfMapElemAttr::decode_lookup(&next_first.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    let del_attr = BpfMapElemAttr {
+        map_fd: 7,
+        key: 0x1000,
+        value_or_next_key: 0,
+        flags: 0,
+    };
+    assert_eq!(
+        BpfMapElemAttr::decode_delete(&del_attr.encode_le()),
+        Ok(del_attr)
+    );
+    // Non-zero padding byte 4..8 rejected.
+    let mut bad_pad = lookup_attr.encode_le();
+    bad_pad[4] = 1;
+    assert_eq!(
+        BpfMapElemAttr::decode_lookup(&bad_pad),
+        Err(BpfError::InvalidArg)
+    );
+    // Extended zero tail accepted; non-zero tail rejected with -E2BIG.
+    let mut ext_elem = vec![0u8; BPF_MAP_ELEM_ATTR_SIZE_V1 + 8];
+    ext_elem[..BPF_MAP_ELEM_ATTR_SIZE_V1].copy_from_slice(&lookup_attr.encode_le());
+    assert_eq!(BpfMapElemAttr::decode_lookup(&ext_elem), Ok(lookup_attr));
+    ext_elem[BPF_MAP_ELEM_ATTR_SIZE_V1 + 3] = 0x42;
+    assert_eq!(
+        BpfMapElemAttr::decode_lookup(&ext_elem),
+        Err(BpfError::TooBig)
+    );
+
+    // 2. BpfProgLoadAttr roundtrip, bounds, and log buffer pairing.
+    let mut name = [0u8; BPF_OBJ_NAME_LEN];
+    name[..4].copy_from_slice(b"test");
+    let prog = BpfProgLoadAttr {
+        prog_type: 1,
+        insn_cnt: 4,
+        insns: 0x4000,
+        license: 0x5000,
+        log_level: 1,
+        log_size: 256,
+        log_buf: 0x6000,
+        kern_version: 0x0007_0200,
+        prog_flags: 0,
+        prog_name: name,
+        prog_ifindex: 0,
+        expected_attach_type: 2,
+        attach_btf_id: 9,
+        attach_prog_fd: 3,
+    };
+    let prog_raw = prog.encode_le();
+    assert_eq!(prog_raw.len(), BPF_PROG_LOAD_ATTR_SIZE_V1);
+    assert_eq!(BpfProgLoadAttr::decode(&prog_raw), Ok(prog));
+
+    let mut bad_prog = prog;
+    bad_prog.insn_cnt = 0;
+    assert_eq!(
+        BpfProgLoadAttr::decode(&bad_prog.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_prog = prog;
+    bad_prog.insn_cnt = MAX_BPF_PROG_INSNS + 1;
+    assert_eq!(
+        BpfProgLoadAttr::decode(&bad_prog.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_prog = prog;
+    bad_prog.log_buf = 0;
+    assert_eq!(
+        BpfProgLoadAttr::decode(&bad_prog.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_prog = prog;
+    bad_prog.prog_flags = 1;
+    assert_eq!(
+        BpfProgLoadAttr::decode(&bad_prog.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    // Extended non-zero tail rejected with -E2BIG.
+    let mut ext_prog = vec![0u8; BPF_PROG_LOAD_ATTR_SIZE_V1 + 16];
+    ext_prog[..BPF_PROG_LOAD_ATTR_SIZE_V1].copy_from_slice(&prog_raw);
+    assert_eq!(BpfProgLoadAttr::decode(&ext_prog), Ok(prog));
+    ext_prog[BPF_PROG_LOAD_ATTR_SIZE_V1] = 1;
+    assert_eq!(BpfProgLoadAttr::decode(&ext_prog), Err(BpfError::TooBig));
+
+    // 3. BpfTokenCreateAttr roundtrip & validation.
+    let tok = BpfTokenCreateAttr {
+        flags: 0,
+        bpffs_fd: 5,
+    };
+    let tok_raw = tok.encode_le();
+    assert_eq!(tok_raw.len(), BPF_TOKEN_CREATE_ATTR_SIZE_V1);
+    assert_eq!(BpfTokenCreateAttr::decode(&tok_raw), Ok(tok));
+    let mut bad_tok = tok_raw;
+    bad_tok[0] = 1;
+    assert_eq!(
+        BpfTokenCreateAttr::decode(&bad_tok),
+        Err(BpfError::InvalidArg)
+    );
+    let mut ext_tok = vec![0u8; BPF_TOKEN_CREATE_ATTR_SIZE_V1 + 4];
+    ext_tok[..BPF_TOKEN_CREATE_ATTR_SIZE_V1].copy_from_slice(&tok_raw);
+    assert_eq!(BpfTokenCreateAttr::decode(&ext_tok), Ok(tok));
+    ext_tok[BPF_TOKEN_CREATE_ATTR_SIZE_V1 + 3] = 0xFF;
+    assert_eq!(BpfTokenCreateAttr::decode(&ext_tok), Err(BpfError::TooBig));
+
+    // 4. BpfLinkCreateAttr roundtrip & validation.
+    let link = BpfLinkCreateAttr {
+        prog_fd: 8,
+        target_fd: 9,
+        attach_type: 12,
+        flags: 0,
+        target_btf_id: 42,
+    };
+    let link_raw = link.encode_le();
+    assert_eq!(link_raw.len(), BPF_LINK_CREATE_ATTR_SIZE_V1);
+    assert_eq!(BpfLinkCreateAttr::decode(&link_raw), Ok(link));
+    let mut bad_link = link_raw;
+    bad_link[12] = 2; // non-zero flags
+    assert_eq!(
+        BpfLinkCreateAttr::decode(&bad_link),
+        Err(BpfError::InvalidArg)
+    );
+    let mut bad_link_pad = link_raw;
+    bad_link_pad[20] = 1; // non-zero trailing pad
+    assert_eq!(
+        BpfLinkCreateAttr::decode(&bad_link_pad),
+        Err(BpfError::InvalidArg)
+    );
+    let mut ext_link = vec![0u8; BPF_LINK_CREATE_ATTR_SIZE_V1 + 8];
+    ext_link[..BPF_LINK_CREATE_ATTR_SIZE_V1].copy_from_slice(&link_raw);
+    assert_eq!(BpfLinkCreateAttr::decode(&ext_link), Ok(link));
+    ext_link[BPF_LINK_CREATE_ATTR_SIZE_V1] = 7;
+    assert_eq!(BpfLinkCreateAttr::decode(&ext_link), Err(BpfError::TooBig));
 }

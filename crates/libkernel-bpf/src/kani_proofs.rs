@@ -16,7 +16,13 @@ use crate::pcc::{
     validate_cert_envelope, validate_cert_wire_header, verify_digest_binding,
 };
 use crate::tnum::{RegBounds, Tnum};
-use crate::uapi::{BPF_COMMON_ATTR_SIZE_V1, BpfCommonAttr, BpfError, validate_extensible_attr};
+use crate::uapi::{
+    BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_LOG_LEVEL_MASK,
+    BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST, BPF_PROG_LOAD_ATTR_SIZE_V1,
+    BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError, BpfLinkCreateAttr, BpfMapElemAttr,
+    BpfProgLoadAttr, BpfTokenCreateAttr, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS,
+    validate_extensible_attr,
+};
 use crate::verifier::consume_timed_may_goto_budget;
 
 #[kani::proof]
@@ -614,4 +620,159 @@ fn kani_pcc_reg_fact_well_formed_and_subsumption_sound() {
     assert!(!non_null_arena.subsumes(&nullable_arena));
     assert!(nullable_arena.subsumes(&non_null_arena));
     assert!(PccRegFact::not_init().subsumes(&nullable_arena));
+}
+
+#[kani::proof]
+fn kani_map_elem_attr_extensible_and_pad_rejection() {
+    let mut buf = [0u8; BPF_MAP_ELEM_ATTR_SIZE_V1 + 8];
+    let map_fd: u32 = kani::any();
+    let pad: u32 = kani::any();
+    let key: u64 = kani::any();
+    let val: u64 = kani::any();
+    let flags: u64 = kani::any();
+    let tail_idx: usize = kani::any();
+    let tail_byte: u8 = kani::any();
+    if tail_idx >= 8 {
+        return;
+    }
+    buf[0..4].copy_from_slice(&map_fd.to_le_bytes());
+    buf[4..8].copy_from_slice(&pad.to_le_bytes());
+    buf[8..16].copy_from_slice(&key.to_le_bytes());
+    buf[16..24].copy_from_slice(&val.to_le_bytes());
+    buf[24..32].copy_from_slice(&flags.to_le_bytes());
+    buf[BPF_MAP_ELEM_ATTR_SIZE_V1 + tail_idx] = tail_byte;
+
+    let res = BpfMapElemAttr::decode_update(&buf);
+    if tail_byte != 0 {
+        assert_eq!(res, Err(BpfError::TooBig));
+    } else if pad != 0
+        || key == 0
+        || val == 0
+        || !matches!(flags, BPF_ANY | BPF_NOEXIST | BPF_EXIST)
+    {
+        assert_eq!(res, Err(BpfError::InvalidArg));
+    } else {
+        let decoded = res.unwrap();
+        assert_eq!(decoded.map_fd, map_fd);
+        assert_eq!(decoded.key, key);
+        assert_eq!(decoded.value_or_next_key, val);
+        assert_eq!(decoded.flags, flags);
+    }
+}
+
+#[kani::proof]
+fn kani_prog_load_attr_bounds_and_log_pairing() {
+    let insn_cnt: u32 = kani::any();
+    let insns: u64 = kani::any();
+    let log_level: u32 = kani::any();
+    let log_size: u32 = kani::any();
+    let log_buf: u64 = kani::any();
+    let prog_flags: u32 = kani::any();
+    let prog_ifindex: u32 = kani::any();
+
+    let attr = BpfProgLoadAttr {
+        prog_type: 0,
+        insn_cnt,
+        insns,
+        license: 0,
+        log_level,
+        log_size,
+        log_buf,
+        kern_version: 0,
+        prog_flags,
+        prog_name: [0u8; 16],
+        prog_ifindex,
+        expected_attach_type: 0,
+        attach_btf_id: 0,
+        attach_prog_fd: 0,
+    };
+    match attr.validate() {
+        Ok(()) => {
+            assert!(insn_cnt > 0 && insn_cnt <= MAX_BPF_PROG_INSNS);
+            assert!(insns != 0);
+            assert_eq!(prog_flags, 0);
+            assert_eq!(prog_ifindex, 0);
+            assert_eq!(log_level & !BPF_LOG_LEVEL_MASK, 0);
+            assert!(log_size <= MAX_BPF_LOG_SIZE);
+            assert_eq!(log_buf == 0, log_size == 0);
+            assert!(log_level == 0 || log_buf != 0);
+        }
+        Err(BpfError::InvalidArg) => {
+            assert!(
+                insn_cnt == 0
+                    || insn_cnt > MAX_BPF_PROG_INSNS
+                    || insns == 0
+                    || prog_flags != 0
+                    || prog_ifindex != 0
+                    || (log_level & !BPF_LOG_LEVEL_MASK) != 0
+                    || log_size > MAX_BPF_LOG_SIZE
+                    || (log_buf == 0) != (log_size == 0)
+                    || (log_level != 0 && log_buf == 0)
+            );
+        }
+        Err(_) => panic!("unexpected error from BpfProgLoadAttr::validate"),
+    }
+    let _ = BPF_PROG_LOAD_ATTR_SIZE_V1;
+}
+
+#[kani::proof]
+fn kani_token_create_attr_flags_and_tail_rejection() {
+    let mut buf = [0u8; BPF_TOKEN_CREATE_ATTR_SIZE_V1 + 4];
+    let flags: u32 = kani::any();
+    let bpffs_fd: u32 = kani::any();
+    let tail_idx: usize = kani::any();
+    let tail_byte: u8 = kani::any();
+    if tail_idx >= 4 {
+        return;
+    }
+    buf[0..4].copy_from_slice(&flags.to_le_bytes());
+    buf[4..8].copy_from_slice(&bpffs_fd.to_le_bytes());
+    buf[BPF_TOKEN_CREATE_ATTR_SIZE_V1 + tail_idx] = tail_byte;
+
+    let res = BpfTokenCreateAttr::decode(&buf);
+    if tail_byte != 0 {
+        assert_eq!(res, Err(BpfError::TooBig));
+    } else if flags != 0 {
+        assert_eq!(res, Err(BpfError::InvalidArg));
+    } else {
+        let decoded = res.unwrap();
+        assert_eq!(decoded.flags, 0);
+        assert_eq!(decoded.bpffs_fd, bpffs_fd);
+    }
+}
+
+#[kani::proof]
+fn kani_link_create_attr_flags_and_tail_rejection() {
+    let mut buf = [0u8; BPF_LINK_CREATE_ATTR_SIZE_V1 + 4];
+    let prog_fd: u32 = kani::any();
+    let target_fd: u32 = kani::any();
+    let attach_type: u32 = kani::any();
+    let flags: u32 = kani::any();
+    let target_btf_id: u32 = kani::any();
+    let pad: u32 = kani::any();
+    let tail_idx: usize = kani::any();
+    let tail_byte: u8 = kani::any();
+    if tail_idx >= 4 {
+        return;
+    }
+    buf[0..4].copy_from_slice(&prog_fd.to_le_bytes());
+    buf[4..8].copy_from_slice(&target_fd.to_le_bytes());
+    buf[8..12].copy_from_slice(&attach_type.to_le_bytes());
+    buf[12..16].copy_from_slice(&flags.to_le_bytes());
+    buf[16..20].copy_from_slice(&target_btf_id.to_le_bytes());
+    buf[20..24].copy_from_slice(&pad.to_le_bytes());
+    buf[BPF_LINK_CREATE_ATTR_SIZE_V1 + tail_idx] = tail_byte;
+
+    let res = BpfLinkCreateAttr::decode(&buf);
+    if tail_byte != 0 {
+        assert_eq!(res, Err(BpfError::TooBig));
+    } else if flags != 0 || pad != 0 {
+        assert_eq!(res, Err(BpfError::InvalidArg));
+    } else {
+        let decoded = res.unwrap();
+        assert_eq!(decoded.prog_fd, prog_fd);
+        assert_eq!(decoded.target_fd, target_fd);
+        assert_eq!(decoded.attach_type, attach_type);
+        assert_eq!(decoded.target_btf_id, target_btf_id);
+    }
 }

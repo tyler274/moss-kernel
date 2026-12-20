@@ -11,15 +11,18 @@ use libkernel_bpf::isa::{
     BpfInsn, NUM_REGS,
 };
 use libkernel_bpf::{
-    ArenaMap, BPF_ANY, BpfError, BpfHookProfile, BpfMap, BpfMapCreateAttr, BpfMapType, BpfQuota,
-    BpfStream, BpfStreamId, HidFixupRule, HidRewriteTarget, HookError, MAX_HID_REPORT_LEN,
-    MAX_XATTR_NAME_LEN, PCC_MAGIC, PCC_VERSION, PccCertificate, PccConfig, PccError,
-    PccInsnAnnotation, PccLoopWitness, PccRegFact, PccRegKind, QuotaAccount, RcuEpoch,
-    RcuRetiredList, RegBounds, SchBpfQueue, SkbToken, SockLsmHook, SockPolicyDecision,
-    SockXattrCtx, SockXattrStore, SystemdSockPolicy, TraceHookKind, VerifierConfig,
-    VerifyErrorKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup, apply_hid_fixups,
-    bpf_sock_read_xattr, check_pcc_certificate, check_pcc_certificate_with_config,
-    emit_pcc_certificate_for_linear_prog, evaluate_systemd_sock_policy, sha256_program, verify,
+    ArenaMap, BPF_ANY, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1,
+    BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError,
+    BpfHookProfile, BpfLinkCreateAttr, BpfMap, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType,
+    BpfProgLoadAttr, BpfQuota, BpfStream, BpfStreamId, BpfTokenCreateAttr, HidFixupRule,
+    HidRewriteTarget, HookError, MAX_BPF_PROG_INSNS, MAX_HID_REPORT_LEN, MAX_XATTR_NAME_LEN,
+    PCC_MAGIC, PCC_VERSION, PccCertificate, PccConfig, PccError, PccInsnAnnotation, PccLoopWitness,
+    PccRegFact, PccRegKind, QuotaAccount, RcuEpoch, RcuRetiredList, RegBounds, SchBpfQueue,
+    SkbToken, SockLsmHook, SockPolicyDecision, SockXattrCtx, SockXattrStore, SystemdSockPolicy,
+    TraceHookKind, VerifierConfig, VerifyErrorKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup,
+    apply_hid_fixups, bpf_sock_read_xattr, check_pcc_certificate,
+    check_pcc_certificate_with_config, emit_pcc_certificate_for_linear_prog,
+    evaluate_systemd_sock_policy, sha256_program, verify,
 };
 
 // ---------------------------------------------------------------------------
@@ -797,4 +800,137 @@ fn pcc_vs_full_verifier_latency_comparison() {
             }
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Live sys_bpf(2) UAPI Extensibility, Padding & Hostile Payload Probes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redteam_sys_bpf_uapi_extensible_tail_and_boundary_probes() {
+    // Unknown tail bytes on every v1 attr struct must fail closed with -E2BIG.
+    let mut elem_ext = vec![0u8; BPF_MAP_ELEM_ATTR_SIZE_V1 + 8];
+    elem_ext[..BPF_MAP_ELEM_ATTR_SIZE_V1].copy_from_slice(
+        &BpfMapElemAttr {
+            map_fd: 3,
+            key: 0x1000,
+            value_or_next_key: 0x2000,
+            flags: BPF_ANY,
+        }
+        .encode_le(),
+    );
+    elem_ext[BPF_MAP_ELEM_ATTR_SIZE_V1 + 7] = 1;
+    assert_eq!(
+        BpfMapElemAttr::decode_update(&elem_ext),
+        Err(BpfError::TooBig)
+    );
+    assert_eq!(
+        BpfMapElemAttr::decode_lookup(&elem_ext),
+        Err(BpfError::TooBig)
+    );
+
+    // Unknown update flag bit rejected with -EINVAL.
+    let bad_flag = BpfMapElemAttr {
+        map_fd: 3,
+        key: 0x1000,
+        value_or_next_key: 0x2000,
+        flags: 1 << 5,
+    };
+    assert_eq!(
+        BpfMapElemAttr::decode_update(&bad_flag.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+
+    // DELETE_ELEM with non-zero value pointer rejected with -EINVAL.
+    let bad_del = BpfMapElemAttr {
+        map_fd: 3,
+        key: 0x1000,
+        value_or_next_key: 0xDEAD,
+        flags: 0,
+    };
+    assert_eq!(
+        BpfMapElemAttr::decode_delete(&bad_del.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+
+    // PROG_LOAD oversized insn_cnt, null insns ptr, log_buf mismatch, and non-zero tail.
+    let mut prog_ext = vec![0u8; BPF_PROG_LOAD_ATTR_SIZE_V1 + 8];
+    let base_prog = BpfProgLoadAttr {
+        prog_type: 1,
+        insn_cnt: MAX_BPF_PROG_INSNS,
+        insns: 0x4000,
+        license: 0,
+        log_level: 0,
+        log_size: 0,
+        log_buf: 0,
+        kern_version: 0,
+        prog_flags: 0,
+        prog_name: [0u8; libkernel_bpf::BPF_OBJ_NAME_LEN],
+        prog_ifindex: 0,
+        expected_attach_type: 0,
+        attach_btf_id: 0,
+        attach_prog_fd: 0,
+    };
+    prog_ext[..BPF_PROG_LOAD_ATTR_SIZE_V1].copy_from_slice(&base_prog.encode_le());
+    assert_eq!(BpfProgLoadAttr::decode(&prog_ext), Ok(base_prog));
+    prog_ext[BPF_PROG_LOAD_ATTR_SIZE_V1] = 0x80;
+    assert_eq!(BpfProgLoadAttr::decode(&prog_ext), Err(BpfError::TooBig));
+
+    let mut null_insns = base_prog;
+    null_insns.insns = 0;
+    assert_eq!(
+        BpfProgLoadAttr::decode(&null_insns.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    let mut huge_cnt = base_prog;
+    huge_cnt.insn_cnt = MAX_BPF_PROG_INSNS + 1;
+    assert_eq!(
+        BpfProgLoadAttr::decode(&huge_cnt.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    let mut dangling_log_size = base_prog;
+    dangling_log_size.log_size = 64;
+    assert_eq!(
+        BpfProgLoadAttr::decode(&dangling_log_size.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+
+    // TOKEN_CREATE & LINK_CREATE reject reserved bits and non-zero extension tails.
+    let mut tok_ext = vec![0u8; BPF_TOKEN_CREATE_ATTR_SIZE_V1 + 4];
+    tok_ext[..BPF_TOKEN_CREATE_ATTR_SIZE_V1].copy_from_slice(
+        &BpfTokenCreateAttr {
+            flags: 0,
+            bpffs_fd: 4,
+        }
+        .encode_le(),
+    );
+    tok_ext[BPF_TOKEN_CREATE_ATTR_SIZE_V1] = 1;
+    assert_eq!(BpfTokenCreateAttr::decode(&tok_ext), Err(BpfError::TooBig));
+
+    let mut link_ext = vec![0u8; BPF_LINK_CREATE_ATTR_SIZE_V1 + 4];
+    link_ext[..BPF_LINK_CREATE_ATTR_SIZE_V1].copy_from_slice(
+        &BpfLinkCreateAttr {
+            prog_fd: 4,
+            target_fd: 5,
+            attach_type: 1,
+            flags: 0,
+            target_btf_id: 0,
+        }
+        .encode_le(),
+    );
+    link_ext[BPF_LINK_CREATE_ATTR_SIZE_V1 + 2] = 0xAA;
+    assert_eq!(BpfLinkCreateAttr::decode(&link_ext), Err(BpfError::TooBig));
+
+    // Linux 7.2 common_attrs rejects non-zero log_true_size on syscall entry.
+    let bad_common = BpfCommonAttr {
+        log_buf: 0,
+        log_size: 0,
+        log_level: 0,
+        log_true_size: 1,
+        flags: 0,
+    };
+    assert_eq!(
+        BpfCommonAttr::decode(&bad_common.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
 }

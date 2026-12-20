@@ -84,9 +84,12 @@ pub use stream::{
 pub use tnum::{RegBounds, Tnum};
 pub use uapi::{
     BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_F_MMAPABLE, BPF_F_NO_PREALLOC,
-    BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG, BPF_MAP_CREATE_ATTR_SIZE_V1, BPF_NOEXIST,
-    BPF_OBJ_NAME_LEN, BpfCmd, BpfCommonAttr, BpfError, BpfMapCreateAttr, BpfMapType,
-    BpfSyscallRequest, MAX_BPF_ATTR_SIZE, MAX_BPF_LOG_SIZE, validate_extensible_attr,
+    BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG, BPF_LINK_CREATE_ATTR_SIZE_V1,
+    BPF_MAP_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST, BPF_OBJ_NAME_LEN,
+    BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd, BpfCommonAttr, BpfError,
+    BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType, BpfProgLoadAttr,
+    BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS,
+    validate_extensible_attr,
 };
 pub use verifier::{
     HeldResource, KfuncArgKind, KfuncFlags, KfuncMeta, RegSnapshot, RegType, ResourceKind,

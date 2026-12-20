@@ -1,3 +1,4 @@
+pub mod bpf;
 pub mod cpu_id;
 pub mod getcpu;
 pub mod hostname;
