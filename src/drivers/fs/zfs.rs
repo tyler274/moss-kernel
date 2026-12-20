@@ -657,7 +657,16 @@ fn handle_dataset_rename(
     if rw.writer.is_none() {
         return (ReplyStatus::ReadOnly, 0, 0, 0);
     }
-    if !is_snapshot && rw.writer.as_ref().is_some_and(|w| w.dataset_name() == src) {
+    // Reject renaming a currently mounted dataset or any ancestor of it (which would orphan `rw.writer`).
+    if !is_snapshot
+        && rw.writer.as_ref().is_some_and(|w| {
+            let cur = w.dataset_name();
+            cur == src
+                || cur
+                    .strip_prefix(src)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    {
         return (ReplyStatus::Busy, 0, 0, 0);
     }
     if m.flush_locked(&mut rw).is_err() {
