@@ -17,6 +17,10 @@
 //! - [`typed_frame`] — page-aligned, zeroed single frames typed as a `Pod` value.
 //! - [`extable`] — x86_64 Ring-0 loads that report `#PF`/`#GP` as `None`
 //!   through the `.__moss_ex_table` exception-fixup section.
+//! - [`uaccess`] — pure-safe userspace range validation and trait-based
+//!   sequential slice reader/writer over a mockable copy backend.
+//! - [`fpu_simd`] — non-`Send`/`!Sync` RAII kernel FPU/SIMD section guard and
+//!   [`simd_dispatch!`] macro requiring a scalar reference twin.
 //!
 //! Every `unsafe` block in this crate carries a `SAFETY:` comment, enforced by
 //! `clippy::undocumented_unsafe_blocks` and `scripts/tcb-unsafe-audit.sh`.
@@ -37,6 +41,8 @@ pub mod dma;
 pub mod dma_typed;
 #[cfg(target_arch = "x86_64")]
 pub mod extable;
+pub mod fpu_simd;
 pub mod mmio;
 pub mod typed_frame;
 pub mod typed_io;
+pub mod uaccess;
