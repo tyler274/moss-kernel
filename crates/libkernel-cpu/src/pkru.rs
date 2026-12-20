@@ -260,12 +260,16 @@ pub const SECRET_PROT_EXEC: u64 = 4;
 pub const SECRET_MAP_SHARED: u64 = 0x0001;
 /// Linux `MAP_STACK` flag rejected for `memfd_secret(2)` mappings.
 pub const SECRET_MAP_STACK: u64 = 0x20000;
+/// Maximum backing size allowed by `MemfdSecret::truncate` (64 MiB).
+pub const MEMFD_SECRET_MAX_SIZE: usize = 64 * 1024 * 1024;
 
 /// Errors returned by `memfd_secret(2)` policy enforcement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecretMappingError {
     /// Unknown flag bits passed to `memfd_secret(2)`.
     InvalidFlags,
+    /// `ftruncate(2)` requested a size exceeding [`MEMFD_SECRET_MAX_SIZE`].
+    SizeLimitExceeded,
     /// `MAP_SHARED` requested on secret memory.
     SharedMappingForbidden,
     /// `PROT_EXEC` requested on secret memory.
@@ -337,6 +341,15 @@ impl SecretPagePolicy {
             return Err(SecretMappingError::InvalidFlags);
         }
         Ok((flags & MFD_SECRET_CLOEXEC) != 0)
+    }
+
+    /// Validates a `ftruncate(2)` length against [`MEMFD_SECRET_MAX_SIZE`].
+    #[inline]
+    pub const fn validate_truncate(self, new_size: usize) -> Result<(), SecretMappingError> {
+        if new_size > MEMFD_SECRET_MAX_SIZE {
+            return Err(SecretMappingError::SizeLimitExceeded);
+        }
+        Ok(())
     }
 
     /// Validates an `mmap(2)` request targeting a `memfd_secret(2)` descriptor.
@@ -492,6 +505,12 @@ mod tests {
         );
 
         let pol = SecretPagePolicy::for_secret(2, true).unwrap();
+        assert_eq!(pol.validate_truncate(0), Ok(()));
+        assert_eq!(pol.validate_truncate(MEMFD_SECRET_MAX_SIZE), Ok(()));
+        assert_eq!(
+            pol.validate_truncate(MEMFD_SECRET_MAX_SIZE + 1),
+            Err(SecretMappingError::SizeLimitExceeded)
+        );
         assert_eq!(pol.validate_mmap(3, 0x0002), Ok(()));
         assert_eq!(
             pol.validate_mmap(3, SECRET_MAP_SHARED),
@@ -633,6 +652,15 @@ mod kani_proofs {
                     Err(SecretMappingError::UffdForbidden)
                 );
                 assert_eq!(pol.check_mprotect(prot), Err(SecretMappingError::Sealed));
+
+                let trunc_size: usize = kani::any();
+                match pol.validate_truncate(trunc_size) {
+                    Ok(()) => assert!(trunc_size <= MEMFD_SECRET_MAX_SIZE),
+                    Err(SecretMappingError::SizeLimitExceeded) => {
+                        assert!(trunc_size > MEMFD_SECRET_MAX_SIZE);
+                    }
+                    Err(_) => unreachable!(),
+                }
 
                 let mmap_res = pol.validate_mmap(prot, flags);
                 if (flags & SECRET_MAP_SHARED) != 0 {

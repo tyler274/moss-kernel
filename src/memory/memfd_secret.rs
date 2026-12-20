@@ -36,7 +36,9 @@ static NEXT_SECRET_INO: AtomicU64 = AtomicU64::new(1);
 /// Maps a [`SecretMappingError`] into the matching [`KernelError`].
 pub fn map_secret_err(err: SecretMappingError) -> KernelError {
     match err {
-        SecretMappingError::InvalidFlags => KernelError::InvalidValue,
+        SecretMappingError::InvalidFlags | SecretMappingError::SizeLimitExceeded => {
+            KernelError::InvalidValue
+        }
         SecretMappingError::SharedMappingForbidden
         | SecretMappingError::ExecForbidden
         | SecretMappingError::StackMappingForbidden
@@ -162,6 +164,9 @@ impl FileOps for MemfdSecret {
     }
 
     async fn truncate(&mut self, _ctx: &FileCtx, new_size: usize) -> Result<()> {
+        self._policy
+            .validate_truncate(new_size)
+            .map_err(map_secret_err)?;
         let cur_size = self.size.load(Ordering::Acquire);
         if new_size < cur_size {
             self.scrub_range(new_size, cur_size);
@@ -183,8 +188,7 @@ impl FileOps for MemfdSecret {
     }
 }
 
-/// Handles `memfd_secret(2)` (Linux x86_64 syscall `447`).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+/// Handles `memfd_secret(2)` (Linux syscall `447` / `0x1bf` on x86_64 & aarch64).
 pub fn sys_memfd_secret(ctx: &ProcessCtx, flags: u32) -> Result<usize> {
     let cloexec = SecretPagePolicy::validate_create_flags(flags).map_err(map_secret_err)?;
     let policy = SecretPagePolicy::sealed_non_swappable();
