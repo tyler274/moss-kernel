@@ -8,8 +8,12 @@
 //!
 //! - [`dma`] — physically contiguous, zeroed DMA buffers backed by the buddy
 //!   frame allocator and reached through the kernel direct map.
+//! - [`dma_typed`] — typestate DMA ownership wrappers and descriptor-ring
+//!   index/ownership tracking.
 //! - [`mmio`] — bounds- and alignment-checked windows of memory-mapped device
 //!   registers.
+//! - [`typed_io`] — compile-time permission- and bounds-checked register, MSR,
+//!   port I/O, and counter abstractions.
 //! - [`extable`] — x86_64 Ring-0 loads that report `#PF`/`#GP` as `None`
 //!   through the `.__moss_ex_table` exception-fixup section.
 //!
@@ -23,7 +27,14 @@
 
 extern crate alloc;
 
+#[doc(hidden)]
+pub use libkernel_core as __core;
+#[doc(hidden)]
+pub use paste as __paste;
+
 pub mod dma;
+pub mod dma_typed;
 #[cfg(target_arch = "x86_64")]
 pub mod extable;
 pub mod mmio;
+pub mod typed_io;
