@@ -175,6 +175,34 @@ const _: () = {
     assert!(offset_of!(X86_64ExceptionFrame, cs) == 18 * 8);
 };
 
+#[inline]
+#[deny(clippy::undocumented_unsafe_blocks)]
+fn save_fpu_state(fpu: &mut XSaveArea) {
+    cpu_ops::prepare_fpu_save_buffer(&mut fpu.bytes);
+    // SAFETY: `XSaveArea` is `#[repr(C, align(64))]` and sized to `MAX_XSAVE_SIZE`.
+    unsafe {
+        cpu_ops::save_fpu(fpu.bytes.as_mut_ptr());
+    }
+}
+
+#[inline]
+#[deny(clippy::undocumented_unsafe_blocks)]
+fn restore_fpu_state(fpu: &XSaveArea) {
+    // SAFETY: `XSaveArea` is `#[repr(C, align(64))]`, sized to `MAX_XSAVE_SIZE`,
+    // and holds kernel-saved or sanitized XSAVE/FXSAVE state.
+    unsafe {
+        cpu_ops::restore_fpu(fpu.bytes.as_ptr());
+    }
+}
+
+#[inline]
+fn finish_user_trap(frame: &mut X86_64ExceptionFrame, user_state: &X86_64ExceptionState) {
+    cpu_ops::write_fs_base(user_state.fs_base);
+    restore_fpu_state(&user_state.fpu);
+    frame.apply_user_state(user_state);
+    tlb::prepare_return_to_userspace();
+}
+
 impl X86_64ExceptionFrame {
     fn to_user_state(&self, fs_base: u64) -> X86_64ExceptionState {
         let mut state = X86_64ExceptionState {
@@ -205,10 +233,7 @@ impl X86_64ExceptionFrame {
                 bytes: [0u8; libkernel::cpu_features::MAX_XSAVE_SIZE],
             },
         };
-        cpu_ops::prepare_fpu_save_buffer(&mut state.fpu.bytes);
-        unsafe {
-            cpu_ops::save_fpu(state.fpu.bytes.as_mut_ptr());
-        }
+        save_fpu_state(&mut state.fpu);
         state
     }
 
@@ -244,8 +269,10 @@ pub fn breakpoint_hits() -> usize {
 }
 
 #[inline]
+#[deny(clippy::undocumented_unsafe_blocks)]
 fn read_cr2() -> u64 {
     let cr2: u64;
+    // SAFETY: Ring-0 kernel context; reading `CR2` has no side effects.
     unsafe {
         asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
@@ -253,8 +280,10 @@ fn read_cr2() -> u64 {
 }
 
 #[inline]
+#[deny(clippy::undocumented_unsafe_blocks)]
 fn read_cr3() -> u64 {
     let cr3: u64;
+    // SAFETY: Ring-0 kernel context; reading `CR3` has no side effects.
     unsafe {
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
     }
@@ -266,10 +295,13 @@ fn read_cr3() -> u64 {
 /// # Safety
 /// `frame` must contain valid Ring-3 `cs`/`ss`/`rip`/`rsp`/`rflags` and the
 /// target user address space must already be loaded in `CR3`.
+#[deny(clippy::undocumented_unsafe_blocks)]
 pub unsafe fn enter_userspace(frame: *mut X86_64ExceptionState) -> ! {
+    // SAFETY: Caller guarantees `frame` points to a valid initialized
+    // `X86_64ExceptionState` with Ring-3 selectors and active user `CR3`.
     unsafe {
         cpu_ops::write_fs_base((*frame).fs_base);
-        cpu_ops::restore_fpu((*frame).fpu.bytes.as_ptr());
+        restore_fpu_state(&(*frame).fpu);
         tlb::prepare_return_to_userspace();
         __x86_64_enter_userspace(frame)
     }
@@ -280,32 +312,36 @@ pub unsafe fn enter_userspace(frame: *mut X86_64ExceptionState) -> ! {
 /// Returns `1` if the assembly stub may use the fast `sysretq` path, or `0` to
 /// return via `iretq` (e.g. after signals, `fork`, `execve`, or preemption).
 #[unsafe(no_mangle)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 extern "C" fn x86_64_syscall_handler(frame_ptr: *mut X86_64ExceptionState) -> u64 {
     tlb::enter_kernel();
 
     // Capture the user's current `IA32_FS_BASE` and x87/SSE state into the saved frame.
     let fs_base = cpu_ops::read_fs_base();
+    // SAFETY: `stubs.S` passes a valid, uniquely owned, 64-byte-aligned
+    // `X86_64ExceptionState` on the current task's kernel stack.
     unsafe {
         (*frame_ptr).fs_base = fs_base;
         (*frame_ptr)._fpu_pad = [0; 2];
-        cpu_ops::prepare_fpu_save_buffer(&mut (*frame_ptr).fpu.bytes);
-        cpu_ops::save_fpu((*frame_ptr).fpu.bytes.as_mut_ptr());
+        save_fpu_state(&mut (*frame_ptr).fpu);
     }
 
     // SAFETY: Entered from Ring 3; no in-flight kernel work can concurrently access `OwnedTask`.
     let mut ctx = unsafe { ProcessCtx::from_current() };
     ctx.task_mut().ctx.save_user_ctx(frame_ptr);
 
+    // SAFETY: `ctx2` is polled only after `dispatch_userspace_task`, once `ctx`
+    // has been moved into `handle_syscall`.
     let mut ctx2 = unsafe { ctx.clone() };
     spawn_kernel_work(&mut ctx2, syscall::handle_syscall(ctx));
 
     dispatch_userspace_task(frame_ptr);
 
+    // SAFETY: `dispatch_userspace_task` has completed and dropped any mutable
+    // access to `*frame_ptr`; reading the updated frame here does not alias.
     let frame = unsafe { &*frame_ptr };
     cpu_ops::write_fs_base(frame.fs_base);
-    unsafe {
-        cpu_ops::restore_fpu(frame.fpu.bytes.as_ptr());
-    }
+    restore_fpu_state(&frame.fpu);
 
     // Use fast `sysretq` only when all Intel/AMD safety preconditions hold:
     // canonical lower-half user RIP, standard user CS/SS, no TF, and RCX/R11 match RIP/RFLAGS.
@@ -346,6 +382,7 @@ fn exception_name(vector: u64) -> &'static str {
 
 /// Rust CPU exception and hardware IRQ dispatcher invoked by `stubs.S`.
 #[unsafe(no_mangle)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
     // Fast lock-free cross-CPU TLB shootdown IPI: handle directly without
     // touching scheduler state, locks, or `in_kernel`.
@@ -364,18 +401,14 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
     if frame.vector >= 32 {
         if from_user {
             let mut user_state = frame.to_user_state(cpu_ops::read_fs_base());
+            // SAFETY: Entered from Ring 3; no concurrent kernel work owns `OwnedTask`.
             let mut ctx = unsafe { ProcessCtx::from_current() };
             ctx.task_mut().ctx.save_user_ctx(&raw const user_state);
 
             apic::dispatch_irq(frame.vector as u8);
 
             dispatch_userspace_task(&raw mut user_state);
-            cpu_ops::write_fs_base(user_state.fs_base);
-            unsafe {
-                cpu_ops::restore_fpu(user_state.fpu.bytes.as_ptr());
-            }
-            frame.apply_user_state(&user_state);
-            tlb::prepare_return_to_userspace();
+            finish_user_trap(frame, &user_state);
         } else {
             apic::dispatch_irq(frame.vector as u8);
         }
@@ -387,18 +420,14 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
         let fault_addr = VA::from_value(read_cr2() as usize);
         if from_user {
             let mut user_state = frame.to_user_state(cpu_ops::read_fs_base());
+            // SAFETY: Entered from Ring 3; no concurrent kernel work owns `OwnedTask`.
             let mut ctx = unsafe { ProcessCtx::from_current() };
             ctx.task_mut().ctx.save_user_ctx(&raw const user_state);
 
             handle_user_page_fault(&mut ctx, fault_addr, frame.error_code);
 
             dispatch_userspace_task(&raw mut user_state);
-            cpu_ops::write_fs_base(user_state.fs_base);
-            unsafe {
-                cpu_ops::restore_fpu(user_state.fpu.bytes.as_ptr());
-            }
-            frame.apply_user_state(&user_state);
-            tlb::prepare_return_to_userspace();
+            finish_user_trap(frame, &user_state);
             return;
         } else if try_handle_kernel_uaccess_pf(fault_addr, frame.error_code, frame)
             || ex_table::fixup_exception(frame)
@@ -433,6 +462,7 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
             _ => SigId::SIGSEGV,
         };
         let mut user_state = frame.to_user_state(cpu_ops::read_fs_base());
+        // SAFETY: Entered from Ring 3; no concurrent kernel work owns `OwnedTask`.
         let mut ctx = unsafe { ProcessCtx::from_current() };
         if ctx.task().process.tgid.is_init() || debug::debug_faults_enabled() {
             log::warn!(
@@ -477,12 +507,7 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
         }
 
         dispatch_userspace_task(&raw mut user_state);
-        cpu_ops::write_fs_base(user_state.fs_base);
-        unsafe {
-            cpu_ops::restore_fpu(user_state.fpu.bytes.as_ptr());
-        }
-        frame.apply_user_state(&user_state);
-        tlb::prepare_return_to_userspace();
+        finish_user_trap(frame, &user_state);
         return;
     }
 
@@ -519,13 +544,20 @@ extern "C" fn x86_64_exception_handler(frame: &mut X86_64ExceptionFrame) {
         frame.r13, frame.r14, frame.r15
     ));
 
-    if libkernel::arch::x86_64::memory::is_canonical_va(frame.rsp as usize)
-        && frame.rsp != 0
+    const DUMP_WORDS: usize = 8;
+    if frame.rsp != 0
         && (frame.rsp & 0x7) == 0
+        && libkernel::arch::x86_64::memory::is_canonical_va_range(
+            frame.rsp as usize,
+            DUMP_WORDS * size_of::<u64>(),
+        )
     {
         serial::emergency_write_fmt(format_args!("Stack dump (RSP=0x{:016x}):\n", frame.rsp));
         let sp = frame.rsp as *const u64;
-        for i in 0..8usize {
+        for i in 0..DUMP_WORDS {
+            // SAFETY: Fatal dump immediately before `power_off()`; `frame.rsp`
+            // is non-zero, 8-byte aligned, and `[rsp, rsp + 64)` stays within
+            // a single canonical half without wrapping `usize`.
             let val = unsafe { sp.add(i).read_volatile() };
             serial::emergency_write_fmt(format_args!("  [rsp+0x{:02x}] = 0x{:016x}\n", i * 8, val));
         }

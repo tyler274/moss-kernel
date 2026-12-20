@@ -150,7 +150,10 @@ extern "C" fn el1_serror_sp0(state: &mut ExceptionState) {
 }
 
 #[unsafe(no_mangle)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 extern "C" fn el1_sync_spx(state: *mut ExceptionState) -> *const ExceptionState {
+    // SAFETY: `exceptions.s` builds a valid, aligned, uniquely owned
+    // `ExceptionState` on the kernel stack before calling `el1_sync_spx`.
     let state = unsafe { state.as_mut().unwrap() };
 
     let esr = Esr::read_el1();
@@ -168,11 +171,14 @@ extern "C" fn el1_sync_spx(state: *mut ExceptionState) -> *const ExceptionState 
 }
 
 #[unsafe(no_mangle)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 extern "C" fn el1_irq_spx(state: *mut ExceptionState) -> *const ExceptionState {
     match get_interrupt_root() {
         Some(ref im) => im.handle_interrupt(),
         None => panic!(
             "IRQ handled before root interrupt controller set.\n{}",
+            // SAFETY: `exceptions.s` passes a valid, aligned `ExceptionState`
+            // on the kernel stack for the duration of this handler.
             unsafe { state.as_ref().unwrap() }
         ),
     }
@@ -221,13 +227,17 @@ fn fpsr_to_fpe_code(fpsr: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 extern "C" fn el0_sync(state_ptr: *mut ExceptionState) -> *const ExceptionState {
-    // SAFETY: Since we've just entered form EL0, there *cannot* be another
+    // SAFETY: Since we've just entered from EL0, there *cannot* be another
     // syscall currently running for this task, therefore exclusive access to
     // `OwnedTask` is guaranteed.
     let mut ctx = unsafe { ProcessCtx::from_current() };
     ctx.task_mut().ctx.save_user_ctx(state_ptr);
 
+    // SAFETY: `exceptions.s` passes a valid, aligned `ExceptionState` on the
+    // kernel stack; `save_user_ctx` stores only the raw pointer and nothing
+    // mutates `*state_ptr` before `dispatch_userspace_task`.
     let state = unsafe { state_ptr.as_ref().unwrap() };
 
     let esr = Esr::read_el1();
@@ -338,8 +348,9 @@ extern "C" fn el0_sync(state_ptr: *mut ExceptionState) -> *const ExceptionState 
 }
 
 #[unsafe(no_mangle)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 extern "C" fn el0_irq(state: *mut ExceptionState) -> *mut ExceptionState {
-    // SAFETY: Since we've just entered form EL0, there *cannot* be another
+    // SAFETY: Since we've just entered from EL0, there *cannot* be another
     // syscall currently running for this task, therefore exclusive access to
     // `OwnedTask` is guaranteed.
     let mut ctx = unsafe { ProcessCtx::from_current() };
@@ -349,6 +360,8 @@ extern "C" fn el0_irq(state: *mut ExceptionState) -> *mut ExceptionState {
         Some(ref im) => im.handle_interrupt(),
         None => panic!(
             "IRQ handled before root interrupt controller set.\n{}",
+            // SAFETY: `exceptions.s` passes a valid, aligned `ExceptionState`
+            // on the kernel stack for the duration of this handler.
             unsafe { state.as_ref() }.unwrap()
         ),
     }
