@@ -23,6 +23,7 @@ pub mod crypto;
 pub mod netlink;
 pub mod noise;
 pub mod replay;
+pub mod rfc_crypto;
 pub mod wire;
 
 #[cfg(kani)]
@@ -66,6 +67,12 @@ pub use noise::{
     REKEY_TIMEOUT_SECS, SessionKeypair, TimerAction, can_transition, step_phase,
 };
 pub use replay::{REPLAY_WINDOW_BITS, ReplayError, ReplayWindow};
+pub use rfc_crypto::{
+    Blake2s, RealWireGuardCrypto, X25519_BASEPOINT, blake2s_128_mac, blake2s_256, blake2s_256_2,
+    chacha20_block, chacha20_poly1305_open, chacha20_poly1305_seal, clamp_x25519_scalar, hchacha20,
+    hmac_blake2s, poly1305_mac, x25519_dh, x25519_raw, xchacha20_poly1305_open,
+    xchacha20_poly1305_seal,
+};
 pub use wire::{
     COOKIE_REPLY_LEN, ENC_COOKIE_LEN, ENC_STATIC_LEN, ENC_TIMESTAMP_LEN, HANDSHAKE_INIT_LEN,
     HANDSHAKE_INIT_MAC1_OFFSET, HANDSHAKE_RESP_LEN, HANDSHAKE_RESP_MAC1_OFFSET,

@@ -1315,6 +1315,7 @@ dependencies = [
  "libkernel-nested-svm",
  "libkernel-net-msg",
  "libkernel-net-unix",
+ "libkernel-net-wg",
  "libkernel-ntsync",
  "libkernel-nvme",
  "libkernel-nvme-core",

@@ -13,6 +13,7 @@ use crate::noise::{
     step_phase,
 };
 use crate::replay::{REJECT_AFTER_MESSAGES, REPLAY_WINDOW_BITS, ReplayError, ReplayWindow};
+use crate::rfc_crypto::{check_aead_open_bounds, clamp_x25519_scalar, x25519_dh};
 use crate::wire::{
     CookieReply, HandshakeInitiation, HandshakeResponse, TransportHeader, peek_message_type,
 };
@@ -304,4 +305,39 @@ fn kani_wire_and_netlink_panic_free() {
         steps += 1;
         assert!(steps <= slice.len());
     }
+}
+
+/// Proves RFC 7748 scalar clamping invariants and zero public-key rejection
+/// without `kani::assume`.
+#[kani::proof]
+fn kani_x25519_clamp_and_zero_pubkey_reject() {
+    let raw: [u8; 32] = kani::any();
+    let clamped = clamp_x25519_scalar(raw);
+    assert_eq!(clamped[0] & 0b0000_0111, 0);
+    assert_eq!(clamped[31] & 0b1000_0000, 0);
+    assert_eq!(clamped[31] & 0b0100_0000, 0b0100_0000);
+
+    let priv_key = PrivateKey::new(raw);
+    let zero_pub = PublicKey::new([0u8; 32]);
+    assert_eq!(x25519_dh(&priv_key, &zero_pub), Err(WgError::InvalidKey));
+}
+
+/// Proves `check_aead_open_bounds` (used by `chacha20_poly1305_open`) fails
+/// closed and zeroizes `out` on short ciphertext buffers or undersized output
+/// buffers without `kani::assume`.
+#[kani::proof]
+fn kani_chacha20_poly1305_short_buffer_zeroizes() {
+    let prefill: u8 = kani::any();
+    let short_len = (kani::any::<u8>() as usize) % TAG_LEN;
+    let mut out = [prefill; 8];
+
+    let err = check_aead_open_bounds(short_len, &mut out);
+    assert_eq!(err, Err(WgError::InvalidLength));
+    assert!(out.iter().all(|&b| b == 0));
+
+    let extra: usize = (kani::any::<u8>() as usize) % 64;
+    out.fill(prefill);
+    let err2 = check_aead_open_bounds(9 + TAG_LEN + extra, &mut out);
+    assert_eq!(err2, Err(WgError::BufferTooSmall));
+    assert!(out.iter().all(|&b| b == 0));
 }

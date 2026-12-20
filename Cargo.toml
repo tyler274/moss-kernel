@@ -168,6 +168,7 @@ libkernel-futex = { workspace = true }
 libkernel-input = { workspace = true }
 libkernel-itimer = { workspace = true }
 libkernel-net-msg = { workspace = true }
+libkernel-net-wg = { path = "crates/libkernel-net-wg" }
 libkernel-prctl = { workspace = true }
 libkernel-sched-state = { workspace = true }
 libkernel-tty = { workspace = true }

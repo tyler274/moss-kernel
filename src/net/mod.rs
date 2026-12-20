@@ -3,6 +3,7 @@ mod sops;
 pub mod syscalls;
 mod tcp;
 mod unix;
+pub mod wireguard;
 
 use crate::drivers::timer::now;
 use crate::memory::uaccess::{copy_from_user, copy_from_user_slice};

@@ -129,7 +129,7 @@ impl CookieChecker {
         }
         let cookie = self.compute_cookie(crypto, peer_addr_bytes);
         let mac1_bytes: &[u8] = mac1;
-        // Build MAC2 input as `msg_before_mac1 || mac1` without heap allocation.
+        // Build MAC2 input as `msg_before_mac1 || mac1`.
         let mut expected_mac2 = [0u8; MAC_LEN];
         let mut buf = alloc::vec::Vec::with_capacity(msg_before_mac1.len() + MAC_LEN);
         buf.extend_from_slice(msg_before_mac1);

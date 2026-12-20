@@ -213,6 +213,33 @@ impl Tai64n {
         ])
     }
 
+    /// Builds a strictly monotonic TAI64N timestamp from `(unix_secs, nanos)`,
+    /// incrementing by 1 ns over `prev` if the wall clock did not advance.
+    pub fn from_unix_monotonic(unix_secs: u64, nanos: u32, prev: Option<&Self>) -> Self {
+        let candidate = Self::from_unix(unix_secs, nanos);
+        let Some(p) = prev else {
+            return candidate;
+        };
+        if candidate.is_strictly_after(p) {
+            return candidate;
+        }
+        // Increment big-endian 96-bit value by 1 (saturating on max).
+        let mut next = p.0;
+        for byte in next.iter_mut().rev() {
+            if *byte < u8::MAX {
+                *byte += 1;
+                break;
+            }
+            *byte = 0;
+        }
+        let incremented = Self(next);
+        if incremented.is_strictly_after(p) {
+            incremented
+        } else {
+            *p
+        }
+    }
+
     /// Returns the raw 12-byte big-endian encoding.
     pub const fn as_bytes(&self) -> &[u8; TIMESTAMP_LEN] {
         &self.0
