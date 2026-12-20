@@ -618,6 +618,28 @@ impl MouseEventBatch {
     }
 }
 
+/// Linux `evdev` relative axis code for horizontal mouse motion (`REL_X`).
+pub const REL_X: u16 = 0x00;
+/// Linux `evdev` relative axis code for vertical mouse motion (`REL_Y`).
+pub const REL_Y: u16 = 0x01;
+/// Linux `evdev` relative axis code for scroll wheel (`REL_WHEEL`).
+pub const REL_WHEEL: u16 = 0x08;
+
+/// Linux `evdev` `BTN_*` code for a USB HID boot-protocol mouse button bit (`0..=7`).
+pub const fn mouse_button_to_linux_btn(bit: u8) -> Option<u16> {
+    match bit {
+        0 => Some(0x110), // BTN_LEFT
+        1 => Some(0x111), // BTN_RIGHT
+        2 => Some(0x112), // BTN_MIDDLE
+        3 => Some(0x113), // BTN_SIDE
+        4 => Some(0x114), // BTN_EXTRA
+        5 => Some(0x115), // BTN_FORWARD
+        6 => Some(0x116), // BTN_BACK
+        7 => Some(0x117), // BTN_TASK
+        _ => None,
+    }
+}
+
 /// Stateful USB HID boot-protocol mouse decoder with safe hot-plug detach reset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MouseState {
@@ -861,5 +883,8 @@ mod tests {
             Some((30, 0))
         );
         assert_eq!(key_event_to_linux(KeyEvent::KeyPress(0x01)), None);
+        assert_eq!(mouse_button_to_linux_btn(0), Some(0x110));
+        assert_eq!(mouse_button_to_linux_btn(7), Some(0x117));
+        assert_eq!(mouse_button_to_linux_btn(8), None);
     }
 }

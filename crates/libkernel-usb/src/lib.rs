@@ -16,6 +16,7 @@
 pub mod desc;
 pub mod enum_sm;
 pub mod hid;
+pub mod hidraw;
 pub mod quirks;
 pub mod xhci;
 
@@ -23,13 +24,16 @@ pub mod xhci;
 mod kani_proofs;
 
 pub use desc::{
-    ConfigHeader, DescError, DeviceDescriptor, HidBootKeyboardInfo, USB_CLASS_HID,
-    USB_CONFIG_HEADER_LEN, USB_DESC_CONFIG, USB_DESC_DEVICE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE,
-    USB_DEVICE_DESC_LEN, USB_ENDPOINT_DESC_LEN, USB_EP_ATTR_TYPE_MASK, USB_EP_TYPE_INTERRUPT,
-    USB_INTERFACE_DESC_LEN, USB_PROTO_KEYBOARD, USB_PROTO_MOUSE, USB_REQ_GET_DESCRIPTOR,
-    USB_SUBCLASS_BOOT, find_hid_boot_keyboard, get_config_descriptor_trbs,
-    get_device_descriptor_trbs, parse_config_header, parse_device_descriptor,
+    ConfigHeader, DescError, DeviceDescriptor, HidBootKeyboardInfo, HidBootMouseInfo,
+    HidFunctionKind, HidInterfaceInfo, USB_CLASS_HID, USB_CLASS_VENDOR_SPEC, USB_CONFIG_HEADER_LEN,
+    USB_DESC_CONFIG, USB_DESC_DEVICE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE, USB_DEVICE_DESC_LEN,
+    USB_ENDPOINT_DESC_LEN, USB_EP_ATTR_TYPE_MASK, USB_EP_TYPE_INTERRUPT, USB_INTERFACE_DESC_LEN,
+    USB_PROTO_KEYBOARD, USB_PROTO_MOUSE, USB_REQ_GET_DESCRIPTOR, USB_SUBCLASS_BOOT,
+    XINPUT_PROTO_GAMEPAD, XINPUT_SUBCLASS, find_hid_boot_keyboard, find_hid_boot_mouse,
+    find_hid_interface, get_config_descriptor_trbs, get_device_descriptor_trbs,
+    parse_config_header, parse_device_descriptor,
 };
+pub use hidraw::{HIDRAW_BUS_USB, HIDRAW_IOC_GRAWINFO, HidrawRing, encode_hidraw_devinfo};
 
 pub use enum_sm::{
     AddressDeviceInputCtx, ConfigureInterruptInCtx, EnumError, HID_BOOT_KBD_REPORT_LEN,
@@ -45,7 +49,8 @@ pub use hid::{
     CYRENE_HID_DEVICES, HidDeviceClass, HidDeviceEntry, HidError, KEY_ERR_ROLL_OVER,
     KEY_ERR_UNDEFINED, KEY_POST_FAIL, KeyEvent, KeyEventBatch, KeyboardReport, KeyboardState,
     MAX_KEY_EVENTS, MAX_MOUSE_EVENTS, MouseEvent, MouseEventBatch, MouseReport, MouseState,
-    hid_modifier_to_linux_key, hid_usage_to_linux_key, key_event_to_linux, lookup_cyrene_hid,
+    REL_WHEEL, REL_X, REL_Y, hid_modifier_to_linux_key, hid_usage_to_linux_key, key_event_to_linux,
+    lookup_cyrene_hid, mouse_button_to_linux_btn,
 };
 pub use quirks::{
     CYRENE_USB4_HOST_ROUTER_ID, CYRENE_XHCI_CONTROLLER_COUNT, CYRENE_XHCI_QUIRKS, ControllerKind,

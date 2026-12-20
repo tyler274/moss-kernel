@@ -18,17 +18,18 @@ use libkernel::{
     pci::{PciBar, PciBdf},
 };
 use libkernel_usb::{
-    CompletionCode, ContextSize, EventRing, HID_BOOT_KBD_REPORT_LEN, HidBootKeyboardInfo, PortMmio,
-    PortResetResult, ProducerRing, RawTrb, TRB_BYTES, Trb, USB_CONFIG_HEADER_LEN,
-    USB_DEVICE_DESC_LEN, UsbSpeed, XHCI_PORTSC_CCS, XHCI_PORTSC_PED, XHCI_USBCMD_HCRST,
-    XHCI_USBCMD_INTE, XHCI_USBCMD_RS, XHCI_USBSTS_CNR, XHCI_USBSTS_EINT, XHCI_USBSTS_HCH,
-    XHCI_USBSTS_PCD, XhciEnumState, XhciQuirks, build_address_device_input_ctx,
-    build_configure_interrupt_in_ctx, device_context_bytes, encode_erst_entry, endpoint_id,
-    find_hid_boot_keyboard, get_config_descriptor_trbs, get_device_descriptor_trbs,
-    hid_kbd_interrupt_in_trb, hid_set_boot_protocol_trbs, hid_set_configuration_trbs,
-    hid_set_idle_trbs, is_usb4_host_router, is_xhci_pci_class, key_event_to_linux, lookup_quirks,
-    parse_config_header, parse_device_descriptor, parse_hccparams1_context_size,
-    parse_hcsparams1_max_ports, parse_hcsparams1_max_slots, parse_portsc_speed, reset_root_port,
+    CompletionCode, ContextSize, EventRing, HID_BOOT_KBD_REPORT_LEN, HidFunctionKind,
+    HidInterfaceInfo, MouseEvent, MouseState, PortMmio, PortResetResult, ProducerRing, REL_WHEEL,
+    REL_X, REL_Y, RawTrb, TRB_BYTES, Trb, USB_CONFIG_HEADER_LEN, USB_DEVICE_DESC_LEN, UsbSpeed,
+    XHCI_PORTSC_CCS, XHCI_PORTSC_PED, XHCI_USBCMD_HCRST, XHCI_USBCMD_INTE, XHCI_USBCMD_RS,
+    XHCI_USBSTS_CNR, XHCI_USBSTS_EINT, XHCI_USBSTS_HCH, XHCI_USBSTS_PCD, XhciEnumState, XhciQuirks,
+    build_address_device_input_ctx, build_configure_interrupt_in_ctx, device_context_bytes,
+    encode_erst_entry, endpoint_id, find_hid_interface, get_config_descriptor_trbs,
+    get_device_descriptor_trbs, hid_kbd_interrupt_in_trb, hid_set_boot_protocol_trbs,
+    hid_set_configuration_trbs, hid_set_idle_trbs, is_usb4_host_router, is_xhci_pci_class,
+    key_event_to_linux, lookup_quirks, mouse_button_to_linux_btn, parse_config_header,
+    parse_device_descriptor, parse_hccparams1_context_size, parse_hcsparams1_max_ports,
+    parse_hcsparams1_max_slots, parse_portsc_speed, reset_root_port,
 };
 use log::{info, warn};
 use moss_ostd::{
@@ -44,6 +45,7 @@ use crate::{
         dma::DmaBuffer,
         mmio::MmioRegion,
         pci::{self, PciDevice, PciInterruptMode},
+        usb::hidraw,
     },
     sync::SpinLock,
 };
@@ -65,6 +67,10 @@ const CMD_WAIT_POLL_ITERS: u32 = 500_000;
 const MAX_PORTS_LIMIT: u8 = 127;
 /// Maximum USB Configuration descriptor blob length fetched during enumeration.
 const MAX_CONFIG_DESC_BYTES: usize = 512;
+/// Maximum simultaneously enumerated HID/gamepad slots per controller.
+const MAX_ENUMERATED_SLOTS: usize = 16;
+/// Maximum Interrupt IN report bytes captured per transfer for `/dev/hidraw0`.
+const MAX_HID_REPORT_BYTES: usize = 64;
 
 // Capability registers (xHCI §5.3).
 const CAP_CAPLENGTH: Reg<u8, 0x00, Ro> = Reg::new();
@@ -172,13 +178,18 @@ struct SlotDmaResources {
     ep0_bufs: Vec<DmaBuffer>,
 }
 
-/// Live enumerated HID boot-protocol keyboard attached to one xHCI slot.
-struct HidBootKbdDevice {
+/// Live enumerated USB HID keyboard, mouse, or gamepad bound to one xHCI slot.
+struct HidSlotDevice {
     slot_id: u8,
     ep_dci: u8,
+    kind: HidFunctionKind,
+    vendor_id: u16,
+    product_id: u16,
+    report_len: u16,
     enum_state: XhciEnumState,
+    mouse_state: MouseState,
     _dev_ctx: DmaBuf<DmaBuffer, DeviceOwned>,
-    ep0_ring: TransferRingDma,
+    _ep0_ring: TransferRingDma,
     irq_ring: TransferRingDma,
     report_dma: DmaBuffer,
 }
@@ -192,7 +203,7 @@ struct XhciState {
     dcbaa: Option<DmaBuf<DmaBuffer, DeviceOwned>>,
     _erst: DmaBuf<DmaBuffer, DeviceOwned>,
     kbd_state: libkernel_usb::KeyboardState,
-    hid_kbd: Option<HidBootKbdDevice>,
+    hid_devices: Vec<HidSlotDevice>,
     events_seen: u64,
     port_changes_seen: u64,
 }
@@ -251,6 +262,7 @@ struct XhciController {
     db_offset: usize,
     state: SpinLock<XhciState>,
     kbd_input: Option<KernelInputHandle>,
+    mouse_input: SpinLock<Option<KernelInputHandle>>,
 }
 
 impl Driver for XhciController {
@@ -529,11 +541,12 @@ fn init_single_xhci(dev: &PciDevice) -> Result<Arc<XhciController>> {
             dcbaa: Some(dcbaa_dev),
             _erst: erst_dev,
             kbd_state: libkernel_usb::KeyboardState::new(),
-            hid_kbd: None,
+            hid_devices: Vec::new(),
             events_seen: 0,
             port_changes_seen: 0,
         }),
         kbd_input,
+        mouse_input: SpinLock::new(None),
     });
 
     // Ring host doorbell test only when explicitly requested; probe stays side-effect minimal.
@@ -587,11 +600,14 @@ impl XhciController {
     }
 
     /// Drains any pending TRBs from the controller's Event Ring, updates `ERDP`,
-    /// and injects any completed HID boot-keyboard reports into `/dev/input/event*`.
+    /// forwards raw reports to `/dev/hidraw0`, and injects keyboard/mouse events
+    /// into `/dev/input/event*`.
     fn poll_events(&self) -> usize {
         let mut drained = 0usize;
         let mut pending_keys: Vec<(u16, i32)> = Vec::new();
-        let mut rearm_doorbell: Option<(u8, u32)> = None;
+        let mut pending_mouse: Vec<(u16, u16, i32)> = Vec::new();
+        let mut pending_raw: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+        let mut rearm_doorbells: Vec<(u8, u32)> = Vec::new();
 
         {
             let mut st = self.state.lock_save_irq();
@@ -646,44 +662,121 @@ impl XhciController {
                                 slot_id: ev_slot,
                                 ..
                             } => {
-                                let mut kbd_report = None;
-                                if let Some(ref mut kbd_dev) = st.hid_kbd
-                                    && kbd_dev.slot_id == ev_slot
-                                    && kbd_dev.ep_dci == ev_dci
+                                let mut kbd_state = st.kbd_state;
+                                if let Some(dev) = st
+                                    .hid_devices
+                                    .iter_mut()
+                                    .find(|d| d.slot_id == ev_slot && d.ep_dci == ev_dci)
                                 {
-                                    let _ = kbd_dev.irq_ring.ring.complete_up_to(trb_ptr);
-                                    if let Ok(bytes) =
-                                        kbd_dev.report_dma.read_volatile::<[u8; 8]>(0)
-                                    {
-                                        kbd_report = Some(bytes);
-                                    }
-                                }
-                                if let Some(report) = kbd_report {
-                                    let mut kbd_state = st.kbd_state;
-                                    if let Some(ref mut kbd_dev) = st.hid_kbd
-                                        && let Ok(outcome) = kbd_dev.enum_state.on_transfer_event(
-                                            ev_slot,
-                                            ev_dci,
-                                            completion_code,
-                                            &report,
-                                            &mut kbd_state,
-                                        )
-                                    {
-                                        pending_keys.extend_from_slice(outcome.as_slice());
-                                        if outcome.rearm_needed {
-                                            let next_trb = hid_kbd_interrupt_in_trb(
-                                                kbd_dev.report_dma.phys_addr(),
-                                                HID_BOOT_KBD_REPORT_LEN,
-                                                0,
-                                            );
-                                            if kbd_dev.irq_ring.enqueue_and_flush(next_trb).is_ok()
-                                            {
-                                                rearm_doorbell = Some((ev_slot, u32::from(ev_dci)));
+                                    let _ = dev.irq_ring.ring.complete_up_to(trb_ptr);
+                                    let rlen =
+                                        usize::from(dev.report_len).min(MAX_HID_REPORT_BYTES);
+                                    let mut report = alloc::vec![0u8; rlen];
+                                    let mut read_ok = true;
+                                    for (i, b) in report.iter_mut().enumerate() {
+                                        match dev.report_dma.read_volatile::<u8>(i) {
+                                            Ok(v) => *b = v,
+                                            Err(_) => {
+                                                read_ok = false;
+                                                break;
                                             }
                                         }
                                     }
-                                    st.kbd_state = kbd_state;
+                                    if read_ok
+                                        && matches!(
+                                            completion_code,
+                                            CompletionCode::Success | CompletionCode::ShortPacket
+                                        )
+                                    {
+                                        pending_raw.push((
+                                            dev.vendor_id,
+                                            dev.product_id,
+                                            report.clone(),
+                                        ));
+                                        match dev.kind {
+                                            HidFunctionKind::Keyboard => {
+                                                if let Ok(outcome) =
+                                                    dev.enum_state.on_transfer_event(
+                                                        ev_slot,
+                                                        ev_dci,
+                                                        completion_code,
+                                                        &report,
+                                                        &mut kbd_state,
+                                                    )
+                                                {
+                                                    pending_keys
+                                                        .extend_from_slice(outcome.as_slice());
+                                                }
+                                            }
+                                            HidFunctionKind::Mouse => {
+                                                if let Ok(batch) =
+                                                    dev.mouse_state.process_report(&report)
+                                                {
+                                                    for &ev in batch.as_slice() {
+                                                        match ev {
+                                                            MouseEvent::ButtonPress(b) => {
+                                                                if let Some(code) =
+                                                                    mouse_button_to_linux_btn(b)
+                                                                {
+                                                                    pending_mouse
+                                                                        .push((0x01, code, 1));
+                                                                }
+                                                            }
+                                                            MouseEvent::ButtonRelease(b) => {
+                                                                if let Some(code) =
+                                                                    mouse_button_to_linux_btn(b)
+                                                                {
+                                                                    pending_mouse
+                                                                        .push((0x01, code, 0));
+                                                                }
+                                                            }
+                                                            MouseEvent::Motion {
+                                                                dx,
+                                                                dy,
+                                                                wheel,
+                                                            } => {
+                                                                if dx != 0 {
+                                                                    pending_mouse.push((
+                                                                        0x02,
+                                                                        REL_X,
+                                                                        i32::from(dx),
+                                                                    ));
+                                                                }
+                                                                if dy != 0 {
+                                                                    pending_mouse.push((
+                                                                        0x02,
+                                                                        REL_Y,
+                                                                        i32::from(dy),
+                                                                    ));
+                                                                }
+                                                                if wheel != 0 {
+                                                                    pending_mouse.push((
+                                                                        0x02,
+                                                                        REL_WHEEL,
+                                                                        i32::from(wheel),
+                                                                    ));
+                                                                }
+                                                            }
+                                                            MouseEvent::None => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            HidFunctionKind::Gamepad => {
+                                                // Raw gamepad reports go straight to `/dev/hidraw0`.
+                                            }
+                                        }
+                                        let next_trb = hid_kbd_interrupt_in_trb(
+                                            dev.report_dma.phys_addr(),
+                                            dev.report_len,
+                                            0,
+                                        );
+                                        if dev.irq_ring.enqueue_and_flush(next_trb).is_ok() {
+                                            rearm_doorbells.push((ev_slot, u32::from(ev_dci)));
+                                        }
+                                    }
                                 }
+                                st.kbd_state = kbd_state;
                             }
                             _ => {}
                         }
@@ -698,13 +791,21 @@ impl XhciController {
             }
         }
 
-        if let Some((slot_id, target)) = rearm_doorbell {
+        for (slot_id, target) in rearm_doorbells {
             let _ = self.ring_doorbell(slot_id, target);
+        }
+        for (vid, pid, raw) in pending_raw {
+            hidraw::push_raw_report(vid, pid, &raw);
         }
         if !pending_keys.is_empty()
             && let Some(ref handle) = self.kbd_input
         {
             handle.inject_key_events(&pending_keys);
+        }
+        if !pending_mouse.is_empty()
+            && let Some(ref handle) = *self.mouse_input.lock_save_irq()
+        {
+            handle.inject_input_events(&pending_mouse);
         }
         drained
     }
@@ -861,13 +962,13 @@ impl XhciController {
     }
 
     /// Issues `GET_DESCRIPTOR(Device)` and `GET_DESCRIPTOR(Configuration)` over EP0
-    /// to discover the device's real HID boot-protocol keyboard endpoint geometry.
-    fn fetch_hid_boot_kbd_info(
+    /// to discover the device's VID/PID and HID keyboard, mouse, or gamepad endpoint geometry.
+    fn fetch_hid_device_info(
         &self,
         slot_id: u8,
         ep0_ring: &mut TransferRingDma,
         ep0_bufs: &mut Vec<DmaBuffer>,
-    ) -> Result<HidBootKeyboardInfo> {
+    ) -> Result<(u16, u16, HidInterfaceInfo)> {
         let dev_dma = DmaBuffer::alloc_zeroed(USB_DEVICE_DESC_LEN)?;
         let dev_phys = dev_dma.phys_addr();
         ep0_bufs.push(dev_dma);
@@ -936,8 +1037,9 @@ impl XhciController {
         for (i, slot) in cfg_bytes.iter_mut().enumerate() {
             *slot = cfg_dma_ref.read_volatile::<u8>(i)?;
         }
-        find_hid_boot_keyboard(&cfg_bytes)
-            .ok_or(KernelError::Fs(libkernel::error::FsError::NoDevice))
+        let info = find_hid_interface(&cfg_bytes)
+            .ok_or(KernelError::Fs(libkernel::error::FsError::NoDevice))?;
+        Ok((dev_desc.vendor_id, dev_desc.product_id, info))
     }
 
     /// Runs full port reset -> `EnableSlot` -> `AddressDevice` -> `GET_DESCRIPTOR`
@@ -1026,9 +1128,10 @@ impl XhciController {
             .on_command_completion(ad_slot, ad_cc)
             .map_err(|_| KernelError::InvalidValue)?;
 
-        // 3. Query Device and Configuration descriptors to discover boot keyboard geometry.
+        // 3. Query Device and Configuration descriptors to discover HID/gamepad geometry.
         let ep0_mut = res.ep0_ring.as_mut().ok_or(KernelError::InvalidValue)?;
-        let kbd_info = self.fetch_hid_boot_kbd_info(slot_id, ep0_mut, &mut res.ep0_bufs)?;
+        let (dev_vid, dev_pid, kbd_info) =
+            self.fetch_hid_device_info(slot_id, ep0_mut, &mut res.ep0_bufs)?;
 
         // 4. Configure discovered HID Interrupt IN endpoint.
         let ep_dci = endpoint_id(kbd_info.ep_num, true).map_err(|_| KernelError::InvalidValue)?;
@@ -1070,13 +1173,19 @@ impl XhciController {
             .on_command_completion(ce_slot, ce_cc)
             .map_err(|_| KernelError::InvalidValue)?;
 
-        // 5. Send SET_CONFIGURATION, SET_IDLE(0), and SET_PROTOCOL(boot=0) over EP0.
+        // 5. Send SET_CONFIGURATION, and for boot HID keyboard/mouse send SET_IDLE + SET_PROTOCOL(boot=0).
         let ep0_mut = res.ep0_ring.as_mut().ok_or(KernelError::InvalidValue)?;
-        for pair in [
-            hid_set_configuration_trbs(kbd_info.config_value, 0),
-            hid_set_idle_trbs(kbd_info.interface_num, 0, 0),
-            hid_set_boot_protocol_trbs(kbd_info.interface_num, 0),
-        ] {
+        let setup_pairs: Vec<[Trb; 2]> = match kbd_info.kind {
+            HidFunctionKind::Keyboard | HidFunctionKind::Mouse => alloc::vec![
+                hid_set_configuration_trbs(kbd_info.config_value, 0),
+                hid_set_idle_trbs(kbd_info.interface_num, 0, 0),
+                hid_set_boot_protocol_trbs(kbd_info.interface_num, 0),
+            ],
+            HidFunctionKind::Gamepad => {
+                alloc::vec![hid_set_configuration_trbs(kbd_info.config_value, 0)]
+            }
+        };
+        for pair in setup_pairs {
             for trb in pair {
                 ep0_mut.enqueue_and_flush(trb)?;
             }
@@ -1088,45 +1197,83 @@ impl XhciController {
             }
         }
 
+        if kbd_info.kind == HidFunctionKind::Mouse {
+            let mut m = self.mouse_input.lock_save_irq();
+            if m.is_none() {
+                let mouse_name = format!(
+                    "moss-xhci-mouse-{:02x}{:02x}.{}",
+                    self.bdf.bus, self.bdf.device, self.bdf.function
+                );
+                if let Ok(h) =
+                    KernelInputHandle::register_usb_mouse(&mouse_name, dev_vid, dev_pid, 1)
+                {
+                    info!("xhci: registered mouse node /dev/input/{}", h.node_name());
+                    *m = Some(h);
+                }
+            }
+        }
+
         let mut kbd_state = self.state.lock_save_irq().kbd_state;
         enum_state
             .on_transfer_event(slot_id, 1, CompletionCode::Success, &[], &mut kbd_state)
             .map_err(|_| KernelError::InvalidValue)?;
 
-        // 6. Prime initial 8-byte Interrupt IN Normal TRB and transfer DMA ownership to `hid_kbd`.
-        let report_dma = DmaBuffer::alloc_zeroed(usize::from(HID_BOOT_KBD_REPORT_LEN))?;
+        // 6. Prime initial Interrupt IN Normal TRB and transfer DMA ownership to `hid_devices`.
+        let report_len = match kbd_info.kind {
+            HidFunctionKind::Keyboard => HID_BOOT_KBD_REPORT_LEN,
+            HidFunctionKind::Mouse | HidFunctionKind::Gamepad => kbd_info
+                .max_packet_size
+                .clamp(1, MAX_HID_REPORT_BYTES as u16),
+        };
+        let report_dma = DmaBuffer::alloc_zeroed(usize::from(report_len))?;
         let report_phys = report_dma.phys_addr();
         res.report_dma = Some(report_dma);
-        let in_trb = hid_kbd_interrupt_in_trb(report_phys, HID_BOOT_KBD_REPORT_LEN, 0);
+        let in_trb = hid_kbd_interrupt_in_trb(report_phys, report_len, 0);
         res.irq_ring
             .as_mut()
             .ok_or(KernelError::InvalidValue)?
             .enqueue_and_flush(in_trb)?;
 
-        let (Some(dev_ctx_dev), Some(ep0_ring), Some(irq_ring), Some(report_dma)) = (
-            res.dev_ctx.take(),
-            res.ep0_ring.take(),
-            res.irq_ring.take(),
-            res.report_dma.take(),
-        ) else {
-            return Err(KernelError::InvalidValue);
-        };
-        self.state.lock_save_irq().hid_kbd = Some(HidBootKbdDevice {
-            slot_id,
-            ep_dci,
-            enum_state,
-            _dev_ctx: dev_ctx_dev,
-            ep0_ring,
-            irq_ring,
-            report_dma,
-        });
+        // Hold `self.state` across capacity check, DMA ownership take, and push so
+        // concurrent enumerations can never drop `dev_ctx`/rings before `DisableSlot`.
+        {
+            let mut st = self.state.lock_save_irq();
+            if st.hid_devices.len() >= MAX_ENUMERATED_SLOTS {
+                return Err(KernelError::NoMemory);
+            }
+            let (Some(dev_ctx_dev), Some(ep0_ring), Some(irq_ring), Some(report_dma)) = (
+                res.dev_ctx.take(),
+                res.ep0_ring.take(),
+                res.irq_ring.take(),
+                res.report_dma.take(),
+            ) else {
+                return Err(KernelError::InvalidValue);
+            };
+            st.hid_devices.push(HidSlotDevice {
+                slot_id,
+                ep_dci,
+                kind: kbd_info.kind,
+                vendor_id: dev_vid,
+                product_id: dev_pid,
+                report_len,
+                enum_state,
+                mouse_state: MouseState::new(),
+                _dev_ctx: dev_ctx_dev,
+                _ep0_ring: ep0_ring,
+                irq_ring,
+                report_dma,
+            });
+        }
         self.ring_doorbell(slot_id, u32::from(ep_dci))?;
         info!(
-            "xhci: {:02x}:{:02x}.{} enumerated boot keyboard slot={} cfg={} iface={} ep_dci={} mps={} interval={} port={} speed={:?}",
+            "xhci: {:02x}:{:02x}.{} enumerated {:?} slot={} vid={:04x} pid={:04x} cfg={} iface={} ep_dci={} mps={} interval={} port={} speed={:?}",
             self.bdf.bus,
             self.bdf.device,
             self.bdf.function,
+            kbd_info.kind,
             slot_id,
+            dev_vid,
+            dev_pid,
             kbd_info.config_value,
             kbd_info.interface_num,
             ep_dci,
@@ -1192,6 +1339,7 @@ pub fn probe_pci_xhci() -> usize {
     }
 
     if attached > 0 {
+        hidraw::ensure_hidraw0();
         info!("xhci: initialized {attached} controller(s)");
     }
     attached
@@ -1224,6 +1372,35 @@ pub fn reset_port(controller_idx: usize, port_1based: u8) -> Result<PortResetRes
         .cloned()
         .ok_or(KernelError::InvalidValue)?;
     ctrl.reset_port(port_1based)
+}
+
+/// Scans all connected root-hub ports (`1..=max_ports`) on controller
+/// `controller_idx` and enumerates supported HID keyboards, mice, and gamepads
+/// across multiple xHCI slots (capped at `MAX_ENUMERATED_SLOTS`).
+pub fn enumerate_connected_ports(controller_idx: usize) -> usize {
+    let Some(ctrl) = XHCI_CONTROLLERS
+        .lock_save_irq()
+        .get(controller_idx)
+        .cloned()
+    else {
+        return 0;
+    };
+    let mut enumerated = 0usize;
+    for port in 1..=ctrl.max_ports {
+        if ctrl.state.lock_save_irq().hid_devices.len() >= MAX_ENUMERATED_SLOTS {
+            break;
+        }
+        let connected = read_portsc(&ctrl.bar0, ctrl.op_base, port)
+            .map(|v| (v & XHCI_PORTSC_CCS) != 0)
+            .unwrap_or(false);
+        if !connected {
+            continue;
+        }
+        if ctrl.enumerate_boot_keyboard(port).is_ok() {
+            enumerated += 1;
+        }
+    }
+    enumerated
 }
 
 /// Enumerates a USB HID boot-protocol keyboard attached to `port_1based` on

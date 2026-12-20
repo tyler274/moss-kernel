@@ -38,6 +38,12 @@ pub const USB_SUBCLASS_BOOT: u8 = 0x01;
 pub const USB_PROTO_KEYBOARD: u8 = 0x01;
 /// USB HID boot protocol code for Mouse.
 pub const USB_PROTO_MOUSE: u8 = 0x02;
+/// USB interface class for vendor-specific functions (e.g., XInput gamepads).
+pub const USB_CLASS_VENDOR_SPEC: u8 = 0xFF;
+/// XInput gamepad interface subclass (`0x5D`).
+pub const XINPUT_SUBCLASS: u8 = 0x5D;
+/// XInput gamepad interface protocol (`0x01`).
+pub const XINPUT_PROTO_GAMEPAD: u8 = 0x01;
 /// USB endpoint transfer type mask (`bmAttributes[1:0]`).
 pub const USB_EP_ATTR_TYPE_MASK: u8 = 0x03;
 /// USB endpoint transfer type value for Interrupt endpoints.
@@ -134,6 +140,130 @@ pub fn parse_config_header(bytes: &[u8]) -> Result<ConfigHeader, DescError> {
         num_interfaces: bytes[4],
         config_value: bytes[5],
     })
+}
+
+/// Classification of an enumerated USB HID / gamepad Interrupt IN interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HidFunctionKind {
+    /// USB HID boot-protocol keyboard (`03/01/01`).
+    Keyboard,
+    /// USB HID boot-protocol mouse (`03/01/02`).
+    Mouse,
+    /// Generic HID (`03/00/00`) or XInput (`FF/5D/01`) gamepad.
+    Gamepad,
+}
+
+/// Interface and Interrupt IN endpoint parameters for a keyboard, mouse, or gamepad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HidInterfaceInfo {
+    /// Functional device kind.
+    pub kind: HidFunctionKind,
+    /// Configuration value for `SET_CONFIGURATION`.
+    pub config_value: u8,
+    /// Interface number for `SET_IDLE` / `SET_PROTOCOL`.
+    pub interface_num: u8,
+    /// Interrupt IN endpoint number (`1..=15`).
+    pub ep_num: u8,
+    /// Maximum packet size reported by the endpoint (`wMaxPacketSize[10:0]`).
+    pub max_packet_size: u16,
+    /// Polling interval (`bInterval`).
+    pub interval: u8,
+}
+
+/// Scan a USB Configuration descriptor blob for the first supported HID keyboard
+/// (`03/01/01`), boot mouse (`03/01/02`), or gamepad (`03/00/00` / `FF/5D/01`)
+/// interface and its Interrupt IN endpoint.
+///
+/// Strictly bounded (`max_iters = limit / 2`) and panic-free on arbitrary input.
+pub fn find_hid_interface(config_bytes: &[u8]) -> Option<HidInterfaceInfo> {
+    let hdr = parse_config_header(config_bytes).ok()?;
+    let limit = config_bytes.len().min(usize::from(hdr.total_length));
+    let max_iters = limit / 2;
+
+    let mut offset = 0usize;
+    let mut current_kind: Option<HidFunctionKind> = None;
+    let mut current_iface_num = 0u8;
+
+    for _ in 0..max_iters {
+        if offset >= limit {
+            break;
+        }
+        let rem = limit - offset;
+        if rem < 2 {
+            break;
+        }
+        let b_length = usize::from(config_bytes[offset]);
+        let b_type = config_bytes[offset + 1];
+        if b_length < 2 || b_length > rem {
+            break;
+        }
+
+        if b_type == USB_DESC_INTERFACE && b_length >= USB_INTERFACE_DESC_LEN {
+            let iface_num = config_bytes[offset + 2];
+            let class = config_bytes[offset + 5];
+            let subclass = config_bytes[offset + 6];
+            let proto = config_bytes[offset + 7];
+            current_kind = if class == USB_CLASS_HID
+                && subclass == USB_SUBCLASS_BOOT
+                && proto == USB_PROTO_KEYBOARD
+            {
+                Some(HidFunctionKind::Keyboard)
+            } else if class == USB_CLASS_HID
+                && subclass == USB_SUBCLASS_BOOT
+                && proto == USB_PROTO_MOUSE
+            {
+                Some(HidFunctionKind::Mouse)
+            } else if (class == USB_CLASS_HID && subclass == 0 && proto == 0)
+                || (class == USB_CLASS_VENDOR_SPEC
+                    && subclass == XINPUT_SUBCLASS
+                    && proto == XINPUT_PROTO_GAMEPAD)
+            {
+                Some(HidFunctionKind::Gamepad)
+            } else {
+                None
+            };
+            current_iface_num = iface_num;
+        } else if b_type == USB_DESC_ENDPOINT
+            && b_length >= USB_ENDPOINT_DESC_LEN
+            && let Some(kind) = current_kind
+        {
+            let ep_addr = config_bytes[offset + 2];
+            let dir_in = (ep_addr & 0x80) != 0;
+            let ep_num = ep_addr & 0x0f;
+            let transfer_type = config_bytes[offset + 3] & USB_EP_ATTR_TYPE_MASK;
+            let mps =
+                u16::from_le_bytes([config_bytes[offset + 4], config_bytes[offset + 5]]) & 0x07ff;
+            let interval = config_bytes[offset + 6];
+            if dir_in && ep_num != 0 && transfer_type == USB_EP_TYPE_INTERRUPT && mps > 0 {
+                return Some(HidInterfaceInfo {
+                    kind,
+                    config_value: hdr.config_value,
+                    interface_num: current_iface_num,
+                    ep_num,
+                    max_packet_size: mps,
+                    interval,
+                });
+            }
+        }
+
+        offset += b_length;
+    }
+
+    None
+}
+
+/// Endpoint and interface parameters discovered for a HID boot-protocol mouse.
+pub type HidBootMouseInfo = HidInterfaceInfo;
+
+/// Scan a USB Configuration descriptor blob for the first HID boot-protocol mouse
+/// (`03/01/02`) and its Interrupt IN endpoint.
+pub fn find_hid_boot_mouse(config_bytes: &[u8]) -> Option<HidBootMouseInfo> {
+    let info = find_hid_interface(config_bytes)?;
+    if info.kind == HidFunctionKind::Mouse {
+        Some(info)
+    } else {
+        None
+    }
 }
 
 /// Endpoint and interface parameters discovered for a HID boot-protocol keyboard.
@@ -380,5 +510,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_mouse_and_gamepad_interfaces() {
+        // QEMU usb-mouse config: HID Boot Mouse (03/01/02), EP1 IN MPS=4 interval=10
+        let mouse_cfg: [u8; 25] = [
+            9, 0x02, 25, 0, 1, 1, 0, 0xA0, 50, 9, 0x04, 0, 0, 1, 0x03, 0x01, 0x02, 0, 7, 0x05,
+            0x81, 0x03, 4, 0, 10,
+        ];
+        let m = find_hid_boot_mouse(&mouse_cfg).expect("finds mouse");
+        assert_eq!(m.kind, HidFunctionKind::Mouse);
+        assert_eq!(m.ep_num, 1);
+        assert_eq!(m.max_packet_size, 4);
+
+        // XInput gamepad (FF/5D/01), EP1 IN MPS=32 interval=4
+        let xinput_cfg: [u8; 25] = [
+            9, 0x02, 25, 0, 1, 1, 0, 0x80, 250, 9, 0x04, 0, 0, 1, 0xFF, 0x5D, 0x01, 0, 7, 0x05,
+            0x81, 0x03, 32, 0, 4,
+        ];
+        let gp = find_hid_interface(&xinput_cfg).expect("finds xinput gamepad");
+        assert_eq!(gp.kind, HidFunctionKind::Gamepad);
+        assert_eq!(gp.max_packet_size, 32);
+        assert_eq!(find_hid_boot_mouse(&xinput_cfg), None);
     }
 }

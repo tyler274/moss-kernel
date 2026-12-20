@@ -489,3 +489,35 @@ fn verify_desc_parser_bounded_and_disable_slot_roundtrip() {
         assert!(matches!(dec, Trb::DisableSlot { slot_id: s } if s == slot_id));
     }
 }
+
+#[kani::proof]
+fn verify_hidraw_ring_bounded_and_devinfo_total() {
+    use crate::hid::mouse_button_to_linux_btn;
+    use crate::hidraw::{HIDRAW_BUS_USB, HidrawRing, encode_hidraw_devinfo};
+
+    let mut ring = HidrawRing::<2, 4>::new();
+    let r1: [u8; 4] = kani::any();
+    let r2: [u8; 4] = kani::any();
+    let r3: [u8; 4] = kani::any();
+    assert!(!ring.push(&r1));
+    assert!(!ring.push(&r2));
+    assert!(ring.push(&r3));
+    assert!(ring.len() == 2);
+    assert!(ring.dropped_count() == 1);
+
+    let mut out = [0u8; 4];
+    assert!(ring.pop(&mut out) == Some(4));
+    assert!(out == r2);
+    assert!(ring.pop(&mut out) == Some(4));
+    assert!(out == r3);
+    assert!(ring.is_empty());
+
+    let vendor: u16 = kani::any();
+    let product: u16 = kani::any();
+    let info = encode_hidraw_devinfo(HIDRAW_BUS_USB, vendor, product);
+    assert!(u16::from_le_bytes([info[4], info[5]]) == vendor);
+    assert!(u16::from_le_bytes([info[6], info[7]]) == product);
+
+    let bit: u8 = kani::any();
+    assert!(mouse_button_to_linux_btn(bit).is_some() == (bit < 8));
+}

@@ -247,6 +247,99 @@ impl KernelInputHandle {
         self.dev.push_events(&events);
     }
 
+    /// Registers a USB mouse device under `/dev/input/event<N>` with `EV_SYN | EV_KEY | EV_REL`
+    /// capabilities (`BTN_LEFT..=BTN_TASK`).
+    pub fn register_usb_mouse(
+        dev_name: &str,
+        vendor: u16,
+        product: u16,
+        version: u16,
+    ) -> Result<Self> {
+        const EV_REL: u16 = 0x02;
+        let mut key_bits = vec![0u64; KEY_BITS_WORDS];
+        // BTN_LEFT (0x110 = 272) ..= BTN_TASK (0x117 = 279) live in word 4 bits 16..=23.
+        key_bits[4] = 0x00FF_0000;
+
+        let id = InputId {
+            bustype: BUS_USB,
+            vendor,
+            product,
+            version,
+        };
+        let (minor, node_name, dev) = {
+            let mut reg = input_registry().lock_save_irq();
+            if reg.len() >= MAX_UINPUT_DEVS {
+                return Err(KernelError::NoMemory);
+            }
+            let mut chosen: Option<(u32, u64)> = None;
+            for _ in 0..=MAX_UINPUT_DEVS {
+                let idx = NEXT_EVENT_INDEX.fetch_add(1, Ordering::Relaxed);
+                let minor = EVENT_MINOR_BASE + u64::from(idx);
+                if !reg.contains_key(&minor) {
+                    chosen = Some((idx, minor));
+                    break;
+                }
+            }
+            let Some((idx, minor)) = chosen else {
+                return Err(KernelError::NoMemory);
+            };
+            let node_name = format!("event{idx}");
+            let dev = Arc::new(InputDeviceState::new(
+                minor,
+                node_name.clone(),
+                String::from(dev_name),
+                id,
+                (1u32 << EV_SYN) | (1u32 << EV_KEY) | (1u32 << EV_REL),
+                key_bits,
+            ));
+            reg.insert(minor, dev.clone());
+            (minor, node_name, dev)
+        };
+
+        if let Err(e) = devfs().mknod_in_dir(
+            "input",
+            &node_name,
+            CharDevDescriptor {
+                major: ReservedMajors::Input as _,
+                minor,
+            },
+            FilePermissions::from_bits_retain(0o666),
+        ) {
+            input_registry().lock_save_irq().remove(&minor);
+            return Err(e);
+        }
+
+        Ok(Self { dev })
+    }
+
+    /// Injects `(ev_type, code, value)` triples followed by a trailing `EV_SYN / SYN_REPORT`.
+    pub fn inject_input_events(&self, incoming: &[(u16, u16, i32)]) {
+        if incoming.is_empty() {
+            return;
+        }
+        let now = uptime();
+        let tv_sec = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let tv_usec = i64::from(now.subsec_micros());
+        let mut events = Vec::with_capacity(incoming.len() + 1);
+        for &(ev_type, code, value) in incoming {
+            events.push(InputEvent {
+                tv_sec,
+                tv_usec,
+                ev_type,
+                code,
+                value,
+            });
+        }
+        events.push(InputEvent {
+            tv_sec,
+            tv_usec,
+            ev_type: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        });
+        self.dev.push_events(&events);
+    }
+
     /// Unregisters the event node from `devfs` and wakes blocked readers.
     pub fn unregister(self) {
         self.dev.destroy();
