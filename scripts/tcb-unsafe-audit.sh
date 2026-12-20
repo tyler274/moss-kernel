@@ -20,6 +20,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-fs-tmpfs"
     "crates/libkernel-iommu"
     "crates/libkernel-media"
+    "crates/libkernel-net-wg"
     "crates/libkernel-ntsync"
     "crates/libkernel-nvme"
     "crates/libkernel-nvme-core"

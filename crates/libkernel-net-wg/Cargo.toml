@@ -1,0 +1,11 @@
+[package]
+name = "libkernel-net-wg"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std WireGuard protocol core: Noise_IKpsk2 state machine, timers, cookie MAC1/MAC2 DoS mitigation, RFC 6479 replay window, AllowedIPs radix trie, key zeroization, and netlink codecs"
+license = "MIT"
+
+[dependencies]
+
+[lints]
+workspace = true

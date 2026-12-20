@@ -868,6 +868,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-net-wg"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-ntsync"
 version = "0.1.0"
 dependencies = [

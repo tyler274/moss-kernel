@@ -26,6 +26,7 @@ members = [
     "crates/libkernel-fs-sys",
     "crates/libkernel-fs-tmpfs",
     "crates/libkernel-media",
+    "crates/libkernel-net-wg",
     "crates/libkernel-iommu",
     "crates/libkernel-nvme",
     "crates/libkernel-nvme-core",
