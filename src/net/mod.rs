@@ -37,12 +37,15 @@ fn socket_wait_queue() -> &'static SpinLock<WakerSet> {
 
 pub const AF_UNIX: i32 = 1;
 pub const AF_INET: i32 = 2;
+pub const AF_NETLINK: i32 = 16;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_RAW: i32 = 3;
 pub const SOCK_SEQPACKET: i32 = 5;
 pub const IPPROTO_TCP: i32 = 6;
 #[expect(dead_code)]
 pub const IPPROTO_UDP: i32 = 17;
+pub const NETLINK_NETFILTER: i32 = 12;
 
 // TODO: Needs to be u32
 pub type SocketLen = usize;
@@ -71,6 +74,7 @@ impl TryFrom<i32> for ShutdownHow {
 pub enum SockAddr {
     In(SockAddrIn),
     Un(SockAddrUn),
+    Nl(SockAddrNl),
 }
 
 impl SockAddr {
@@ -78,6 +82,7 @@ impl SockAddr {
         match self {
             SockAddr::In(_) => size_of::<SockAddrIn>(),
             SockAddr::Un(_) => size_of::<SockAddrUn>(),
+            SockAddr::Nl(_) => size_of::<SockAddrNl>(),
         }
     }
 
@@ -85,8 +90,19 @@ impl SockAddr {
         match self {
             SockAddr::In(sain) => as_bytes(sain).to_vec(),
             SockAddr::Un(saun) => as_bytes(saun).to_vec(),
+            SockAddr::Nl(sanl) => as_bytes(sanl).to_vec(),
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, Pod)]
+#[pod(crate = libkernel)]
+#[repr(C)]
+pub struct SockAddrNl {
+    pub family: u16,
+    pub pad: u16,
+    pub pid: u32,
+    pub groups: u32,
 }
 
 #[derive(Copy, Clone, Debug, Pod)]
@@ -107,7 +123,7 @@ pub struct SockAddrUn {
     path: [u8; 108],
 }
 
-crate::impl_user_copyable_pod!(SockAddrIn, SockAddrUn);
+crate::impl_user_copyable_pod!(SockAddrIn, SockAddrUn, SockAddrNl);
 
 impl TryFrom<SockAddr> for IpEndpoint {
     type Error = KernelError;
@@ -137,10 +153,25 @@ impl From<IpEndpoint> for SockAddr {
 }
 
 pub fn process_packets() {
-    // For now, just wake any tasks waiting on socket progress.
     let _ = sockets().lock_save_irq();
     let _ = now();
+    let uptime_ms = crate::drivers::timer::uptime().as_millis() as u64;
+    let _ = firewall::gc_conntrack(uptime_ms);
     socket_wait_queue().lock_save_irq().wake_all();
+}
+
+/// Filters an inbound IP packet through the live firewall before handing it to `smoltcp`.
+#[allow(dead_code)]
+pub fn filter_rx_packet<'a>(in_if: &str, pkt: &'a [u8]) -> Option<&'a [u8]> {
+    let uptime_ms = crate::drivers::timer::uptime().as_millis() as u64;
+    firewall::smoltcp_rx_hook(in_if, pkt, uptime_ms)
+}
+
+/// Filters an outbound IP packet through the live firewall before transmitting from `smoltcp`.
+#[allow(dead_code)]
+pub fn filter_tx_packet<'a>(out_if: &str, pkt: &'a [u8]) -> Option<&'a [u8]> {
+    let uptime_ms = crate::drivers::timer::uptime().as_millis() as u64;
+    firewall::smoltcp_tx_hook(out_if, pkt, uptime_ms)
 }
 
 pub async fn parse_sockaddr(uaddr: UA, len: SocketLen) -> Result<SockAddr, KernelError> {
@@ -172,6 +203,13 @@ pub async fn parse_sockaddr(uaddr: UA, len: SocketLen) -> Result<SockAddr, Kerne
             // print str of path
             let saun: SockAddrUn = SockAddrUn { family, path };
             Ok(SockAddr::Un(saun))
+        }
+        AF_NETLINK => {
+            if len < size_of::<SockAddrNl>() {
+                return Err(KernelError::InvalidValue);
+            }
+            let sanl: SockAddrNl = try_copy_from_user(uaddr.cast())?;
+            Ok(SockAddr::Nl(sanl))
         }
         _ => Err(KernelError::AddressFamilyNotSupported),
     }

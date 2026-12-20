@@ -3,7 +3,10 @@ use crate::fs::open_file::OpenFile;
 use crate::memory::uaccess::copy_to_user_slice;
 use crate::net::tcp::TcpSocket;
 use crate::net::unix::UnixSocket;
-use crate::net::{AF_INET, AF_UNIX, IPPROTO_TCP, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM};
+use crate::net::{
+    AF_INET, AF_NETLINK, AF_UNIX, IPPROTO_TCP, NETLINK_NETFILTER, SOCK_DGRAM, SOCK_RAW,
+    SOCK_SEQPACKET, SOCK_STREAM,
+};
 use crate::process::fd_table::FdFlags;
 use crate::sched::syscall_ctx::ProcessCtx;
 use alloc::boxed::Box;
@@ -38,6 +41,9 @@ pub async fn sys_socket(
             crate::net::wireguard::SOCK_RAW | SOCK_DGRAM,
             crate::net::wireguard::NETLINK_GENERIC,
         ) => Box::new(crate::net::wireguard::GenlWgSocket::new()),
+        (AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER) | (AF_NETLINK, SOCK_DGRAM, NETLINK_NETFILTER) => {
+            Box::new(crate::net::firewall::NetfilterNetlinkSocket::new())
+        }
         _ => return Err(KernelError::AddressFamilyNotSupported),
     };
     let open_flags = if nonblock {

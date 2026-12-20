@@ -915,3 +915,26 @@ fn nft_control_plane_batch_commit_abort_and_fail_closed() {
         Err(ControlError::Busy)
     );
 }
+
+#[test]
+fn batch_predicates_and_length_guard() {
+    use crate::control::{
+        MAX_NLMSG_BYTES, encode_batch_msg, is_batch_begin, is_batch_end, validate_nlmsg_len,
+    };
+    use crate::netlink::{NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END};
+
+    assert!(validate_nlmsg_len(0));
+    assert!(validate_nlmsg_len(MAX_NLMSG_BYTES));
+    assert!(!validate_nlmsg_len(MAX_NLMSG_BYTES + 1));
+
+    let mut buf = [0u8; 20];
+    let n = encode_batch_msg(NFNL_MSG_BATCH_BEGIN, 1, 1, &mut buf).unwrap();
+    let bh = NlMsgHdr::parse(&buf[..n]).unwrap();
+    assert!(is_batch_begin(bh));
+    assert!(!is_batch_end(bh));
+
+    let n = encode_batch_msg(NFNL_MSG_BATCH_END, 2, 1, &mut buf).unwrap();
+    let eh = NlMsgHdr::parse(&buf[..n]).unwrap();
+    assert!(!is_batch_begin(eh));
+    assert!(is_batch_end(eh));
+}

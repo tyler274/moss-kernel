@@ -24,6 +24,11 @@ pub const NLM_F_EXCL: u16 = 0x0200;
 /// Netlink create flag (`NLM_F_CREATE = 0x400`).
 pub const NLM_F_CREATE: u16 = 0x0400;
 
+/// Maximum netlink payload length accepted per `send`/`sendto` call.
+pub const MAX_NLMSG_BYTES: usize = 4096;
+/// Maximum queued `NLMSG_ERROR` replies per open `NETLINK_NETFILTER` socket.
+pub const MAX_PENDING_REPLIES: usize = 64;
+
 /// Maximum length of a table or set name stored by [`NftControlPlane`].
 pub const MAX_OBJ_NAME: usize = 32;
 /// Maximum number of tracked tables.
@@ -818,8 +823,27 @@ pub fn encode_batch_msg(
     Ok(NLMSG_HDRLEN + NFGENMSG_LEN)
 }
 
+/// Returns `true` if `len` is within the bounded netlink datagram limit.
+#[inline]
+pub const fn validate_nlmsg_len(len: usize) -> bool {
+    len <= MAX_NLMSG_BYTES
+}
+
+/// Returns `true` if `hdr` represents an `NFNL_MSG_BATCH_BEGIN` framing message.
+#[inline]
+pub const fn is_batch_begin(hdr: NlMsgHdr) -> bool {
+    hdr.subsystem() == NFNL_SUBSYS_NONE && (hdr.cmd() as u16) == NFNL_MSG_BATCH_BEGIN
+}
+
+/// Returns `true` if `hdr` represents an `NFNL_MSG_BATCH_END` framing message.
+#[inline]
+pub const fn is_batch_end(hdr: NlMsgHdr) -> bool {
+    hdr.subsystem() == NFNL_SUBSYS_NONE && (hdr.cmd() as u16) == NFNL_MSG_BATCH_END
+}
+
 // Keep unused-constant check clean when building lib without tests.
 const _: () = {
     let _ = ObjName::EMPTY;
     let _ = NLM_F_CREATE;
+    let _ = MAX_PENDING_REPLIES;
 };

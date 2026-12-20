@@ -12,10 +12,22 @@
 
 pub use libkernel_net_fw::*;
 
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec;
 use alloc::vec::Vec;
+use async_trait::async_trait;
+use core::pin::Pin;
 use libkernel::error::{FsError, KernelError, Result};
+use libkernel::fs::OpenFlags;
+use libkernel::memory::address::UA;
 use log::info;
 
+use crate::fs::fops::FileOps;
+use crate::fs::open_file::FileCtx;
+use crate::memory::uaccess::{copy_from_user_slice, copy_to_user_slice};
+use crate::net::sops::{RecvFlags, SendFlags, SocketOps};
+use crate::net::{SockAddr, SockAddrNl};
 use crate::sync::{OnceLock, SpinLock};
 
 /// Address family for netlink sockets (`AF_NETLINK = 16`).
@@ -289,5 +301,198 @@ pub fn stats() -> FirewallStats {
         tx_dropped: fw.tx_dropped,
         control: fw.ctrl.stats(),
         conntrack: fw.ctrl.engine.conntrack.stats(),
+    }
+}
+
+/// `smoltcp` ingress hook: returns `Some(pkt)` only when accepted by `Hook::Input`.
+pub fn smoltcp_rx_hook<'a>(in_if: &str, pkt: &'a [u8], now_ms: u64) -> Option<&'a [u8]> {
+    (filter_ingress(in_if, pkt, now_ms).verdict == EvalVerdict::Accept).then_some(pkt)
+}
+
+/// `smoltcp` egress hook: returns `Some(pkt)` only when accepted by `Hook::Output`.
+pub fn smoltcp_tx_hook<'a>(out_if: &str, pkt: &'a [u8], now_ms: u64) -> Option<&'a [u8]> {
+    (filter_egress(out_if, pkt, now_ms).verdict == EvalVerdict::Accept).then_some(pkt)
+}
+
+/// `smoltcp` postrouting hook: applies SNAT/masquerade rewrite in place and returns
+/// `true` iff accepted.
+pub fn smoltcp_postrouting_hook(in_if: &str, out_if: &str, pkt: &mut [u8], now_ms: u64) -> bool {
+    filter_and_rewrite_postrouting(in_if, out_if, pkt, now_ms).verdict == EvalVerdict::Accept
+}
+
+/// Live `AF_NETLINK` (`NETLINK_NETFILTER`) socket wired to [`NftControlPlane`].
+///
+/// Tracks batch ownership per socket so closing a socket with an uncommitted
+/// `NFNL_MSG_BATCH_BEGIN` transaction automatically rolls back staged changes
+/// without affecting any other socket's transaction or live conntrack state.
+pub struct NetfilterNetlinkSocket {
+    bound_pid: SpinLock<u32>,
+    bound_groups: SpinLock<u32>,
+    batch_owner: bool,
+    replies: VecDeque<Vec<u8>>,
+}
+
+impl NetfilterNetlinkSocket {
+    /// Creates a new unbound `NETLINK_NETFILTER` socket.
+    pub fn new() -> Self {
+        Self {
+            bound_pid: SpinLock::new(0),
+            bound_groups: SpinLock::new(0),
+            batch_owner: false,
+            replies: VecDeque::new(),
+        }
+    }
+
+    async fn process_send(&mut self, buf: UA, count: usize) -> Result<usize> {
+        if !validate_nlmsg_len(count) {
+            return Err(KernelError::TooLarge);
+        }
+        if self.replies.len() >= MAX_PENDING_REPLIES {
+            return Err(KernelError::TryAgain);
+        }
+
+        let mut msg = vec![0u8; count];
+        if count > 0 {
+            copy_from_user_slice(buf, &mut msg).await?;
+        }
+
+        let mut reply = [0u8; NLMSG_ERROR_LEN];
+        let res = firewall()
+            .lock_save_irq()
+            .ctrl
+            .handle_netlink_msg(&msg, &mut reply);
+
+        if let Ok(hdr) = NlMsgHdr::parse(&msg) {
+            if is_batch_begin(hdr) && res.is_ok() {
+                self.batch_owner = true;
+            } else if is_batch_end(hdr) && res.is_ok() {
+                self.batch_owner = false;
+            }
+        }
+
+        self.replies.push_back(reply.to_vec());
+        Ok(count)
+    }
+
+    async fn process_recv(
+        &mut self,
+        ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+    ) -> Result<(usize, Option<SockAddr>)> {
+        let Some(reply) = self.replies.pop_front() else {
+            let _ = ctx.flags.contains(OpenFlags::O_NONBLOCK);
+            return Err(KernelError::TryAgain);
+        };
+        let to_copy = reply.len().min(count);
+        if to_copy > 0 {
+            copy_to_user_slice(&reply[..to_copy], buf).await?;
+        }
+        let kernel_addr = SockAddr::Nl(SockAddrNl {
+            family: AF_NETLINK as u16,
+            pad: 0,
+            pid: 0,
+            groups: 0,
+        });
+        Ok((to_copy, Some(kernel_addr)))
+    }
+}
+
+impl Default for NetfilterNetlinkSocket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NetfilterNetlinkSocket {
+    fn drop(&mut self) {
+        if self.batch_owner {
+            abort_netlink_batch();
+            self.batch_owner = false;
+        }
+    }
+}
+
+#[async_trait]
+impl SocketOps for NetfilterNetlinkSocket {
+    async fn bind(&self, addr: SockAddr) -> Result<()> {
+        match addr {
+            SockAddr::Nl(nl) => {
+                *self.bound_pid.lock_save_irq() = nl.pid;
+                *self.bound_groups.lock_save_irq() = nl.groups;
+                Ok(())
+            }
+            _ => Err(KernelError::InvalidValue),
+        }
+    }
+
+    async fn recv(
+        &mut self,
+        ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: RecvFlags,
+    ) -> Result<(usize, Option<SockAddr>)> {
+        self.process_recv(ctx, buf, count).await
+    }
+
+    async fn recvfrom(
+        &mut self,
+        ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: RecvFlags,
+        _addr: Option<SockAddr>,
+    ) -> Result<(usize, Option<SockAddr>)> {
+        self.process_recv(ctx, buf, count).await
+    }
+
+    async fn send(
+        &mut self,
+        _ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: SendFlags,
+    ) -> Result<usize> {
+        self.process_send(buf, count).await
+    }
+
+    async fn sendto(
+        &mut self,
+        _ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: SendFlags,
+        addr: SockAddr,
+    ) -> Result<usize> {
+        if !matches!(addr, SockAddr::Nl(_)) {
+            return Err(KernelError::InvalidValue);
+        }
+        self.process_send(buf, count).await
+    }
+
+    fn socket_domain(&self) -> i32 {
+        AF_NETLINK
+    }
+
+    fn socket_type(&self) -> i32 {
+        crate::net::SOCK_RAW
+    }
+
+    fn poll_read_ready(
+        &self,
+    ) -> Pin<Box<dyn core::future::Future<Output = Result<()>> + 'static + Send>> {
+        let ready = !self.replies.is_empty();
+        Box::pin(async move {
+            if ready {
+                Ok(())
+            } else {
+                Err(KernelError::TryAgain)
+            }
+        })
+    }
+
+    fn as_file(self: Box<Self>) -> Box<dyn FileOps> {
+        self
     }
 }

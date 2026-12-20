@@ -309,6 +309,36 @@ fn kani_control_batch_framing_and_nlmsg_error_roundtrip() {
 }
 
 #[kani::proof]
+fn kani_batch_predicates_and_len_bounds() {
+    use crate::control::{MAX_NLMSG_BYTES, is_batch_begin, is_batch_end, validate_nlmsg_len};
+    use crate::netlink::{NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NONE, NlMsgHdr};
+
+    let len: usize = kani::any();
+    assert!(validate_nlmsg_len(len) == (len <= MAX_NLMSG_BYTES));
+
+    let hdr = NlMsgHdr {
+        len: 20,
+        msg_type: kani::any(),
+        flags: 0,
+        seq: 0,
+        pid: 0,
+    };
+    let begin = is_batch_begin(hdr);
+    let end = is_batch_end(hdr);
+    // BEGIN and END are mutually exclusive.
+    assert!(!(begin && end));
+    if hdr.subsystem() != NFNL_SUBSYS_NONE {
+        assert!(!begin && !end);
+    } else if u16::from(hdr.cmd()) == NFNL_MSG_BATCH_BEGIN {
+        assert!(begin && !end);
+    } else if u16::from(hdr.cmd()) == NFNL_MSG_BATCH_END {
+        assert!(!begin && end);
+    } else {
+        assert!(!begin && !end);
+    }
+}
+
+#[kani::proof]
 #[kani::unwind(24)]
 fn kani_nat_rewrite_bounds_safe() {
     let mut buf: [u8; 40] = kani::any();
