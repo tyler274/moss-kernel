@@ -45,6 +45,10 @@ impl SysfsBlockProvider for KernelBlockRegistry {
 
 static SYSFS_INSTANCE: OnceLock<Arc<SysFs>> = OnceLock::new();
 
+fn is_valid_sysfs_segment(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
 /// Registers a `/sys/block/<dev_name>/<attr_name>` attribute handler.
 ///
 /// Safe to invoke either before or after [`sysfs`] is first initialized.
@@ -53,11 +57,7 @@ pub fn register_block_attr(
     attr_name: &str,
     ops: Arc<dyn SysfsAttrOps>,
 ) -> Result<()> {
-    if dev_name.is_empty()
-        || attr_name.is_empty()
-        || dev_name.contains('/')
-        || attr_name.contains('/')
-    {
+    if !is_valid_sysfs_segment(dev_name) || !is_valid_sysfs_segment(attr_name) {
         return Err(KernelError::InvalidValue);
     }
     let mut reg = BLOCK_REGISTRY.lock_save_irq();
@@ -114,5 +114,21 @@ impl FilesystemDriver for SysFsDriver {
             return Err(KernelError::InvalidValue);
         }
         Ok(sysfs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_sysfs_segment;
+    use moss_macros::ktest;
+
+    #[ktest]
+    fn sysfs_segment_validation_rejects_traversal_and_empty() {
+        assert!(is_valid_sysfs_segment("zram0"));
+        assert!(is_valid_sysfs_segment("mm_stat"));
+        assert!(is_valid_sysfs_segment(".hidden"));
+        for bad in ["", ".", "..", "a/b", "/zram0", "zram0/", "a\0b"] {
+            assert!(!is_valid_sysfs_segment(bad), "expected reject for {bad:?}");
+        }
     }
 }

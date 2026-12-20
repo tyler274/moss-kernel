@@ -26,14 +26,14 @@ use libkernel::{
     proc::caps::CapabilitiesFlags,
 };
 use libkernel_zswap::{
-    PAGE_SIZE, PageSensitivity, SECTOR_SIZE, ZRAM_BACKING_CHECK_REQ_SIZE, ZRAM_CODEC_REQ_SIZE,
-    ZRAM_DISCARD_REQ_SIZE, ZRAM_DISKSIZE_REQ_SIZE, ZRAM_IOC_CHECK_BACKING, ZRAM_IOC_DISCARD,
-    ZRAM_IOC_EVAL_WATERMARK, ZRAM_IOC_GET_STATS, ZRAM_IOC_READ_PAGE, ZRAM_IOC_RESET,
-    ZRAM_IOC_SET_CODEC, ZRAM_IOC_SET_DISKSIZE, ZRAM_IOC_SET_MEM_LIMIT, ZRAM_IOC_SHRINK,
-    ZRAM_IOC_WRITE_PAGE, ZRAM_MEM_LIMIT_REQ_SIZE, ZRAM_PAGE_REQ_HEADER_SIZE, ZRAM_PAGE_REQ_SIZE,
-    ZRAM_SHRINK_REQ_SIZE, ZRAM_WATERMARK_REQ_SIZE, ZramCodecReq, ZramController, ZramDiscardReq,
-    ZramDisksizeReq, ZramError, ZramMemLimitReq, ZramPageHeader, ZramShrinkReq, ZramWatermarkReq,
-    ZswapError, zeroize_bytes,
+    CgroupId, PAGE_SIZE, PageSensitivity, SECTOR_SIZE, ZRAM_BACKING_CHECK_REQ_SIZE,
+    ZRAM_CODEC_REQ_SIZE, ZRAM_DISCARD_REQ_SIZE, ZRAM_DISKSIZE_REQ_SIZE, ZRAM_IOC_CHECK_BACKING,
+    ZRAM_IOC_DISCARD, ZRAM_IOC_EVAL_WATERMARK, ZRAM_IOC_GET_STATS, ZRAM_IOC_READ_PAGE,
+    ZRAM_IOC_RESET, ZRAM_IOC_SET_CODEC, ZRAM_IOC_SET_DISKSIZE, ZRAM_IOC_SET_MEM_LIMIT,
+    ZRAM_IOC_SHRINK, ZRAM_IOC_WRITE_PAGE, ZRAM_MEM_LIMIT_REQ_SIZE, ZRAM_PAGE_FLAG_MLOCKED,
+    ZRAM_PAGE_REQ_HEADER_SIZE, ZRAM_PAGE_REQ_SIZE, ZRAM_SHRINK_REQ_SIZE, ZRAM_WATERMARK_REQ_SIZE,
+    ZramCodecReq, ZramController, ZramDiscardReq, ZramDisksizeReq, ZramError, ZramMemLimitReq,
+    ZramPageHeader, ZramShrinkReq, ZramWatermarkReq, ZswapError, zeroize_bytes,
 };
 use log::info;
 
@@ -234,10 +234,18 @@ impl FileOps for ZramFileOps {
                 let hdr = ZramPageHeader::decode(&raw.0[..ZRAM_PAGE_REQ_HEADER_SIZE])
                     .map_err(zram_err)?;
                 let page = &raw.0[ZRAM_PAGE_REQ_HEADER_SIZE..ZRAM_PAGE_REQ_SIZE];
+                let mlocked = (hdr.flags & ZRAM_PAGE_FLAG_MLOCKED) != 0;
                 self.shared
                     .ctrl
                     .lock_save_irq()
-                    .write_page(hdr.page_idx, page, hdr.sensitivity, hdr.now_ms)
+                    .write_page_for_cgroup(
+                        CgroupId::ROOT,
+                        hdr.page_idx,
+                        page,
+                        hdr.sensitivity,
+                        mlocked,
+                        hdr.now_ms,
+                    )
                     .map_err(zram_err)?;
                 Ok(0)
             }
@@ -680,5 +688,35 @@ mod tests {
             zram_err(ctrl.sysfs_write_disksize("512").unwrap_err()),
             KernelError::InvalidValue
         );
+    }
+
+    #[ktest]
+    fn zram_mlocked_flag_refused_with_eperm_and_writeback_budget_bounded() {
+        let mut ctrl = libkernel_zswap::ZramController::with_defaults().expect("default zram");
+        let hdr = libkernel_zswap::ZramPageHeader {
+            page_idx: 0,
+            sensitivity: libkernel_zswap::PageSensitivity::Normal,
+            flags: libkernel_zswap::ZRAM_PAGE_FLAG_MLOCKED,
+            now_ms: 10,
+        };
+        let decoded = libkernel_zswap::ZramPageHeader::decode(&hdr.encode()).expect("valid flags");
+        assert_eq!(
+            decoded.flags & libkernel_zswap::ZRAM_PAGE_FLAG_MLOCKED,
+            libkernel_zswap::ZRAM_PAGE_FLAG_MLOCKED
+        );
+        let err = ctrl
+            .write_page_for_cgroup(
+                libkernel_zswap::CgroupId::ROOT,
+                0,
+                &[0u8; libkernel_zswap::PAGE_SIZE],
+                decoded.sensitivity,
+                (decoded.flags & libkernel_zswap::ZRAM_PAGE_FLAG_MLOCKED) != 0,
+                decoded.now_ms,
+            )
+            .unwrap_err();
+        assert_eq!(zram_err(err), KernelError::NotPermitted);
+        assert_eq!(kern_err_to_syscall(zram_err(err)), EPERM);
+        assert_eq!(libkernel_zswap::bounded_writeback_budget(100, 16), 16);
+        assert_eq!(libkernel_zswap::bounded_writeback_budget(4, 16), 4);
     }
 }

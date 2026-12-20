@@ -8,8 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeMap;
+
+use crate::cgroup::{
+    CgroupId, CgroupZswapConfig, CgroupZswapController, CgroupZswapError, CgroupZswapStats,
+    parse_zswap_max, parse_zswap_writeback,
+};
 use crate::codecs::{CodecCapabilities, CodecDispatch, CodecKind, PoolCodecAdapter};
-use crate::mglru::{MglruReclaimer, ReclaimConfig, ReclaimPolicy};
+use crate::mglru::{MglruReclaimer, ReclaimConfig, ReclaimPolicy, ReclaimPolicyStats};
 use crate::shrinker::{ShrinkerConfig, ZswapShrinker};
 use crate::watermark::{MemoryTelemetry, PressureLevel, WatermarkConfig, WatermarkCoordinator};
 use crate::zram::{
@@ -17,6 +23,57 @@ use crate::zram::{
     SECTORS_PER_PAGE, ZramConfig, ZramDevice, ZramError,
 };
 use crate::{PAGE_SIZE, ZswapError};
+
+/// Flag bit in [`ZramPageHeader::flags`] indicating an `mlock(2)`-locked page
+/// that must never be compressed or swapped.
+pub const ZRAM_PAGE_FLAG_MLOCKED: u8 = 0x01;
+
+/// Evaluates combined sensitivity and `mlock(2)` eligibility, returning
+/// [`ZramError::NonSwappable`] for any protected or locked page.
+#[inline]
+pub const fn check_swap_eligible(
+    sensitivity: PageSensitivity,
+    mlocked: bool,
+) -> Result<(), ZramError> {
+    if mlocked {
+        return Err(ZramError::NonSwappable);
+    }
+    sensitivity.check_swappable()
+}
+
+/// Bounds a watermark writeback directive by the shrinker's per-pass page cap.
+#[inline]
+#[must_use]
+pub const fn bounded_writeback_budget(directive_wb_pages: u64, shrinker_max_pages: usize) -> usize {
+    let cap = shrinker_max_pages as u64;
+    if directive_wb_pages < cap {
+        directive_wb_pages as usize
+    } else {
+        shrinker_max_pages
+    }
+}
+
+/// Combined outcome of one cooperative `Moss-ZFS` ARC + MGLRU + cgroup zswap
+/// pressure-coordination pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureCoordinationReport {
+    /// Watermark evaluation result for this tick.
+    pub watermark: ZramWatermarkResult,
+    /// Number of entries promoted during the MGLRU aging walk.
+    pub mglru_aged_entries: usize,
+    /// Oldest active MGLRU generation sequence after aging.
+    pub mglru_min_seq: u64,
+    /// Youngest active MGLRU generation sequence after aging.
+    pub mglru_max_seq: u64,
+    /// Number of pages written back to backing storage and uncharged from cgroups.
+    pub writeback_pages_completed: usize,
+    /// Number of cold candidates kept in RAM because cgroup `memory.zswap.writeback=0`.
+    pub writeback_denied_by_cgroup: usize,
+    /// Live root cgroup `memory.zswap.current` after coordination.
+    pub root_cgroup_current_bytes: u64,
+    /// `true` when pool hysteresis allows new compressed stores.
+    pub pool_accepting: bool,
+}
 
 /// Linux-style ioctl magic byte (`'Z'`) reserved for `/dev/zram0` control ops.
 pub const ZRAM_IOCTL_MAGIC: u8 = b'Z';
@@ -309,7 +366,7 @@ pub struct ZramPageHeader {
     pub page_idx: u64,
     /// Page sensitivity classification (checked on write).
     pub sensitivity: PageSensitivity,
-    /// Reserved flags (must be `0`).
+    /// Page flags (`0` or [`ZRAM_PAGE_FLAG_MLOCKED`]).
     pub flags: u8,
     /// Monotonic timestamp in milliseconds for MGLRU aging/access tracking.
     pub now_ms: u64,
@@ -324,7 +381,7 @@ impl ZramPageHeader {
         let page_idx = read_u64_le(bytes, 0)?;
         let sensitivity = decode_sensitivity(bytes[8])?;
         let flags = bytes[9];
-        if flags != 0 || bytes[10..16].iter().any(|&b| b != 0) {
+        if (flags & !ZRAM_PAGE_FLAG_MLOCKED) != 0 || bytes[10..16].iter().any(|&b| b != 0) {
             return Err(ZramError::InvalidConfig);
         }
         let now_ms = read_u64_le(bytes, 16)?;
@@ -738,8 +795,8 @@ impl ZramStatsSnapshot {
 }
 
 /// Integrated pure-safe `/dev/zram0` controller uniting [`ZramDevice`],
-/// [`CodecDispatch`], [`MglruReclaimer`], [`ZswapShrinker`], and
-/// [`WatermarkCoordinator`].
+/// [`CodecDispatch`], [`MglruReclaimer`], [`ZswapShrinker`],
+/// [`CgroupZswapController`], and [`WatermarkCoordinator`].
 pub struct ZramController {
     dev: ZramDevice<PoolCodecAdapter<CodecDispatch>, InMemoryBackingStore, KeyedTestCipher>,
     codec_kind: CodecKind,
@@ -749,6 +806,8 @@ pub struct ZramController {
     reclaim_config: ReclaimConfig,
     shrinker: ZswapShrinker,
     shrinker_config: ShrinkerConfig,
+    cgroups: CgroupZswapController,
+    page_owners: BTreeMap<u64, (CgroupId, u64)>,
     watermark: WatermarkCoordinator,
     watermark_config: WatermarkConfig,
 }
@@ -801,6 +860,7 @@ impl ZramController {
             shrinker_config.pool_capacity_bytes = zram_config.mem_limit_bytes as u64;
         }
         let shrinker = ZswapShrinker::new(shrinker_config)?;
+        let cgroups = CgroupZswapController::new(CgroupZswapConfig::default());
         let watermark = WatermarkCoordinator::new(watermark_config)?;
         Ok(Self {
             dev,
@@ -811,6 +871,8 @@ impl ZramController {
             reclaim_config,
             shrinker,
             shrinker_config,
+            cgroups,
+            page_owners: BTreeMap::new(),
             watermark,
             watermark_config,
         })
@@ -878,9 +940,17 @@ impl ZramController {
         self.dev.check_backing_allowed(kind)
     }
 
-    /// Discards all mapped pages and resets MGLRU, shrinker, and watermark state.
+    /// Discards all mapped pages and resets MGLRU, shrinker, cgroup charges,
+    /// and watermark state while preserving cgroup hierarchy limits/policies.
     pub fn reset(&mut self) -> Result<usize, ZramError> {
         let cleared = self.dev.reset_pages();
+        let owners: alloc::vec::Vec<(CgroupId, u64)> = self.page_owners.values().copied().collect();
+        self.page_owners.clear();
+        for (owner, bytes) in owners {
+            if bytes > 0 {
+                let _ = self.cgroups.uncharge(owner, bytes);
+            }
+        }
         self.reclaimer = MglruReclaimer::new(self.reclaim_config)?;
         let mut next_shrinker = ZswapShrinker::new(self.shrinker_config)?;
         next_shrinker.set_pool_bytes(0);
@@ -889,8 +959,8 @@ impl ZramController {
         Ok(cleared)
     }
 
-    /// Writes a single `PAGE_SIZE` page, refusing protected sensitivity classes
-    /// with [`ZramError::NonSwappable`].
+    /// Writes a single `PAGE_SIZE` page charged to [`CgroupId::ROOT`], refusing
+    /// protected sensitivity classes with [`ZramError::NonSwappable`].
     pub fn write_page(
         &mut self,
         page_idx: u64,
@@ -898,7 +968,78 @@ impl ZramController {
         sensitivity: PageSensitivity,
         now_ms: u64,
     ) -> Result<(), ZramError> {
+        self.write_page_for_cgroup(CgroupId::ROOT, page_idx, page, sensitivity, false, now_ms)
+    }
+
+    /// Writes a single `PAGE_SIZE` page with explicit `mlock(2)` and sensitivity
+    /// refusal (`ZramError::NonSwappable`) charged to `cgroup`.
+    ///
+    /// On cgroup quota rejection, the previous page bytes and ownership charge
+    /// are preserved atomically so `root.current_bytes == in_ram_compr_bytes()`.
+    pub fn write_page_for_cgroup(
+        &mut self,
+        cgroup: CgroupId,
+        page_idx: u64,
+        page: &[u8],
+        sensitivity: PageSensitivity,
+        mlocked: bool,
+        now_ms: u64,
+    ) -> Result<(), ZramError> {
+        if let Err(err) = check_swap_eligible(sensitivity, mlocked) {
+            self.dev.record_non_swappable_rejection();
+            return Err(err);
+        }
+        // Validate cgroup exists before touching device state.
+        self.cgroups
+            .stats(cgroup)
+            .map_err(|_| ZramError::InvalidConfig)?;
+
+        // Snapshot previous in-RAM page for atomic rollback if quota denies overwrite.
+        let prev_owner = self.page_owners.get(&page_idx).copied();
+        let prev_page = if prev_owner.is_some() {
+            let mut buf = alloc::vec![0u8; PAGE_SIZE];
+            self.dev.read_page(page_idx, &mut buf).ok().map(|_| buf)
+        } else {
+            None
+        };
+
         self.dev.write_page(page_idx, page, sensitivity)?;
+        let new_bytes = self.dev.stored_len_of(page_idx).unwrap_or(0) as u64;
+
+        if let Some((old_cg, old_bytes)) = prev_owner {
+            if old_bytes > 0 {
+                let _ = self.cgroups.uncharge(old_cg, old_bytes);
+            }
+            self.page_owners.remove(&page_idx);
+        }
+
+        if new_bytes > 0
+            && let Err(err) = self.cgroups.try_charge(cgroup, new_bytes)
+        {
+            // Roll back device state so neither data nor byte accounting drifts.
+            if let Some(old_buf) = prev_page
+                && let Some((old_cg, old_bytes)) = prev_owner
+            {
+                let _ = self
+                    .dev
+                    .write_page(page_idx, &old_buf, PageSensitivity::Normal);
+                if old_bytes > 0 {
+                    let _ = self.cgroups.try_charge(old_cg, old_bytes);
+                }
+                self.page_owners.insert(page_idx, (old_cg, old_bytes));
+            } else {
+                let _ = self.dev.discard_page(page_idx);
+            }
+            return Err(match err {
+                CgroupZswapError::LimitExceeded { .. }
+                | CgroupZswapError::ArenaQuotaExceeded { .. } => {
+                    ZramError::Zswap(ZswapError::OutOfMemory)
+                }
+                _ => ZramError::InvalidConfig,
+            });
+        }
+
+        self.page_owners.insert(page_idx, (cgroup, new_bytes));
         self.sync_reclaimer_page(page_idx, now_ms);
         self.shrinker
             .set_pool_bytes(self.dev.stats().slab.allocated_bytes as u64);
@@ -935,6 +1076,11 @@ impl ZramController {
                 .saturating_add(sector_count)
                 .div_ceil(SECTORS_PER_PAGE);
             for page_idx in start_page..end_page_excl {
+                let owner = self
+                    .page_owners
+                    .get(&page_idx)
+                    .map_or(CgroupId::ROOT, |&(cg, _)| cg);
+                self.sync_owner_bytes(page_idx, owner);
                 self.sync_reclaimer_page(page_idx, now_ms);
             }
         }
@@ -986,8 +1132,14 @@ impl ZramController {
         let discarded = self.dev.discard_sectors(start_sector, sector_count)?;
         for page_idx in touched {
             if self.dev.is_mapped(page_idx) {
+                let owner = self
+                    .page_owners
+                    .get(&page_idx)
+                    .map_or(CgroupId::ROOT, |&(cg, _)| cg);
+                self.sync_owner_bytes(page_idx, owner);
                 self.sync_reclaimer_page(page_idx, now_ms);
             } else {
+                self.uncharge_page_owner(page_idx);
                 let _ = self.reclaimer.remove(page_idx);
             }
         }
@@ -1022,8 +1174,21 @@ impl ZramController {
             .run_pass(&mut self.reclaimer, req.now_ms, req.emergency)?;
         let mut pages_written = 0u64;
         for page_idx in &report.evicted_offsets {
+            let owner = self
+                .page_owners
+                .get(page_idx)
+                .map_or(CgroupId::ROOT, |&(cg, _)| cg);
+            if self.cgroups.authorize_writeback(owner).is_err() {
+                if let Some(len) = self.dev.stored_len_of(*page_idx) {
+                    let _ = self.reclaimer.insert(*page_idx, *page_idx, len, req.now_ms);
+                }
+                continue;
+            }
             match self.dev.writeback_page(*page_idx) {
-                Ok(()) => pages_written = pages_written.saturating_add(1),
+                Ok(()) => {
+                    self.uncharge_page_owner(*page_idx);
+                    pages_written = pages_written.saturating_add(1);
+                }
                 Err(ZramError::BackingStoreFull | ZramError::Zswap(ZswapError::SlotNotFound)) => {
                     // Preserve un-written entries in MGLRU tracking.
                     if let Some(len) = self.dev.stored_len_of(*page_idx) {
@@ -1115,6 +1280,174 @@ impl ZramController {
         self.dev.algorithm_name()
     }
 
+    /// Runs one cooperative `Moss-ZFS` ARC + MGLRU 4-generation + cgroup zswap
+    /// pressure-coordination pass.
+    pub fn coordinate_pressure(
+        &mut self,
+        telemetry: MemoryTelemetry,
+        now_ms: u64,
+    ) -> Result<PressureCoordinationReport, ZramError> {
+        let watermark = self.eval_watermark(ZramWatermarkReq { telemetry });
+        let mut mglru_aged_entries = 0usize;
+        let mut writeback_pages_completed = 0usize;
+        let mut writeback_denied_by_cgroup = 0usize;
+
+        if watermark.level != PressureLevel::Nominal {
+            mglru_aged_entries = self.reclaimer.age_generations(now_ms);
+            let budget = bounded_writeback_budget(
+                watermark.zswap_writeback_pages,
+                self.shrinker_config.max_pages_per_pass,
+            );
+            if budget > 0 && self.dev.backing_store().is_some() {
+                let emergency = watermark.level == PressureLevel::Critical;
+                let evicted = self.reclaimer.evict_coldest(
+                    budget,
+                    self.shrinker_config.scan_budget_per_pass,
+                    now_ms,
+                    emergency,
+                );
+                for cand in evicted {
+                    let page_idx = cand.offset;
+                    let owner = self
+                        .page_owners
+                        .get(&page_idx)
+                        .map_or(CgroupId::ROOT, |&(cg, _)| cg);
+                    if self.cgroups.authorize_writeback(owner).is_err() {
+                        writeback_denied_by_cgroup = writeback_denied_by_cgroup.saturating_add(1);
+                        if let Some(len) = self.dev.stored_len_of(page_idx) {
+                            let _ = self.reclaimer.insert(page_idx, page_idx, len, now_ms);
+                        }
+                        continue;
+                    }
+                    match self.dev.writeback_page(page_idx) {
+                        Ok(()) => {
+                            self.uncharge_page_owner(page_idx);
+                            writeback_pages_completed = writeback_pages_completed.saturating_add(1);
+                        }
+                        Err(
+                            ZramError::BackingStoreFull
+                            | ZramError::Zswap(ZswapError::SlotNotFound),
+                        ) => {
+                            if let Some(len) = self.dev.stored_len_of(page_idx) {
+                                let _ = self.reclaimer.insert(page_idx, page_idx, len, now_ms);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+
+        let pool_accepting = self
+            .shrinker
+            .set_pool_bytes(self.dev.stats().slab.allocated_bytes as u64);
+        let mstats = self.reclaimer.stats();
+        let root_cgroup_current_bytes = self
+            .cgroups
+            .stats(CgroupId::ROOT)
+            .map_or(0, |s| s.current_bytes);
+        Ok(PressureCoordinationReport {
+            watermark,
+            mglru_aged_entries,
+            mglru_min_seq: mstats.min_seq,
+            mglru_max_seq: mstats.max_seq,
+            writeback_pages_completed,
+            writeback_denied_by_cgroup,
+            root_cgroup_current_bytes,
+            pool_accepting,
+        })
+    }
+
+    /// Runs one bounded MGLRU generation aging walk and returns promoted count.
+    pub fn age_mglru(&mut self, now_ms: u64) -> usize {
+        self.reclaimer.age_generations(now_ms)
+    }
+
+    /// Returns a snapshot of MGLRU policy counters and generation bounds.
+    #[must_use]
+    pub fn mglru_stats(&self) -> ReclaimPolicyStats {
+        self.reclaimer.stats()
+    }
+
+    /// Returns the current MGLRU generation sequence of `page_idx`, if tracked.
+    #[must_use]
+    pub fn mglru_generation_of(&self, page_idx: u64) -> Option<u64> {
+        self.reclaimer.generation_of(page_idx)
+    }
+
+    /// Creates a child cgroup under `parent` for `memory.zswap.*` accounting.
+    pub fn create_cgroup(
+        &mut self,
+        parent: CgroupId,
+        config: CgroupZswapConfig,
+    ) -> Result<CgroupId, CgroupZswapError> {
+        self.cgroups.create_cgroup(parent, config)
+    }
+
+    /// Removes an empty cgroup with zero live charges.
+    pub fn remove_cgroup(&mut self, id: CgroupId) -> Result<(), CgroupZswapError> {
+        self.cgroups.remove_cgroup(id)
+    }
+
+    /// Sets `memory.zswap.max` on `id` (`None` = unlimited).
+    pub fn set_cgroup_zswap_max(
+        &mut self,
+        id: CgroupId,
+        max_bytes: Option<u64>,
+    ) -> Result<(), CgroupZswapError> {
+        self.cgroups.set_max(id, max_bytes)
+    }
+
+    /// Sets `memory.zswap.writeback` on `id`.
+    pub fn set_cgroup_zswap_writeback(
+        &mut self,
+        id: CgroupId,
+        enabled: bool,
+    ) -> Result<(), CgroupZswapError> {
+        self.cgroups.set_writeback(id, enabled)
+    }
+
+    /// Returns `memory.zswap.*` statistics for `id`.
+    pub fn cgroup_zswap_stats(&self, id: CgroupId) -> Result<CgroupZswapStats, CgroupZswapError> {
+        self.cgroups.stats(id)
+    }
+
+    /// Parses and applies cgroup v2 `memory.zswap.max` text.
+    pub fn sysfs_write_cgroup_zswap_max(
+        &mut self,
+        id: CgroupId,
+        raw: &str,
+    ) -> Result<(), CgroupZswapError> {
+        let max_bytes = parse_zswap_max(raw)?;
+        self.cgroups.set_max(id, max_bytes)
+    }
+
+    /// Parses and applies cgroup v2 `memory.zswap.writeback` text.
+    pub fn sysfs_write_cgroup_zswap_writeback(
+        &mut self,
+        id: CgroupId,
+        raw: &str,
+    ) -> Result<(), CgroupZswapError> {
+        let enabled = parse_zswap_writeback(raw)?;
+        self.cgroups.set_writeback(id, enabled)
+    }
+
+    /// Returns in-RAM compressed payload bytes excluding written-back pages.
+    #[must_use]
+    pub fn in_ram_compr_bytes(&self) -> u64 {
+        self.dev.in_ram_compr_bytes()
+    }
+
+    /// Verifies hierarchical cgroup invariants and exact conservation with RAM bytes.
+    #[must_use]
+    pub fn check_cgroup_invariants(&self) -> bool {
+        self.cgroups.check_invariants()
+            && self
+                .cgroups
+                .stats(CgroupId::ROOT)
+                .is_ok_and(|s| s.current_bytes == self.dev.in_ram_compr_bytes())
+    }
+
     /// Returns the configured early short-circuit cutoff in permille.
     #[must_use]
     pub const fn max_ratio_permille(&self) -> u16 {
@@ -1201,6 +1534,27 @@ impl ZramController {
     #[must_use]
     pub fn sysfs_read_initstate(&self) -> &'static str {
         crate::sysfs::render_initstate_attr(self.disksize_bytes())
+    }
+
+    fn uncharge_page_owner(&mut self, page_idx: u64) {
+        if let Some((owner, old_bytes)) = self.page_owners.remove(&page_idx)
+            && old_bytes > 0
+        {
+            let _ = self.cgroups.uncharge(owner, old_bytes);
+        }
+    }
+
+    fn sync_owner_bytes(&mut self, page_idx: u64, owner: CgroupId) {
+        self.uncharge_page_owner(page_idx);
+        if self.dev.is_mapped(page_idx) && !self.dev.is_written_back(page_idx) {
+            let new_bytes = self.dev.stored_len_of(page_idx).unwrap_or(0) as u64;
+            let charged = if new_bytes > 0 && self.cgroups.try_charge(owner, new_bytes).is_ok() {
+                new_bytes
+            } else {
+                0
+            };
+            self.page_owners.insert(page_idx, (owner, charged));
+        }
     }
 
     fn sync_reclaimer_page(&mut self, page_idx: u64, now_ms: u64) {

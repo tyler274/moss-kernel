@@ -5,10 +5,11 @@
 //! secret/RT/VTL1/DMA refusal (`ZramError::NonSwappable`).
 
 use libkernel_zswap::{
-    BackingDeviceKind, CodecKind, InMemoryBackingStore, MemoryTelemetry, PAGE_SIZE,
-    PageSensitivity, PressureLevel, SECTORS_PER_PAGE, ZramCodecReq, ZramController, ZramDiscardReq,
+    BackingDeviceKind, CgroupId, CgroupZswapConfig, CodecKind, DEFAULT_NR_GENS,
+    InMemoryBackingStore, MemoryTelemetry, PAGE_SIZE, PageSensitivity, PressureLevel,
+    SECTORS_PER_PAGE, ZRAM_PAGE_FLAG_MLOCKED, ZramCodecReq, ZramController, ZramDiscardReq,
     ZramDisksizeReq, ZramError, ZramMemLimitReq, ZramMmStat, ZramPageHeader, ZramShrinkReq,
-    ZramShrinkResult, ZramStatsSnapshot, ZramWatermarkReq, ZramWatermarkResult,
+    ZramShrinkResult, ZramStatsSnapshot, ZramWatermarkReq, ZramWatermarkResult, ZswapError,
 };
 
 fn pattern_page(seed: u8) -> Vec<u8> {
@@ -261,4 +262,168 @@ fn secret_rt_refusal_double_compression_shrink_and_watermark_smoke() {
     );
     let snap = ctrl.stats_snapshot();
     assert_eq!(ZramStatsSnapshot::decode(&snap.encode()), Ok(snap));
+}
+
+#[test]
+fn mglru_4gen_aging_cgroup_quotas_mlock_and_arc_pressure_coordination() {
+    assert_eq!(DEFAULT_NR_GENS, 4);
+    let mut ctrl = ZramController::with_defaults().expect("default controller");
+    let p_a = pattern_page(0x11);
+    let p_b = pattern_page(0x22);
+    let p_c = pattern_page(0x33);
+
+    // Create parent + two sibling cgroups (parent writeback enabled; child_no_wb disables writeback).
+    let parent = ctrl
+        .create_cgroup(CgroupId::ROOT, CgroupZswapConfig::default())
+        .expect("create parent");
+    let child_wb = ctrl
+        .create_cgroup(parent, CgroupZswapConfig::default())
+        .expect("create child_wb");
+    let child_no_wb = ctrl
+        .create_cgroup(parent, CgroupZswapConfig::default())
+        .expect("create child_no_wb");
+    ctrl.sysfs_write_cgroup_zswap_writeback(child_no_wb, "0\n")
+        .expect("disable writeback");
+
+    // mlock(2) refusal via both API and ZramPageHeader wire flag (zero cgroup/MGLRU charge).
+    let mlocked_hdr = ZramPageHeader {
+        page_idx: 0,
+        sensitivity: PageSensitivity::Normal,
+        flags: ZRAM_PAGE_FLAG_MLOCKED,
+        now_ms: 10,
+    };
+    let decoded = ZramPageHeader::decode(&mlocked_hdr.encode()).expect("decode mlocked hdr");
+    assert_eq!(
+        ctrl.write_page_for_cgroup(
+            child_wb,
+            decoded.page_idx,
+            &p_a,
+            decoded.sensitivity,
+            (decoded.flags & ZRAM_PAGE_FLAG_MLOCKED) != 0,
+            decoded.now_ms,
+        ),
+        Err(ZramError::NonSwappable)
+    );
+    assert_eq!(
+        ctrl.cgroup_zswap_stats(child_wb)
+            .expect("stats")
+            .current_bytes,
+        0
+    );
+    assert_eq!(ctrl.mglru_len(), 0);
+    assert_eq!(ctrl.stats_snapshot().non_swappable_rejections, 1);
+
+    // Invalid flag bits beyond ZRAM_PAGE_FLAG_MLOCKED remain rejected.
+    let mut bad_hdr = mlocked_hdr.encode();
+    bad_hdr[9] = 0x02;
+    assert_eq!(
+        ZramPageHeader::decode(&bad_hdr),
+        Err(ZramError::InvalidConfig)
+    );
+
+    // Store one page per sibling and verify exact hierarchical conservation.
+    ctrl.write_page_for_cgroup(child_no_wb, 0, &p_a, PageSensitivity::Normal, false, 10)
+        .expect("write child_no_wb p0");
+    ctrl.write_page_for_cgroup(child_wb, 1, &p_b, PageSensitivity::Normal, false, 11)
+        .expect("write child_wb p1");
+    assert!(ctrl.check_cgroup_invariants());
+    let p0_bytes = ctrl
+        .cgroup_zswap_stats(child_no_wb)
+        .expect("s0")
+        .current_bytes;
+    let p1_bytes = ctrl.cgroup_zswap_stats(child_wb).expect("s1").current_bytes;
+    assert!(p0_bytes > 0 && p1_bytes > 0);
+    assert_eq!(
+        ctrl.cgroup_zswap_stats(parent)
+            .expect("parent")
+            .current_bytes,
+        p0_bytes + p1_bytes
+    );
+
+    // Tight child quota rejects new write atomically without corrupting state.
+    ctrl.sysfs_write_cgroup_zswap_max(child_wb, &format!("{p1_bytes}\n"))
+        .expect("cap child_wb");
+    assert_eq!(
+        ctrl.write_page_for_cgroup(child_wb, 2, &p_c, PageSensitivity::Normal, false, 12),
+        Err(ZramError::Zswap(ZswapError::OutOfMemory))
+    );
+    assert!(ctrl.check_cgroup_invariants());
+    assert_eq!(ctrl.stats_snapshot().mapped_pages, 2);
+
+    // Age MGLRU generations and promote hot page (page 1) via read_page.
+    let gen0_before = ctrl.mglru_generation_of(0).expect("gen 0");
+    let _ = ctrl.age_mglru(1000);
+    let mut out = vec![0u8; PAGE_SIZE];
+    assert_eq!(ctrl.read_page(1, &mut out, 1001), Ok(PAGE_SIZE));
+    assert_eq!(out, p_b);
+    let _ = ctrl.age_mglru(2000);
+    let gen1_after = ctrl.mglru_generation_of(1).expect("gen 1");
+    assert!(gen1_after >= gen0_before);
+
+    // Nominal pressure coordination emits zero reclaim and zero writeback.
+    ctrl.attach_backing(BackingDeviceKind::Nvme, InMemoryBackingStore::new(16))
+        .expect("attach backing");
+    let nom = ctrl
+        .coordinate_pressure(
+            MemoryTelemetry {
+                total_pages: 1000,
+                free_pages: 600,
+                arc_pages: 300,
+                arc_clean_pages: 150,
+                anon_cold_pages: 100,
+                zswap_pages: 0,
+                zswap_max_pages: 0,
+                swap_backing_free_pages: 200,
+            },
+            2500,
+        )
+        .expect("nominal coord");
+    assert_eq!(nom.watermark.level, PressureLevel::Nominal);
+    assert_eq!(nom.writeback_pages_completed, 0);
+    assert_eq!(nom.mglru_aged_entries, 0);
+
+    // Critical pressure ages MGLRU, denies writeback for child_no_wb, writes back child_wb,
+    // and keeps exact byte conservation with in_ram_compr_bytes().
+    let crit = ctrl
+        .coordinate_pressure(
+            MemoryTelemetry {
+                total_pages: 1000,
+                free_pages: 40,
+                arc_pages: 400,
+                arc_clean_pages: 200,
+                anon_cold_pages: 120,
+                zswap_pages: 0,
+                zswap_max_pages: 0,
+                swap_backing_free_pages: 200,
+            },
+            5000,
+        )
+        .expect("critical coord");
+    assert_eq!(crit.watermark.level, PressureLevel::Critical);
+    assert!(crit.watermark.arc_shrink_pages > 0);
+    assert_eq!(crit.writeback_denied_by_cgroup, 1);
+    assert_eq!(crit.writeback_pages_completed, 1);
+    assert_eq!(crit.root_cgroup_current_bytes, ctrl.in_ram_compr_bytes());
+    assert!(ctrl.check_cgroup_invariants());
+    assert_eq!(
+        ctrl.cgroup_zswap_stats(child_no_wb)
+            .expect("s0")
+            .current_bytes,
+        p0_bytes
+    );
+    assert_eq!(
+        ctrl.cgroup_zswap_stats(child_wb).expect("s1").current_bytes,
+        0
+    );
+
+    // Reset clears charges while keeping cgroup hierarchy policies intact.
+    assert_eq!(ctrl.reset(), Ok(2));
+    assert!(ctrl.check_cgroup_invariants());
+    assert_eq!(ctrl.in_ram_compr_bytes(), 0);
+    assert!(
+        !ctrl
+            .cgroup_zswap_stats(child_no_wb)
+            .expect("preserved policy")
+            .local_writeback_enabled
+    );
 }

@@ -889,6 +889,23 @@ impl<C: Compressor, B: BackingStore, K: SwapCipher> ZramDevice<C, B, K> {
             .fold(0u64, |acc, n| acc.saturating_add(n as u64))
     }
 
+    /// Returns live compressed (or raw fallback) payload bytes currently
+    /// resident in RAM slabs (excluding pages written back to backing swap).
+    pub fn in_ram_compr_bytes(&self) -> u64 {
+        self.pages
+            .iter()
+            .filter(|(_, rec)| matches!(rec.location, PageLocation::InRam))
+            .filter_map(|(&idx, _)| self.stored_len_of(idx))
+            .fold(0u64, |acc, n| acc.saturating_add(n as u64))
+    }
+
+    /// Increments the non-swappable rejection counter when an external guard
+    /// (such as `mlock`) refuses a page before entering [`Self::write_page`].
+    #[inline]
+    pub(crate) fn record_non_swappable_rejection(&mut self) {
+        self.non_swappable_rejections = self.non_swappable_rejections.saturating_add(1);
+    }
+
     /// Returns all currently mapped page indices in `start_page..end_page_exclusive`.
     pub fn mapped_page_keys_in_range(&self, start_page: u64, end_page_exclusive: u64) -> Vec<u64> {
         if start_page >= end_page_exclusive {

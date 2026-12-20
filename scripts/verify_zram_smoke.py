@@ -116,6 +116,10 @@ def check_sysfs_mount_wiring(repo_root: Path) -> list[str]:
             errors.append(f"missing /sys/block/zram0/{attr} registration in zram.rs")
     if "#[expect(dead_code" in text:
         errors.append("stale #[expect(dead_code)] remains in src/drivers/chrdev/zram.rs")
+    sys_path = repo_root / "src/drivers/fs/sys/mod.rs"
+    sys_text = sys_path.read_text(encoding="utf-8")
+    if 'name != "."' not in sys_text or 'name != ".."' not in sys_text:
+        errors.append("src/drivers/fs/sys/mod.rs missing '.' / '..' traversal guard")
     return errors
 
 

@@ -773,3 +773,59 @@ fn kani_merged_bio_coalescing_conservation() {
     // Overflow edge check on BackingSlot::MAX.
     assert!(!can_merge_bio_slot(u64::MAX, 1, 0, max_bio_pages));
 }
+
+#[kani::proof]
+fn kani_mlock_and_sensitivity_always_refuse_protected() {
+    let tag: u8 = kani::any();
+    let mlocked: bool = kani::any();
+    let sensitivity = match tag % 5 {
+        0 => PageSensitivity::Normal,
+        1 => PageSensitivity::MemfdSecret,
+        2 => PageSensitivity::Vtl1Private,
+        3 => PageSensitivity::DmaPinned,
+        _ => PageSensitivity::HardRtPartition,
+    };
+
+    let res = crate::uapi::check_swap_eligible(sensitivity, mlocked);
+    if sensitivity == PageSensitivity::Normal && !mlocked {
+        assert_eq!(res, Ok(()));
+    } else {
+        assert_eq!(res, Err(ZramError::NonSwappable));
+    }
+}
+
+#[kani::proof]
+fn kani_arc_pressure_writeback_cap_and_non_swappable_guard() {
+    let cfg = WatermarkConfig::default();
+    let mut coord = match WatermarkCoordinator::new(cfg) {
+        Ok(c) => c,
+        Err(_) => panic!("default watermark config must be valid"),
+    };
+    let total = u64::from(kani::any::<u16>());
+    let free = u64::from(kani::any::<u16>());
+    let zswap_pages = u64::from(kani::any::<u16>());
+    let zswap_max_pages = u64::from(kani::any::<u16>());
+    let swap_free = u64::from(kani::any::<u16>());
+    let shrinker_max = usize::from(kani::any::<u8>());
+
+    let telemetry = MemoryTelemetry {
+        total_pages: total,
+        free_pages: free,
+        arc_pages: u64::from(kani::any::<u16>()),
+        arc_clean_pages: u64::from(kani::any::<u16>()),
+        anon_cold_pages: u64::from(kani::any::<u16>()),
+        zswap_pages,
+        zswap_max_pages,
+        swap_backing_free_pages: swap_free,
+    };
+    let directive = coord.evaluate(telemetry);
+    let budget =
+        crate::uapi::bounded_writeback_budget(directive.zswap_writeback_pages, shrinker_max);
+
+    assert!(budget <= shrinker_max);
+    assert!(budget as u64 <= directive.zswap_writeback_pages);
+    assert!(budget as u64 <= zswap_pages);
+    if directive.level == PressureLevel::Nominal || swap_free <= cfg.swap_backing_reserve_pages {
+        assert_eq!(budget, 0);
+    }
+}
