@@ -1089,6 +1089,7 @@ dependencies = [
  "libkernel-rtl8126",
  "libkernel-security",
  "libkernel-ttd",
+ "libkernel-usb",
  "libkernel-vmm",
  "log",
  "moss-fw-tables",

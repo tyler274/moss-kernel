@@ -47,6 +47,114 @@ const MAX_5BIT: u8 = 0x1f;
 /// Event Ring Dequeue Pointer `Event Handler Busy` bit (xHCI §5.5.2.3.3).
 pub const ERDP_EHB_BIT: u64 = 1 << 3;
 
+/// PCI base class code for Serial Bus Controllers (`0x0c`).
+pub const XHCI_PCI_CLASS: u8 = 0x0c;
+/// PCI subclass code for USB Controllers (`0x03`).
+pub const XHCI_PCI_SUBCLASS: u8 = 0x03;
+/// PCI programming interface for xHCI (`0x30`, combined class `0x0c0330`).
+pub const XHCI_PCI_PROG_IF: u8 = 0x30;
+
+/// Returns `true` when `(class, subclass, prog_if)` matches xHCI (`0x0c0330`).
+pub const fn is_xhci_pci_class(class: u8, subclass: u8, prog_if: u8) -> bool {
+    class == XHCI_PCI_CLASS && subclass == XHCI_PCI_SUBCLASS && prog_if == XHCI_PCI_PROG_IF
+}
+
+/// xHCI `USBCMD` bits (xHCI §5.4.1).
+pub const XHCI_USBCMD_RS: u32 = 1 << 0;
+/// Host Controller Reset (`HCRST`).
+pub const XHCI_USBCMD_HCRST: u32 = 1 << 1;
+/// Interrupter Enable (`INTE`).
+pub const XHCI_USBCMD_INTE: u32 = 1 << 2;
+
+/// xHCI `USBSTS` bits (xHCI §5.4.2).
+pub const XHCI_USBSTS_HCH: u32 = 1 << 0;
+/// Host System Error (`HSE`).
+pub const XHCI_USBSTS_HSE: u32 = 1 << 2;
+/// Event Interrupt (`EINT`, RW1C).
+pub const XHCI_USBSTS_EINT: u32 = 1 << 3;
+/// Port Change Detect (`PCD`, RW1C).
+pub const XHCI_USBSTS_PCD: u32 = 1 << 4;
+/// Controller Not Ready (`CNR`).
+pub const XHCI_USBSTS_CNR: u32 = 1 << 11;
+
+/// xHCI `PORTSC` bits (xHCI §5.4.8).
+pub const XHCI_PORTSC_CCS: u32 = 1 << 0;
+/// Port Enabled/Disabled (`PED`, RW1C).
+pub const XHCI_PORTSC_PED: u32 = 1 << 1;
+/// Port Reset (`PR`, RW1S).
+pub const XHCI_PORTSC_PR: u32 = 1 << 4;
+/// Port Power (`PP`, RW).
+pub const XHCI_PORTSC_PP: u32 = 1 << 9;
+/// Connect Status Change (`CSC`, RW1C).
+pub const XHCI_PORTSC_CSC: u32 = 1 << 17;
+/// Port Enabled/Disabled Change (`PEC`, RW1C).
+pub const XHCI_PORTSC_PEC: u32 = 1 << 18;
+/// Warm Port Reset Change (`WRC`, RW1C).
+pub const XHCI_PORTSC_WRC: u32 = 1 << 19;
+/// Over-current Change (`OCC`, RW1C).
+pub const XHCI_PORTSC_OCC: u32 = 1 << 20;
+/// Port Reset Change (`PRC`, RW1C).
+pub const XHCI_PORTSC_PRC: u32 = 1 << 21;
+/// Port Link State Change (`PLC`, RW1C).
+pub const XHCI_PORTSC_PLC: u32 = 1 << 22;
+/// Port Config Error Change (`CEC`, RW1C).
+pub const XHCI_PORTSC_CEC: u32 = 1 << 23;
+/// Mask of all RW1C change bits in `PORTSC` so RMW writes never clear them accidentally.
+pub const XHCI_PORTSC_W1C_MASK: u32 = XHCI_PORTSC_CSC
+    | XHCI_PORTSC_PEC
+    | XHCI_PORTSC_WRC
+    | XHCI_PORTSC_OCC
+    | XHCI_PORTSC_PRC
+    | XHCI_PORTSC_PLC
+    | XHCI_PORTSC_CEC;
+
+/// Extract `MaxSlots` (`HCSPARAMS1[7:0]`).
+pub const fn parse_hcsparams1_max_slots(hcsparams1: u32) -> u8 {
+    (hcsparams1 & 0xff) as u8
+}
+
+/// Extract `MaxIntrs` (`HCSPARAMS1[18:8]`).
+pub const fn parse_hcsparams1_max_intrs(hcsparams1: u32) -> u16 {
+    ((hcsparams1 >> 8) & 0x7ff) as u16
+}
+
+/// Extract `MaxPorts` (`HCSPARAMS1[31:24]`).
+pub const fn parse_hcsparams1_max_ports(hcsparams1: u32) -> u8 {
+    ((hcsparams1 >> 24) & 0xff) as u8
+}
+
+/// Extract [`ContextSize`] from `HCCPARAMS1.CSZ` (bit 2).
+pub const fn parse_hccparams1_context_size(hccparams1: u32) -> ContextSize {
+    if (hccparams1 & (1 << 2)) != 0 {
+        ContextSize::Bytes64
+    } else {
+        ContextSize::Bytes32
+    }
+}
+
+/// Extract the protocol speed ID from `PORTSC[13:10]` (xHCI §5.4.8).
+pub const fn parse_portsc_speed(portsc: u32) -> Option<UsbSpeed> {
+    UsbSpeed::from_u8(((portsc >> 10) & 0x0f) as u8)
+}
+
+/// Encode a 16-byte Event Ring Segment Table Entry (xHCI §6.5, Table 6-92).
+///
+/// Requires `ring_base_phys` to be 16-byte aligned and `ring_size >= 1`.
+pub fn encode_erst_entry(ring_base_phys: u64, ring_size: u16) -> Result<[u8; 16], XhciError> {
+    if (ring_base_phys & TRB_ALIGN_MASK) != 0 {
+        return Err(XhciError::UnalignedPointer);
+    }
+    if ring_size == 0 {
+        return Err(XhciError::InvalidCapacity);
+    }
+    let mut out = [0u8; 16];
+    let base = ring_base_phys.to_le_bytes();
+    out[0..8].copy_from_slice(&base);
+    let sz = ring_size.to_le_bytes();
+    out[8..10].copy_from_slice(&sz);
+    Ok(out)
+}
+
 /// Errors returned by xHCI TRB, ring, and context operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XhciError {
@@ -98,6 +206,8 @@ pub enum TrbType {
     TransferEvent = 32,
     /// Command Completion Event TRB (type 33).
     CommandCompletionEvent = 33,
+    /// Port Status Change Event TRB (type 34).
+    PortStatusChangeEvent = 34,
 }
 
 impl TrbType {
@@ -114,6 +224,7 @@ impl TrbType {
             12 => Some(Self::ConfigureEndpoint),
             32 => Some(Self::TransferEvent),
             33 => Some(Self::CommandCompletionEvent),
+            34 => Some(Self::PortStatusChangeEvent),
             _ => None,
         }
     }
@@ -496,6 +607,13 @@ pub enum Trb {
         /// Slot ID (`0..=255`).
         slot_id: u8,
     },
+    /// Port Status Change Event TRB delivered via Event Ring (xHCI §6.4.2.3).
+    PortStatusChangeEvent {
+        /// 1-based root hub port ID (`1..=255`).
+        port_id: u8,
+        /// Completion code (normally [`CompletionCode::Success`]).
+        completion_code: CompletionCode,
+    },
 }
 
 const fn ctrl_header(trb_type: TrbType, cycle: bool) -> u32 {
@@ -790,6 +908,14 @@ impl Trb {
                     control,
                 })
             }
+            Self::PortStatusChangeEvent {
+                port_id,
+                completion_code,
+            } => Ok(RawTrb {
+                parameter: (port_id as u64) << 24,
+                status: (completion_code.as_u8() as u32) << 24,
+                control: ctrl_header(TrbType::PortStatusChangeEvent, cycle),
+            }),
         }
     }
 
@@ -875,6 +1001,10 @@ impl Trb {
                 completion_code: raw.completion_code(),
                 vf_id: ((raw.control >> 16) & 0xff) as u8,
                 slot_id: raw.slot_id(),
+            },
+            TrbType::PortStatusChangeEvent => Self::PortStatusChangeEvent {
+                port_id: ((raw.parameter >> 24) & 0xff) as u8,
+                completion_code: raw.completion_code(),
             },
         };
         Ok((trb, cycle))
@@ -1933,5 +2063,40 @@ mod tests {
         };
         let icc32 = icc.to_bytes32();
         assert_eq!(u32::from_le_bytes(icc32[0..4].try_into().unwrap()), 0x0c);
+    }
+
+    #[test]
+    fn port_status_change_event_roundtrip_and_register_helpers() {
+        let psc = Trb::PortStatusChangeEvent {
+            port_id: 3,
+            completion_code: CompletionCode::Success,
+        };
+        let raw = psc.encode(true).unwrap();
+        assert_eq!(raw.trb_type(), Some(TrbType::PortStatusChangeEvent));
+        assert_eq!(Trb::decode(&raw).unwrap(), (psc, true));
+
+        assert!(is_xhci_pci_class(0x0c, 0x03, 0x30));
+        assert!(!is_xhci_pci_class(0x0c, 0x03, 0x20)); // EHCI
+        assert!(!is_xhci_pci_class(0x01, 0x08, 0x02)); // NVMe
+
+        let hcsparams1 = (64u32) | (8u32 << 24);
+        assert_eq!(parse_hcsparams1_max_slots(hcsparams1), 64);
+        assert_eq!(parse_hcsparams1_max_ports(hcsparams1), 8);
+        assert_eq!(parse_hccparams1_context_size(0), ContextSize::Bytes32);
+        assert_eq!(parse_hccparams1_context_size(1 << 2), ContextSize::Bytes64);
+
+        // FullSpeed (PSID=1), CCS=1, PED=1, CSC=1
+        let portsc = XHCI_PORTSC_CCS | XHCI_PORTSC_PED | (1u32 << 10) | XHCI_PORTSC_CSC;
+        assert_eq!(parse_portsc_speed(portsc), Some(UsbSpeed::FullSpeed));
+        assert!((portsc & XHCI_PORTSC_W1C_MASK) == XHCI_PORTSC_CSC);
+
+        let erst = encode_erst_entry(0x20_0000, 64).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(erst[0..8].try_into().unwrap()),
+            0x20_0000
+        );
+        assert_eq!(u16::from_le_bytes(erst[8..10].try_into().unwrap()), 64);
+        assert!(encode_erst_entry(0x20_0008, 64).is_err());
+        assert!(encode_erst_entry(0x20_0000, 0).is_err());
     }
 }

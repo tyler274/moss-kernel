@@ -48,6 +48,15 @@ const MAX_UINPUT_DEVS: usize = 64;
 const MAX_QUEUED_EVENTS: usize = 1024;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const BUS_USB: u16 = 0x0003;
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const EV_SYN: u16 = 0x00;
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const EV_KEY: u16 = 0x01;
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const SYN_REPORT: u16 = 0x00;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, libkernel::pod::Pod)]
 #[pod(crate = libkernel)]
@@ -167,6 +176,128 @@ static NEXT_EVENT_INDEX: AtomicU32 = AtomicU32::new(0);
 
 fn input_registry() -> &'static SpinLock<BTreeMap<u64, Arc<InputDeviceState>>> {
     INPUT_DEVICES.get_or_init(|| SpinLock::new(BTreeMap::new()))
+}
+
+/// Kernel-internal handle owning a `/dev/input/event*` node (for USB HID, etc.).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub struct KernelInputHandle {
+    dev: Arc<InputDeviceState>,
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+impl KernelInputHandle {
+    /// Registers a USB keyboard device under `/dev/input/event<N>` with `EV_SYN | EV_KEY`
+    /// capabilities covering standard Linux `KEY_*` codes (`0..=255`).
+    pub fn register_usb_keyboard(
+        dev_name: &str,
+        vendor: u16,
+        product: u16,
+        version: u16,
+    ) -> Result<Self> {
+        let mut key_bits = vec![0u64; 12];
+        // Advertise standard keyboard keycodes (1..=255) for evdev consumers.
+        for word in key_bits.iter_mut().take(4) {
+            *word = u64::MAX;
+        }
+        key_bits[0] &= !1u64; // KEY_RESERVED (0) is not set.
+
+        let id = InputId {
+            bustype: BUS_USB,
+            vendor,
+            product,
+            version,
+        };
+        let (minor, node_name, dev) = {
+            let mut reg = input_registry().lock_save_irq();
+            if reg.len() >= MAX_UINPUT_DEVS {
+                return Err(KernelError::NoMemory);
+            }
+            let mut chosen: Option<(u32, u64)> = None;
+            for _ in 0..=MAX_UINPUT_DEVS {
+                let idx = NEXT_EVENT_INDEX.fetch_add(1, Ordering::Relaxed);
+                let minor = 64u64 + u64::from(idx);
+                if !reg.contains_key(&minor) {
+                    chosen = Some((idx, minor));
+                    break;
+                }
+            }
+            let Some((idx, minor)) = chosen else {
+                return Err(KernelError::NoMemory);
+            };
+            let node_name = format!("event{idx}");
+            let dev = Arc::new(InputDeviceState::new(
+                minor,
+                node_name.clone(),
+                String::from(dev_name),
+                id,
+                (1u32 << EV_SYN) | (1u32 << EV_KEY),
+                key_bits,
+            ));
+            reg.insert(minor, dev.clone());
+            (minor, node_name, dev)
+        };
+
+        if let Err(e) = devfs().mknod_in_dir(
+            "input",
+            &node_name,
+            CharDevDescriptor {
+                major: ReservedMajors::Input as _,
+                minor,
+            },
+            FilePermissions::from_bits_retain(0o666),
+        ) {
+            input_registry().lock_save_irq().remove(&minor);
+            return Err(e);
+        }
+
+        Ok(Self { dev })
+    }
+
+    /// Returns the `/dev/input/<name>` node name (e.g. `"event0"`).
+    pub fn node_name(&self) -> &str {
+        &self.dev.node_name
+    }
+
+    /// Returns the assigned input minor number (`>= 64`).
+    pub fn minor(&self) -> u64 {
+        self.dev.minor
+    }
+
+    /// Injects `(linux_keycode, value)` pairs as `EV_KEY` events followed by a
+    /// trailing `EV_SYN / SYN_REPORT` frame. No-op when `keys` is empty.
+    pub fn inject_key_events(&self, keys: &[(u16, i32)]) {
+        if keys.is_empty() {
+            return;
+        }
+        let now = uptime();
+        let tv_sec = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let tv_usec = i64::from(now.subsec_micros());
+        let mut events = Vec::with_capacity(keys.len() + 1);
+        for &(code, value) in keys {
+            events.push(InputEvent {
+                tv_sec,
+                tv_usec,
+                ev_type: EV_KEY,
+                code,
+                value,
+            });
+        }
+        events.push(InputEvent {
+            tv_sec,
+            tv_usec,
+            ev_type: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        });
+        self.dev.push_events(&events);
+    }
+
+    /// Unregisters the event node from `devfs` and wakes blocked readers.
+    pub fn unregister(self) {
+        self.dev.destroy();
+        input_registry().lock_save_irq().remove(&self.dev.minor);
+        devfs().unlink_in_dir("input", &self.dev.node_name);
+    }
 }
 
 struct UinputFileOps {

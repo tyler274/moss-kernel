@@ -5,8 +5,9 @@
 //! `PartialEq`/`Debug` formatting so CBMC keeps every harness well under 25s.
 
 use crate::hid::{
-    KEY_ERR_ROLL_OVER, KeyboardReport, KeyboardState, MAX_KEY_EVENTS, MAX_MOUSE_EVENTS,
-    MouseReport, MouseState, lookup_cyrene_hid,
+    KEY_ERR_ROLL_OVER, KeyEvent, KeyboardReport, KeyboardState, MAX_KEY_EVENTS, MAX_MOUSE_EVENTS,
+    MouseReport, MouseState, hid_modifier_to_linux_key, hid_usage_to_linux_key, key_event_to_linux,
+    lookup_cyrene_hid,
 };
 use crate::quirks::{
     CYRENE_USB4_HOST_ROUTER_ID, CYRENE_XHCI_CONTROLLER_COUNT, expected_total_xhci_instances,
@@ -386,4 +387,39 @@ fn verify_cyrene_quirks_and_hid_lookup_total() {
     let d: u16 = kani::any();
     let _ = lookup_quirks(v, d);
     let _ = lookup_cyrene_hid(v, d);
+}
+
+#[kani::proof]
+fn verify_hid_evdev_map_and_psc_roundtrip() {
+    let usage: u8 = kani::any();
+    let _ = hid_usage_to_linux_key(usage);
+    let bit: u8 = kani::any();
+    if let Some(code) = hid_modifier_to_linux_key(bit) {
+        assert!(bit < 8);
+        assert!(code > 0);
+    } else {
+        assert!(bit >= 8);
+    }
+    assert!(key_event_to_linux(KeyEvent::None).is_none());
+
+    let port_id: u8 = kani::any();
+    let cc = CompletionCode::from_u8(kani::any());
+    let cycle: bool = kani::any();
+    let psc = Trb::PortStatusChangeEvent {
+        port_id,
+        completion_code: cc,
+    };
+    let raw = psc.encode(cycle).unwrap();
+    let (dec, dec_cycle) = Trb::decode(&raw).unwrap();
+    assert!(dec_cycle == cycle);
+    match dec {
+        Trb::PortStatusChangeEvent {
+            port_id: pid,
+            completion_code: dcc,
+        } => {
+            assert!(pid == port_id);
+            assert!(dcc.as_u8() == cc.as_u8());
+        }
+        _ => assert!(false),
+    }
 }

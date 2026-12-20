@@ -229,6 +229,163 @@ fn contains_key(list: &[u8; 6], limit: usize, key: u8) -> bool {
     false
 }
 
+/// Linux `evdev` `KEY_*` code for a USB HID boot-protocol modifier bit (`0..=7`).
+///
+/// Mapping follows the USB HID Usage Tables §10 (Keyboard/Keypad page `0x07`):
+/// bit 0 = LeftCtrl (`0xE0`), bit 1 = LeftShift (`0xE1`), bit 2 = LeftAlt (`0xE2`),
+/// bit 3 = LeftMeta (`0xE3`), bit 4 = RightCtrl (`0xE4`), bit 5 = RightShift (`0xE5`),
+/// bit 6 = RightAlt (`0xE6`), bit 7 = RightMeta (`0xE7`).
+pub const fn hid_modifier_to_linux_key(bit: u8) -> Option<u16> {
+    match bit {
+        0 => Some(29),  // KEY_LEFTCTRL
+        1 => Some(42),  // KEY_LEFTSHIFT
+        2 => Some(56),  // KEY_LEFTALT
+        3 => Some(125), // KEY_LEFTMETA
+        4 => Some(97),  // KEY_RIGHTCTRL
+        5 => Some(54),  // KEY_RIGHTSHIFT
+        6 => Some(100), // KEY_RIGHTALT
+        7 => Some(126), // KEY_RIGHTMETA
+        _ => None,
+    }
+}
+
+/// Linux `evdev` `KEY_*` code for a USB HID Keyboard/Keypad usage ID (page `0x07`).
+///
+/// Returns `None` for reserved/error codes (`0x00..=0x03`) or unmapped usages.
+pub const fn hid_usage_to_linux_key(usage: u8) -> Option<u16> {
+    match usage {
+        // Letters A..Z (0x04..=0x1D)
+        0x04 => Some(30), // KEY_A
+        0x05 => Some(48), // KEY_B
+        0x06 => Some(46), // KEY_C
+        0x07 => Some(32), // KEY_D
+        0x08 => Some(18), // KEY_E
+        0x09 => Some(33), // KEY_F
+        0x0A => Some(34), // KEY_G
+        0x0B => Some(35), // KEY_H
+        0x0C => Some(23), // KEY_I
+        0x0D => Some(36), // KEY_J
+        0x0E => Some(37), // KEY_K
+        0x0F => Some(38), // KEY_L
+        0x10 => Some(50), // KEY_M
+        0x11 => Some(49), // KEY_N
+        0x12 => Some(24), // KEY_O
+        0x13 => Some(25), // KEY_P
+        0x14 => Some(16), // KEY_Q
+        0x15 => Some(19), // KEY_R
+        0x16 => Some(31), // KEY_S
+        0x17 => Some(20), // KEY_T
+        0x18 => Some(22), // KEY_U
+        0x19 => Some(47), // KEY_V
+        0x1A => Some(17), // KEY_W
+        0x1B => Some(45), // KEY_X
+        0x1C => Some(21), // KEY_Y
+        0x1D => Some(44), // KEY_Z
+        // Digits 1..0 (0x1E..=0x27)
+        0x1E => Some(2),  // KEY_1
+        0x1F => Some(3),  // KEY_2
+        0x20 => Some(4),  // KEY_3
+        0x21 => Some(5),  // KEY_4
+        0x22 => Some(6),  // KEY_5
+        0x23 => Some(7),  // KEY_6
+        0x24 => Some(8),  // KEY_7
+        0x25 => Some(9),  // KEY_8
+        0x26 => Some(10), // KEY_9
+        0x27 => Some(11), // KEY_0
+        // Editing / whitespace / punctuation
+        0x28 => Some(28), // KEY_ENTER
+        0x29 => Some(1),  // KEY_ESC
+        0x2A => Some(14), // KEY_BACKSPACE
+        0x2B => Some(15), // KEY_TAB
+        0x2C => Some(57), // KEY_SPACE
+        0x2D => Some(12), // KEY_MINUS
+        0x2E => Some(13), // KEY_EQUAL
+        0x2F => Some(26), // KEY_LEFTBRACE
+        0x30 => Some(27), // KEY_RIGHTBRACE
+        0x31 => Some(43), // KEY_BACKSLASH
+        0x32 => Some(43), // Non-US # and ~ -> KEY_BACKSLASH
+        0x33 => Some(39), // KEY_SEMICOLON
+        0x34 => Some(40), // KEY_APOSTROPHE
+        0x35 => Some(41), // KEY_GRAVE
+        0x36 => Some(51), // KEY_COMMA
+        0x37 => Some(52), // KEY_DOT
+        0x38 => Some(53), // KEY_SLASH
+        0x39 => Some(58), // KEY_CAPSLOCK
+        // Function keys F1..F12
+        0x3A => Some(59), // KEY_F1
+        0x3B => Some(60), // KEY_F2
+        0x3C => Some(61), // KEY_F3
+        0x3D => Some(62), // KEY_F4
+        0x3E => Some(63), // KEY_F5
+        0x3F => Some(64), // KEY_F6
+        0x40 => Some(65), // KEY_F7
+        0x41 => Some(66), // KEY_F8
+        0x42 => Some(67), // KEY_F9
+        0x43 => Some(68), // KEY_F10
+        0x44 => Some(87), // KEY_F11
+        0x45 => Some(88), // KEY_F12
+        // Navigation cluster
+        0x46 => Some(99),  // KEY_SYSRQ
+        0x47 => Some(70),  // KEY_SCROLLLOCK
+        0x48 => Some(119), // KEY_PAUSE
+        0x49 => Some(110), // KEY_INSERT
+        0x4A => Some(102), // KEY_HOME
+        0x4B => Some(104), // KEY_PAGEUP
+        0x4C => Some(111), // KEY_DELETE
+        0x4D => Some(107), // KEY_END
+        0x4E => Some(109), // KEY_PAGEDOWN
+        0x4F => Some(106), // KEY_RIGHT
+        0x50 => Some(105), // KEY_LEFT
+        0x51 => Some(108), // KEY_DOWN
+        0x52 => Some(103), // KEY_UP
+        // Keypad
+        0x53 => Some(69), // KEY_NUMLOCK
+        0x54 => Some(98), // KEY_KPSLASH
+        0x55 => Some(55), // KEY_KPASTERISK
+        0x56 => Some(74), // KEY_KPMINUS
+        0x57 => Some(78), // KEY_KPPLUS
+        0x58 => Some(96), // KEY_KPENTER
+        0x59 => Some(79), // KEY_KP1
+        0x5A => Some(80), // KEY_KP2
+        0x5B => Some(81), // KEY_KP3
+        0x5C => Some(75), // KEY_KP4
+        0x5D => Some(76), // KEY_KP5
+        0x5E => Some(77), // KEY_KP6
+        0x5F => Some(71), // KEY_KP7
+        0x60 => Some(72), // KEY_KP8
+        0x61 => Some(73), // KEY_KP9
+        0x62 => Some(82), // KEY_KP0
+        0x63 => Some(83), // KEY_KPDOT
+        // Non-US \ and Menu
+        0x64 => Some(86),  // KEY_102ND
+        0x65 => Some(127), // KEY_COMPOSE
+        _ => None,
+    }
+}
+
+/// Translate a [`KeyEvent`] into a Linux `evdev` `(code, value)` pair (`value = 1` press, `0` release).
+pub const fn key_event_to_linux(event: KeyEvent) -> Option<(u16, i32)> {
+    match event {
+        KeyEvent::None => None,
+        KeyEvent::ModifierPress(bit) => match hid_modifier_to_linux_key(bit) {
+            Some(code) => Some((code, 1)),
+            None => None,
+        },
+        KeyEvent::ModifierRelease(bit) => match hid_modifier_to_linux_key(bit) {
+            Some(code) => Some((code, 0)),
+            None => None,
+        },
+        KeyEvent::KeyPress(usage) => match hid_usage_to_linux_key(usage) {
+            Some(code) => Some((code, 1)),
+            None => None,
+        },
+        KeyEvent::KeyRelease(usage) => match hid_usage_to_linux_key(usage) {
+            Some(code) => Some((code, 0)),
+            None => None,
+        },
+    }
+}
+
 /// Stateful USB HID boot-protocol keyboard decoder with safe rollover & detach reset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyboardState {
@@ -666,5 +823,43 @@ mod tests {
         assert_eq!(detached.as_slice(), &[MouseEvent::ButtonRelease(1)]);
         assert_eq!(mouse.buttons(), 0);
         assert!(mouse.detach().is_empty());
+    }
+
+    #[test]
+    fn hid_to_linux_evdev_key_mapping() {
+        assert_eq!(hid_modifier_to_linux_key(0), Some(29));
+        assert_eq!(hid_modifier_to_linux_key(1), Some(42));
+        assert_eq!(hid_modifier_to_linux_key(7), Some(126));
+        assert_eq!(hid_modifier_to_linux_key(8), None);
+
+        assert_eq!(hid_usage_to_linux_key(0x00), None);
+        assert_eq!(hid_usage_to_linux_key(KEY_ERR_ROLL_OVER), None);
+        assert_eq!(hid_usage_to_linux_key(0x04), Some(30)); // A
+        assert_eq!(hid_usage_to_linux_key(0x1D), Some(44)); // Z
+        assert_eq!(hid_usage_to_linux_key(0x1E), Some(2)); // 1
+        assert_eq!(hid_usage_to_linux_key(0x27), Some(11)); // 0
+        assert_eq!(hid_usage_to_linux_key(0x28), Some(28)); // Enter
+        assert_eq!(hid_usage_to_linux_key(0x29), Some(1)); // Esc
+        assert_eq!(hid_usage_to_linux_key(0x2C), Some(57)); // Space
+        assert_eq!(hid_usage_to_linux_key(0x3A), Some(59)); // F1
+        assert_eq!(hid_usage_to_linux_key(0x45), Some(88)); // F12
+        assert_eq!(hid_usage_to_linux_key(0x52), Some(103)); // Up
+        assert_eq!(hid_usage_to_linux_key(0xFF), None);
+
+        assert_eq!(key_event_to_linux(KeyEvent::None), None);
+        assert_eq!(
+            key_event_to_linux(KeyEvent::ModifierPress(1)),
+            Some((42, 1))
+        );
+        assert_eq!(
+            key_event_to_linux(KeyEvent::ModifierRelease(1)),
+            Some((42, 0))
+        );
+        assert_eq!(key_event_to_linux(KeyEvent::KeyPress(0x04)), Some((30, 1)));
+        assert_eq!(
+            key_event_to_linux(KeyEvent::KeyRelease(0x04)),
+            Some((30, 0))
+        );
+        assert_eq!(key_event_to_linux(KeyEvent::KeyPress(0x01)), None);
     }
 }
