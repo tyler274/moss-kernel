@@ -16,7 +16,83 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use clap::error::ErrorKind;
+use clap::{ArgMatches, CommandFactory, Parser};
 use moss_zfs::{BlockDevice, BlockDeviceMut, FileDevice, ZfsError};
+
+/// Parse `args` with `clap` without panicking or coloring output.
+///
+/// Returns `Ok(None)` when `-h`/`--help` or `-V`/`--version` was rendered to `out`.
+pub(crate) fn parse_clap<T: Parser>(
+    bin: &str,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<Option<T>, String> {
+    let argv = std::iter::once(bin).chain(args.iter().map(String::as_str));
+    match T::try_parse_from(argv) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            let _ = write!(out, "{err}");
+            Ok(None)
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Parse `args` with `clap` and return both the typed struct and raw [`ArgMatches`]
+/// (used to recover exact interleaved positions via `indices_of`).
+pub(crate) fn parse_clap_with_matches<T: Parser + CommandFactory>(
+    bin: &str,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<Option<(T, ArgMatches)>, String> {
+    let argv = std::iter::once(bin).chain(args.iter().map(String::as_str));
+    let cmd = T::command().no_binary_name(false);
+    let matches = match cmd.try_get_matches_from(argv) {
+        Ok(m) => m,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            let _ = write!(out, "{err}");
+            return Ok(None);
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let parsed = T::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+    Ok(Some((parsed, matches)))
+}
+
+/// Reconstruct interleaved `-s` (ascending) and `-S` (descending) sort keys in exact CLI order.
+pub(crate) fn ordered_sort_keys(
+    matches: &ArgMatches,
+    asc_id: &str,
+    desc_id: &str,
+    normalize: fn(&str) -> Result<String, String>,
+) -> Result<Vec<(String, bool)>, String> {
+    let mut indexed: Vec<(usize, &str, bool)> = Vec::new();
+    for (id, desc) in [(asc_id, false), (desc_id, true)] {
+        if let (Some(indices), Some(vals)) =
+            (matches.indices_of(id), matches.get_many::<String>(id))
+        {
+            for (idx, val) in indices.zip(vals) {
+                indexed.push((idx, val.as_str(), desc));
+            }
+        }
+    }
+    indexed.sort_by_key(|&(idx, _, _)| idx);
+    indexed
+        .into_iter()
+        .map(|(_, val, desc)| Ok((normalize(val)?, desc)))
+        .collect()
+}
 
 /// Read-only wrapper around [`FileDevice`] implementing [`BlockDeviceMut`] fail-closed so
 /// non-repair scrub / `zdb -bbcc` works on `0444` / read-only pool images.
@@ -106,7 +182,10 @@ pub fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
             let _ = writeln!(err, "{applet}: {msg}");
             // OpenZFS ZTS `zpool_get_001_pos` / `zpool_set_001_pos` require exit 2 on usage.
             if applet == "zpool"
-                && (msg.starts_with("usage: zpool get ") || msg.starts_with("usage: zpool set "))
+                && (msg.starts_with("usage: zpool get ")
+                    || msg.starts_with("usage: zpool set ")
+                    || msg.contains("Usage: zpool get")
+                    || msg.contains("Usage: zpool set"))
             {
                 Err(ExitCode::from(2))
             } else {
@@ -138,4 +217,70 @@ pub fn format_bytes(bytes: u64, parseable: bool) -> String {
 
 fn usage() -> &'static str {
     "usage: moss-zfs <zdb|zpool|zfs|ztest|redteam-audit|zts-suite|bench-simd|dev-zfs-frame> [args...]"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clap_multicall_exit_codes_and_interleaved_sort_keys() {
+        // 1. argv[0] multi-call dispatch and help output to stdout with exit 0.
+        for applet in ["zdb", "zpool", "zfs", "ztest"] {
+            let args = vec![String::from(applet), String::from("--help")];
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert!(
+                dispatch(&args, &mut out, &mut err).is_ok(),
+                "{applet} --help"
+            );
+            assert!(!out.is_empty(), "{applet} --help should print to stdout");
+            assert!(err.is_empty(), "{applet} --help should not print to stderr");
+        }
+
+        // 2. Exit code 2 for zpool get / zpool set usage errors vs exit code 1 for others.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let get_args = vec![String::from("zpool"), String::from("get")];
+        assert_eq!(
+            dispatch(&get_args, &mut out, &mut err),
+            Err(ExitCode::from(2))
+        );
+        let set_args = vec![String::from("zpool"), String::from("set")];
+        assert_eq!(
+            dispatch(&set_args, &mut out, &mut err),
+            Err(ExitCode::from(2))
+        );
+        let bad_zdb = vec![
+            String::from("zdb"),
+            String::from("-Aqu"),
+            String::from("x.img"),
+        ];
+        assert_eq!(
+            dispatch(&bad_zdb, &mut out, &mut err),
+            Err(ExitCode::FAILURE)
+        );
+
+        // 3. Interleaved `-s` / `-S` order reconstruction via ArgMatches::indices_of.
+        #[derive(Parser)]
+        struct SortProbe {
+            #[arg(short = 's', id = "sort_asc", action = clap::ArgAction::Append)]
+            _asc: Vec<String>,
+            #[arg(short = 'S', id = "sort_desc", action = clap::ArgAction::Append)]
+            _desc: Vec<String>,
+        }
+        let matches = SortProbe::command()
+            .try_get_matches_from(["probe", "-s", "used", "-S", "name", "-s", "creation"])
+            .expect("parse interleaved sort flags");
+        let ordered = ordered_sort_keys(&matches, "sort_asc", "sort_desc", |s| Ok(String::from(s)))
+            .expect("ordered sort keys");
+        assert_eq!(
+            ordered,
+            vec![
+                (String::from("used"), false),
+                (String::from("name"), true),
+                (String::from("creation"), false),
+            ]
+        );
+    }
 }

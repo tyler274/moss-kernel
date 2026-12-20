@@ -2,52 +2,277 @@
 
 use std::io::{Read, Write};
 
+use clap::{ArgAction, Args, Parser, Subcommand};
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
 use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream, validate_recursive_drr_stream};
 use moss_zfs_ioctl::{
     DatasetCreateReq, DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, ZfsIoctlRequest,
 };
 
-use crate::format_bytes;
 use crate::key::SecretKeyMaterial;
+use crate::{format_bytes, ordered_sort_keys, parse_clap, parse_clap_with_matches};
+
+#[derive(Debug, Args)]
+struct KeyArgs {
+    #[arg(long = "key", visible_alias = "raw-key-file")]
+    raw_key_path: Option<String>,
+    #[arg(long)]
+    passphrase: Option<String>,
+}
+
+impl KeyArgs {
+    fn material(&self) -> Result<SecretKeyMaterial, String> {
+        SecretKeyMaterial::from_flags(self.raw_key_path.as_deref(), self.passphrase.as_deref())
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "zfs", about = "Manage OpenZFS datasets and snapshots")]
+struct ZfsCli {
+    #[command(subcommand)]
+    cmd: ZfsCmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum ZfsCmd {
+    List(ZfsListArgs),
+    #[command(disable_help_flag = true)]
+    Get(ZfsGetArgs),
+    Ls(KeyPosArgs),
+    Cat(KeyPosArgs),
+    Create(KeyPosArgs),
+    Snapshot(KeyPosArgs),
+    Clone(KeyPosArgs),
+    Destroy(DestroyArgs),
+    Set(KeyPosArgs),
+    Inherit(InheritArgs),
+    Diff(DiffArgs),
+    Rollback(RollbackArgs),
+    Rename(RenameArgs),
+    Hold(KeyPosArgs),
+    Release(KeyPosArgs),
+    Holds(HoldsArgs),
+    Send(SendArgs),
+    #[command(visible_alias = "receive")]
+    Recv(RecvArgs),
+    #[command(name = "load-key")]
+    LoadKey(LoadKeyArgs),
+    #[command(name = "unload-key")]
+    UnloadKey(UnloadKeyArgs),
+    Mount(MountArgs),
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "zfs list")]
+struct ZfsListArgs {
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 'p')]
+    parseable: bool,
+    #[arg(short = 'r')]
+    recursive: bool,
+    #[arg(short = 'd')]
+    max_depth: Option<String>,
+    #[arg(short = 't', action = ArgAction::Append)]
+    types: Vec<String>,
+    #[arg(short = 'o')]
+    columns: Option<String>,
+    #[arg(short = 's', id = "sort_asc", action = ArgAction::Append)]
+    sort_asc: Vec<String>,
+    #[arg(short = 'S', id = "sort_desc", action = ArgAction::Append)]
+    sort_desc: Vec<String>,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ZfsGetArgs {
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 'p')]
+    parseable: bool,
+    #[arg(short = 'r')]
+    recursive: bool,
+    #[arg(short = 'd')]
+    max_depth: Option<String>,
+    #[arg(short = 't')]
+    types: Option<String>,
+    #[arg(short = 's')]
+    sources: Option<String>,
+    #[arg(short = 'o')]
+    fields: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct KeyPosArgs {
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct DestroyArgs {
+    #[arg(short = 'r')]
+    recursive: bool,
+    #[arg(short = 'R')]
+    recursive_all: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct InheritArgs {
+    #[arg(short = 'r')]
+    _recursive: bool,
+    #[arg(short = 'S')]
+    received: bool,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct DiffArgs {
+    #[arg(short = 'F')]
+    classify: bool,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RollbackArgs {
+    #[arg(short = 'r')]
+    r: bool,
+    #[arg(short = 'R')]
+    big_r: bool,
+    #[arg(short = 'f')]
+    f: bool,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RenameArgs {
+    #[arg(short = 'r')]
+    _r: bool,
+    #[arg(short = 'f')]
+    _f: bool,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct HoldsArgs {
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct SendArgs {
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    #[arg(short = 'p', long = "parsable")]
+    parseable: bool,
+    #[arg(short = 'R', long)]
+    replicate: bool,
+    #[arg(short = 'i')]
+    from_snap: Option<String>,
+    #[arg(short = 'o')]
+    out_path: Option<String>,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RecvArgs {
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct LoadKeyArgs {
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+    #[arg(short = 'L')]
+    keylocation: Option<String>,
+    #[command(flatten)]
+    key: KeyArgs,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct UnloadKeyArgs {
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct MountArgs {
+    #[arg(short = 'a')]
+    mount_all: bool,
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+    images: Vec<String>,
+}
 
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let Some(sub) = args.first().map(String::as_str) else {
+    if args.is_empty() {
         return Err(String::from(
             "usage: zfs <list|get|ls|cat|create|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
         ));
+    }
+    // Preserve exact interleaved `-s`/`-S` order on `zfs list` via `ArgMatches::indices_of`.
+    if args.first().map(String::as_str) == Some("list") {
+        let Some((parsed, matches)) =
+            parse_clap_with_matches::<ZfsListArgs>("zfs list", &args[1..], out)?
+        else {
+            return Ok(());
+        };
+        let sort_keys = ordered_sort_keys(&matches, "sort_asc", "sort_desc", list_property)?;
+        return cmd_list(parsed, sort_keys, out);
+    }
+    let Some(cli) = parse_clap::<ZfsCli>("zfs", args, out)? else {
+        return Ok(());
     };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" => {
-            let _ = writeln!(
-                out,
-                "usage: zfs <list|get|ls|cat|create|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]"
-            );
-            Ok(())
-        }
-        "list" => cmd_list(rest, out),
-        "get" => cmd_get(rest, out),
-        "ls" => cmd_ls(rest, out),
-        "cat" => cmd_cat(rest, out),
-        "create" => cmd_create(rest, out),
-        "snapshot" => cmd_snapshot(rest, out),
-        "clone" => cmd_clone(rest, out),
-        "destroy" => cmd_destroy(rest, out),
-        "set" => cmd_set(rest, out),
-        "inherit" => cmd_inherit(rest, out),
-        "rollback" => cmd_rollback(rest, out),
-        "rename" => cmd_rename(rest, out),
-        "hold" => cmd_hold(rest, out, true),
-        "release" => cmd_hold(rest, out, false),
-        "holds" => cmd_holds(rest, out),
-        "diff" => cmd_diff(rest, out),
-        "send" => cmd_send(rest, out),
-        "recv" | "receive" => cmd_recv(rest, out),
-        "load-key" => cmd_load_key(rest, out),
-        "unload-key" => cmd_unload_key(rest, out),
-        "mount" => cmd_mount(rest, out),
-        other => Err(format!("unknown zfs subcommand `{other}`")),
+    match cli.cmd {
+        ZfsCmd::List(_) => unreachable!("handled above"),
+        ZfsCmd::Get(a) => cmd_get(a, out),
+        ZfsCmd::Ls(a) => cmd_ls(a, out),
+        ZfsCmd::Cat(a) => cmd_cat(a, out),
+        ZfsCmd::Create(a) => cmd_create(a, out),
+        ZfsCmd::Snapshot(a) => cmd_snapshot(a, out),
+        ZfsCmd::Clone(a) => cmd_clone(a, out),
+        ZfsCmd::Destroy(a) => cmd_destroy(a, out),
+        ZfsCmd::Set(a) => cmd_set(a, out),
+        ZfsCmd::Inherit(a) => cmd_inherit(a, out),
+        ZfsCmd::Diff(a) => cmd_diff(a, out),
+        ZfsCmd::Rollback(a) => cmd_rollback(a, out),
+        ZfsCmd::Rename(a) => cmd_rename(a, out),
+        ZfsCmd::Hold(a) => cmd_hold(a, out, true),
+        ZfsCmd::Release(a) => cmd_hold(a, out, false),
+        ZfsCmd::Holds(a) => cmd_holds(a, out),
+        ZfsCmd::Send(a) => cmd_send(a, out),
+        ZfsCmd::Recv(a) => cmd_recv(a, out),
+        ZfsCmd::LoadKey(a) => cmd_load_key(a, out),
+        ZfsCmd::UnloadKey(a) => cmd_unload_key(a, out),
+        ZfsCmd::Mount(a) => cmd_mount(a, out),
     }
 }
 
@@ -105,91 +330,55 @@ fn list_property(property: &str) -> Result<String, String> {
     }
 }
 
-fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut sort_keys: Vec<(String, bool)> = Vec::new();
+fn cmd_list(
+    parsed: ZfsListArgs,
+    sort_keys: Vec<(String, bool)>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let mut rows = Vec::new();
-    let mut scripted = false;
-    let mut parseable = false;
-    let mut recursive = false;
-    let mut max_depth: Option<usize> = None;
+    let scripted = parsed.scripted;
+    let parseable = parsed.parseable;
+    let mut recursive = parsed.recursive;
+    let max_depth: Option<usize> = match parsed.max_depth {
+        Some(raw) => {
+            let d: usize = raw
+                .parse()
+                .map_err(|_| format!("invalid depth value `{raw}`"))?;
+            recursive = true;
+            Some(d)
+        }
+        None => None,
+    };
     let mut show_fs = false;
     let mut show_snap = false;
-    let mut end_opts = false;
-    let mut cols: Vec<String> = vec![
-        "name".into(),
-        "used".into(),
-        "avail".into(),
-        "refer".into(),
-        "mountpoint".into(),
-    ];
-    let mut images: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        if end_opts {
-            images.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        match args[i].as_str() {
-            "--" => end_opts = true,
-            "-H" => scripted = true,
-            "-p" => parseable = true,
-            "-r" => recursive = true,
-            "-d" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-d requires depth value"))?;
-                let d: usize = raw
-                    .parse()
-                    .map_err(|_| format!("invalid depth value `{raw}`"))?;
-                max_depth = Some(d);
-                recursive = true;
-            }
-            "-t" => {
-                i += 1;
-                let types = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-t requires dataset type(s)"))?;
-                for t in types.split(',') {
-                    match t.trim() {
-                        "filesystem" => show_fs = true,
-                        "snapshot" => show_snap = true,
-                        "volume" => {}
-                        "all" => {
-                            show_fs = true;
-                            show_snap = true;
-                        }
-                        other => return Err(format!("unsupported -t type `{other}`")),
-                    }
+    for types in &parsed.types {
+        for t in types.split(',') {
+            match t.trim() {
+                "filesystem" => show_fs = true,
+                "snapshot" => show_snap = true,
+                "volume" => {}
+                "all" => {
+                    show_fs = true;
+                    show_snap = true;
                 }
+                other => return Err(format!("unsupported -t type `{other}`")),
             }
-            "-o" => {
-                i += 1;
-                let spec = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-o requires column list"))?;
-                cols = spec
-                    .split(',')
-                    .map(list_property)
-                    .collect::<Result<_, _>>()?;
-            }
-            "-s" => {
-                i += 1;
-                let key = args.get(i).ok_or("-s requires a sort property")?;
-                sort_keys.push((list_property(key)?, false));
-            }
-            "-S" => {
-                i += 1;
-                let key = args.get(i).ok_or("-S requires a sort property")?;
-                sort_keys.push((list_property(key)?, true));
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zfs list flag `{s}`")),
-            img => images.push(img.to_string()),
         }
-        i += 1;
     }
+    let cols: Vec<String> = match parsed.columns {
+        Some(spec) => spec
+            .split(',')
+            .map(list_property)
+            .collect::<Result<_, _>>()?,
+        None => vec![
+            "name".into(),
+            "used".into(),
+            "avail".into(),
+            "refer".into(),
+            "mountpoint".into(),
+        ],
+    };
+    let images = parsed.images;
 
     if !show_fs && !show_snap {
         show_fs = true;
@@ -345,87 +534,58 @@ fn validate_get_props(prop_arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut scripted = false;
-    let mut parseable = false;
-    let mut recursive = false;
-    let mut max_depth: Option<usize> = None;
-    let mut type_filter: Option<Vec<String>> = None;
-    let mut source_filter: Option<Vec<String>> = None;
-    let mut fields: Vec<String> = vec![
-        String::from("name"),
-        String::from("property"),
-        String::from("value"),
-        String::from("source"),
-    ];
-    let mut pos: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        if end_opts {
-            pos.push(args[i].clone());
-            i += 1;
-            continue;
+fn cmd_get(parsed: ZfsGetArgs, out: &mut dyn Write) -> Result<(), String> {
+    let scripted = parsed.scripted;
+    let parseable = parsed.parseable;
+    let mut recursive = parsed.recursive;
+    let max_depth: Option<usize> = match parsed.max_depth {
+        Some(raw) => {
+            let d: usize = raw
+                .parse()
+                .map_err(|_| format!("invalid depth value `{raw}`"))?;
+            recursive = true;
+            Some(d)
         }
-        match args[i].as_str() {
-            "--" => end_opts = true,
-            "-H" => scripted = true,
-            "-p" => parseable = true,
-            "-r" => recursive = true,
-            "-d" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-d requires depth value"))?;
-                let d: usize = raw
-                    .parse()
-                    .map_err(|_| format!("invalid depth value `{raw}`"))?;
-                max_depth = Some(d);
-                recursive = true;
-            }
-            "-t" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-t requires dataset type list"))?;
-                let mut types = Vec::new();
-                for t in raw.split(',').map(|s| s.trim().to_lowercase()) {
-                    match t.as_str() {
-                        "all" | "filesystem" | "snapshot" | "volume" | "bookmark" => types.push(t),
-                        other => return Err(format!("invalid dataset type `{other}`")),
-                    }
+        None => None,
+    };
+    let type_filter: Option<Vec<String>> = match parsed.types {
+        Some(raw) => {
+            let mut types = Vec::new();
+            for t in raw.split(',').map(|s| s.trim().to_lowercase()) {
+                match t.as_str() {
+                    "all" | "filesystem" | "snapshot" | "volume" | "bookmark" => types.push(t),
+                    other => return Err(format!("invalid dataset type `{other}`")),
                 }
-                type_filter = Some(types);
             }
-            "-s" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-s requires source list"))?;
-                let mut sources = Vec::new();
-                for s in raw.split(',').map(|s| s.trim().to_lowercase()) {
-                    match s.as_str() {
-                        "local" | "default" | "inherited" | "temporary" | "received" | "none" => {
-                            sources.push(s);
-                        }
-                        other => return Err(format!("invalid source `{other}`")),
-                    }
-                }
-                source_filter = Some(sources);
-            }
-            "-o" => {
-                i += 1;
-                let cols = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-o requires field list"))?;
-                fields = cols.split(',').map(|s| s.trim().to_lowercase()).collect();
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zfs get flag `{s}`")),
-            val => pos.push(val.to_string()),
+            Some(types)
         }
-        i += 1;
-    }
+        None => None,
+    };
+    let source_filter: Option<Vec<String>> = match parsed.sources {
+        Some(raw) => {
+            let mut sources = Vec::new();
+            for s in raw.split(',').map(|s| s.trim().to_lowercase()) {
+                match s.as_str() {
+                    "local" | "default" | "inherited" | "temporary" | "received" | "none" => {
+                        sources.push(s);
+                    }
+                    other => return Err(format!("invalid source `{other}`")),
+                }
+            }
+            Some(sources)
+        }
+        None => None,
+    };
+    let fields: Vec<String> = match parsed.fields {
+        Some(cols) => cols.split(',').map(|s| s.trim().to_lowercase()).collect(),
+        None => vec![
+            String::from("name"),
+            String::from("property"),
+            String::from("value"),
+            String::from("source"),
+        ],
+    };
+    let pos = parsed.pos;
 
     if pos.len() < 2 {
         return Err(String::from(
@@ -903,41 +1063,9 @@ fn emit_get_props(
     Ok(())
 }
 
-fn parse_key_and_positionals(args: &[String]) -> Result<(SecretKeyMaterial, Vec<String>), String> {
-    let mut raw_key_path: Option<String> = None;
-    let mut passphrase: Option<String> = None;
-    let mut pos: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--key" | "--raw-key-file" => {
-                i += 1;
-                raw_key_path = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--key requires a file path"))?
-                        .clone(),
-                );
-            }
-            "--passphrase" => {
-                i += 1;
-                passphrase = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--passphrase requires a value"))?
-                        .clone(),
-                );
-            }
-            s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
-            val => pos.push(val.to_string()),
-        }
-        i += 1;
-    }
-
-    let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
-    Ok((key_mat, pos))
-}
-
-fn cmd_ls(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let (key_mat, pos) = parse_key_and_positionals(args)?;
+fn cmd_ls(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     let img = pos.first().ok_or_else(|| {
         String::from("usage: zfs ls [--key <file>|--passphrase <pw>] <pool.img> [dataset] [path]")
     })?;
@@ -973,8 +1101,9 @@ fn cmd_ls(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_cat(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let (key_mat, pos) = parse_key_and_positionals(args)?;
+fn cmd_cat(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 3 {
         return Err(String::from(
             "usage: zfs cat [--key <file>|--passphrase <pw>] <pool.img> <dataset> <path>",
@@ -1013,8 +1142,9 @@ fn validate_snapshot_spec(spec: &str) -> Result<(&str, &str), String> {
     Ok((ds_name, snap_name))
 }
 
-fn cmd_snapshot(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let (key_mat, pos) = parse_key_and_positionals(args)?;
+fn cmd_snapshot(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 2 {
         return Err(String::from(
             "usage: zfs snapshot [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
@@ -1042,8 +1172,9 @@ fn cmd_snapshot(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_clone(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let (key_mat, pos) = parse_key_and_positionals(args)?;
+fn cmd_clone(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 3 {
         return Err(String::from(
             "usage: zfs clone [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap> <clone_name>",
@@ -1074,63 +1205,15 @@ fn cmd_clone(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut dry_run = false;
-    let mut verbose = false;
-    let mut parseable = false;
-    let mut replicate = false;
-    let mut from_snap_arg: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut raw_key_path: Option<String> = None;
-    let mut passphrase: Option<String> = None;
-    let mut pos: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-n" | "--dry-run" => dry_run = true,
-            "-v" | "--verbose" => verbose = true,
-            "-p" | "--parsable" => parseable = true,
-            "-R" | "--replicate" => replicate = true,
-            "-i" => {
-                i += 1;
-                from_snap_arg = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("-i requires a source snapshot"))?
-                        .clone(),
-                );
-            }
-            "-o" => {
-                i += 1;
-                out_path = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("-o requires an output path"))?
-                        .clone(),
-                );
-            }
-            "--key" | "--raw-key-file" => {
-                i += 1;
-                raw_key_path = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--key requires a file path"))?
-                        .clone(),
-                );
-            }
-            "--passphrase" => {
-                i += 1;
-                passphrase = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--passphrase requires a value"))?
-                        .clone(),
-                );
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zfs send flag `{s}`")),
-            val => pos.push(val.to_string()),
-        }
-        i += 1;
-    }
-
-    let key_mat = SecretKeyMaterial::from_flags(raw_key_path.as_deref(), passphrase.as_deref())?;
+fn cmd_send(parsed: SendArgs, out: &mut dyn Write) -> Result<(), String> {
+    let dry_run = parsed.dry_run;
+    let verbose = parsed.verbose;
+    let parseable = parsed.parseable;
+    let replicate = parsed.replicate;
+    let from_snap_arg = parsed.from_snap;
+    let out_path = parsed.out_path;
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 2 {
         return Err(String::from(
             "usage: zfs send [-n|--dry-run] [-v] [-p] [-i <snap1>] [-o <stream.zfs>] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
@@ -1361,21 +1444,10 @@ fn cmd_send(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_recv(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut dry_run = false;
-    let mut verbose = false;
-    let mut pos: Vec<String> = Vec::new();
-
-    for arg in args {
-        match arg.as_str() {
-            "-n" | "--dry-run" => dry_run = true,
-            "-v" | "--verbose" => verbose = true,
-            s if s != "-" && s.starts_with('-') => {
-                return Err(format!("unknown zfs recv flag `{s}`"));
-            }
-            val => pos.push(val.to_string()),
-        }
-    }
+fn cmd_recv(parsed: RecvArgs, out: &mut dyn Write) -> Result<(), String> {
+    let dry_run = parsed.dry_run;
+    let verbose = parsed.verbose;
+    let pos = parsed.pos;
 
     let src = pos.first().ok_or_else(|| {
         String::from("usage: zfs recv [-n|--dry-run] [-v] <stream.zfs|-> [target_dataset]")
@@ -1409,8 +1481,9 @@ fn cmd_recv(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_create(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let (key_mat, pos) = parse_key_and_positionals(args)?;
+fn cmd_create(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() != 2 {
         return Err(String::from(
             "usage: zfs create [--key <file>|--passphrase <pw>] <pool.img> <pool/dataset>",
@@ -1453,20 +1526,19 @@ fn cmd_create(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_destroy(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut filtered = Vec::with_capacity(args.len());
-    for arg in args {
-        match arg.as_str() {
-            "-r" | "-R" => {
-                return Err(format!(
-                    "zfs destroy `{arg}` (recursive destroy) is not yet supported"
-                ));
-            }
-            "-f" => {}
-            _ => filtered.push(arg.clone()),
-        }
+fn cmd_destroy(parsed: DestroyArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.recursive {
+        return Err(String::from(
+            "zfs destroy `-r` (recursive destroy) is not yet supported",
+        ));
     }
-    let (key_mat, pos) = parse_key_and_positionals(&filtered)?;
+    if parsed.recursive_all {
+        return Err(String::from(
+            "zfs destroy `-R` (recursive destroy) is not yet supported",
+        ));
+    }
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() != 2 {
         return Err(String::from(
             "usage: zfs destroy [-f] [--key <file>|--passphrase <pw>] <pool.img> <dataset[@snap]>",
@@ -1532,8 +1604,9 @@ fn validate_dataset_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
     Ok((prop, val))
 }
 
-fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
-    let (key_mat, pos) = parse_key_and_positionals(args)?;
+fn cmd_set(parsed: KeyPosArgs, _out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() != 3 {
         return Err(String::from(
             "usage: zfs set [--key <file>|--passphrase <pw>] <prop=value> <pool.img> <dataset>",
@@ -1562,22 +1635,10 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_inherit(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
-    let (key_mat, rest) = parse_key_and_positionals(args)?;
-    let mut recursive = false;
-    let mut received = false;
-    let mut pos: Vec<String> = Vec::new();
-    for arg in &rest {
-        match arg.as_str() {
-            "-r" => recursive = true,
-            "-S" => received = true,
-            s if s.starts_with('-') => {
-                return Err(format!("unknown zfs inherit flag `{s}`"));
-            }
-            p => pos.push(p.to_string()),
-        }
-    }
-    let _ = recursive;
+fn cmd_inherit(parsed: InheritArgs, _out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let received = parsed.received;
+    let pos = parsed.pos;
     if pos.len() != 3 {
         return Err(String::from(
             "usage: zfs inherit [-r] [-S] [--key <file>|--passphrase <pw>] <prop> <pool.img> <dataset>",
@@ -1626,7 +1687,7 @@ pub fn diff_file_type_char(mode: u32) -> char {
     }
 }
 
-fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+fn cmd_diff(parsed: DiffArgs, out: &mut dyn Write) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
 
     type DiffMeta = (u64, u32, u64, [u64; 2], u64);
@@ -1671,16 +1732,9 @@ fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         Ok(())
     }
 
-    let mut classify = false;
-    let mut filtered = Vec::with_capacity(args.len());
-    for arg in args {
-        if arg == "-F" {
-            classify = true;
-        } else {
-            filtered.push(arg.clone());
-        }
-    }
-    let (key_mat, pos) = parse_key_and_positionals(&filtered)?;
+    let classify = parsed.classify;
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 2 {
         return Err(String::from(
             "usage: zfs diff [-F] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap1> [dataset@snap2|dataset]",
@@ -1742,16 +1796,10 @@ fn cmd_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_rollback(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
-    let mut recursive = false;
-    let mut filtered = Vec::with_capacity(args.len());
-    for arg in args {
-        match arg.as_str() {
-            "-r" | "-R" | "-f" => recursive = true,
-            _ => filtered.push(arg.clone()),
-        }
-    }
-    let (_key_mat, pos) = parse_key_and_positionals(&filtered)?;
+fn cmd_rollback(parsed: RollbackArgs, _out: &mut dyn Write) -> Result<(), String> {
+    let recursive = parsed.r || parsed.big_r || parsed.f;
+    let _key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 2 {
         return Err(String::from(
             "usage: zfs rollback [-r] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
@@ -1786,17 +1834,9 @@ fn cmd_rollback(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     ))
 }
 
-fn cmd_rename(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
-    let mut recursive = false;
-    let mut filtered = Vec::with_capacity(args.len());
-    for arg in args {
-        match arg.as_str() {
-            "-r" | "-f" => recursive = true,
-            _ => filtered.push(arg.clone()),
-        }
-    }
-    let _ = recursive;
-    let (_key_mat, pos) = parse_key_and_positionals(&filtered)?;
+fn cmd_rename(parsed: RenameArgs, _out: &mut dyn Write) -> Result<(), String> {
+    let _key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 3 {
         return Err(String::from(
             "usage: zfs rename [-r] [--key <file>|--passphrase <pw>] <pool.img> <src> <dst>",
@@ -1822,8 +1862,9 @@ fn cmd_rename(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     ))
 }
 
-fn cmd_hold(args: &[String], _out: &mut dyn Write, is_hold: bool) -> Result<(), String> {
-    let (_key_mat, pos) = parse_key_and_positionals(args)?;
+fn cmd_hold(parsed: KeyPosArgs, _out: &mut dyn Write, is_hold: bool) -> Result<(), String> {
+    let _key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     let verb = if is_hold { "hold" } else { "release" };
     if pos.len() < 3 {
         return Err(format!(
@@ -1853,17 +1894,10 @@ fn cmd_hold(args: &[String], _out: &mut dyn Write, is_hold: bool) -> Result<(), 
     ))
 }
 
-fn cmd_holds(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut scripted = false;
-    let mut filtered = Vec::with_capacity(args.len());
-    for arg in args {
-        if arg == "-H" {
-            scripted = true;
-        } else {
-            filtered.push(arg.clone());
-        }
-    }
-    let (_key_mat, pos) = parse_key_and_positionals(&filtered)?;
+fn cmd_holds(parsed: HoldsArgs, out: &mut dyn Write) -> Result<(), String> {
+    let scripted = parsed.scripted;
+    let _key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
     if pos.len() < 2 {
         return Err(String::from(
             "usage: zfs holds [-H] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
@@ -1889,7 +1923,7 @@ fn cmd_holds(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_load_key(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+fn cmd_load_key(parsed: LoadKeyArgs, out: &mut dyn Write) -> Result<(), String> {
     struct ZeroizeFrame(Vec<u8>);
     impl Drop for ZeroizeFrame {
         fn drop(&mut self) {
@@ -1898,47 +1932,11 @@ fn cmd_load_key(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
     }
 
-    let mut dry_run = false;
-    let mut keylocation: Option<&str> = None;
-    let mut raw_key_path: Option<String> = None;
-    let mut passphrase: Option<&str> = None;
-    let mut pos: Vec<&str> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-n" | "--dry-run" => dry_run = true,
-            "-L" => {
-                i += 1;
-                keylocation = Some(
-                    args.get(i)
-                        .ok_or_else(|| {
-                            String::from("-L requires a keylocation (`prompt` or `file://<path>`)")
-                        })?
-                        .as_str(),
-                );
-            }
-            "--key" | "--raw-key-file" => {
-                i += 1;
-                raw_key_path = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--key requires a file path"))?
-                        .clone(),
-                );
-            }
-            "--passphrase" => {
-                i += 1;
-                passphrase = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--passphrase requires a value"))?
-                        .as_str(),
-                );
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zfs load-key flag `{s}`")),
-            val => pos.push(val),
-        }
-        i += 1;
-    }
+    let dry_run = parsed.dry_run;
+    let keylocation = parsed.keylocation.as_deref();
+    let mut raw_key_path = parsed.key.raw_key_path;
+    let passphrase = parsed.key.passphrase.as_deref();
+    let pos: Vec<&str> = parsed.pos.iter().map(String::as_str).collect();
 
     if let Some(loc) = keylocation {
         if loc == "prompt" {
@@ -2002,7 +2000,8 @@ fn cmd_load_key(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_unload_key(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+fn cmd_unload_key(parsed: UnloadKeyArgs, out: &mut dyn Write) -> Result<(), String> {
+    let args = parsed.pos;
     if args.len() < 2 {
         return Err(String::from("usage: zfs unload-key <pool.img> <dataset>"));
     }
@@ -2030,21 +2029,11 @@ fn mountpoint_depth(mp: &str) -> usize {
     mp.split('/').filter(|s| !s.is_empty()).count()
 }
 
-fn cmd_mount(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut mount_all = false;
-    let mut dry_run = false;
-    let mut json = false;
-    let mut images: Vec<String> = Vec::new();
-
-    for arg in args {
-        match arg.as_str() {
-            "-a" => mount_all = true,
-            "-n" | "--dry-run" => dry_run = true,
-            "--json" => json = true,
-            s if s.starts_with('-') => return Err(format!("unknown zfs mount flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-    }
+fn cmd_mount(parsed: MountArgs, out: &mut dyn Write) -> Result<(), String> {
+    let mount_all = parsed.mount_all;
+    let dry_run = parsed.dry_run;
+    let json = parsed.json;
+    let images = parsed.images;
 
     if !mount_all || images.is_empty() {
         return Err(String::from(

@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use moss_zfs::{
     BlockDevice, BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, RaidzVdev,
     ScrubReport, ZfsDatasetWriter, ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys,
@@ -13,36 +14,223 @@ use moss_zfs_ioctl::{
 };
 
 use crate::key::SecretKeyMaterial;
-use crate::{ReadOnlyScrubDevice, format_bytes};
+use crate::{ReadOnlyScrubDevice, format_bytes, ordered_sort_keys, parse_clap};
+
+#[derive(Debug, Parser)]
+#[command(name = "zpool", about = "Manage OpenZFS pool images")]
+struct ZpoolCli {
+    #[command(subcommand)]
+    cmd: ZpoolCmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum ZpoolCmd {
+    Create(CreateArgs),
+    List(ListArgs),
+    Status(StatusArgs),
+    Import(ImportArgs),
+    Export(ExportArgs),
+    Iostat(IostatArgs),
+    Trim(TrimArgs),
+    #[command(disable_help_flag = true)]
+    Scrub(ScrubArgs),
+    Get(GetArgs),
+    Set(SetArgs),
+    History(HistoryArgs),
+    Labelclear(LabelclearArgs),
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "zpool list")]
+struct ListArgs {
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 'p')]
+    parseable: bool,
+    #[arg(short = 'o')]
+    columns: Option<String>,
+    #[arg(short = 's', id = "sort_asc", action = ArgAction::Append)]
+    sort_asc: Vec<String>,
+    #[arg(short = 'S', id = "sort_desc", action = ArgAction::Append)]
+    sort_desc: Vec<String>,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct StatusArgs {
+    #[arg(short = 'x')]
+    only_unhealthy: bool,
+    #[arg(short = 'v')]
+    verbose: bool,
+    #[arg(short = 'D')]
+    dedup_status: bool,
+    #[arg(short = 'L')]
+    _deref: bool,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct CreateArgs {
+    #[arg(short = 'f')]
+    force: bool,
+    #[arg(short = 'o', action = ArgAction::Append)]
+    pool_opts: Vec<String>,
+    #[arg(short = 'O', action = ArgAction::Append)]
+    _fs_opts: Vec<String>,
+    #[arg(short = 'm')]
+    _mountpoint: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ImportArgs {
+    #[arg(short = 'N')]
+    no_mount: bool,
+    #[arg(short = 'a')]
+    import_all: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    #[arg(short = 'd')]
+    search_dir: Option<String>,
+    #[arg(short = 'o', action = ArgAction::Append)]
+    _opts: Vec<String>,
+    images: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ScrubArgs {
+    #[arg(long)]
+    repair: bool,
+    #[arg(short = 'p')]
+    pause: bool,
+    #[arg(short = 's')]
+    stop: bool,
+    #[arg(short = 'w')]
+    wait: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long = "key", visible_alias = "raw-key-file")]
+    raw_key_path: Option<String>,
+    #[arg(long)]
+    passphrase: Option<String>,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct GetArgs {
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 'p')]
+    parseable: bool,
+    #[arg(short = 'o')]
+    fields: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct SetArgs {
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ExportArgs {
+    #[arg(short = 'f')]
+    force: bool,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct IostatArgs {
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 'p')]
+    parseable: bool,
+    #[arg(short = 'v')]
+    _verbose: bool,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct TrimArgs {
+    #[arg(short = 'c')]
+    cancel: bool,
+    #[arg(short = 's')]
+    suspend: bool,
+    #[arg(short = 'w')]
+    _wait: bool,
+    #[arg(short = 'r')]
+    rate: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct HistoryArgs {
+    #[arg(short = 'l')]
+    long_fmt: bool,
+    #[arg(short = 'i')]
+    internal_fmt: bool,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct LabelclearArgs {
+    #[arg(short = 'f')]
+    force: bool,
+    #[arg(required = true)]
+    vdevs: Vec<String>,
+}
 
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let Some(sub) = args.first().map(String::as_str) else {
+    if args.is_empty() {
         return Err(String::from(
             "usage: zpool <create|list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>",
         ));
+    }
+    // Preserve exact interleaved `-s`/`-S` order on `zpool list` via `ArgMatches::indices_of`.
+    if args.first().map(String::as_str) == Some("list") {
+        let cmd = ListArgs::command().no_binary_name(false);
+        let argv = std::iter::once("zpool list").chain(args[1..].iter().map(String::as_str));
+        let matches: ArgMatches = match cmd.try_get_matches_from(argv) {
+            Ok(m) => m,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) =>
+            {
+                let _ = write!(out, "{err}");
+                return Ok(());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let parsed = ListArgs::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+        let sort_keys = ordered_sort_keys(&matches, "sort_asc", "sort_desc", pool_list_property)?;
+        return cmd_list(parsed, sort_keys, out);
+    }
+    let Some(cli) = parse_clap::<ZpoolCli>("zpool", args, out)? else {
+        return Ok(());
     };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" => {
-            let _ = writeln!(
-                out,
-                "usage: zpool <create|list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>"
-            );
-            Ok(())
-        }
-        "create" => cmd_create(rest, out),
-        "list" => cmd_list(rest, out),
-        "status" => cmd_status(rest, out),
-        "import" => cmd_import(rest, out),
-        "export" => cmd_export(rest, out),
-        "iostat" => cmd_iostat(rest, out),
-        "trim" => cmd_trim(rest, out),
-        "scrub" => cmd_scrub(rest, out),
-        "get" => cmd_get(rest, out),
-        "set" => cmd_set(rest, out),
-        "history" => cmd_history(rest, out),
-        "labelclear" => cmd_labelclear(rest, out),
-        other => Err(format!("unknown zpool subcommand `{other}`")),
+    match cli.cmd {
+        ZpoolCmd::Create(a) => cmd_create(a, out),
+        ZpoolCmd::List(_) => unreachable!("handled above"),
+        ZpoolCmd::Status(a) => cmd_status(a, out),
+        ZpoolCmd::Import(a) => cmd_import(a, out),
+        ZpoolCmd::Export(a) => cmd_export(a, out),
+        ZpoolCmd::Iostat(a) => cmd_iostat(a, out),
+        ZpoolCmd::Trim(a) => cmd_trim(a, out),
+        ZpoolCmd::Scrub(a) => cmd_scrub(a, out),
+        ZpoolCmd::Get(a) => cmd_get(a, out),
+        ZpoolCmd::Set(a) => cmd_set(a, out),
+        ZpoolCmd::History(a) => cmd_history(a, out),
+        ZpoolCmd::Labelclear(a) => cmd_labelclear(a, out),
     }
 }
 
@@ -108,64 +296,27 @@ impl PoolListRow {
     }
 }
 
-fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut scripted = false;
-    let mut parseable = false;
-    let mut sort_keys: Vec<(String, bool)> = Vec::new();
-    let mut end_opts = false;
-    let mut cols: Vec<String> = vec![
-        "name".into(),
-        "size".into(),
-        "alloc".into(),
-        "free".into(),
-        "health".into(),
-    ];
-    let mut images: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        if end_opts {
-            images.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        match args[i].as_str() {
-            "--" => end_opts = true,
-            "-H" => scripted = true,
-            "-p" => parseable = true,
-            "-o" => {
-                i += 1;
-                let spec = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-o requires column list"))?;
-                cols = spec
-                    .split(',')
-                    .map(pool_list_property)
-                    .collect::<Result<_, _>>()?;
-            }
-            "-s" => {
-                i += 1;
-                let key = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-s requires a sort property"))?;
-                sort_keys.push((pool_list_property(key)?, false));
-            }
-            "-S" => {
-                i += 1;
-                let key = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-S requires a sort property"))?;
-                sort_keys.push((pool_list_property(key)?, true));
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zpool list flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-        i += 1;
-    }
-
-    if images.is_empty() {
-        return Err(String::from("missing pool image path"));
-    }
+fn cmd_list(
+    parsed: ListArgs,
+    sort_keys: Vec<(String, bool)>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let scripted = parsed.scripted;
+    let parseable = parsed.parseable;
+    let cols: Vec<String> = match parsed.columns {
+        Some(spec) => spec
+            .split(',')
+            .map(pool_list_property)
+            .collect::<Result<_, _>>()?,
+        None => vec![
+            "name".into(),
+            "size".into(),
+            "alloc".into(),
+            "free".into(),
+            "health".into(),
+        ],
+    };
+    let images = parsed.images;
 
     if !scripted {
         let headers: Vec<String> = cols.iter().map(|c| c.to_uppercase()).collect();
@@ -241,24 +392,11 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut only_unhealthy = false;
-    let mut verbose = false;
-    let mut dedup_status = false;
-    let mut images: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "-x" => only_unhealthy = true,
-            "-v" => verbose = true,
-            "-D" => dedup_status = true,
-            "-L" => {}
-            s if s.starts_with('-') => return Err(format!("unknown zpool status flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-    }
-    if images.is_empty() {
-        return Err(String::from("missing pool image path"));
-    }
+fn cmd_status(parsed: StatusArgs, out: &mut dyn Write) -> Result<(), String> {
+    let only_unhealthy = parsed.only_unhealthy;
+    let verbose = parsed.verbose;
+    let dedup_status = parsed.dedup_status;
+    let images = parsed.images;
     let mut any_unhealthy = false;
     for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
@@ -339,42 +477,17 @@ fn cmd_status(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_create(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut force = false;
+fn cmd_create(parsed: CreateArgs, out: &mut dyn Write) -> Result<(), String> {
+    let force = parsed.force;
     let mut ashift = 12u8;
-    let mut pos: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-f" => force = true,
-            "-o" => {
-                i += 1;
-                let opt = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-o requires <prop=value>"))?;
-                if let Some(val) = opt.strip_prefix("ashift=") {
-                    ashift = val
-                        .parse::<u8>()
-                        .map_err(|_| format!("invalid ashift `{val}`"))?;
-                }
-            }
-            "-O" => {
-                i += 1;
-                if args.get(i).is_none() {
-                    return Err(String::from("-O requires <prop=value>"));
-                }
-            }
-            "-m" => {
-                i += 1;
-                if args.get(i).is_none() {
-                    return Err(String::from("-m requires a mountpoint"));
-                }
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zpool create flag `{s}`")),
-            val => pos.push(val.to_string()),
+    for opt in &parsed.pool_opts {
+        if let Some(val) = opt.strip_prefix("ashift=") {
+            ashift = val
+                .parse::<u8>()
+                .map_err(|_| format!("invalid ashift `{val}`"))?;
         }
-        i += 1;
     }
+    let pos = parsed.pos;
 
     if pos.len() < 2 {
         return Err(String::from(
@@ -398,38 +511,12 @@ fn cmd_create(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_import(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut no_mount = false;
-    let mut import_all = false;
-    let mut json = false;
-    let mut search_dir: Option<String> = None;
-    let mut images: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-N" => no_mount = true,
-            "-a" => import_all = true,
-            "--json" => json = true,
-            "-f" => {}
-            "-d" => {
-                i += 1;
-                search_dir = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("-d requires a directory path"))?
-                        .clone(),
-                );
-            }
-            "-o" => {
-                i += 1;
-                if args.get(i).is_none() {
-                    return Err(String::from("-o requires a property=value argument"));
-                }
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zpool import flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-        i += 1;
-    }
+fn cmd_import(parsed: ImportArgs, out: &mut dyn Write) -> Result<(), String> {
+    let no_mount = parsed.no_mount;
+    let import_all = parsed.import_all;
+    let json = parsed.json;
+    let search_dir = parsed.search_dir;
+    let images = parsed.images;
 
     if import_all || search_dir.is_some() {
         let selector = match images.as_slice() {
@@ -670,45 +757,15 @@ fn cmd_import_dir(
     Ok(())
 }
 
-fn cmd_scrub(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut repair = false;
-    let mut pause = false;
-    let mut stop = false;
-    let mut wait = false;
-    let mut json = false;
-    let mut raw_key_path: Option<String> = None;
-    let mut passphrase: Option<String> = None;
-    let mut images: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--repair" => repair = true,
-            "-p" => pause = true,
-            "-s" => stop = true,
-            "-w" => wait = true,
-            "--json" => json = true,
-            "--key" | "--raw-key-file" => {
-                i += 1;
-                raw_key_path = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--key requires a file path"))?
-                        .clone(),
-                );
-            }
-            "--passphrase" => {
-                i += 1;
-                passphrase = Some(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--passphrase requires a value"))?
-                        .clone(),
-                );
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zpool scrub flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-        i += 1;
-    }
+fn cmd_scrub(parsed: ScrubArgs, out: &mut dyn Write) -> Result<(), String> {
+    let repair = parsed.repair;
+    let pause = parsed.pause;
+    let stop = parsed.stop;
+    let wait = parsed.wait;
+    let json = parsed.json;
+    let raw_key_path = parsed.raw_key_path;
+    let passphrase = parsed.passphrase;
+    let images = parsed.images;
 
     if pause && stop {
         return Err(String::from("cannot specify both -p (pause) and -s (stop)"));
@@ -904,33 +961,19 @@ fn validate_pool_get_props(prop_arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut scripted = false;
-    let mut parseable = false;
-    let mut fields: Vec<String> = vec![
-        String::from("name"),
-        String::from("property"),
-        String::from("value"),
-        String::from("source"),
-    ];
-    let mut pos: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-H" => scripted = true,
-            "-p" => parseable = true,
-            "-o" => {
-                i += 1;
-                let cols = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-o requires field list"))?;
-                fields = cols.split(',').map(|s| s.trim().to_lowercase()).collect();
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zpool get flag `{s}`")),
-            val => pos.push(val.to_string()),
-        }
-        i += 1;
-    }
+fn cmd_get(parsed: GetArgs, out: &mut dyn Write) -> Result<(), String> {
+    let scripted = parsed.scripted;
+    let parseable = parsed.parseable;
+    let fields: Vec<String> = match parsed.fields {
+        Some(cols) => cols.split(',').map(|s| s.trim().to_lowercase()).collect(),
+        None => vec![
+            String::from("name"),
+            String::from("property"),
+            String::from("value"),
+            String::from("source"),
+        ],
+    };
+    let pos = parsed.pos;
     if pos.len() < 2 {
         return Err(String::from(
             "usage: zpool get [-H] [-p] [-o fields] <prop|all> <pool.img...>",
@@ -1190,7 +1233,8 @@ fn validate_pool_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
     Ok((prop, val))
 }
 
-fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+fn cmd_set(parsed: SetArgs, _out: &mut dyn Write) -> Result<(), String> {
+    let args = parsed.pos;
     if args.len() != 2 {
         return Err(String::from("usage: zpool set <prop=value> <pool.img>"));
     }
@@ -1219,19 +1263,9 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_export(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut force = false;
-    let mut images: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "-f" => force = true,
-            s if s.starts_with('-') => return Err(format!("unknown zpool export flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-    }
-    if images.is_empty() {
-        return Err(String::from("usage: zpool export [-f] <pool.img...>"));
-    }
+fn cmd_export(parsed: ExportArgs, out: &mut dyn Write) -> Result<(), String> {
+    let force = parsed.force;
+    let images = parsed.images;
     for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("export `{img}`: {e}"))?;
@@ -1241,22 +1275,10 @@ fn cmd_export(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_iostat(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut scripted = false;
-    let mut parseable = false;
-    let mut images: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "-H" => scripted = true,
-            "-p" => parseable = true,
-            "-v" => {}
-            s if s.starts_with('-') => return Err(format!("unknown zpool iostat flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-    }
-    if images.is_empty() {
-        return Err(String::from("usage: zpool iostat [-H] [-p] <pool.img...>"));
-    }
+fn cmd_iostat(parsed: IostatArgs, out: &mut dyn Write) -> Result<(), String> {
+    let scripted = parsed.scripted;
+    let parseable = parsed.parseable;
+    let images = parsed.images;
     if !scripted {
         let _ = writeln!(out, "              capacity     operations     bandwidth");
         let _ = writeln!(out, "pool        alloc   free   read  write   read  write");
@@ -1287,31 +1309,16 @@ fn cmd_iostat(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_trim(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut cancel = false;
-    let mut suspend = false;
-    let mut rate = 0u64;
-    let mut pos: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-c" => cancel = true,
-            "-s" => suspend = true,
-            "-w" => {}
-            "-r" => {
-                i += 1;
-                let r_str = args
-                    .get(i)
-                    .ok_or_else(|| String::from("-r requires a rate in bytes/sec"))?;
-                rate = r_str
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid trim rate `{r_str}`"))?;
-            }
-            s if s.starts_with('-') => return Err(format!("unknown zpool trim flag `{s}`")),
-            val => pos.push(val.to_string()),
-        }
-        i += 1;
-    }
+fn cmd_trim(parsed: TrimArgs, out: &mut dyn Write) -> Result<(), String> {
+    let cancel = parsed.cancel;
+    let suspend = parsed.suspend;
+    let rate = match parsed.rate {
+        Some(r_str) => r_str
+            .parse::<u64>()
+            .map_err(|_| format!("invalid trim rate `{r_str}`"))?,
+        None => 0u64,
+    };
+    let pos = parsed.pos;
     if cancel && suspend {
         return Err(String::from("-c and -s are mutually exclusive"));
     }
@@ -1375,19 +1382,9 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn cmd_history(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut long_fmt = false;
-    let mut images: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "-l" | "-i" => long_fmt = true,
-            s if s.starts_with('-') => return Err(format!("unknown zpool history flag `{s}`")),
-            img => images.push(img.to_string()),
-        }
-    }
-    if images.is_empty() {
-        return Err(String::from("usage: zpool history [-l] <pool.img...>"));
-    }
+fn cmd_history(parsed: HistoryArgs, out: &mut dyn Write) -> Result<(), String> {
+    let long_fmt = parsed.long_fmt || parsed.internal_fmt;
+    let images = parsed.images;
     for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
@@ -1418,19 +1415,9 @@ fn cmd_history(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_labelclear(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut force = false;
-    let mut vdevs: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "-f" => force = true,
-            s if s.starts_with('-') => return Err(format!("unknown zpool labelclear flag `{s}`")),
-            v => vdevs.push(v.to_string()),
-        }
-    }
-    if vdevs.is_empty() {
-        return Err(String::from("usage: zpool labelclear [-f] <vdev.img...>"));
-    }
+fn cmd_labelclear(parsed: LabelclearArgs, out: &mut dyn Write) -> Result<(), String> {
+    let force = parsed.force;
+    let vdevs = parsed.vdevs;
     for vdev in &vdevs {
         let ro = FileDevice::open(vdev).map_err(|e| format!("open `{vdev}`: {e}"))?;
         let dev_size = ro.size();

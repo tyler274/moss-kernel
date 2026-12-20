@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 
+use clap::Parser;
 use moss_zfs::{
     BlockDevice, BlockDeviceMut, ChecksumAlgorithm, Endianness, MetaslabTxgGuard, RaidzParity,
     RaidzVdev, TxgCoordinator, ZfsArc, ZfsDatasetWriter, ZfsError, ZfsPool, ZplFilesystem,
@@ -108,62 +109,38 @@ impl Xorshift64 {
     }
 }
 
-pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut seed: u64 = 0x5eed_cafe_1234_5678;
-    let mut ops: usize = 32;
-    let mut chaos_flips: usize = 4;
-    let mut raidz = false;
-    let mut json = false;
-    let mut pool_paths: Vec<String> = Vec::new();
+#[derive(Debug, Parser)]
+#[command(
+    name = "ztest",
+    about = "Deterministic moss-zfs stress and chaos runner"
+)]
+struct ZtestArgs {
+    #[arg(long, default_value = "0x5eedcafe12345678")]
+    seed: String,
+    #[arg(long, default_value_t = 32)]
+    ops: usize,
+    #[arg(long = "chaos-flips", default_value_t = 4)]
+    chaos_flips: usize,
+    #[arg(long)]
+    raidz: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long = "pool")]
+    pools: Vec<String>,
+    images: Vec<String>,
+}
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    out,
-                    "usage: ztest [--seed <u64>] [--ops <n>] [--chaos-flips <n>] [--raidz] [--json] [--pool <pool.img>] [disk.img...]"
-                );
-                return Ok(());
-            }
-            "--seed" => {
-                i += 1;
-                let s = args
-                    .get(i)
-                    .ok_or_else(|| String::from("--seed requires a u64"))?;
-                seed = parse_u64_auto(s)?;
-            }
-            "--ops" => {
-                i += 1;
-                let s = args
-                    .get(i)
-                    .ok_or_else(|| String::from("--ops requires a count"))?;
-                ops = s.parse().map_err(|e| format!("invalid --ops `{s}`: {e}"))?;
-            }
-            "--chaos-flips" => {
-                i += 1;
-                let s = args
-                    .get(i)
-                    .ok_or_else(|| String::from("--chaos-flips requires a count"))?;
-                chaos_flips = s
-                    .parse()
-                    .map_err(|e| format!("invalid --chaos-flips `{s}`: {e}"))?;
-            }
-            "--raidz" => raidz = true,
-            "--json" => json = true,
-            "--pool" => {
-                i += 1;
-                pool_paths.push(
-                    args.get(i)
-                        .ok_or_else(|| String::from("--pool requires a path"))?
-                        .clone(),
-                );
-            }
-            s if s.starts_with('-') => return Err(format!("unknown ztest argument `{s}`")),
-            img => pool_paths.push(img.to_string()),
-        }
-        i += 1;
-    }
+pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let Some(parsed) = crate::parse_clap::<ZtestArgs>("ztest", args, out)? else {
+        return Ok(());
+    };
+    let seed = parse_u64_auto(&parsed.seed)?;
+    let ops = parsed.ops;
+    let chaos_flips = parsed.chaos_flips;
+    let raidz = parsed.raidz;
+    let json = parsed.json;
+    let mut pool_paths = parsed.pools;
+    pool_paths.extend(parsed.images);
 
     let mut rng = Xorshift64::new(seed);
 

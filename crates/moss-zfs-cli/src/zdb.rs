@@ -3,86 +3,73 @@
 
 use std::io::Write;
 
+use clap::{ArgAction, Parser};
 use moss_zfs::{
     DatasetKey, FileDevice, RaidzVdev, ScrubReport, VdevProbe, ZfsPool, ZplFilesystem, probe_vdev,
     read_mos_directory_info, scrub_pool, scrub_pool_with_keys, scrub_raidz_pool,
 };
 
-use crate::ReadOnlyScrubDevice;
 use crate::key::SecretKeyMaterial;
+use crate::{ReadOnlyScrubDevice, parse_clap};
+
+#[derive(Debug, Parser)]
+#[command(name = "zdb", about = "Inspect and verify OpenZFS pool images")]
+struct ZdbArgs {
+    #[arg(short = 'l')]
+    show_labels: bool,
+    #[arg(short = 'u')]
+    show_uberblocks: bool,
+    #[arg(short = 'C')]
+    show_config: bool,
+    #[arg(short = 'm')]
+    metaslabs_m: bool,
+    #[arg(short = 'M')]
+    metaslabs_upper_m: bool,
+    #[arg(short = 'd', action = ArgAction::Count)]
+    dump_datasets: u8,
+    #[arg(short = 'b', action = ArgAction::Count)]
+    block_stats: u8,
+    #[arg(short = 'c', action = ArgAction::Count)]
+    checksum_blocks: u8,
+    #[arg(short = 's')]
+    io_stats: bool,
+    #[arg(short = 'q')]
+    quiet: bool,
+    #[arg(short = 'P')]
+    parseable: bool,
+    #[arg(short = 'L')]
+    skip_leak_tracking: bool,
+    #[arg(short = 'v', action = ArgAction::Count)]
+    verbose: u8,
+    #[arg(long)]
+    json: bool,
+    #[arg(long = "key", visible_alias = "raw-key-file")]
+    raw_key_path: Option<String>,
+    #[arg(long)]
+    passphrase: Option<String>,
+    #[arg(required = true)]
+    images: Vec<String>,
+}
 
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
-    let mut show_labels = false;
-    let mut show_uberblocks = false;
-    let mut show_config = false;
-    let mut show_metaslabs = false;
-    let mut dump_datasets: u8 = 0;
-    let mut check_blocks = false;
-    let mut io_stats = false;
-    let mut quiet = false;
-    let mut parseable = false;
-    let mut skip_leak_tracking = false;
-    let mut verbose: u8 = 0;
-    let mut json = false;
-    let mut raw_key_path: Option<String> = None;
-    let mut passphrase: Option<String> = None;
-    let mut images: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        match arg.as_str() {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    out,
-                    "usage: zdb [-C] [-l] [-u] [-m|-M] [-d|-dd|-ddd|-dddd] [-b|-c|-bbcc] [-s] [-q] [-v] [-P] [-L] [--key <file>] [--passphrase <pw>] <pool.img...>"
-                );
-                return Ok(());
-            }
-            "-l" => show_labels = true,
-            "-u" => show_uberblocks = true,
-            "-C" => show_config = true,
-            "-m" | "-M" => show_metaslabs = true,
-            "-d" => dump_datasets = dump_datasets.max(1),
-            "-dd" => dump_datasets = dump_datasets.max(2),
-            "-ddd" => dump_datasets = dump_datasets.max(3),
-            "-dddd" => dump_datasets = 4,
-            "-b" | "-bb" | "-bc" | "-bcc" | "-bbcc" | "-c" | "-cc" => check_blocks = true,
-            "-s" => {
-                io_stats = true;
-                check_blocks = true;
-            }
-            "-q" => quiet = true,
-            "-P" => parseable = true,
-            "-L" => skip_leak_tracking = true,
-            "-v" => verbose = verbose.saturating_add(1),
-            "-vv" => verbose = verbose.saturating_add(2),
-            "--json" => json = true,
-            "--key" | "--raw-key-file" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| format!("{arg} requires a file path"))?;
-                raw_key_path = Some(val.clone());
-            }
-            "--passphrase" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| format!("{arg} requires a passphrase"))?;
-                passphrase = Some(val.clone());
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("unsupported zdb flag `{s}`"));
-            }
-            img => images.push(img.to_string()),
-        }
-        i += 1;
-    }
-
-    if images.is_empty() {
-        return Err(String::from("missing pool image path"));
-    }
+    let Some(parsed) = parse_clap::<ZdbArgs>("zdb", args, out)? else {
+        return Ok(());
+    };
+    let show_labels = parsed.show_labels;
+    let show_uberblocks = parsed.show_uberblocks;
+    let show_config = parsed.show_config;
+    let show_metaslabs = parsed.metaslabs_m || parsed.metaslabs_upper_m;
+    let mut dump_datasets = parsed.dump_datasets.min(4);
+    let io_stats = parsed.io_stats;
+    let check_blocks = parsed.block_stats > 0 || parsed.checksum_blocks > 0 || io_stats;
+    let quiet = parsed.quiet;
+    let parseable = parsed.parseable;
+    let skip_leak_tracking = parsed.skip_leak_tracking;
+    let verbose = parsed.verbose;
+    let json = parsed.json;
+    let raw_key_path = parsed.raw_key_path;
+    let passphrase = parsed.passphrase;
+    let images = parsed.images;
 
     if !show_labels
         && !show_uberblocks

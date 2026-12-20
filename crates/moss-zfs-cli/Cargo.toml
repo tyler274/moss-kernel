@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 description = "Pure-Rust OpenZFS multi-call CLI (zdb, zpool, zfs, ztest) backed by moss-zfs"
 
 [dependencies]
+clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 moss-zfs = { path = "../moss-zfs", features = ["std"] }
 moss-zfs-ioctl = { path = "../moss-zfs-ioctl" }
 

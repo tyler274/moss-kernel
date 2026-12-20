@@ -954,7 +954,7 @@ fn defensive_checks_and_invalid_flags() {
     assert!(
         run_cli(&["zfs", "list", "-r", "-S"])
             .unwrap_err()
-            .contains("requires")
+            .contains("required")
     );
     assert!(
         run_cli(&["zfs", "list", "-S", "bogus", "unused.img"])
