@@ -45,8 +45,13 @@ pub struct FdtHeader {
     pub size_dt_struct: u32,
 }
 
-/// Parses and validates a 40-byte big-endian DTB header against `bytes.len()`.
-pub fn parse_fdt_header(bytes: &[u8]) -> Result<FdtHeader, TableError> {
+/// Parses and validates a 40-byte big-endian DTB header without requiring the
+/// full blob slice to be present (useful for early boot size discovery).
+///
+/// Validates magic, format version, `totalsize >= FDT_HEADER_LEN`, alignment of
+/// `off_mem_rsvmap` (8-byte) and `off_dt_struct` (4-byte), and overflow-free
+/// internal block bounds against `totalsize`.
+pub fn parse_fdt_header_fields(bytes: &[u8]) -> Result<FdtHeader, TableError> {
     let mut c = TableCursor::new(bytes);
     let magic = c.read_u32_be()?;
     if magic != FDT_MAGIC {
@@ -69,9 +74,6 @@ pub fn parse_fdt_header(bytes: &[u8]) -> Result<FdtHeader, TableError> {
     let total = usize::try_from(totalsize).map_err(|_| TableError::Overflow)?;
     if total < FDT_HEADER_LEN {
         return Err(TableError::InvalidLength);
-    }
-    if total > bytes.len() {
-        return Err(TableError::Truncated);
     }
 
     let rsv_off = usize::try_from(off_mem_rsvmap).map_err(|_| TableError::Overflow)?;
@@ -113,6 +115,16 @@ pub fn parse_fdt_header(bytes: &[u8]) -> Result<FdtHeader, TableError> {
         size_dt_strings,
         size_dt_struct,
     })
+}
+
+/// Parses and validates a 40-byte big-endian DTB header against `bytes.len()`.
+pub fn parse_fdt_header(bytes: &[u8]) -> Result<FdtHeader, TableError> {
+    let header = parse_fdt_header_fields(bytes)?;
+    let total = usize::try_from(header.totalsize).map_err(|_| TableError::Overflow)?;
+    if total > bytes.len() {
+        return Err(TableError::Truncated);
+    }
+    Ok(header)
 }
 
 /// Entry from the DTB memory reservation block.

@@ -127,6 +127,7 @@ smoltcp = { version = "0.13.0", default-features = false, features = ["alloc", "
 tock-registers = "0.10.1"
 virtio-drivers = "0.13.0"
 atomic_enum = "0.3.0"
+moss-fw-tables = { workspace = true }
 moss-ostd = { workspace = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
@@ -135,7 +136,6 @@ arm-pl011-uart = { version = "0.5.0", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 libkernel-vmm = { workspace = true }
-moss-fw-tables = { workspace = true }
 zerocopy = { version = "0.8.48", default-features = false }
 
 [build-dependencies]

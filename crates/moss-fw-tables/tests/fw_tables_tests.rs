@@ -431,6 +431,13 @@ fn mp_table_and_pvh_and_fdt_parsing() {
     dtb.extend_from_slice(&struct_blk);
     dtb.extend_from_slice(strings);
 
+    let hdr_only = moss_fw_tables::fdt::parse_fdt_header_fields(&dtb[..FDT_HEADER_LEN]).unwrap();
+    assert_eq!(hdr_only.totalsize as usize, dtb.len());
+    assert_eq!(
+        parse_fdt_header(&dtb[..FDT_HEADER_LEN]),
+        Err(TableError::Truncated)
+    );
+
     let fdt = Fdt::parse(&dtb).unwrap();
     let rsvs: Vec<_> = fdt.reserve_entries().map(Result::unwrap).collect();
     assert_eq!(

@@ -1,17 +1,61 @@
 use super::{DM, DeviceDescriptor, init::PLATFORM_BUS, probe::FdtFlags};
 use alloc::vec::Vec;
-use core::{
-    ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use fdt_parser::Fdt;
 use libkernel::{
-    error::{KernelError, ProbeError},
+    error::{KernelError, ProbeError, Result},
     memory::address::TVA,
 };
 use log::{error, warn};
+use moss_fw_tables::fdt::{
+    FDT_HEADER_LEN, Fdt as ValidatedFdt, FdtHeader, parse_fdt_header_fields,
+};
+
+/// Maximum accepted Flattened Device Tree blob size (2 MiB).
+pub const MAX_FDT_SZ: usize = 2 * 1024 * 1024;
 
 static FDT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Reads and validates only the 40-byte big-endian DTB header at `base` using
+/// pure-safe [`moss_fw_tables::fdt::parse_fdt_header_fields`].
+///
+/// # Safety
+/// Caller must ensure `base`, if non-null, points to at least
+/// [`FDT_HEADER_LEN`] readable bytes of the mapped DTB header.
+pub unsafe fn read_fdt_header_at(base: *const u8) -> Result<FdtHeader> {
+    if base.is_null() {
+        return Err(KernelError::InvalidValue);
+    }
+    let mut hdr_buf = [0u8; FDT_HEADER_LEN];
+    for (i, slot) in hdr_buf.iter_mut().enumerate() {
+        // SAFETY: Caller guarantees `base..base.add(FDT_HEADER_LEN)` is readable.
+        *slot = unsafe { base.add(i).read_volatile() };
+    }
+    parse_fdt_header_fields(&hdr_buf).map_err(|_| KernelError::InvalidValue)
+}
+
+/// Validates a DTB header and full blob bounds at `base` via
+/// [`moss_fw_tables::fdt`], returning the bounded byte slice when valid and
+/// `totalsize <= max_len`.
+///
+/// # Safety
+/// Caller must ensure `base`, if non-null, points to a readable, immutable DTB
+/// mapping valid for the returned `'static` lifetime (or caller-bounded borrow)
+/// covering at least `header.totalsize` bytes when the header is valid.
+pub unsafe fn read_validated_fdt_bytes(base: *const u8, max_len: usize) -> Result<&'static [u8]> {
+    // SAFETY: Caller guarantees the DTB header is readable at `base`.
+    let hdr = unsafe { read_fdt_header_at(base)? };
+    let total_sz = usize::try_from(hdr.totalsize).map_err(|_| KernelError::InvalidValue)?;
+    if total_sz > max_len {
+        return Err(KernelError::TooLarge);
+    }
+    // SAFETY: `parse_fdt_header_fields` validated `totalsize >= FDT_HEADER_LEN`
+    // and overflow-free internal block bounds; `total_sz <= max_len` and caller
+    // guarantees the DTB mapping stays valid and immutable.
+    let bytes = unsafe { core::slice::from_raw_parts(base, total_sz) };
+    ValidatedFdt::parse(bytes).map_err(|_| KernelError::InvalidValue)?;
+    Ok(bytes)
+}
 
 pub fn set_fdt_va(fdt: TVA<u8>) {
     FDT.store(fdt.value(), Ordering::Release);
@@ -24,7 +68,10 @@ pub fn get_fdt() -> Fdt<'static> {
     }
 
     let fdt_va = TVA::<u8>::from_value(raw);
-    unsafe { Fdt::from_ptr(NonNull::new_unchecked(fdt_va.as_ptr_mut())).unwrap() }
+    // SAFETY: `set_fdt_va` stores the fixmap VA of the immutable boot DTB.
+    let bytes = unsafe { read_validated_fdt_bytes(fdt_va.as_ptr(), MAX_FDT_SZ) }
+        .expect("Boot FDT failed moss-fw-tables validation");
+    Fdt::from_bytes(bytes).expect("Validated boot FDT rejected by fdt-parser")
 }
 
 pub fn is_intc_root(node: &fdt_parser::Node) -> bool {

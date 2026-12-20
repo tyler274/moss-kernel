@@ -1,12 +1,11 @@
+use crate::arch::arm64::fdt::MAX_FDT_SZ;
 use crate::arch::arm64::memory::{
     mmu::{page_mapper::PageOffsetPgTableMapper, smalloc_page_allocator::SmallocPageAlloc},
     set_kimage_start,
 };
+use crate::drivers::fdt_prober::read_validated_fdt_bytes;
 use crate::memory::INITAL_ALLOCATOR;
-use core::{
-    ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use libkernel::{
     arch::arm64::memory::{
         pg_descriptors::MemoryType,
@@ -32,8 +31,11 @@ pub const KERNEL_STACK_AREA: VirtMemoryRegion = VirtMemoryRegion::from_start_end
 );
 
 pub fn setup_allocator(dtb_ptr: TPA<u8>, image_start: PA, image_end: PA) -> Result<()> {
-    let dt = unsafe { fdt_parser::Fdt::from_ptr(NonNull::new_unchecked(dtb_ptr.as_ptr_mut())) }
-        .map_err(|_| KernelError::InvalidValue)?;
+    // SAFETY: Early arm64 boot maps the immutable DTB at `dtb_ptr`.
+    let fdt_bytes = unsafe { read_validated_fdt_bytes(dtb_ptr.as_ptr(), MAX_FDT_SZ)? };
+    let validated_fdt =
+        moss_fw_tables::fdt::Fdt::parse(fdt_bytes).map_err(|_| KernelError::InvalidValue)?;
+    let dt = fdt_parser::Fdt::from_bytes(fdt_bytes).map_err(|_| KernelError::InvalidValue)?;
 
     let mut alloc = INITAL_ALLOCATOR.lock_save_irq();
     let alloc = alloc.as_mut().unwrap();
@@ -58,19 +60,17 @@ pub fn setup_allocator(dtb_ptr: TPA<u8>, image_start: PA, image_end: PA) -> Resu
         return Err(KernelError::NoMemory);
     }
 
-    dt.memory_reservation_block()
-        .try_for_each(|res| -> Result<()> {
-            let start_addr = PA::from_value(res.address.addr());
+    for res in validated_fdt.reserve_entries() {
+        let res = res.map_err(|_| KernelError::InvalidValue)?;
+        let start_addr = PA::from_value(res.address as usize);
 
-            info!(
-                "Adding reservation from FDT {start_addr} (0x{:x} bytes)",
-                res.size
-            );
+        info!(
+            "Adding reservation from FDT {start_addr} (0x{:x} bytes)",
+            res.size
+        );
 
-            alloc.add_reservation(PhysMemoryRegion::new(start_addr, res.size))?;
-
-            Ok(())
-        })?;
+        alloc.add_reservation(PhysMemoryRegion::new(start_addr, res.size as usize))?;
+    }
 
     // Reserve the kernel address.
     info!("Reserving kernel text {image_start} - {image_end}");

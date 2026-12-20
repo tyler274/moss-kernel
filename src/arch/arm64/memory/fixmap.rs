@@ -1,9 +1,6 @@
 use super::{FIXMAP_BASE, tlb::AllEl1TlbInvalidator};
 use crate::{arch::arm64::fdt::MAX_FDT_SZ, ksym_pa, sync::SpinLock};
-use core::{
-    ops::{Deref, DerefMut},
-    ptr::NonNull,
-};
+use core::ops::{Deref, DerefMut};
 use libkernel::{
     arch::arm64::memory::{
         pg_descriptors::{L0Descriptor, L1Descriptor, L2Descriptor, L3Descriptor, MemoryType},
@@ -124,11 +121,9 @@ impl Fixmap {
     /// Unsafe as this will attempt to read the FDT size from the given address,
     /// therefore ID mappings must be in place to read from the PA.
     pub unsafe fn remap_fdt(&mut self, fdt_ptr: TPA<u8>) -> Result<VA> {
-        let fdt =
-            unsafe { fdt_parser::Fdt::from_ptr(NonNull::new_unchecked(fdt_ptr.as_ptr_mut())) }
-                .map_err(|_| KernelError::InvalidValue)?;
-
-        let sz = fdt.total_size();
+        // SAFETY: Caller guarantees identity mapping covers the DTB header at `fdt_ptr`.
+        let hdr = unsafe { crate::drivers::fdt_prober::read_fdt_header_at(fdt_ptr.as_ptr())? };
+        let sz = usize::try_from(hdr.totalsize).map_err(|_| KernelError::InvalidValue)?;
 
         if sz > MAX_FDT_SZ {
             return Err(KernelError::TooLarge);
