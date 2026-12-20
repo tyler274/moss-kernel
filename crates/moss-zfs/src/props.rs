@@ -17,6 +17,109 @@ use crate::dmu::{
 use crate::error::ZfsError;
 use crate::zio::ZioReadContext;
 
+/// OpenZFS `zio_checksum` values (`include/sys/zio.h:94-111`).
+const ZIO_CHECKSUM_ON: u64 = 1;
+const ZIO_CHECKSUM_OFF: u64 = 2;
+const ZIO_CHECKSUM_FLETCHER_2: u64 = 6;
+const ZIO_CHECKSUM_FLETCHER_4: u64 = 7;
+const ZIO_CHECKSUM_SHA256: u64 = 8;
+const ZIO_CHECKSUM_NOPARITY: u64 = 10;
+const ZIO_CHECKSUM_SHA512: u64 = 11;
+const ZIO_CHECKSUM_SKEIN: u64 = 12;
+const ZIO_CHECKSUM_EDONR: u64 = 13;
+const ZIO_CHECKSUM_BLAKE3: u64 = 14;
+
+/// OpenZFS `2.4.5` `(short_name, feature_guid)` table extracted from
+/// `module/zcommon/zfeature_common.c` covering all `feature@*` properties in `zpool_get.cfg`.
+pub const ZFS_FEATURE_GUIDS: &[(&str, &str)] = &[
+    ("allocation_classes", "org.zfsonlinux:allocation_classes"),
+    ("async_destroy", "com.delphix:async_destroy"),
+    ("blake3", "org.openzfs:blake3"),
+    ("block_cloning", "com.fudosecurity:block_cloning"),
+    ("block_cloning_endian", "com.truenas:block_cloning_endian"),
+    ("bookmark_v2", "com.datto:bookmark_v2"),
+    ("bookmark_written", "com.delphix:bookmark_written"),
+    ("bookmarks", "com.delphix:bookmarks"),
+    ("device_rebuild", "org.openzfs:device_rebuild"),
+    ("device_removal", "com.delphix:device_removal"),
+    ("draid", "org.openzfs:draid"),
+    (
+        "dynamic_gang_header",
+        "com.klarasystems:dynamic_gang_header",
+    ),
+    ("edonr", "org.illumos:edonr"),
+    ("embedded_data", "com.delphix:embedded_data"),
+    ("empty_bpobj", "com.delphix:empty_bpobj"),
+    ("enabled_txg", "com.delphix:enabled_txg"),
+    ("encryption", "com.datto:encryption"),
+    ("extensible_dataset", "com.delphix:extensible_dataset"),
+    ("fast_dedup", "com.klarasystems:fast_dedup"),
+    ("filesystem_limits", "com.joyent:filesystem_limits"),
+    ("head_errlog", "com.delphix:head_errlog"),
+    ("hole_birth", "com.delphix:hole_birth"),
+    ("large_blocks", "org.open-zfs:large_blocks"),
+    ("large_dnode", "org.zfsonlinux:large_dnode"),
+    ("large_microzap", "com.klarasystems:large_microzap"),
+    ("livelist", "com.delphix:livelist"),
+    ("log_spacemap", "com.delphix:log_spacemap"),
+    ("longname", "org.zfsonlinux:longname"),
+    ("lz4_compress", "org.illumos:lz4_compress"),
+    ("multi_vdev_crash_dump", "com.joyent:multi_vdev_crash_dump"),
+    ("obsolete_counts", "com.delphix:obsolete_counts"),
+    ("physical_rewrite", "com.truenas:physical_rewrite"),
+    ("project_quota", "org.zfsonlinux:project_quota"),
+    ("raidz_expansion", "org.openzfs:raidz_expansion"),
+    ("redacted_datasets", "com.delphix:redacted_datasets"),
+    ("redaction_bookmarks", "com.delphix:redaction_bookmarks"),
+    ("redaction_list_spill", "com.delphix:redaction_list_spill"),
+    ("resilver_defer", "com.datto:resilver_defer"),
+    ("sha512", "org.illumos:sha512"),
+    ("skein", "org.illumos:skein"),
+    ("spacemap_histogram", "com.delphix:spacemap_histogram"),
+    ("spacemap_v2", "com.delphix:spacemap_v2"),
+    ("userobj_accounting", "org.zfsonlinux:userobj_accounting"),
+    ("vdev_zaps_v2", "com.klarasystems:vdev_zaps_v2"),
+    ("zilsaxattr", "org.openzfs:zilsaxattr"),
+    ("zpool_checkpoint", "com.delphix:zpool_checkpoint"),
+    ("zstd_compress", "org.freebsd:zstd_compress"),
+];
+
+/// Map a `feature@<short_name>` suffix to its OpenZFS feature GUID.
+#[must_use]
+pub fn feature_guid_for_short_name(short_name: &str) -> Option<&'static str> {
+    ZFS_FEATURE_GUIDS
+        .iter()
+        .find(|(short, _)| *short == short_name)
+        .map(|(_, guid)| *guid)
+}
+
+/// Read MOS `features_for_read` and `features_for_write` refcounts (`feature_guid -> refcount`).
+pub fn read_pool_features<D: BlockDevice>(
+    dev: &D,
+    mos: &ObjsetPhys,
+    ctx: &ZioReadContext<'_>,
+) -> Result<BTreeMap<String, u64>, ZfsError> {
+    let dir_dn = read_dnode(dev, &mos.meta_dnode, DMU_POOL_DIRECTORY_OBJECT, ctx)?;
+    let mut out = BTreeMap::new();
+    for key in ["features_for_read", "features_for_write"] {
+        let obj = match zap_lookup(dev, &dir_dn, key, ctx) {
+            Ok(entry) => entry.as_u64()?,
+            Err(ZfsError::ZapKeyNotFound) => continue,
+            Err(e) => return Err(e),
+        };
+        if obj == 0 {
+            continue;
+        }
+        let feat_dn = read_dnode(dev, &mos.meta_dnode, obj, ctx)?;
+        for ent in read_zap_entries(dev, &feat_dn, ctx)? {
+            if let Ok(rc) = ent.as_u64() {
+                out.insert(ent.name, rc);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// OpenZFS `zio_compress` values (`include/sys/zio_compress.h`).
 const ZIO_COMPRESS_ON: u64 = 1;
 const ZIO_COMPRESS_OFF: u64 = 2;
@@ -77,10 +180,10 @@ impl DatasetPropValue {
     }
 }
 
-/// Returns `true` if `name` is a user property (`namespace:key`).
+/// Returns `true` if `name` is a valid user property (`namespace:key`).
 #[must_use]
 pub fn is_user_prop(name: &str) -> bool {
-    name.contains(':')
+    is_valid_user_prop_name(name)
 }
 
 /// Returns `true` if `name` is supported for persistent `set` / `inherit` in `dd_props_zapobj`.
@@ -100,7 +203,7 @@ fn is_valid_user_prop_name(name: &str) -> bool {
         && !key.is_empty()
         && !name
             .bytes()
-            .any(|b| b == 0 || b.is_ascii_control() || b == b'$')
+            .any(|b| b == 0 || b.is_ascii_control() || b == b'$' || b == b'@')
 }
 
 /// Encode a validated `(prop_name, value)` string pair into its exact OpenZFS `2.4.5`
@@ -190,7 +293,7 @@ pub fn format_prop_entry(entry: &ZapEntry) -> Result<String, ZfsError> {
                 ZIO_COMPRESS_GZIP_3 => "gzip-3",
                 ZIO_COMPRESS_GZIP_4 => "gzip-4",
                 ZIO_COMPRESS_GZIP_5 => "gzip-5",
-                ZIO_COMPRESS_GZIP_6 => "gzip-6",
+                ZIO_COMPRESS_GZIP_6 => "gzip",
                 ZIO_COMPRESS_GZIP_7 => "gzip-7",
                 ZIO_COMPRESS_GZIP_8 => "gzip-8",
                 ZIO_COMPRESS_GZIP_9 => "gzip-9",
@@ -208,6 +311,19 @@ pub fn format_prop_entry(entry: &ZapEntry) -> Result<String, ZfsError> {
                 ZFS_XATTR_OFF => "off",
                 ZFS_XATTR_DIR => "on",
                 ZFS_XATTR_SA => "sa",
+                _ => return Ok(alloc::format!("{v}")),
+            },
+            "checksum" => match v {
+                ZIO_CHECKSUM_ON => "on",
+                ZIO_CHECKSUM_OFF => "off",
+                ZIO_CHECKSUM_FLETCHER_2 => "fletcher2",
+                ZIO_CHECKSUM_FLETCHER_4 => "fletcher4",
+                ZIO_CHECKSUM_SHA256 => "sha256",
+                ZIO_CHECKSUM_NOPARITY => "noparity",
+                ZIO_CHECKSUM_SHA512 => "sha512",
+                ZIO_CHECKSUM_SKEIN => "skein",
+                ZIO_CHECKSUM_EDONR => "edonr",
+                ZIO_CHECKSUM_BLAKE3 => "blake3",
                 _ => return Ok(alloc::format!("{v}")),
             },
             _ => return Ok(alloc::format!("{v}")),
@@ -544,5 +660,28 @@ mod tests {
             entries.get("failmode").map(String::as_str),
             Some("continue")
         );
+        assert_eq!(
+            feature_guid_for_short_name("lz4_compress"),
+            Some("org.illumos:lz4_compress")
+        );
+        assert_eq!(
+            feature_guid_for_short_name("block_cloning_endian"),
+            Some("com.truenas:block_cloning_endian")
+        );
+        assert_eq!(feature_guid_for_short_name("nonexistent_feature"), None);
+        assert_eq!(ZFS_FEATURE_GUIDS.len(), 47);
+        assert!(is_user_prop("org.curie:pool"));
+        assert!(!is_user_prop("usage:"));
+        assert!(!is_user_prop(":foo"));
+        assert!(!is_user_prop("foo@bar:baz"));
+        let gzip_mz = encode_micro_zap(
+            &[("compression", ZIO_COMPRESS_GZIP_6)],
+            0x9abc,
+            512,
+            Endianness::Little,
+        )
+        .unwrap();
+        let gzip_entries = parse_micro_zap(&gzip_mz, Endianness::Little).unwrap();
+        assert_eq!(format_prop_entry(&gzip_entries[0]).unwrap(), "gzip");
     }
 }

@@ -341,20 +341,30 @@ pub fn validate_zfs_name(name: &str) -> Result<(), IoctlError> {
     Ok(())
 }
 
-/// Validates a ZFS native or user/feature property name.
+/// Validates a ZFS native, feature (`feature@<name>`), or user property name.
 ///
 /// Requires 1..=255 ASCII bytes consisting of lowercase letters, digits, or
-/// `_`, `:`, `@`, `.`, `-` (matching OpenZFS property names and rejecting
-/// uppercase, whitespace, control bytes, and `=`).
+/// `_`, `:`, `.`, `-` (matching OpenZFS property names and rejecting
+/// uppercase, whitespace, control bytes, and `=`). `@` is permitted solely as
+/// the prefix separator of a `feature@<name>` property.
 pub fn validate_prop_name(name: &str) -> Result<(), IoctlError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() >= ZFS_MAX_PROP_NAME_LEN {
         return Err(IoctlError::InvalidName);
     }
-    if !bytes.iter().all(|&b| {
+    let (check_bytes, allow_colon) = if let Some(rest) = name.strip_prefix("feature@") {
+        if rest.is_empty() {
+            return Err(IoctlError::InvalidName);
+        }
+        (rest.as_bytes(), false)
+    } else {
+        (bytes, true)
+    };
+    if !check_bytes.iter().all(|&b| {
         b.is_ascii_lowercase()
             || b.is_ascii_digit()
-            || matches!(b, b'_' | b':' | b'@' | b'.' | b'-')
+            || matches!(b, b'_' | b'.' | b'-')
+            || (allow_colon && b == b':')
     }) {
         return Err(IoctlError::InvalidName);
     }

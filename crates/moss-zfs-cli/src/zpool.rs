@@ -741,26 +741,51 @@ fn validate_pool_get_props(prop_arg: &str) -> Result<(), String> {
     const VALID_POOL_PROPS: &[&str] = &[
         "size",
         "alloc",
+        "allocated",
         "free",
         "capacity",
+        "altroot",
+        "health",
         "guid",
+        "load_guid",
         "version",
         "ashift",
         "txg",
-        "health",
-        "readonly",
         "bootfs",
+        "delegation",
         "autoreplace",
-        "autoexpand",
-        "listsnapshots",
-        "autotrim",
+        "cachefile",
+        "checkpoint",
         "failmode",
+        "listsnapshots",
+        "autoexpand",
+        "dedupratio",
+        "dedup_table_quota",
+        "dedup_table_size",
+        "readonly",
         "comment",
+        "expandsize",
+        "freeing",
+        "fragmentation",
+        "leaked",
+        "multihost",
+        "autotrim",
+        "compatibility",
+        "bcloneused",
+        "bclonesaved",
+        "bcloneratio",
+        "last_scrubbed_txg",
     ];
     if prop_arg != "all" {
         let mut seen: Vec<&str> = Vec::new();
         for p in prop_arg.split(',').map(str::trim) {
-            if !VALID_POOL_PROPS.contains(&p) && !moss_zfs::props::is_user_prop(p) {
+            let is_known_feature = p
+                .strip_prefix("feature@")
+                .is_some_and(|short| moss_zfs::feature_guid_for_short_name(short).is_some());
+            let is_valid = VALID_POOL_PROPS.contains(&p)
+                || is_known_feature
+                || moss_zfs::props::is_user_prop(p);
+            if !is_valid {
                 return Err(format!("unknown zpool property `{p}`"));
             }
             if seen.contains(&p) {
@@ -840,17 +865,25 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let (autotrim_v, autotrim_s) = resolve_pool_prop("autotrim", "off");
         let (failmode_v, failmode_s) = resolve_pool_prop("failmode", "wait");
         let (comment_v, comment_s) = resolve_pool_prop("comment", "-");
+        let (altroot_v, altroot_s) = resolve_pool_prop("altroot", "-");
+        let (delegation_v, delegation_s) = resolve_pool_prop("delegation", "on");
+        let (cachefile_v, cachefile_s) = resolve_pool_prop("cachefile", "-");
+        let (multihost_v, multihost_s) = resolve_pool_prop("multihost", "off");
+        let (compat_v, compat_s) = resolve_pool_prop("compatibility", "off");
+        let zero_bytes = if parseable {
+            String::from("0")
+        } else {
+            String::from("0B")
+        };
+        let alloc_str = format_bytes(alloc, parseable);
         let mut props: Vec<(String, String, String)> = vec![
             (
                 String::from("size"),
                 format_bytes(size, parseable),
                 String::from("-"),
             ),
-            (
-                String::from("alloc"),
-                format_bytes(alloc, parseable),
-                String::from("-"),
-            ),
+            (String::from("alloc"), alloc_str.clone(), String::from("-")),
+            (String::from("allocated"), alloc_str, String::from("-")),
             (
                 String::from("free"),
                 format_bytes(free, parseable),
@@ -865,8 +898,19 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 },
                 String::from("-"),
             ),
+            (String::from("altroot"), altroot_v, altroot_s),
+            (
+                String::from("health"),
+                String::from(health),
+                String::from("-"),
+            ),
             (
                 String::from("guid"),
+                format!("{}", cfg.pool_guid),
+                String::from("-"),
+            ),
+            (
+                String::from("load_guid"),
                 format!("{}", cfg.pool_guid),
                 String::from("-"),
             ),
@@ -885,9 +929,29 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 format!("{}", pool.probe().active_uberblock.uberblock.txg),
                 String::from("-"),
             ),
+            (String::from("delegation"), delegation_v, delegation_s),
+            (String::from("autoreplace"), autoreplace_v, autoreplace_s),
+            (String::from("cachefile"), cachefile_v, cachefile_s),
             (
-                String::from("health"),
-                String::from(health),
+                String::from("checkpoint"),
+                String::from("-"),
+                String::from("-"),
+            ),
+            (String::from("autoexpand"), autoexpand_v, autoexpand_s),
+            (String::from("listsnapshots"), listsnaps_v, listsnaps_s),
+            (
+                String::from("dedupratio"),
+                String::from("1.00x"),
+                String::from("-"),
+            ),
+            (
+                String::from("dedup_table_quota"),
+                String::from("auto"),
+                String::from("default"),
+            ),
+            (
+                String::from("dedup_table_size"),
+                zero_bytes.clone(),
                 String::from("-"),
             ),
             (
@@ -895,13 +959,67 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 String::from("off"),
                 String::from("-"),
             ),
-            (String::from("autoreplace"), autoreplace_v, autoreplace_s),
-            (String::from("autoexpand"), autoexpand_v, autoexpand_s),
-            (String::from("listsnapshots"), listsnaps_v, listsnaps_s),
+            (
+                String::from("expandsize"),
+                String::from("-"),
+                String::from("-"),
+            ),
+            (
+                String::from("freeing"),
+                zero_bytes.clone(),
+                String::from("-"),
+            ),
+            (
+                String::from("fragmentation"),
+                String::from("-"),
+                String::from("-"),
+            ),
+            (
+                String::from("leaked"),
+                zero_bytes.clone(),
+                String::from("-"),
+            ),
+            (String::from("multihost"), multihost_v, multihost_s),
             (String::from("autotrim"), autotrim_v, autotrim_s),
+            (String::from("compatibility"), compat_v, compat_s),
+            (
+                String::from("bcloneused"),
+                zero_bytes.clone(),
+                String::from("-"),
+            ),
+            (String::from("bclonesaved"), zero_bytes, String::from("-")),
+            (
+                String::from("bcloneratio"),
+                String::from("1.00x"),
+                String::from("-"),
+            ),
+            (
+                String::from("last_scrubbed_txg"),
+                String::from("0"),
+                String::from("-"),
+            ),
             (String::from("failmode"), failmode_v, failmode_s),
             (String::from("comment"), comment_v, comment_s),
         ];
+        let wants_features = prop_arg == "all"
+            || prop_arg
+                .split(',')
+                .any(|p| p.trim().starts_with("feature@"));
+        if wants_features {
+            let feats = pool.pool_features().unwrap_or_default();
+            for &(short, guid) in moss_zfs::ZFS_FEATURE_GUIDS {
+                let state = match feats.get(guid) {
+                    None => "disabled",
+                    Some(&0) => "enabled",
+                    Some(_) => "active",
+                };
+                props.push((
+                    format!("feature@{short}"),
+                    String::from(state),
+                    String::from("local"),
+                ));
+            }
+        }
         if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == "bootfs") {
             let bootfs = pool
                 .bootfs()
@@ -920,7 +1038,11 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         if prop_arg != "all" {
             for req in prop_arg.split(',').map(str::trim) {
                 if moss_zfs::props::is_user_prop(req) && !props.iter().any(|(k, _, _)| k == req) {
-                    props.push((String::from(req), String::from("-"), String::from("-")));
+                    props.push((
+                        String::from(req),
+                        String::from("-"),
+                        String::from("default"),
+                    ));
                 }
             }
         }

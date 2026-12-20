@@ -262,15 +262,34 @@ fn validate_get_props(prop_arg: &str) -> Result<(), String> {
         "referenced",
         "compressratio",
         "mounted",
+        "origin",
+        "volsize",
+        "quota",
+        "reservation",
+        "sharenfs",
+        "checksum",
         "compression",
         "encryption",
         "encryptionroot",
         "keystatus",
         "mountpoint",
+        "devices",
+        "exec",
         "readonly",
+        "setuid",
+        "snapdir",
+        "version",
+        "aclinherit",
+        "canmount",
+        "primarycache",
+        "secondarycache",
         "atime",
         "xattr",
         "recordsize",
+        "usedbychildren",
+        "usedbydataset",
+        "usedbyrefreservation",
+        "usedbysnapshots",
     ];
     if prop_arg != "all" {
         for p in prop_arg.split(',').map(str::trim) {
@@ -286,6 +305,9 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut scripted = false;
     let mut parseable = false;
     let mut recursive = false;
+    let mut max_depth: Option<usize> = None;
+    let mut type_filter: Option<Vec<String>> = None;
+    let mut source_filter: Option<Vec<String>> = None;
     let mut fields: Vec<String> = vec![
         String::from("name"),
         String::from("property"),
@@ -293,13 +315,61 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         String::from("source"),
     ];
     let mut pos: Vec<String> = Vec::new();
+    let mut end_opts = false;
 
     let mut i = 0;
     while i < args.len() {
+        if end_opts {
+            pos.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => end_opts = true,
             "-H" => scripted = true,
             "-p" => parseable = true,
             "-r" => recursive = true,
+            "-d" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-d requires depth value"))?;
+                let d: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid depth value `{raw}`"))?;
+                max_depth = Some(d);
+                recursive = true;
+            }
+            "-t" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-t requires dataset type list"))?;
+                let mut types = Vec::new();
+                for t in raw.split(',').map(|s| s.trim().to_lowercase()) {
+                    match t.as_str() {
+                        "all" | "filesystem" | "snapshot" | "volume" | "bookmark" => types.push(t),
+                        other => return Err(format!("invalid dataset type `{other}`")),
+                    }
+                }
+                type_filter = Some(types);
+            }
+            "-s" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| String::from("-s requires source list"))?;
+                let mut sources = Vec::new();
+                for s in raw.split(',').map(|s| s.trim().to_lowercase()) {
+                    match s.as_str() {
+                        "local" | "default" | "inherited" | "temporary" | "received" | "none" => {
+                            sources.push(s);
+                        }
+                        other => return Err(format!("invalid source `{other}`")),
+                    }
+                }
+                source_filter = Some(sources);
+            }
             "-o" => {
                 i += 1;
                 let cols = args
@@ -315,7 +385,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 
     if pos.len() < 2 {
         return Err(String::from(
-            "usage: zfs get [-H] [-p] [-r] [-o fields] <prop|all> <pool.img> [dataset]",
+            "usage: zfs get [-H] [-p] [-r] [-d depth] [-t types] [-s sources] [-o fields] <prop|all> <pool.img> [dataset]",
         ));
     }
     for f in &fields {
@@ -358,13 +428,30 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut matched_any = false;
     for ds in &datasets {
         if let Some(target) = filter_ds {
-            let matches_target = ds.name == target
-                || (recursive
-                    && ds.name.starts_with(target)
-                    && ds.name[target.len()..].starts_with('/'));
+            let matches_target = if ds.name == target {
+                true
+            } else if recursive
+                && ds.name.starts_with(target)
+                && ds.name[target.len()..].starts_with('/')
+            {
+                let rel_depth = ds.name[target.len() + 1..].matches('/').count() + 1;
+                max_depth.is_none_or(|d| rel_depth <= d)
+            } else {
+                false
+            };
             if !matches_target {
                 continue;
             }
+        } else if let Some(d) = max_depth {
+            let rel_depth = ds.name.matches('/').count();
+            if rel_depth > d {
+                continue;
+            }
+        }
+        if let Some(types) = &type_filter
+            && !types.iter().any(|t| t == "all" || t == "filesystem")
+        {
+            continue;
         }
         matched_any = true;
         if !scripted && filter_ds.is_some() {
@@ -392,10 +479,16 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 .unwrap_or_else(|| (default_val, String::from("default")))
         };
         let (comp_val, comp_src) = resolve_prop("compression", String::from("on"));
+        let (cksum_val, cksum_src) = resolve_prop("checksum", String::from("on"));
         let (mp_val, mp_src) = resolve_prop("mountpoint", format!("/{}", ds.name));
         let (ro_val, ro_src) = resolve_prop("readonly", String::from("off"));
         let (atime_val, atime_src) = resolve_prop("atime", String::from("on"));
         let (xattr_val, xattr_src) = resolve_prop("xattr", String::from("on"));
+        let (devices_val, devices_src) = resolve_prop("devices", String::from("on"));
+        let (exec_val, exec_src) = resolve_prop("exec", String::from("on"));
+        let (setuid_val, setuid_src) = resolve_prop("setuid", String::from("on"));
+        let (snapdir_val, snapdir_src) = resolve_prop("snapdir", String::from("hidden"));
+        let zero_bytes = format_bytes(0, parseable);
         let mut props: Vec<(String, String, String)> = vec![
             (
                 String::from("type"),
@@ -432,6 +525,28 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 String::from("no"),
                 String::from("-"),
             ),
+            (String::from("origin"), String::from("-"), String::from("-")),
+            (
+                String::from("volsize"),
+                String::from("-"),
+                String::from("-"),
+            ),
+            (
+                String::from("quota"),
+                String::from("none"),
+                String::from("default"),
+            ),
+            (
+                String::from("reservation"),
+                String::from("none"),
+                String::from("default"),
+            ),
+            (
+                String::from("sharenfs"),
+                String::from("off"),
+                String::from("default"),
+            ),
+            (String::from("checksum"), cksum_val, cksum_src),
             (String::from("compression"), comp_val, comp_src),
             (
                 String::from("encryption"),
@@ -449,7 +564,36 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 String::from("-"),
             ),
             (String::from("mountpoint"), mp_val, mp_src),
+            (String::from("devices"), devices_val, devices_src),
+            (String::from("exec"), exec_val, exec_src),
             (String::from("readonly"), ro_val, ro_src),
+            (String::from("setuid"), setuid_val, setuid_src),
+            (String::from("snapdir"), snapdir_val, snapdir_src),
+            (
+                String::from("version"),
+                String::from("5"),
+                String::from("-"),
+            ),
+            (
+                String::from("aclinherit"),
+                String::from("restricted"),
+                String::from("default"),
+            ),
+            (
+                String::from("canmount"),
+                String::from("on"),
+                String::from("default"),
+            ),
+            (
+                String::from("primarycache"),
+                String::from("all"),
+                String::from("default"),
+            ),
+            (
+                String::from("secondarycache"),
+                String::from("all"),
+                String::from("default"),
+            ),
             (String::from("atime"), atime_val, atime_src),
             (String::from("xattr"), xattr_val, xattr_src),
             (
@@ -460,6 +604,26 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                     String::from("128K")
                 },
                 String::from("default"),
+            ),
+            (
+                String::from("usedbychildren"),
+                format_bytes(ds.used_bytes.saturating_sub(ds.referenced_bytes), parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("usedbydataset"),
+                format_bytes(ds.referenced_bytes, parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("usedbyrefreservation"),
+                zero_bytes.clone(),
+                String::from("-"),
+            ),
+            (
+                String::from("usedbysnapshots"),
+                zero_bytes,
+                String::from("-"),
             ),
         ];
         for (k, (v, s)) in &disk_props {
@@ -475,6 +639,18 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             }
         }
         for (k, v, src) in &props {
+            if let Some(allowed) = &source_filter {
+                let norm = if src.starts_with("inherited") {
+                    "inherited"
+                } else if src == "-" {
+                    "none"
+                } else {
+                    src.as_str()
+                };
+                if !allowed.iter().any(|a| a == norm) {
+                    continue;
+                }
+            }
             if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == k.as_str()) {
                 let mut row = Vec::with_capacity(fields.len());
                 for f in &fields {

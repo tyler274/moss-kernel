@@ -113,9 +113,10 @@ pub use nvlist::{
 };
 pub use pool::{DatasetInfo, DatasetKey, OpenedDataset, SnapshotInfo, ZfsPool};
 pub use props::{
-    DatasetPropValue, ZPROP_MAX_COMMENT, encode_dataset_prop, encode_pool_prop,
-    format_pool_prop_entry, format_prop_entry, is_supported_dataset_prop, is_supported_pool_prop,
-    read_dataset_props, read_pool_props,
+    DatasetPropValue, ZFS_FEATURE_GUIDS, ZPROP_MAX_COMMENT, encode_dataset_prop, encode_pool_prop,
+    feature_guid_for_short_name, format_pool_prop_entry, format_prop_entry,
+    is_supported_dataset_prop, is_supported_pool_prop, read_dataset_props, read_pool_features,
+    read_pool_props,
 };
 pub use raidz::{
     MAX_RAIDZ_DATA_COLS, RaidzCol, RaidzFailurePattern, RaidzGeometry, RaidzMap, RaidzParity,

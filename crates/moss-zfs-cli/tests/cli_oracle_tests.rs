@@ -1454,7 +1454,7 @@ fn zpool_prop_set_get_roundtrip_oracle() {
     run_cli(&["zpool", "set", "org.curie:pool=", img_str]).unwrap();
     let out = run_cli(&["zpool", "get", "-H", "comment,org.curie:pool", img_str]).unwrap();
     assert!(out.contains("plain\tcomment\t-\tdefault"), "{out}");
-    assert!(out.contains("plain\torg.curie:pool\t-\t-"), "{out}");
+    assert!(out.contains("plain\torg.curie:pool\t-\tdefault"), "{out}");
 
     // Invalid/unsupported fail closed
     assert!(run_cli(&["zpool", "set", "failmode=reboot", img_str]).is_err());

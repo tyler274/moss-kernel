@@ -235,6 +235,15 @@ impl<D: BlockDevice> ZfsPool<D> {
         Ok(out)
     }
 
+    /// Read MOS `features_for_read` and `features_for_write` refcounts (`feature_guid -> refcount`).
+    pub fn pool_features(&self) -> Result<alloc::collections::BTreeMap<String, u64>, ZfsError> {
+        let mos_ctx = ZioReadContext {
+            checksum_salt: self.checksum_salt,
+            crypt_key: None,
+        };
+        crate::props::read_pool_features(&self.dev, &self.mos, &mos_ctx)
+    }
+
     /// Read all entries from the MOS `pool_props` ZAP (`DMU_POOL_PROPS`).
     pub fn pool_props(&self) -> Result<alloc::collections::BTreeMap<String, String>, ZfsError> {
         let mos_ctx = ZioReadContext {
