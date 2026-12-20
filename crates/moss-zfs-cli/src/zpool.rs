@@ -734,6 +734,29 @@ fn run_scrub<D: BlockDeviceMut>(
     }
 }
 
+fn validate_pool_get_props(prop_arg: &str) -> Result<(), String> {
+    // `name` is a `zpool list` column, not a queryable `zpool get` property
+    // (OpenZFS ZTS `cli_root/zpool_get/zpool_get_004_neg.ksh`), and duplicate
+    // property names are rejected.
+    const VALID_POOL_PROPS: &[&str] = &[
+        "size", "alloc", "free", "capacity", "guid", "version", "ashift", "txg", "health",
+        "readonly", "bootfs",
+    ];
+    if prop_arg != "all" {
+        let mut seen: Vec<&str> = Vec::new();
+        for p in prop_arg.split(',').map(str::trim) {
+            if !VALID_POOL_PROPS.contains(&p) {
+                return Err(format!("unknown zpool property `{p}`"));
+            }
+            if seen.contains(&p) {
+                return Err(format!("duplicate zpool property `{p}`"));
+            }
+            seen.push(p);
+        }
+    }
+    Ok(())
+}
+
 fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut scripted = false;
     let mut parseable = false;
@@ -773,17 +796,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         }
     }
     let prop_arg = pos[0].to_lowercase();
-    const VALID_POOL_PROPS: &[&str] = &[
-        "name", "size", "alloc", "free", "capacity", "guid", "version", "ashift", "txg", "health",
-        "readonly", "bootfs",
-    ];
-    if prop_arg != "all" {
-        for p in prop_arg.split(',').map(str::trim) {
-            if !VALID_POOL_PROPS.contains(&p) {
-                return Err(format!("unknown zpool property `{p}`"));
-            }
-        }
-    }
+    validate_pool_get_props(&prop_arg)?;
     if !scripted {
         let hdr: Vec<String> = fields.iter().map(|f| f.to_uppercase()).collect();
         let _ = writeln!(out, "{}", hdr.join("\t"));
@@ -800,7 +813,6 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             "DEGRADED"
         };
         let mut props: Vec<(&str, String)> = vec![
-            ("name", cfg.name.clone()),
             ("size", format_bytes(size, parseable)),
             ("alloc", format_bytes(alloc, parseable)),
             ("free", format_bytes(free, parseable)),
@@ -1111,4 +1123,35 @@ fn cmd_labelclear(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let _ = writeln!(out, "cleared 4 vdev label(s) on {vdev}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zpool_get_rejects_duplicate_and_name_properties() {
+        assert!(validate_pool_get_props("all").is_ok());
+        assert!(validate_pool_get_props("bootfs,size").is_ok());
+        assert!(validate_pool_get_props("bootfs,bootfs").is_err());
+        assert!(validate_pool_get_props("name").is_err());
+        assert!(validate_pool_get_props("size,name").is_err());
+    }
+
+    #[test]
+    fn zpool_get_no_args_exits_2_with_usage() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let args: Vec<String> = ["moss-zfs", "zpool", "get"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let rc = crate::dispatch(&args, &mut out, &mut err);
+        assert_eq!(rc, Err(std::process::ExitCode::from(2)));
+        assert!(
+            String::from_utf8_lossy(&err)
+                .to_ascii_lowercase()
+                .contains("usage")
+        );
+    }
 }

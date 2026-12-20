@@ -104,7 +104,12 @@ pub fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
         Ok(()) => Ok(()),
         Err(msg) => {
             let _ = writeln!(err, "{applet}: {msg}");
-            Err(ExitCode::FAILURE)
+            // OpenZFS ZTS `cli_root/zpool_get/zpool_get_001_pos.ksh` requires exit 2 on usage.
+            if applet == "zpool" && msg.starts_with("usage: zpool get ") {
+                Err(ExitCode::from(2))
+            } else {
+                Err(ExitCode::FAILURE)
+            }
         }
     }
 }

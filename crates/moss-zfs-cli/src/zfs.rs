@@ -534,6 +534,18 @@ fn cmd_cat(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_snapshot_spec(spec: &str) -> Result<(&str, &str), String> {
+    let (ds_name, snap_name) = spec
+        .split_once('@')
+        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+    if ds_name.is_empty() || snap_name.is_empty() || snap_name.contains('@') {
+        return Err(format!(
+            "invalid snapshot spec `{spec}`: dataset and snapshot name must be non-empty"
+        ));
+    }
+    Ok((ds_name, snap_name))
+}
+
 fn cmd_snapshot(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let (key_mat, pos) = parse_key_and_positionals(args)?;
     if pos.len() < 2 {
@@ -543,9 +555,7 @@ fn cmd_snapshot(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     }
     let img = &pos[0];
     let spec = &pos[1];
-    let (ds_name, snap_name) = spec
-        .split_once('@')
-        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+    let (ds_name, snap_name) = validate_snapshot_spec(spec)?;
 
     let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let mut writer = match key_mat.as_dataset_key() {
@@ -1545,5 +1555,17 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zfs_snapshot_rejects_empty_dataset_or_snapshot_name() {
+        assert_eq!(validate_snapshot_spec("tank@s1"), Ok(("tank", "s1")));
+        assert_eq!(validate_snapshot_spec("tank/fs@s1"), Ok(("tank/fs", "s1")));
+        for bad in ["@snap", "tank@", "@", "tank@a@b", "tank"] {
+            assert!(
+                validate_snapshot_spec(bad).is_err(),
+                "expected invalid snapshot spec: {bad}"
+            );
+        }
     }
 }
