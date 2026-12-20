@@ -29,16 +29,17 @@
 #   ./scripts/verify_ovmf_swtpm_encrypted_rpool.sh \
 #       --moss-efi <moss.efi> \
 #       --sprout-efi <sprout.efi> \
-#       [--pool-img <path> --key-file <path> --dataset <rpool/root>] \
+#       [--pool-img <path> [--pool-img-2 <path>] --key-file <path> --dataset <rpool/root>] \
 #       [--unenc-img <path> --unenc-dataset <pool/ds>] \
 #       [--tpm-handle <0x81000001>] \
-#       [--bus <virtio|nvme>] [--gpt] \
+#       [--bus <virtio|nvme>] [--gpt] [--mirror] \
 #       [--timeout <sec>] [--accel <auto|kvm|tcg>]
 set -euo pipefail
 
 MOSS_EFI=""
 SPROUT_EFI=""
 POOL_IMG=""
+POOL_IMG_2=""
 KEY_FILE=""
 DATASET="rpool/root"
 UNENC_IMG=""
@@ -46,6 +47,7 @@ UNENC_DATASET=""
 TPM_HANDLE="0x81000001"
 POOL_BUS="virtio"
 GPT_MODE=0
+MIRROR_MODE=0
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-60}"
 QEMU_ACCEL="${QEMU_ACCEL:-auto}"
 
@@ -54,6 +56,7 @@ while [ "$#" -gt 0 ]; do
         --moss-efi) MOSS_EFI="$2"; shift 2 ;;
         --sprout-efi) SPROUT_EFI="$2"; shift 2 ;;
         --pool-img) POOL_IMG="$2"; shift 2 ;;
+        --pool-img-2) POOL_IMG_2="$2"; shift 2 ;;
         --key-file) KEY_FILE="$2"; shift 2 ;;
         --dataset) DATASET="$2"; shift 2 ;;
         --unenc-img) UNENC_IMG="$2"; shift 2 ;;
@@ -61,6 +64,7 @@ while [ "$#" -gt 0 ]; do
         --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
         --bus) POOL_BUS="$2"; shift 2 ;;
         --gpt) GPT_MODE=1; shift ;;
+        --mirror) MIRROR_MODE=1; shift ;;
         --timeout) QEMU_TIMEOUT="$2"; shift 2 ;;
         --accel) QEMU_ACCEL="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -71,6 +75,9 @@ case "${POOL_BUS}" in
     virtio|nvme) ;;
     *) echo "ERROR: --bus must be 'virtio' or 'nvme' (got: ${POOL_BUS})" >&2; exit 2 ;;
 esac
+if [ -n "${POOL_IMG_2}" ]; then
+    MIRROR_MODE=1
+fi
 
 [ -n "${MOSS_EFI}" ] && [ -f "${MOSS_EFI}" ] || { echo "ERROR: --moss-efi not found: ${MOSS_EFI}" >&2; exit 2; }
 [ -n "${SPROUT_EFI}" ] && [ -f "${SPROUT_EFI}" ] || { echo "ERROR: --sprout-efi not found: ${SPROUT_EFI}" >&2; exit 2; }
@@ -155,12 +162,19 @@ cleanup() {
 trap cleanup EXIT
 
 # Must supply pre-built encrypted pool + key, OR run as root with zpool/zfs.
-if [ -n "${POOL_IMG}" ] || [ -n "${KEY_FILE}" ]; then
+if [ -n "${POOL_IMG}" ] || [ -n "${POOL_IMG_2}" ] || [ -n "${KEY_FILE}" ]; then
     [ -f "${POOL_IMG}" ] && [ -f "${KEY_FILE}" ] || {
         echo "ERROR: both --pool-img and --key-file must exist" >&2
         exit 2
     }
     cp "${POOL_IMG}" "${WORK_DIR}/rpool.img"
+    if [ "${MIRROR_MODE}" -eq 1 ]; then
+        [ -f "${POOL_IMG_2}" ] || {
+            echo "ERROR: --mirror with --pool-img also requires an existing --pool-img-2" >&2
+            exit 2
+        }
+        cp "${POOL_IMG_2}" "${WORK_DIR}/rpool2.img"
+    fi
     install -m 600 "${KEY_FILE}" "${WORK_DIR}/good.key"
 else
     command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1 || {
@@ -178,7 +192,13 @@ else
 
     truncate -s 128M "${WORK_DIR}/rpool.img"
     mkdir -p "${WORK_DIR}/mnt"
-    zpool create -f -o ashift=12 -O mountpoint=none -R "${WORK_DIR}/mnt" "${POOL_NAME}" "${WORK_DIR}/rpool.img"
+    if [ "${MIRROR_MODE}" -eq 1 ]; then
+        truncate -s 128M "${WORK_DIR}/rpool2.img"
+        zpool create -f -o ashift=12 -O mountpoint=none -R "${WORK_DIR}/mnt" "${POOL_NAME}" \
+            mirror "${WORK_DIR}/rpool.img" "${WORK_DIR}/rpool2.img"
+    else
+        zpool create -f -o ashift=12 -O mountpoint=none -R "${WORK_DIR}/mnt" "${POOL_NAME}" "${WORK_DIR}/rpool.img"
+    fi
     zfs create -o encryption=aes-256-gcm -o keyformat=raw -o "keylocation=file://${WORK_DIR}/good.key" \
         -o mountpoint=/ "${DATASET}"
     cat >"${WORK_DIR}/init.c" <<'EOF'
@@ -359,6 +379,7 @@ run_vm_case() {
     local tpm_src_dir="$3"
     local disk_img="$4"
     local stop_regex="$5"
+    local disk_img_2="${6:-}"
 
     local case_dir="${WORK_DIR}/case-${case_name}"
     rm -rf "${case_dir}"
@@ -407,6 +428,14 @@ run_vm_case() {
         qemu_args+=(-device "nvme,drive=rpool,serial=MOSSENC0")
     else
         qemu_args+=(-device "virtio-blk-pci,drive=rpool")
+    fi
+    if [ -n "${disk_img_2}" ]; then
+        qemu_args+=(-drive "if=none,id=rpool2,format=raw,file=${disk_img_2}")
+        if [ "${POOL_BUS}" = "nvme" ]; then
+            qemu_args+=(-device "nvme,drive=rpool2,serial=MOSSENC1")
+        else
+            qemu_args+=(-device "virtio-blk-pci,drive=rpool2")
+        fi
     fi
     if [ "${QEMU_ACCEL}" = "kvm" ]; then
         qemu_args+=(-cpu host)
@@ -490,52 +519,106 @@ if [ "${GPT_MODE}" -eq 1 ]; then
     mv "${WORK_DIR}/rpool.img" "${WORK_DIR}/rpool.raw.img"
     wrap_pool_in_gpt "${WORK_DIR}/rpool.raw.img" "${WORK_DIR}/rpool.img"
     rm -f "${WORK_DIR}/rpool.raw.img"
+    if [ "${MIRROR_MODE}" -eq 1 ]; then
+        mv "${WORK_DIR}/rpool2.img" "${WORK_DIR}/rpool2.raw.img"
+        wrap_pool_in_gpt "${WORK_DIR}/rpool2.raw.img" "${WORK_DIR}/rpool2.img"
+        rm -f "${WORK_DIR}/rpool2.raw.img"
+    fi
 fi
 
 sha_before="$(sha256sum "${WORK_DIR}/rpool.img" | awk '{print $1}')"
+sha2_before=""
+DISK2_ARG=""
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    sha2_before="$(sha256sum "${WORK_DIR}/rpool2.img" | awk '{print $1}')"
+    DISK2_ARG="${WORK_DIR}/rpool2.img"
+fi
 
-echo "[case 1] positive encrypted rpool/root RW boot + write + fsync"
-run_vm_case "pos-write" "${WORK_DIR}/esp-write.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/rpool.img" "CURIE_FC_EXIT="
+echo "[case 1] positive encrypted rpool/root RW boot + write + fsync (mirror=${MIRROR_MODE})"
+run_vm_case "pos-write" "${WORK_DIR}/esp-write.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/rpool.img" "CURIE_FC_EXIT=" "${DISK2_ARG}"
 assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi TPM2 unseal"
 assert_grep "zfs: mounted encrypted root dataset \"${DATASET}\".*mode=rw, encryption=aes-gcm" "${SERIAL_LOG}" "encrypted RW root mount"
-if [ "${GPT_MODE}" -eq 1 ] && [ "${POOL_BUS}" = "nvme" ]; then
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    assert_grep "zfs: mirror children=2 healthy=2 degraded_mask=0x0" "${SERIAL_LOG}" "healthy 2-disk mirror mount"
+    if [ "${GPT_MODE}" -eq 1 ] && [ "${POOL_BUS}" = "nvme" ]; then
+        assert_grep "from NVMe device nvme0n1p2,nvme1n1p2" "${SERIAL_LOG}" "mounted from GPT mirror nvme0n1p2,nvme1n1p2"
+    fi
+elif [ "${GPT_MODE}" -eq 1 ] && [ "${POOL_BUS}" = "nvme" ]; then
     assert_grep "from NVMe device nvme0n1p2" "${SERIAL_LOG}" "mounted from GPT partition nvme0n1p2"
 fi
 assert_grep "RPOOL_WRITE_OK" "${SERIAL_LOG}" "write+fsync to encrypted root"
 assert_grep "CURIE_FC_EXIT=0" "${SERIAL_LOG}" "clean exit after write"
 sha_after="$(sha256sum "${WORK_DIR}/rpool.img" | awk '{print $1}')"
-[ "${sha_before}" != "${sha_after}" ] || { echo "FAIL: encrypted rpool image did not change after write+fsync" >&2; exit 1; }
+[ "${sha_before}" != "${sha_after}" ] || { echo "FAIL: encrypted rpool image 1 did not change after write+fsync" >&2; exit 1; }
+sha2_after=""
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    sha2_after="$(sha256sum "${WORK_DIR}/rpool2.img" | awk '{print $1}')"
+    [ "${sha2_before}" != "${sha2_after}" ] || { echo "FAIL: encrypted rpool mirror image 2 did not change after write+fsync" >&2; exit 1; }
+fi
 echo "  PASS"
 
 echo "[case 2] positive reboot readback from encrypted rpool/root"
-run_vm_case "pos-verify" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/rpool.img" "CURIE_FC_EXIT="
+run_vm_case "pos-verify" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/rpool.img" "CURIE_FC_EXIT=" "${DISK2_ARG}"
 assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi TPM2 unseal on reboot"
 assert_grep "RPOOL_READBACK_OK" "${SERIAL_LOG}" "reboot readback matches written file"
 assert_grep "CURIE_FC_EXIT=0" "${SERIAL_LOG}" "clean exit after readback"
 echo "  PASS"
 
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    echo "[case 2b] positive degraded single-disk mirror readback (disk 1 only)"
+    cp "${WORK_DIR}/rpool2.img" "${WORK_DIR}/degraded-d1.img"
+    run_vm_case "pos-degraded" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/degraded-d1.img" "CURIE_FC_EXIT="
+    assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi TPM2 unseal degraded"
+    assert_grep "zfs: mirror children=2 healthy=1 degraded_mask=0x[12]" "${SERIAL_LOG}" "degraded single-disk mirror mount"
+    assert_grep "RPOOL_READBACK_OK" "${SERIAL_LOG}" "degraded mirror readback matches written file"
+    assert_grep "CURIE_FC_EXIT=0" "${SERIAL_LOG}" "clean exit after degraded readback"
+    echo "  PASS"
+fi
+
 cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/neg-missing.img"
+NEG2_MISSING=""
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    cp "${WORK_DIR}/rpool2.img" "${WORK_DIR}/neg-missing2.img"
+    NEG2_MISSING="${WORK_DIR}/neg-missing2.img"
+fi
 echo "[case 3] negative missing TPM key fails boot closed"
-run_vm_case "neg-missing" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-missing" "${WORK_DIR}/neg-missing.img" "CURIE_FC_EXIT="
+run_vm_case "neg-missing" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-missing" "${WORK_DIR}/neg-missing.img" "CURIE_FC_EXIT=" "${NEG2_MISSING}"
 assert_grep '\[moss-uefi\] TPM2 unseal FAILED' "${SERIAL_LOG}" "moss-uefi reports missing TPM key"
 assert_grep "Refusing boot:" "${SERIAL_LOG}" "kernel fails closed on missing TPM key"
 assert_grep "CURIE_FC_EXIT=1" "${SERIAL_LOG}" "non-zero fail-closed exit"
 [ "$(sha256sum "${WORK_DIR}/neg-missing.img" | awk '{print $1}')" = "${sha_after}" ] || {
-    echo "FAIL: missing-key boot modified rpool image" >&2
+    echo "FAIL: missing-key boot modified rpool image 1" >&2
     exit 1
 }
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    [ "$(sha256sum "${WORK_DIR}/neg-missing2.img" | awk '{print $1}')" = "${sha2_after}" ] || {
+        echo "FAIL: missing-key boot modified rpool image 2" >&2
+        exit 1
+    }
+fi
 echo "  PASS"
 
 cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/neg-wrong.img"
+NEG2_WRONG=""
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    cp "${WORK_DIR}/rpool2.img" "${WORK_DIR}/neg-wrong2.img"
+    NEG2_WRONG="${WORK_DIR}/neg-wrong2.img"
+fi
 echo "[case 4] negative wrong TPM key fails boot closed"
-run_vm_case "neg-wrong" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-wrong" "${WORK_DIR}/neg-wrong.img" "CURIE_FC_EXIT="
+run_vm_case "neg-wrong" "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/tpm-wrong" "${WORK_DIR}/neg-wrong.img" "CURIE_FC_EXIT=" "${NEG2_WRONG}"
 assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi unseals wrong handle value"
 assert_grep "Refusing boot:" "${SERIAL_LOG}" "kernel fails closed on wrong TPM key"
 assert_grep "CURIE_FC_EXIT=1" "${SERIAL_LOG}" "non-zero fail-closed exit"
 [ "$(sha256sum "${WORK_DIR}/neg-wrong.img" | awk '{print $1}')" = "${sha_after}" ] || {
-    echo "FAIL: wrong-key boot modified rpool image" >&2
+    echo "FAIL: wrong-key boot modified rpool image 1" >&2
     exit 1
 }
+if [ "${MIRROR_MODE}" -eq 1 ]; then
+    [ "$(sha256sum "${WORK_DIR}/neg-wrong2.img" | awk '{print $1}')" = "${sha2_after}" ] || {
+        echo "FAIL: wrong-key boot modified rpool image 2" >&2
+        exit 1
+    }
+fi
 echo "  PASS"
 
 if [ -n "${UNENC_IMG}" ] && [ -n "${UNENC_DATASET}" ]; then
@@ -551,13 +634,24 @@ fi
 
 if command -v zdb >/dev/null 2>&1; then
     POOL_NAME="${DATASET%%/*}"
-    echo "[case 6] OpenZFS zdb -e -bbcc and zdb -e -d on mutated image"
+    echo "[case 6] OpenZFS zdb -e -bbcc and zdb -e -d on mutated image(s)"
     mkdir -p "${WORK_DIR}/zdb-dir"
     if [ "${GPT_MODE}" -eq 1 ]; then
-        dd if="${WORK_DIR}/rpool.img" of="${WORK_DIR}/zdb-dir/${POOL_NAME}.img" \
+        dd if="${WORK_DIR}/rpool.img" of="${WORK_DIR}/zdb-dir/${POOL_NAME}-d0.img" \
             bs=1M skip="${GPT_P2_START_MIB}" count="${GPT_POOL_MIB}" status=none
+        if [ "${MIRROR_MODE}" -eq 1 ]; then
+            dd if="${WORK_DIR}/rpool2.img" of="${WORK_DIR}/zdb-dir/${POOL_NAME}-d1.img" \
+                bs=1M skip="${GPT_P2_START_MIB}" count="${GPT_POOL_MIB}" status=none
+        fi
     else
-        cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/zdb-dir/${POOL_NAME}.img"
+        cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/zdb-dir/${POOL_NAME}-d0.img"
+        if [ "${MIRROR_MODE}" -eq 1 ]; then
+            cp "${WORK_DIR}/rpool2.img" "${WORK_DIR}/zdb-dir/${POOL_NAME}-d1.img"
+        fi
+    fi
+    if [ "${MIRROR_MODE}" -eq 1 ]; then
+        zdb -l "${WORK_DIR}/zdb-dir/${POOL_NAME}-d0.img" | grep -q "type: 'mirror'"
+        zdb -l "${WORK_DIR}/zdb-dir/${POOL_NAME}-d1.img" | grep -q "type: 'mirror'"
     fi
     zdb -e -bbcc -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
     zdb -e -d -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
@@ -577,4 +671,4 @@ if [ "$(id -u)" -eq 0 ] && command -v zpool >/dev/null 2>&1 && command -v zfs >/
     echo "  PASS: host zfs load-key readback verified"
 fi
 
-echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED (bus=${POOL_BUS}, gpt=${GPT_MODE})"
+echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED (bus=${POOL_BUS}, gpt=${GPT_MODE}, mirror=${MIRROR_MODE})"

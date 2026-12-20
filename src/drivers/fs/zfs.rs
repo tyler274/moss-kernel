@@ -935,8 +935,88 @@ impl MossZfsFilesystem {
         fs_id: u64,
         sealed_key: &moss_zfs::SealedRootKey,
     ) -> Result<Arc<Self>> {
-        let dataset_name = sealed_key.dataset();
         let adapter = SharedZfsDev::Leaf(Arc::new(MossZfsBlockAdapter::new(dev)?));
+        Self::mount_encrypted_root_vdev(adapter, fs_id, sealed_key)
+    }
+
+    /// Discover and mount an encrypted root dataset from attached NVMe GPT
+    /// partitions (then whole namespaces). Mirror members sharing a `pool_guid`
+    /// are grouped into a single [`moss_zfs::MirrorVdev`] (supporting both full
+    /// multi-disk mirrors and degraded single-disk survival) and never fall back
+    /// to an unmirrored single-leaf mount.
+    #[cfg(target_arch = "x86_64")]
+    pub fn mount_encrypted_root_from_nvme(
+        fs_id: u64,
+        sealed_key: &moss_zfs::SealedRootKey,
+    ) -> Result<(Arc<Self>, Vec<String>)> {
+        let dataset_name = sealed_key.dataset();
+        let mut mirror_groups: BTreeMap<u64, Vec<(String, MossZfsBlockAdapter)>> = BTreeMap::new();
+        let mut single_candidates: Vec<(String, MossZfsBlockAdapter)> = Vec::new();
+
+        for nvme_name in crate::drivers::nvme::nvme_partition_names()
+            .into_iter()
+            .chain(crate::drivers::nvme::nvme_device_names())
+        {
+            let Some(blk_dev) = crate::drivers::nvme::nvme_block_device_by_name(&nvme_name) else {
+                continue;
+            };
+            let Ok(adapter) = MossZfsBlockAdapter::new(blk_dev) else {
+                continue;
+            };
+            let Ok(probe) = moss_zfs::probe_vdev(&adapter) else {
+                continue;
+            };
+            let cfg = &probe.best_label().config;
+            if !is_filesystem_in_pool(dataset_name, &cfg.name) {
+                continue;
+            }
+            if moss_zfs::is_mirror_label(cfg) {
+                mirror_groups
+                    .entry(cfg.pool_guid)
+                    .or_default()
+                    .push((nvme_name, adapter));
+            } else {
+                single_candidates.push((nvme_name, adapter));
+            }
+        }
+
+        let mut last_err = None;
+        for (pool_guid, members) in mirror_groups {
+            let mut names = Vec::with_capacity(members.len());
+            let mut devs = Vec::with_capacity(members.len());
+            for (name, dev) in members {
+                names.push(name);
+                devs.push(dev);
+            }
+            let joined = names.join(",");
+            info!("zfs: discovered mirror pool_guid={pool_guid:#018x} members=[{joined}]");
+            match SharedZfsDev::open_mirror_discovered(devs)
+                .map_err(zfs_err_to_kernel)
+                .and_then(|adapter| Self::mount_encrypted_root_vdev(adapter, fs_id, sealed_key))
+            {
+                Ok(fs) => return Ok((fs, names)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        for (name, dev) in single_candidates {
+            let adapter = SharedZfsDev::Leaf(Arc::new(dev));
+            match Self::mount_encrypted_root_vdev(adapter, fs_id, sealed_key) {
+                Ok(fs) => return Ok((fs, alloc::vec![name])),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| FsError::NotFound.into()))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn mount_encrypted_root_vdev(
+        adapter: SharedZfsDev,
+        fs_id: u64,
+        sealed_key: &moss_zfs::SealedRootKey,
+    ) -> Result<Arc<Self>> {
+        let dataset_name = sealed_key.dataset();
         let pool = adapter.open_pool().map_err(zfs_err_to_kernel)?;
         let pool_name = String::from(pool.name());
         let txg = pool.txg();
@@ -971,6 +1051,15 @@ impl MossZfsFilesystem {
         );
         drop(keys);
 
+        if let SharedZfsDev::Mirror(v) = &adapter {
+            let v = v.lock_save_irq();
+            info!(
+                "zfs: mirror children={} healthy={} degraded_mask={:#x}",
+                v.child_count(),
+                v.healthy_count(),
+                v.degraded_mask()
+            );
+        }
         info!(
             "zfs: mounted encrypted root dataset \"{dataset_name}\" (txg={txg}, root_ino={root_ino}, mode=rw, encryption=aes-gcm)"
         );
@@ -1063,6 +1152,15 @@ impl MossZfsFilesystem {
                 "zfs: {:?} width={} degraded_mask={:#x}",
                 v.parity(),
                 v.dcols(),
+                v.degraded_mask()
+            );
+        }
+        if let SharedZfsDev::Mirror(v) = &adapter {
+            let v = v.lock_save_irq();
+            info!(
+                "zfs: mirror children={} healthy={} degraded_mask={:#x}",
+                v.child_count(),
+                v.healthy_count(),
                 v.degraded_mask()
             );
         }

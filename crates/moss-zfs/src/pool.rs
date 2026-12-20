@@ -17,6 +17,7 @@ use crate::dmu::{
 };
 use crate::error::ZfsError;
 use crate::label::{VdevProbe, probe_vdev, probe_vdev_with_max_txg};
+use crate::mirror::MirrorVdev;
 use crate::raidz::RaidzVdev;
 use crate::zio::{ZioReadContext, read_block};
 
@@ -642,5 +643,28 @@ impl<D: BlockDevice> ZfsPool<RaidzVdev<D>> {
         let raidz = RaidzVdev::open_at_txg(disks, Some(max_txg))?;
         let probe = raidz.leaf_probe().clone();
         Self::from_probe(raidz, probe)
+    }
+}
+
+impl<D: BlockDevice> ZfsPool<MirrorVdev<D>> {
+    /// Open a multi-disk mirror pool from canonical child leaf slots (`None` = absent disk).
+    pub fn open_mirror(disks: Vec<Option<D>>) -> Result<Self, ZfsError> {
+        let mirror = MirrorVdev::open(disks)?;
+        let probe = mirror.leaf_probe().clone();
+        Self::from_probe(mirror, probe)
+    }
+
+    /// Open a multi-disk mirror pool capped at `max_txg` (historical TXG rewind).
+    pub fn open_mirror_at_txg(disks: Vec<Option<D>>, max_txg: u64) -> Result<Self, ZfsError> {
+        let mirror = MirrorVdev::open_at_txg(disks, Some(max_txg))?;
+        let probe = mirror.leaf_probe().clone();
+        Self::from_probe(mirror, probe)
+    }
+
+    /// Open a multi-disk mirror pool from discovered member disks (supports degraded single-disk boot).
+    pub fn open_mirror_discovered(disks: Vec<D>) -> Result<Self, ZfsError> {
+        let mirror = MirrorVdev::open_discovered(disks)?;
+        let probe = mirror.leaf_probe().clone();
+        Self::from_probe(mirror, probe)
     }
 }

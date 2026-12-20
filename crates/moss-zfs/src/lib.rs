@@ -37,6 +37,7 @@ pub mod label;
 #[cfg(all(test, loom))]
 pub mod loom_tests;
 pub mod metrics;
+pub mod mirror;
 pub mod nvlist;
 pub mod pool;
 pub mod props;
@@ -107,6 +108,7 @@ pub use metrics::{
     ZIO_HIST_BUCKETS, ZfsTelemetryCounters, ZfsTelemetrySnapshot, ZioLatencyHistogram,
     ZioLatencyHistogramSnapshot, zio_bucket_upper_bound, zio_latency_bucket,
 };
+pub use mirror::{MAX_MIRROR_CHILDREN, MirrorVdev, is_mirror_label};
 pub use nvlist::{
     MAX_RECURSION_DEPTH, NvDataType, NvList, NvPair, NvValue, VdevLabelConfig, VdevTreeConfig,
     decode_xdr_nvlist, encode_xdr_nvlist,

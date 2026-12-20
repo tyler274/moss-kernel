@@ -112,6 +112,10 @@ pub enum ZfsError {
     InvalidRaidz(&'static str),
     /// RAIDZ erasure count exceeds parity tolerance (`1` for RAIDZ1, `2` for RAIDZ2).
     RaidzReconstructionFailed,
+    /// Invalid mirror vdev topology, child GUID layout, or configuration.
+    InvalidMirror(&'static str),
+    /// No healthy mirror child vdev remains available to satisfy the operation.
+    MirrorUnavailable,
     /// Concurrent TXG/ARC/ZIO/metaslab coordinator state rejected the transition.
     InvalidConcurrencyState(&'static str),
 }
@@ -223,6 +227,10 @@ impl fmt::Display for ZfsError {
             Self::InvalidRaidz(msg) => write!(f, "invalid OpenZFS RAIDZ geometry: {msg}"),
             Self::RaidzReconstructionFailed => {
                 write!(f, "RAIDZ failure count exceeds parity tolerance")
+            }
+            Self::InvalidMirror(msg) => write!(f, "invalid OpenZFS mirror topology: {msg}"),
+            Self::MirrorUnavailable => {
+                write!(f, "no healthy mirror child vdev available")
             }
             Self::InvalidConcurrencyState(msg) => {
                 write!(f, "invalid ZFS concurrency state: {msg}")

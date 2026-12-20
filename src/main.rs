@@ -357,32 +357,23 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             }
         }
         if root_disk.is_none() {
-            for nvme_name in drivers::nvme::nvme_partition_names()
-                .into_iter()
-                .chain(drivers::nvme::nvme_device_names())
-            {
-                let Some(blk_dev) = drivers::nvme::nvme_block_device_by_name(&nvme_name) else {
-                    continue;
-                };
-                let fs_id = VFS.alloc_fs_id();
-                match drivers::fs::zfs::MossZfsFilesystem::mount_encrypted_root(
-                    blk_dev,
-                    fs_id,
-                    &sealed_key,
-                ) {
-                    Ok(fs) => {
-                        VFS.mount_root_fs(fs)
-                            .await
-                            .unwrap_or_else(|e| panic!("Failed to install encrypted root FS: {e}"));
-                        log::info!(
-                            "Mounted encrypted ZFS root \"{target_dataset}\" from NVMe device {nvme_name}"
-                        );
-                        root_disk = Some(RootDiskSource::Nvme(nvme_name));
-                        break;
-                    }
-                    Err(e) => {
-                        last_mount_err = Some(e);
-                    }
+            let fs_id = VFS.alloc_fs_id();
+            match drivers::fs::zfs::MossZfsFilesystem::mount_encrypted_root_from_nvme(
+                fs_id,
+                &sealed_key,
+            ) {
+                Ok((fs, nvme_names)) => {
+                    VFS.mount_root_fs(fs)
+                        .await
+                        .unwrap_or_else(|e| panic!("Failed to install encrypted root FS: {e}"));
+                    let joined = nvme_names.join(",");
+                    log::info!(
+                        "Mounted encrypted ZFS root \"{target_dataset}\" from NVMe device {joined}"
+                    );
+                    root_disk = Some(RootDiskSource::Nvme(nvme_names[0].clone()));
+                }
+                Err(e) => {
+                    last_mount_err = Some(e);
                 }
             }
         }
