@@ -236,12 +236,21 @@ async fn launch_init(mut ctx: ProcessCtx, mut opts: KOptions) {
         .expect("Could not launch init process");
 }
 
-/// Scan VirtIO (excluding `skip_virtio_idx`) and NVMe block devices, mounting
-/// the first valid OpenZFS pool at `mount_point`.
+/// Block-device bus that provided the mounted root filesystem.
+#[cfg(target_arch = "x86_64")]
+enum RootDiskSource {
+    Virtio(usize),
+    Nvme(alloc::string::String),
+}
+
+/// Scans attached VirtIO (skipping `skip_virtio_idx`) and NVMe (skipping
+/// `skip_nvme_name`) block devices and mounts the first valid OpenZFS pool at
+/// `mount_point`.
 #[cfg(target_arch = "x86_64")]
 async fn mount_first_zfs_block_device(
     mount_point: alloc::sync::Arc<dyn libkernel::fs::Inode>,
     skip_virtio_idx: Option<usize>,
+    skip_nvme_name: Option<&str>,
     target_path: &str,
 ) -> bool {
     let mut scan_idx = 0usize;
@@ -257,11 +266,19 @@ async fn mount_first_zfs_block_device(
         }
         scan_idx += 1;
     }
-    if let Some(nvme_blk) = drivers::nvme::primary_nvme_block_device()
-        && VFS.mount(mount_point, "zfs", Some(nvme_blk)).await.is_ok()
-    {
-        log::info!("Mounted ZFS pool at {target_path} from NVMe device");
-        return true;
+    for nvme_name in drivers::nvme::nvme_device_names() {
+        if skip_nvme_name == Some(nvme_name.as_str()) {
+            continue;
+        }
+        if let Some(nvme_blk) = drivers::nvme::nvme_block_device_by_name(&nvme_name)
+            && VFS
+                .mount(mount_point.clone(), "zfs", Some(nvme_blk))
+                .await
+                .is_ok()
+        {
+            log::info!("Mounted ZFS pool at {target_path} from NVMe device {nvme_name}");
+            return true;
+        }
     }
     false
 }
@@ -284,7 +301,7 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
     let boot_key_handoff = arch::x86_64::boot::pvh::take_boot_key();
     let require_encrypted_root =
         opts.zfs_tpm_require || opts.zfs_tpm_handle.is_some() || boot_key_handoff.is_some();
-    let mut root_disk_idx: Option<usize> = None;
+    let mut root_disk: Option<RootDiskSource> = None;
     let mut last_mount_err = None;
     let mut idx = 0usize;
 
@@ -324,7 +341,7 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
                     VFS.mount_root_fs(fs)
                         .await
                         .unwrap_or_else(|e| panic!("Failed to install encrypted root FS: {e}"));
-                    root_disk_idx = Some(idx);
+                    root_disk = Some(RootDiskSource::Virtio(idx));
                     log::info!(
                         "Mounted encrypted ZFS root \"{target_dataset}\" from virtio-blk disk #{idx}"
                     );
@@ -336,8 +353,35 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
                 }
             }
         }
+        if root_disk.is_none() {
+            for nvme_name in drivers::nvme::nvme_device_names() {
+                let Some(blk_dev) = drivers::nvme::nvme_block_device_by_name(&nvme_name) else {
+                    continue;
+                };
+                let fs_id = VFS.alloc_fs_id();
+                match drivers::fs::zfs::MossZfsFilesystem::mount_encrypted_root(
+                    blk_dev,
+                    fs_id,
+                    &sealed_key,
+                ) {
+                    Ok(fs) => {
+                        VFS.mount_root_fs(fs)
+                            .await
+                            .unwrap_or_else(|e| panic!("Failed to install encrypted root FS: {e}"));
+                        log::info!(
+                            "Mounted encrypted ZFS root \"{target_dataset}\" from NVMe device {nvme_name}"
+                        );
+                        root_disk = Some(RootDiskSource::Nvme(nvme_name));
+                        break;
+                    }
+                    Err(e) => {
+                        last_mount_err = Some(e);
+                    }
+                }
+            }
+        }
         drop(sealed_key);
-        if root_disk_idx.is_none() {
+        if root_disk.is_none() {
             panic!(
                 "Refusing boot: failed to mount encrypted ZFS root \"{target_dataset}\" ({last_mount_err:?})"
             );
@@ -356,7 +400,7 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             };
             match mount_res {
                 Ok(()) => {
-                    root_disk_idx = Some(idx);
+                    root_disk = Some(RootDiskSource::Virtio(idx));
                     if idx > 0 {
                         log::info!(
                             "Mounted x86_64 root FS ({root_fs}) from virtio-blk disk #{idx}"
@@ -372,7 +416,7 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
         }
     }
 
-    let Some(mounted_root_idx) = root_disk_idx else {
+    let Some(mounted_root_disk) = root_disk else {
         if uefi_boot && !explicit_root_fs {
             log::info!(
                 "UEFI boot: no {root_fs} rootfs on attached block device(s) (ESP-only); launching embedded Ring-3 smoke"
@@ -381,6 +425,14 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             return;
         }
         panic!("Failed to mount x86_64 root FS ({root_fs}): {last_mount_err:?}");
+    };
+    let skip_virtio_idx = match &mounted_root_disk {
+        RootDiskSource::Virtio(i) => Some(*i),
+        RootDiskSource::Nvme(_) => None,
+    };
+    let skip_nvme_name = match &mounted_root_disk {
+        RootDiskSource::Nvme(name) => Some(name.as_str()),
+        RootDiskSource::Virtio(_) => None,
     };
 
     if opts.automounts.is_empty() {
@@ -411,7 +463,8 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             if fs_name == "zfs" {
                 let mounted = mount_first_zfs_block_device(
                     mount_point,
-                    Some(mounted_root_idx),
+                    skip_virtio_idx,
+                    skip_nvme_name,
                     path.as_str(),
                 )
                 .await;
@@ -423,7 +476,7 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
                 }
             } else {
                 let blk = if fs_name == "squashfs" {
-                    drivers::virtio::block_device(mounted_root_idx + 1)
+                    drivers::virtio::block_device(skip_virtio_idx.map_or(0, |i| i + 1))
                 } else {
                     None
                 };
@@ -445,7 +498,7 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
     {
         let mut scan_idx = 0usize;
         while let Some(extra_blk) = drivers::virtio::block_device(scan_idx) {
-            if scan_idx != mounted_root_idx {
+            if skip_virtio_idx != Some(scan_idx) {
                 let mut magic_buf = vec![0u8; extra_blk.block_size()];
                 if extra_blk.read(0, &mut magic_buf).await.is_ok()
                     && magic_buf.len() >= 4
@@ -478,7 +531,7 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             .resolve_path_absolute(Path::new("/zfs"), VFS.root_inode())
             .await
     {
-        let _ = mount_first_zfs_block_device(zfs_mp, Some(mounted_root_idx), "/zfs").await;
+        let _ = mount_first_zfs_block_device(zfs_mp, skip_virtio_idx, skip_nvme_name, "/zfs").await;
     }
 
     let inode = match VFS.resolve_path_absolute(&init, VFS.root_inode()).await {

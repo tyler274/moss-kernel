@@ -32,6 +32,7 @@
 #       [--pool-img <path> --key-file <path> --dataset <rpool/root>] \
 #       [--unenc-img <path> --unenc-dataset <pool/ds>] \
 #       [--tpm-handle <0x81000001>] \
+#       [--bus <virtio|nvme>] \
 #       [--timeout <sec>] [--accel <auto|kvm|tcg>]
 set -euo pipefail
 
@@ -43,6 +44,7 @@ DATASET="rpool/root"
 UNENC_IMG=""
 UNENC_DATASET=""
 TPM_HANDLE="0x81000001"
+POOL_BUS="virtio"
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-60}"
 QEMU_ACCEL="${QEMU_ACCEL:-auto}"
 
@@ -56,11 +58,17 @@ while [ "$#" -gt 0 ]; do
         --unenc-img) UNENC_IMG="$2"; shift 2 ;;
         --unenc-dataset) UNENC_DATASET="$2"; shift 2 ;;
         --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
+        --bus) POOL_BUS="$2"; shift 2 ;;
         --timeout) QEMU_TIMEOUT="$2"; shift 2 ;;
         --accel) QEMU_ACCEL="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+case "${POOL_BUS}" in
+    virtio|nvme) ;;
+    *) echo "ERROR: --bus must be 'virtio' or 'nvme' (got: ${POOL_BUS})" >&2; exit 2 ;;
+esac
 
 [ -n "${MOSS_EFI}" ] && [ -f "${MOSS_EFI}" ] || { echo "ERROR: --moss-efi not found: ${MOSS_EFI}" >&2; exit 2; }
 [ -n "${SPROUT_EFI}" ] && [ -f "${SPROUT_EFI}" ] || { echo "ERROR: --sprout-efi not found: ${SPROUT_EFI}" >&2; exit 2; }
@@ -392,8 +400,12 @@ run_vm_case() {
         -drive "if=none,id=esp,format=raw,readonly=on,file=${esp_img}"
         -device "virtio-blk-pci,drive=esp,bootindex=1"
         -drive "if=none,id=rpool,format=raw,file=${disk_img}"
-        -device "virtio-blk-pci,drive=rpool"
     )
+    if [ "${POOL_BUS}" = "nvme" ]; then
+        qemu_args+=(-device "nvme,drive=rpool,serial=MOSSENC0")
+    else
+        qemu_args+=(-device "virtio-blk-pci,drive=rpool")
+    fi
     if [ "${QEMU_ACCEL}" = "kvm" ]; then
         qemu_args+=(-cpu host)
     else
@@ -523,4 +535,4 @@ if [ "$(id -u)" -eq 0 ] && command -v zpool >/dev/null 2>&1 && command -v zfs >/
     echo "  PASS: host zfs load-key readback verified"
 fi
 
-echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED"
+echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED (bus=${POOL_BUS})"
