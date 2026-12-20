@@ -4,7 +4,7 @@
 //! and filesystems.
 
 use alloc::vec::Vec;
-use core::ops::DerefMut;
+use core::{ops::DerefMut, ptr::NonNull, slice};
 
 use crate::{
     address::VA,
@@ -14,6 +14,137 @@ use crate::{
 };
 use libkernel_core::{CpuOps, error::Result};
 use libkernel_sync::spinlock::SpinLockIrq;
+
+#[cfg(any(test, feature = "test-utils"))]
+enum MappedRegionInner {
+    Raw { ptr: NonNull<u8>, len: usize },
+    Owned(alloc::boxed::Box<[u8]>),
+}
+
+/// Handle to a contiguous region of normal read/write memory mapped into the
+/// kernel address space.
+///
+/// Immutable borrows expose read-only byte slices; mutable borrows expose
+/// exclusive read/write byte slices so callers can wrap concurrent access in a
+/// synchronization primitive such as [`SpinLockIrq`].
+pub struct MappedRegion {
+    #[cfg(not(any(test, feature = "test-utils")))]
+    ptr: NonNull<u8>,
+    #[cfg(not(any(test, feature = "test-utils")))]
+    len: usize,
+    #[cfg(any(test, feature = "test-utils"))]
+    inner: MappedRegionInner,
+}
+
+// SAFETY: `MappedRegion` represents exclusively owned normal kernel memory;
+// moving it across threads transfers that ownership without creating aliases.
+unsafe impl Send for MappedRegion {}
+// SAFETY: `&MappedRegion` exposes only shared immutable reads via `as_slice`;
+// all writes require `&mut MappedRegion`, preventing data races.
+unsafe impl Sync for MappedRegion {}
+
+impl MappedRegion {
+    /// Creates a `MappedRegion` from a provenance-preserving pointer and length.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that:
+    /// 1. `[ptr, ptr + len)` refers to a single contiguous allocation or mapped
+    ///    normal-memory region that stays valid for the lifetime of this value.
+    /// 2. All `len` bytes are initialized and readable/writable as `u8`.
+    /// 3. No other reference aliases the memory while this handle exists.
+    pub unsafe fn from_raw_parts(ptr: NonNull<u8>, len: usize) -> Self {
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            Self { ptr, len }
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            Self {
+                inner: MappedRegionInner::Raw { ptr, len },
+            }
+        }
+    }
+
+    /// Creates a heap-backed zeroed `MappedRegion` for host tests so callers
+    /// can test safe abstractions without `unsafe` or leaks.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_zeroed_for_test(len: usize) -> Self {
+        let backing = alloc::vec![0u8; len].into_boxed_slice();
+        Self {
+            inner: MappedRegionInner::Owned(backing),
+        }
+    }
+
+    /// Creates a `MappedRegion` from an already-mapped kernel virtual base
+    /// address and byte length, returning `None` if `base` is null.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that `[base, base + len)` is mapped as
+    /// initialized, readable/writable normal kernel memory for the lifetime of
+    /// this value and is not aliased by any other reference.
+    pub unsafe fn from_mapped(base: VA, len: usize) -> Option<Self> {
+        let ptr = NonNull::new(base.as_ptr_mut().cast::<u8>())?;
+        // SAFETY: Forwarded preconditions from `from_mapped`.
+        Some(unsafe { Self::from_raw_parts(ptr, len) })
+    }
+
+    /// Returns the length of the mapped region in bytes.
+    pub fn len(&self) -> usize {
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            self.len
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        match &self.inner {
+            MappedRegionInner::Raw { len, .. } => *len,
+            MappedRegionInner::Owned(b) => b.len(),
+        }
+    }
+
+    /// Returns `true` if the mapped region has zero length.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a shared byte slice covering the mapped region.
+    pub fn as_slice(&self) -> &[u8] {
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            // SAFETY: `from_raw_parts`/`from_mapped` guarantee that `ptr..ptr+len`
+            // is valid, initialized, and not mutably aliased while `&self` is held.
+            unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        match &self.inner {
+            MappedRegionInner::Raw { ptr, len } => {
+                // SAFETY: Same preconditions as the non-test branch above.
+                unsafe { slice::from_raw_parts(ptr.as_ptr(), *len) }
+            }
+            MappedRegionInner::Owned(b) => b,
+        }
+    }
+
+    /// Returns an exclusive mutable byte slice covering the mapped region.
+    pub fn as_slice_mut(&mut self) -> &mut [u8] {
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            // SAFETY: `from_raw_parts`/`from_mapped` guarantee that `ptr..ptr+len`
+            // is valid, initialized, writable, and unaliased; `&mut self` proves
+            // exclusivity for the returned slice lifetime.
+            unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        match &mut self.inner {
+            MappedRegionInner::Raw { ptr, len } => {
+                // SAFETY: Same preconditions as the non-test branch above.
+                unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), *len) }
+            }
+            MappedRegionInner::Owned(b) => b,
+        }
+    }
+}
 
 /// Describes the kind of access that occurred during a page fault.
 #[derive(Clone, Copy, PartialEq, Eq)]
