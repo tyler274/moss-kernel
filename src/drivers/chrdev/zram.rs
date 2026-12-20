@@ -354,6 +354,146 @@ impl CharDriver for ZramCharDriver {
     }
 }
 
+/// Global handle to the live `/dev/zram0` controller for `/sys/block/zram0` hooks.
+static ZRAM_SHARED: SpinLock<Option<Arc<ZramShared>>> = SpinLock::new(None);
+
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+fn require_zram_admin() -> Result<()> {
+    let caller = current_work();
+    let creds = caller.creds.lock_save_irq();
+    let euid: u32 = creds.euid().into();
+    if euid == 0 || creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(KernelError::NotPermitted)
+    }
+}
+
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+fn active_zram_shared() -> Result<Arc<ZramShared>> {
+    ZRAM_SHARED
+        .lock_save_irq()
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or(KernelError::Fs(FsError::NoDevice))
+}
+
+/// Renders `/sys/block/zram0/disksize` from the live `/dev/zram0` instance.
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_read_disksize() -> Result<String> {
+    let shared = active_zram_shared()?;
+    Ok(shared.ctrl.lock_save_irq().sysfs_read_disksize())
+}
+
+/// Parses and writes `/sys/block/zram0/disksize` (requires `CAP_SYS_ADMIN` or root).
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_write_disksize(raw: &str) -> Result<()> {
+    require_zram_admin()?;
+    let shared = active_zram_shared()?;
+    shared
+        .ctrl
+        .lock_save_irq()
+        .sysfs_write_disksize(raw)
+        .map_err(zram_err)
+}
+
+/// Renders `/sys/block/zram0/comp_algorithm` from the live `/dev/zram0` instance.
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_read_comp_algorithm() -> Result<String> {
+    let shared = active_zram_shared()?;
+    Ok(shared.ctrl.lock_save_irq().sysfs_read_comp_algorithm())
+}
+
+/// Parses and writes `/sys/block/zram0/comp_algorithm` (requires `CAP_SYS_ADMIN` or root).
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_write_comp_algorithm(raw: &str) -> Result<()> {
+    require_zram_admin()?;
+    let shared = active_zram_shared()?;
+    shared
+        .ctrl
+        .lock_save_irq()
+        .sysfs_write_comp_algorithm(raw)
+        .map_err(zram_err)
+}
+
+/// Renders `/sys/block/zram0/mm_stat` from the live `/dev/zram0` instance.
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_read_mm_stat() -> Result<String> {
+    let shared = active_zram_shared()?;
+    Ok(shared.ctrl.lock_save_irq().sysfs_read_mm_stat())
+}
+
+/// Renders `/sys/block/zram0/mem_limit` from the live `/dev/zram0` instance.
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_read_mem_limit() -> Result<String> {
+    let shared = active_zram_shared()?;
+    Ok(shared.ctrl.lock_save_irq().sysfs_read_mem_limit())
+}
+
+/// Parses and writes `/sys/block/zram0/mem_limit` (requires `CAP_SYS_ADMIN` or root).
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_write_mem_limit(raw: &str) -> Result<()> {
+    require_zram_admin()?;
+    let shared = active_zram_shared()?;
+    shared
+        .ctrl
+        .lock_save_irq()
+        .sysfs_write_mem_limit(raw)
+        .map_err(zram_err)
+}
+
+/// Parses and writes `/sys/block/zram0/reset` (requires `CAP_SYS_ADMIN` or root).
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_write_reset(raw: &str) -> Result<usize> {
+    require_zram_admin()?;
+    let shared = active_zram_shared()?;
+    shared
+        .ctrl
+        .lock_save_irq()
+        .sysfs_write_reset(raw)
+        .map_err(zram_err)
+}
+
+/// Renders `/sys/block/zram0/initstate` from the live `/dev/zram0` instance.
+#[expect(
+    dead_code,
+    reason = "ready for /sys/block/zram0 mount after libkernel-fs-sys lands"
+)]
+pub fn sysfs_read_initstate() -> Result<&'static str> {
+    let shared = active_zram_shared()?;
+    Ok(shared.ctrl.lock_save_irq().sysfs_read_initstate())
+}
+
 pub fn zram_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Result<()> {
     let ctrl = ZramController::with_defaults().map_err(zram_err)?;
     let major = dm._allocate_major();
@@ -363,7 +503,9 @@ pub fn zram_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Resu
     dm.register_char_driver(
         major,
         Arc::new(ZramCharDriver {
-            dev: Arc::new(ZramOpenable { shared }),
+            dev: Arc::new(ZramOpenable {
+                shared: Arc::clone(&shared),
+            }),
         }),
     )?;
     devfs().mknod(
@@ -371,6 +513,7 @@ pub fn zram_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Resu
         CharDevDescriptor { major, minor: 0 },
         FilePermissions::from_bits_retain(0o660),
     )?;
+    *ZRAM_SHARED.lock_save_irq() = Some(shared);
     info!("zram: /dev/zram0 libkernel-zswap control/swap device online (major={major})");
     Ok(())
 }
@@ -453,5 +596,32 @@ mod tests {
         ] {
             assert!(!is_read_only_ioctl(cmd));
         }
+    }
+
+    #[ktest]
+    fn zram_sysfs_hooks_render_and_parse_roundtrip() {
+        let mut ctrl = libkernel_zswap::ZramController::with_defaults().expect("default zram");
+        assert_eq!(ctrl.sysfs_read_initstate(), "1\n");
+        assert_eq!(
+            ctrl.sysfs_read_comp_algorithm(),
+            "rle-same [lz4] zstd-light\n"
+        );
+        ctrl.sysfs_write_comp_algorithm("zstd\n")
+            .expect("switch to zstd-light");
+        assert_eq!(
+            ctrl.sysfs_read_comp_algorithm(),
+            "rle-same lz4 [zstd-light]\n"
+        );
+        ctrl.sysfs_write_disksize("65536\n")
+            .expect("resize to 64 KiB");
+        assert_eq!(ctrl.sysfs_read_disksize(), "65536\n");
+        let parsed =
+            libkernel_zswap::ZramMmStat::parse(&ctrl.sysfs_read_mm_stat()).expect("valid mm_stat");
+        assert_eq!(parsed.orig_data_size, 0);
+        assert_eq!(parsed.compr_data_size, 0);
+        assert_eq!(
+            zram_err(ctrl.sysfs_write_disksize("512").unwrap_err()),
+            KernelError::InvalidValue
+        );
     }
 }

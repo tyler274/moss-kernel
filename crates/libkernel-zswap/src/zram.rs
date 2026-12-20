@@ -880,6 +880,15 @@ impl<C: Compressor, B: BackingStore, K: SwapCipher> ZramDevice<C, B, K> {
         }
     }
 
+    /// Returns total live compressed (or raw fallback) payload bytes across all
+    /// mapped entries (`same_filled` pages contribute `0`).
+    pub fn compr_data_size_bytes(&self) -> u64 {
+        self.pages
+            .keys()
+            .filter_map(|&idx| self.stored_len_of(idx))
+            .fold(0u64, |acc, n| acc.saturating_add(n as u64))
+    }
+
     /// Returns all currently mapped page indices in `start_page..end_page_exclusive`.
     pub fn mapped_page_keys_in_range(&self, start_page: u64, end_page_exclusive: u64) -> Vec<u64> {
         if start_page >= end_page_exclusive {

@@ -19,6 +19,7 @@ pub mod mglru;
 pub mod pool;
 pub mod shrinker;
 pub mod swap_slot;
+pub mod sysfs;
 pub mod uapi;
 pub mod watermark;
 pub mod zram;
@@ -57,6 +58,11 @@ pub use shrinker::{
 pub use swap_slot::{
     BackingSlot, FolioDescriptor, FolioId, SwapEntryKind, SwapOffset, SwapSlotEntry,
     VirtualSwapTable, detect_same_filled, fill_same_filled, folio_byte_len, folio_page_count,
+};
+pub use sysfs::{
+    ADVERTISED_COMP_ALGORITHMS, ZramMmStat, parse_comp_algorithm_attr, parse_disksize_attr,
+    parse_mem_limit_attr, parse_reset_attr, render_comp_algorithm_attr, render_disksize_attr,
+    render_initstate_attr, render_mem_limit_attr,
 };
 pub use uapi::{
     DEFAULT_ZRAM_CODEC, DEFAULT_ZRAM_DISKSIZE_PAGES, DEFAULT_ZRAM_MEM_LIMIT_PAGES,

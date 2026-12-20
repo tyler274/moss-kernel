@@ -849,14 +849,16 @@ impl ZramController {
         Ok(())
     }
 
-    /// Updates runtime slab memory limits and shrinker pool capacity.
+    /// Updates runtime slab memory limits and shrinker pool capacity atomically.
     pub fn set_mem_limit(&mut self, req: ZramMemLimitReq) -> Result<(), ZramError> {
         let max_pages = usize::try_from(req.max_pages).map_err(|_| ZramError::InvalidConfig)?;
         let max_bytes = usize::try_from(req.max_bytes).map_err(|_| ZramError::InvalidConfig)?;
-        self.dev.set_mem_limit(max_pages, max_bytes);
-        self.shrinker_config.pool_capacity_bytes = req.max_bytes;
-        let mut next = ZswapShrinker::new(self.shrinker_config)?;
+        let mut next_cfg = self.shrinker_config;
+        next_cfg.pool_capacity_bytes = req.max_bytes;
+        let mut next = ZswapShrinker::new(next_cfg)?;
         next.set_pool_bytes(self.dev.stats().slab.allocated_bytes as u64);
+        self.dev.set_mem_limit(max_pages, max_bytes);
+        self.shrinker_config = next_cfg;
         self.shrinker = next;
         Ok(())
     }
@@ -1117,6 +1119,88 @@ impl ZramController {
     #[must_use]
     pub const fn max_ratio_permille(&self) -> u16 {
         self.max_ratio_permille
+    }
+
+    /// Returns the active [`CodecKind`].
+    #[must_use]
+    pub const fn codec_kind(&self) -> CodecKind {
+        self.codec_kind
+    }
+
+    /// Returns live compressed (or raw fallback) payload bytes stored in the device.
+    #[must_use]
+    pub fn compr_data_size_bytes(&self) -> u64 {
+        self.dev.compr_data_size_bytes()
+    }
+
+    /// Returns a structured `/sys/block/zram0/mm_stat` snapshot.
+    #[must_use]
+    pub fn mm_stat(&self) -> crate::sysfs::ZramMmStat {
+        let snap = self.stats_snapshot();
+        crate::sysfs::ZramMmStat::from_snapshot(&snap, self.dev.compr_data_size_bytes())
+    }
+
+    /// Renders `/sys/block/zram0/disksize`.
+    #[must_use]
+    pub fn sysfs_read_disksize(&self) -> alloc::string::String {
+        crate::sysfs::render_disksize_attr(self.disksize_bytes())
+    }
+
+    /// Parses and applies `/sys/block/zram0/disksize`.
+    pub fn sysfs_write_disksize(&mut self, raw: &str) -> Result<(), ZramError> {
+        let bytes = crate::sysfs::parse_disksize_attr(raw)?;
+        self.set_disksize_bytes(bytes)
+    }
+
+    /// Renders `/sys/block/zram0/comp_algorithm`.
+    #[must_use]
+    pub fn sysfs_read_comp_algorithm(&self) -> alloc::string::String {
+        crate::sysfs::render_comp_algorithm_attr(self.codec_kind)
+    }
+
+    /// Parses and applies `/sys/block/zram0/comp_algorithm` (preserving current
+    /// `zstd_level` and `max_ratio_permille`).
+    pub fn sysfs_write_comp_algorithm(&mut self, raw: &str) -> Result<(), ZramError> {
+        let codec = crate::sysfs::parse_comp_algorithm_attr(raw)?;
+        self.set_codec(ZramCodecReq {
+            codec,
+            zstd_level: self.zstd_level,
+            max_ratio_permille: self.max_ratio_permille,
+        })
+    }
+
+    /// Renders `/sys/block/zram0/mm_stat`.
+    #[must_use]
+    pub fn sysfs_read_mm_stat(&self) -> alloc::string::String {
+        self.mm_stat().render()
+    }
+
+    /// Renders `/sys/block/zram0/mem_limit`.
+    #[must_use]
+    pub fn sysfs_read_mem_limit(&self) -> alloc::string::String {
+        crate::sysfs::render_mem_limit_attr(self.dev.config().mem_limit_bytes as u64)
+    }
+
+    /// Parses and applies `/sys/block/zram0/mem_limit`.
+    pub fn sysfs_write_mem_limit(&mut self, raw: &str) -> Result<(), ZramError> {
+        let max_bytes = crate::sysfs::parse_mem_limit_attr(raw)?;
+        let max_pages = max_bytes.div_ceil(PAGE_SIZE as u64);
+        self.set_mem_limit(ZramMemLimitReq {
+            max_pages,
+            max_bytes,
+        })
+    }
+
+    /// Parses and executes `/sys/block/zram0/reset`.
+    pub fn sysfs_write_reset(&mut self, raw: &str) -> Result<usize, ZramError> {
+        crate::sysfs::parse_reset_attr(raw)?;
+        self.reset()
+    }
+
+    /// Renders `/sys/block/zram0/initstate`.
+    #[must_use]
+    pub fn sysfs_read_initstate(&self) -> &'static str {
+        crate::sysfs::render_initstate_attr(self.disksize_bytes())
     }
 
     fn sync_reclaimer_page(&mut self, page_idx: u64, now_ms: u64) {
