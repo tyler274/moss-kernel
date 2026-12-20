@@ -172,10 +172,10 @@ struct TrimArgs {
 
 #[derive(Debug, Parser)]
 struct HistoryArgs {
-    #[arg(short = 'l')]
-    long_fmt: bool,
-    #[arg(short = 'i')]
-    internal_fmt: bool,
+    #[arg(short = 'l', action = ArgAction::Count)]
+    long_fmt: u8,
+    #[arg(short = 'i', action = ArgAction::Count)]
+    internal_fmt: u8,
     #[arg(required = true)]
     images: Vec<String>,
 }
@@ -1392,7 +1392,7 @@ fn json_escape(s: &str) -> String {
 }
 
 fn cmd_history(parsed: HistoryArgs, out: &mut dyn Write) -> Result<(), String> {
-    let long_fmt = parsed.long_fmt || parsed.internal_fmt;
+    let long_fmt = parsed.long_fmt > 0 || parsed.internal_fmt > 0;
     let images = parsed.images;
     for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
