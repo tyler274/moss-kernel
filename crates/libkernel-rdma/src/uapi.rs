@@ -51,6 +51,12 @@ pub const CMD_CREATE_SRQ: u32 = 31;
 pub const CMD_DESTROY_SRQ: u32 = 34;
 /// `IB_USER_VERBS_CMD_POST_SRQ_RECV`.
 pub const CMD_POST_SRQ_RECV: u32 = 35;
+/// Moss extended write-ABI command for `ibv_reg_dmabuf_mr` (`DAB-375` / `M6.6`).
+///
+/// Upstream Linux exposes `reg_dmabuf_mr` over the ioctl ABI rather than
+/// `ib_user_verbs.h` legacy `EX_CMD` numbers (which stop at `0x40`). Moss assigns
+/// `CMD_FLAG_EXTENDED | 0x45` on the extended write ABI using `ExCmdHdr`.
+pub const CMD_EX_REG_DMABUF_MR: u32 = CMD_FLAG_EXTENDED | 0x45;
 
 /// `sizeof(struct ib_uverbs_cmd_hdr)`.
 pub const CMD_HDR_SIZE: usize = 8;
@@ -308,6 +314,78 @@ pub struct RegMrResp {
 pub struct DeregMrReq {
     /// Handle of the memory region to deregister.
     pub mr_handle: u32,
+}
+
+/// Extended write-ABI request for [`CMD_EX_REG_DMABUF_MR`] (40 bytes, 5 × 8-byte words).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegDmabufMrReq {
+    /// Byte offset within the backing `dma-buf`.
+    pub offset: u64,
+    /// Length of the mapped region in bytes.
+    pub length: u64,
+    /// HCA I/O virtual address base.
+    pub iova: u64,
+    /// Owning protection domain handle.
+    pub pd_handle: u32,
+    /// Open `dma-buf` file descriptor in the caller's fd table.
+    pub fd: i32,
+    /// `enum ib_access_flags` bitmask.
+    pub access_flags: u32,
+    /// Reserved, must be zero.
+    pub reserved: u32,
+}
+
+/// Extended write-ABI response for [`CMD_EX_REG_DMABUF_MR`] (16 bytes, 2 × 8-byte words).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegDmabufMrResp {
+    /// Handle of the registered memory region.
+    pub mr_handle: u32,
+    /// Local key.
+    pub lkey: u32,
+    /// Remote key.
+    pub rkey: u32,
+    /// Reserved, always zero.
+    pub reserved: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<RegDmabufMrReq>() == 40);
+    assert!(core::mem::offset_of!(RegDmabufMrReq, offset) == 0);
+    assert!(core::mem::offset_of!(RegDmabufMrReq, length) == 8);
+    assert!(core::mem::offset_of!(RegDmabufMrReq, iova) == 16);
+    assert!(core::mem::offset_of!(RegDmabufMrReq, pd_handle) == 24);
+    assert!(core::mem::offset_of!(RegDmabufMrReq, fd) == 28);
+    assert!(core::mem::offset_of!(RegDmabufMrReq, access_flags) == 32);
+    assert!(core::mem::offset_of!(RegDmabufMrReq, reserved) == 36);
+    assert!(core::mem::size_of::<RegDmabufMrResp>() == 16);
+    assert!(core::mem::offset_of!(RegDmabufMrResp, mr_handle) == 0);
+    assert!(core::mem::offset_of!(RegDmabufMrResp, lkey) == 4);
+    assert!(core::mem::offset_of!(RegDmabufMrResp, rkey) == 8);
+    assert!(core::mem::offset_of!(RegDmabufMrResp, reserved) == 12);
+};
+
+/// Validates a `dma-buf` MR byte range against `dmabuf_size` and
+/// [`crate::loopback::MAX_LOOPBACK_MSG_LEN`] without overflow.
+pub const fn validate_dmabuf_range(
+    offset: u64,
+    length: u64,
+    dmabuf_size: u64,
+) -> Result<(), crate::RdmaError> {
+    if length == 0 {
+        return Err(crate::RdmaError::InvalidArgument);
+    }
+    if length > crate::loopback::MAX_LOOPBACK_MSG_LEN as u64 {
+        return Err(crate::RdmaError::OutOfBounds);
+    }
+    let Some(end) = offset.checked_add(length) else {
+        return Err(crate::RdmaError::OutOfBounds);
+    };
+    if end > dmabuf_size {
+        return Err(crate::RdmaError::OutOfBounds);
+    }
+    Ok(())
 }
 
 /// `struct ib_uverbs_create_cq` (32 bytes).
@@ -746,7 +824,16 @@ pub const fn method(command: u32) -> Result<Method, UverbsError> {
         return Err(UverbsError::Inval);
     }
     if command & CMD_FLAG_EXTENDED != 0 {
-        return Err(UverbsError::OpNotSupp);
+        return match command {
+            CMD_EX_REG_DMABUF_MR => Ok(Method {
+                is_ex: true,
+                has_resp: true,
+                has_udata: true,
+                req_size: 40,
+                resp_size: 16,
+            }),
+            _ => Err(UverbsError::OpNotSupp),
+        };
     }
     match command {
         CMD_GET_CONTEXT => Ok(legacy(8, 8, true)),
@@ -1001,6 +1088,15 @@ pub enum Command<'a> {
         /// Interleaved `ib_uverbs_recv_wr` and `ib_uverbs_sge` bytes from the snapshot.
         payload: &'a [u8],
     },
+    /// Extended write-ABI [`CMD_EX_REG_DMABUF_MR`].
+    RegDmabufMr {
+        /// User address of [`RegDmabufMrResp`].
+        response: u64,
+        /// Parsed request fields.
+        req: RegDmabufMrReq,
+        /// Provider data.
+        udata: Udata<'a>,
+    },
 }
 
 /// A decoded command with its core response length.
@@ -1060,6 +1156,45 @@ pub fn decode_write(buf: &[u8]) -> Result<WriteCmd<'_>, UverbsError> {
     let mut src = CopyOnceSlice::from_kernel_snapshot(buf);
     let hdr = take_hdr(&mut src)?;
     let m = method(hdr.command)?;
+    if m.is_ex {
+        let ex_bytes = src.take_bytes(EX_CMD_HDR_SIZE)?;
+        let ex = ExCmdHdr {
+            response: u64_at(ex_bytes, 0),
+            provider_in_words: u16::from_le_bytes([ex_bytes[8], ex_bytes[9]]),
+            provider_out_words: u16::from_le_bytes([ex_bytes[10], ex_bytes[11]]),
+            cmd_hdr_reserved: u32_at(ex_bytes, 12),
+        };
+        let len = verify_ex(hdr, ex, buf.len(), m)?;
+        if ex.response == 0 {
+            return Err(UverbsError::Inval);
+        }
+        let b = take_request::<40>(&mut src, len.core_in)?;
+        let udata = Udata {
+            inbuf: src.take_bytes(len.driver_in)?,
+            outlen: len.driver_out,
+        };
+        let fd = u32_at(&b, 28) as i32;
+        let reserved = u32_at(&b, 36);
+        if fd < 0 || reserved != 0 {
+            return Err(UverbsError::Inval);
+        }
+        return Ok(WriteCmd {
+            command: Command::RegDmabufMr {
+                response: ex.response,
+                req: RegDmabufMrReq {
+                    offset: u64_at(&b, 0),
+                    length: u64_at(&b, 8),
+                    iova: u64_at(&b, 16),
+                    pd_handle: u32_at(&b, 24),
+                    fd,
+                    access_flags: u32_at(&b, 32),
+                    reserved,
+                },
+                udata,
+            },
+            core_out: len.core_out,
+        });
+    }
     let len = verify_legacy(hdr, buf.len(), m)?;
     let command = match hdr.command {
         CMD_GET_CONTEXT | CMD_ALLOC_PD => {
@@ -1381,6 +1516,18 @@ impl RegMrResp {
             .put(&self.mr_handle.to_le_bytes())
             .put(&self.lkey.to_le_bytes())
             .put(&self.rkey.to_le_bytes())
+            .finish()
+    }
+}
+
+impl RegDmabufMrResp {
+    /// Wire encoding.
+    pub fn encode(&self) -> [u8; 16] {
+        Out::<16>::new()
+            .put(&self.mr_handle.to_le_bytes())
+            .put(&self.lkey.to_le_bytes())
+            .put(&self.rkey.to_le_bytes())
+            .put(&self.reserved.to_le_bytes())
             .finish()
     }
 }

@@ -1446,3 +1446,127 @@ fn srq_create_post_shared_loopback_and_teardown() {
     assert_eq!(file.live_objects(), 1);
     assert!(file.check_invariants());
 }
+
+#[test]
+fn reg_dmabuf_mr_enforces_range_quotas_undo_dereg_and_teardown() {
+    use crate::access::Access;
+    use crate::quota::{PAGE_SIZE, PinLimits};
+    use crate::uapi::{CMD_EX_REG_DMABUF_MR, RegDmabufMrReq};
+
+    let budget = Arc::new(PdBudget::new(16));
+    let mut pd_quotas = UserPdQuotas::new(16);
+    let mut pin_quotas = UserPinQuotas::new(3 * PAGE_SIZE as usize);
+    let (memlock, partition) = pin_quotas.quota_for(9, 1001);
+    let mut file = UverbsFile::with_pin_quota(
+        Arc::clone(&budget),
+        pd_quotas.quota_for(1001),
+        Arc::clone(&memlock),
+        Arc::clone(&partition),
+        PinLimits {
+            memlock_bytes: Some(2 * PAGE_SIZE),
+            cap_ipc_lock: false,
+        },
+    )
+    .unwrap();
+    get_context(&mut file).unwrap();
+    let pd = alloc_pd(&mut file);
+    let access = (Access::LOCAL_WRITE | Access::REMOTE_READ).bits();
+
+    let mk = |offset, length, iova, fd, reserved| RegDmabufMrReq {
+        offset,
+        length,
+        iova,
+        pd_handle: pd,
+        fd,
+        access_flags: access,
+        reserved,
+    };
+
+    // Out-of-bounds, zero length, overflow, negative fd, and reserved != 0 rejected.
+    assert_eq!(
+        file.reg_dmabuf_mr(&mk(0, 0, 0x10_0000, 4, 0), 99, 2 * PAGE_SIZE)
+            .unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        file.reg_dmabuf_mr(
+            &mk(PAGE_SIZE, 2 * PAGE_SIZE, 0x10_0000, 4, 0),
+            99,
+            2 * PAGE_SIZE
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        file.reg_dmabuf_mr(&mk(u64::MAX - 8, 16, 0x10_0000, 4, 0), 99, u64::MAX)
+            .unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        file.reg_dmabuf_mr(&mk(0, PAGE_SIZE, 0x10_0000, -1, 0), 99, 2 * PAGE_SIZE)
+            .unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        file.reg_dmabuf_mr(&mk(0, PAGE_SIZE, 0x10_0000, 4, 1), 99, 2 * PAGE_SIZE)
+            .unwrap_err(),
+        UverbsError::Inval
+    );
+
+    // Unaligned slice straddling 2 backing pages fits 2-page RLIMIT_MEMLOCK.
+    let resp = file
+        .reg_dmabuf_mr(&mk(PAGE_SIZE - 16, 32, 0x10_0000, 4, 0), 42, 2 * PAGE_SIZE)
+        .unwrap();
+    assert!(file.is_dmabuf_mr(resp.mr_handle));
+    assert_eq!(memlock.pinned_pages(), 2);
+    assert_eq!(partition.stats().live_bytes, 2 * PAGE_SIZE as usize);
+    // dma-buf MRs have no registered user VA base for loopback user copies.
+    assert_eq!(
+        file.translate_mr_va(crate::handle::Key(resp.lkey), 0x10_0000)
+            .unwrap_err(),
+        UverbsError::NoEnt
+    );
+    // A 3rd page hits RLIMIT_MEMLOCK.
+    assert_eq!(
+        file.reg_dmabuf_mr(&mk(0, PAGE_SIZE, 0x20_0000, 4, 0), 43, PAGE_SIZE)
+            .unwrap_err(),
+        UverbsError::NoMem
+    );
+    // Undo refunds quota and clears dmabuf tracking.
+    file.undo(UndoObject::Mr(resp.mr_handle));
+    assert!(!file.is_dmabuf_mr(resp.mr_handle));
+    assert_eq!(memlock.pinned_pages(), 0);
+    assert_eq!(partition.stats().live_bytes, 0);
+
+    // UverbsFile::execute refuses RegDmabufMr directly because kernel fd lookup owns it.
+    let mut ex_buf = Vec::new();
+    ex_buf.extend_from_slice(&CMD_EX_REG_DMABUF_MR.to_le_bytes());
+    ex_buf.extend_from_slice(&5u16.to_le_bytes());
+    ex_buf.extend_from_slice(&2u16.to_le_bytes());
+    ex_buf.extend_from_slice(&RESP.to_le_bytes());
+    ex_buf.extend_from_slice(&0u16.to_le_bytes());
+    ex_buf.extend_from_slice(&0u16.to_le_bytes());
+    ex_buf.extend_from_slice(&0u32.to_le_bytes());
+    ex_buf.extend_from_slice(&0u64.to_le_bytes());
+    ex_buf.extend_from_slice(&PAGE_SIZE.to_le_bytes());
+    ex_buf.extend_from_slice(&0x10_0000u64.to_le_bytes());
+    ex_buf.extend_from_slice(&pd.to_le_bytes());
+    ex_buf.extend_from_slice(&4i32.to_le_bytes());
+    ex_buf.extend_from_slice(&access.to_le_bytes());
+    ex_buf.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(run(&mut file, &ex_buf).unwrap_err(), UverbsError::OpNotSupp);
+
+    // Teardown deregisters dma-buf MR and refunds all quotas.
+    file.set_pin_limits(PinLimits {
+        memlock_bytes: Some(2 * PAGE_SIZE),
+        cap_ipc_lock: true,
+    });
+    let resp2 = file
+        .reg_dmabuf_mr(&mk(0, 3 * PAGE_SIZE, 0x30_0000, 5, 0), 44, 3 * PAGE_SIZE)
+        .unwrap();
+    assert!(file.is_dmabuf_mr(resp2.mr_handle));
+    assert_eq!(file.teardown(), 1);
+    assert!(!file.is_dmabuf_mr(resp2.mr_handle));
+    assert_eq!(memlock.pinned_pages(), 0);
+    assert_eq!(partition.stats().live_bytes, 0);
+}

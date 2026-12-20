@@ -431,3 +431,23 @@ fn kani_post_recv_layout_enforces_bounds() {
         );
     }
 }
+
+/// Zero-`assume` proof: `validate_dmabuf_range` never overflows and matches exact `u128`
+/// bounds against both `dmabuf_size` and `MAX_LOOPBACK_MSG_LEN`.
+#[kani::proof]
+fn kani_dmabuf_mr_range_and_offset_no_overflow() {
+    use crate::loopback::MAX_LOOPBACK_MSG_LEN;
+    use crate::uapi::validate_dmabuf_range;
+    let offset: u64 = kani::any();
+    let length: u64 = kani::any();
+    let dmabuf_size: u64 = kani::any();
+    let end = (offset as u128) + (length as u128);
+    let expected_ok = length > 0
+        && length <= MAX_LOOPBACK_MSG_LEN as u64
+        && end <= (u64::MAX as u128)
+        && end <= (dmabuf_size as u128);
+    assert_eq!(
+        validate_dmabuf_range(offset, length, dmabuf_size).is_ok(),
+        expected_ok
+    );
+}

@@ -4,11 +4,11 @@ extern crate alloc;
 
 use crate::uapi::{
     AllocPdResp, CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_CREATE_SRQ, CMD_DEALLOC_PD,
-    CMD_DEREG_MR, CMD_DESTROY_CQ, CMD_DESTROY_QP, CMD_DESTROY_SRQ, CMD_FLAG_EXTENDED,
-    CMD_GET_CONTEXT, CMD_MODIFY_QP, CMD_POLL_CQ, CMD_POST_RECV, CMD_POST_SEND, CMD_POST_SRQ_RECV,
-    CMD_QUERY_DEVICE, CMD_QUERY_PORT, CMD_REG_MR, CmdHdr, Command, ExCmdHdr, GetContextResp,
-    Lengths, QueryDeviceResp, QueryPortResp, ResponseCopy, Udata, UverbsError, decode_write,
-    method, response_copy, verify_ex,
+    CMD_DEREG_MR, CMD_DESTROY_CQ, CMD_DESTROY_QP, CMD_DESTROY_SRQ, CMD_EX_REG_DMABUF_MR,
+    CMD_FLAG_EXTENDED, CMD_GET_CONTEXT, CMD_MODIFY_QP, CMD_POLL_CQ, CMD_POST_RECV, CMD_POST_SEND,
+    CMD_POST_SRQ_RECV, CMD_QUERY_DEVICE, CMD_QUERY_PORT, CMD_REG_MR, CmdHdr, Command, ExCmdHdr,
+    GetContextResp, Lengths, QueryDeviceResp, QueryPortResp, RegDmabufMrReq, RegDmabufMrResp,
+    ResponseCopy, Udata, UverbsError, decode_write, method, response_copy, verify_ex,
 };
 use alloc::vec::Vec;
 
@@ -478,6 +478,87 @@ fn response_copy_truncates_or_zero_fills() {
     assert_eq!(response_copy(8, 4), ResponseCopy { copy: 4, zero: 0 });
     assert_eq!(response_copy(8, 8), ResponseCopy { copy: 8, zero: 0 });
     assert_eq!(response_copy(8, 20), ResponseCopy { copy: 8, zero: 12 });
+}
+
+#[test]
+fn decodes_ex_reg_dmabuf_mr_and_rejects_bad_headers() {
+    let build_ex =
+        |resp: u64, pin: u16, pout: u16, ex_res: u32, req: &RegDmabufMrReq, extra: &[u8]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&CMD_EX_REG_DMABUF_MR.to_le_bytes());
+            buf.extend_from_slice(&5u16.to_le_bytes()); // in_words = 40 / 8
+            buf.extend_from_slice(&2u16.to_le_bytes()); // out_words = 16 / 8
+            buf.extend_from_slice(&resp.to_le_bytes());
+            buf.extend_from_slice(&pin.to_le_bytes());
+            buf.extend_from_slice(&pout.to_le_bytes());
+            buf.extend_from_slice(&ex_res.to_le_bytes());
+            buf.extend_from_slice(&req.offset.to_le_bytes());
+            buf.extend_from_slice(&req.length.to_le_bytes());
+            buf.extend_from_slice(&req.iova.to_le_bytes());
+            buf.extend_from_slice(&req.pd_handle.to_le_bytes());
+            buf.extend_from_slice(&req.fd.to_le_bytes());
+            buf.extend_from_slice(&req.access_flags.to_le_bytes());
+            buf.extend_from_slice(&req.reserved.to_le_bytes());
+            buf.extend_from_slice(extra);
+            buf
+        };
+
+    let req = RegDmabufMrReq {
+        offset: 4096,
+        length: 8192,
+        iova: 0x20_0000,
+        pd_handle: 5,
+        fd: 9,
+        access_flags: 7,
+        reserved: 0,
+    };
+    let good = build_ex(RESP, 1, 1, 0, &req, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let cmd = decode_write(&good).unwrap();
+    assert_eq!(cmd.core_out, 16);
+    assert_eq!(
+        cmd.command,
+        Command::RegDmabufMr {
+            response: RESP,
+            req,
+            udata: Udata {
+                inbuf: &[1, 2, 3, 4, 5, 6, 7, 8],
+                outlen: 8,
+            },
+        }
+    );
+
+    // Non-zero reserved in request, negative fd, zero response, and bad ExCmdHdr.
+    let bad_reserved = RegDmabufMrReq { reserved: 1, ..req };
+    assert_eq!(
+        decode_write(&build_ex(RESP, 0, 0, 0, &bad_reserved, &[])).unwrap_err(),
+        UverbsError::Inval
+    );
+    let bad_fd = RegDmabufMrReq { fd: -1, ..req };
+    assert_eq!(
+        decode_write(&build_ex(RESP, 0, 0, 0, &bad_fd, &[])).unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        decode_write(&build_ex(0, 0, 0, 0, &req, &[])).unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        decode_write(&build_ex(RESP, 0, 0, 1, &req, &[])).unwrap_err(),
+        UverbsError::Inval
+    );
+    // Short extended header.
+    assert_eq!(decode_write(&good[..20]).unwrap_err(), UverbsError::Inval);
+    // Wire encoding of RegDmabufMrResp.
+    let resp = RegDmabufMrResp {
+        mr_handle: 0x11,
+        lkey: 0x22,
+        rkey: 0x33,
+        reserved: 0,
+    };
+    assert_eq!(
+        resp.encode(),
+        [0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0, 0, 0, 0, 0, 0]
+    );
 }
 
 #[cfg(not(any(target_os = "none", miri)))]

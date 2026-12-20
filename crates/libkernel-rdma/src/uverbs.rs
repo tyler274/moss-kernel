@@ -38,7 +38,8 @@ use crate::uapi::{
     AllocPdResp, Command, CreateCqReq, CreateCqResp, CreateQpReq, CreateQpResp, CreateSrqReq,
     CreateSrqResp, DestroyCqResp, DestroyQpResp, DestroySrqResp, GetContextResp, ModifyQpReq,
     PollCqRespHdr, PostRecvReq, PostRecvResp, PostSendReq, PostSendResp, QueryDeviceResp,
-    QueryPortResp, RegMrReq, RegMrResp, UverbsError, WriteCmd, response_copy,
+    QueryPortResp, RegDmabufMrReq, RegDmabufMrResp, RegMrReq, RegMrResp, UverbsError, WriteCmd,
+    response_copy, validate_dmabuf_range,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -381,6 +382,7 @@ pub struct UverbsFile {
     pds: Vec<Handle<kind::Pd>>,
     mrs: Vec<Handle<kind::Mr>>,
     mr_user_bases: BTreeMap<u32, (u64, u64)>,
+    dmabuf_mr_ids: BTreeMap<u32, u64>,
     cqs: BTreeMap<u32, CqState>,
     srqs: BTreeMap<u32, SrqState>,
     qps: BTreeMap<u32, QpState>,
@@ -440,6 +442,7 @@ impl UverbsFile {
             pds: Vec::new(),
             mrs: Vec::new(),
             mr_user_bases: BTreeMap::new(),
+            dmabuf_mr_ids: BTreeMap::new(),
             cqs: BTreeMap::new(),
             srqs: BTreeMap::new(),
             qps: BTreeMap::new(),
@@ -679,6 +682,62 @@ impl UverbsFile {
         })
     }
 
+    /// Returns whether `handle` names a live `dma-buf`-backed memory region.
+    pub fn is_dmabuf_mr(&self, handle: u32) -> bool {
+        self.dmabuf_mr_ids.contains_key(&handle)
+    }
+
+    /// Registers a `dma-buf`-backed memory region identified by `dmabuf_id` and
+    /// `dmabuf_size`, enforcing `RT-M3` `RLIMIT_MEMLOCK` (unless `CAP_IPC_LOCK` is held)
+    /// and the partition [`ArenaQuota`].
+    pub fn reg_dmabuf_mr(
+        &mut self,
+        req: &RegDmabufMrReq,
+        dmabuf_id: u64,
+        dmabuf_size: u64,
+    ) -> Result<RegDmabufMrResp, UverbsError> {
+        self.context()?;
+        let pd_key = self.require_kind(req.pd_handle, ObjectKind::Pd)?;
+        let pd = Handle::<kind::Pd>::from_key(pd_key);
+        if req.fd < 0 || req.reserved != 0 {
+            return Err(UverbsError::Inval);
+        }
+        validate_dmabuf_range(req.offset, req.length, dmabuf_size)?;
+        let backing = IovaRange::new(req.offset, req.length)?;
+        let iova = IovaRange::new(req.iova, req.length)?;
+        let access = Access::decode(req.access_flags)?;
+        let pages = backing.pages().max(iova.pages());
+        let charge =
+            PinCharge::try_new(&self.memlock, &self.pin_partition, pages, self.pin_limits)?;
+        let source = PinSource::DmaBuf {
+            id: dmabuf_id,
+            pages,
+        };
+        let region = PinnedRegion::new(source, charge)?;
+        region.gate().complete_map()?;
+        let mr = match self.table.reg_mr(pd, region, iova, access) {
+            Ok(mr) => mr,
+            Err((err, region)) => {
+                // Transition the rejected region to Released so its PinCharge refunds cleanly.
+                let _ = region.gate().revoke();
+                let _ = region.gate().complete_unmap();
+                let _ = region.gate().try_quiesce();
+                let _ = region.gate().release();
+                let _ = region.into_unpin();
+                return Err(err.into());
+            }
+        };
+        self.mrs.push(mr);
+        let key = mr.key().0;
+        self.dmabuf_mr_ids.insert(key, dmabuf_id);
+        Ok(RegDmabufMrResp {
+            mr_handle: key,
+            lkey: key,
+            rkey: key,
+            reserved: 0,
+        })
+    }
+
     /// Translates a validated `iova` inside memory region `key` to its registered user
     /// virtual address (supporting custom `hca_va` bases).
     pub fn translate_mr_va(&self, key: Key, iova: u64) -> Result<u64, UverbsError> {
@@ -699,6 +758,7 @@ impl UverbsFile {
         let _source = self.table.destroy_mr(mr)?;
         self.mrs.retain(|live| *live != mr);
         self.mr_user_bases.remove(&handle);
+        self.dmabuf_mr_ids.remove(&handle);
         Ok(())
     }
 
@@ -1371,6 +1431,7 @@ impl UverbsFile {
             }
         }
         self.mr_user_bases.clear();
+        self.dmabuf_mr_ids.clear();
         let mut freed = 0;
         for pd in core::mem::take(&mut self.pds) {
             if self.table.destroy(pd).is_ok() {
@@ -1510,6 +1571,8 @@ impl UverbsFile {
                     undo: None,
                 }
             }
+            // Requires kernel fd-table lookup to resolve the dma-buf handle.
+            Command::RegDmabufMr { .. } => return Err(UverbsError::OpNotSupp),
         })
     }
 }

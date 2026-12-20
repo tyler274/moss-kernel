@@ -9,7 +9,49 @@ const CMD_QUERY_DEVICE: u32 = 1;
 const CMD_QUERY_PORT: u32 = 2;
 const CMD_ALLOC_PD: u32 = 3;
 const CMD_DEALLOC_PD: u32 = 4;
+const CMD_REG_MR: u32 = 9;
+const CMD_DEREG_MR: u32 = 13;
+const CMD_CREATE_CQ: u32 = 18;
+const CMD_DESTROY_CQ: u32 = 20;
+const CMD_POLL_CQ: u32 = 21;
+const CMD_CREATE_QP: u32 = 23;
+const CMD_MODIFY_QP: u32 = 25;
+const CMD_DESTROY_QP: u32 = 26;
+const CMD_POST_SEND: u32 = 27;
+const CMD_POST_RECV: u32 = 28;
+const CMD_CREATE_SRQ: u32 = 31;
+const CMD_DESTROY_SRQ: u32 = 34;
+const CMD_POST_SRQ_RECV: u32 = 35;
 const CMD_FLAG_EXTENDED: u32 = 0x8000_0000;
+const CMD_EX_REG_DMABUF_MR: u32 = CMD_FLAG_EXTENDED | 0x45;
+
+const IB_ACCESS_LOCAL_WRITE: u32 = 1 << 0;
+const IB_ACCESS_REMOTE_WRITE: u32 = 1 << 1;
+const IB_ACCESS_REMOTE_READ: u32 = 1 << 2;
+
+const IB_QPT_RC: u8 = 2;
+const IB_QPS_INIT: u8 = 1;
+const IB_QPS_RTR: u8 = 2;
+const IB_QPS_RTS: u8 = 3;
+const IB_QP_STATE: u32 = 1 << 0;
+const IB_QP_PORT: u32 = 1 << 5;
+const IB_QP_DEST_QPN: u32 = 1 << 11;
+
+const IB_WR_RDMA_WRITE: u32 = 0;
+const IB_WR_SEND: u32 = 2;
+const IB_WR_SEND_WITH_IMM: u32 = 3;
+const IB_WR_RDMA_READ: u32 = 4;
+const IB_SEND_SIGNALED: u32 = 1 << 1;
+
+const IB_WC_SUCCESS: u32 = 0;
+const IB_WC_SEND: u32 = 0;
+const IB_WC_RDMA_WRITE: u32 = 1;
+const IB_WC_RDMA_READ: u32 = 2;
+const IB_WC_RECV: u32 = 1 << 7;
+const IB_WC_WITH_IMM: u32 = 1 << 1;
+const SEND_WR_SIZE: usize = 56;
+const RECV_WR_SIZE: usize = 16;
+const WC_SIZE: usize = 48;
 
 /// Builds a legacy command: `ib_uverbs_cmd_hdr` followed by `body`.
 fn cmd(command: u32, out_words: u16, body: &[u8]) -> Vec<u8> {
@@ -461,3 +503,396 @@ fn test_uverbs_pd_flood_does_not_block_another_user() {
 }
 
 register_test!(test_uverbs_pd_flood_does_not_block_another_user);
+
+fn u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+fn u64_le(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+fn ex_cmd(command: u32, resp: &mut [u8], body: &[u8]) -> Vec<u8> {
+    assert_eq!(body.len() % 8, 0);
+    assert_eq!(resp.len() % 8, 0);
+    let in_words = u16::try_from(body.len() / 8).unwrap();
+    let out_words = u16::try_from(resp.len() / 8).unwrap();
+    let mut buf = Vec::with_capacity(24 + body.len());
+    buf.extend_from_slice(&command.to_le_bytes());
+    buf.extend_from_slice(&in_words.to_le_bytes());
+    buf.extend_from_slice(&out_words.to_le_bytes());
+    buf.extend_from_slice(&(resp.as_mut_ptr() as u64).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // provider_in_words
+    buf.extend_from_slice(&0u16.to_le_bytes()); // provider_out_words
+    buf.extend_from_slice(&0u32.to_le_bytes()); // cmd_hdr_reserved
+    buf.extend_from_slice(body);
+    buf
+}
+
+fn reg_mr(fd: i32, pd: u32, addr: u64, len: u64, access: u32) -> Result<u32, i32> {
+    let mut resp = [0u8; 12];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&addr.to_le_bytes());
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(&addr.to_le_bytes()); // hca_va
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&access.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_REG_MR, 3, &body))?;
+    let handle = u32_le(&resp, 0);
+    assert_eq!(u32_le(&resp, 4), handle);
+    assert_eq!(u32_le(&resp, 8), handle);
+    Ok(handle)
+}
+
+fn dereg_mr(fd: i32, mr: u32) -> Result<(), i32> {
+    write_cmd(fd, &cmd(CMD_DEREG_MR, 0, &mr.to_le_bytes()))
+}
+
+fn create_cq(fd: i32, cqe: u32) -> Result<u32, i32> {
+    let mut resp = [0u8; 8];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&0u64.to_le_bytes()); // user_handle
+    body.extend_from_slice(&cqe.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // comp_vector
+    body.extend_from_slice(&(-1i32).to_le_bytes()); // comp_channel
+    body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    write_cmd(fd, &cmd(CMD_CREATE_CQ, 2, &body))?;
+    Ok(u32_le(&resp, 0))
+}
+
+fn destroy_cq(fd: i32, cq: u32) -> Result<(), i32> {
+    let mut resp = [0u8; 8];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&cq.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_DESTROY_CQ, 2, &body))
+}
+
+fn create_srq(fd: i32, pd: u32, max_wr: u32, max_sge: u32) -> Result<u32, i32> {
+    let mut resp = [0u8; 16];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&0u64.to_le_bytes()); // user_handle
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&max_wr.to_le_bytes());
+    body.extend_from_slice(&max_sge.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // srq_limit
+    write_cmd(fd, &cmd(CMD_CREATE_SRQ, 4, &body))?;
+    Ok(u32_le(&resp, 0))
+}
+
+fn destroy_srq(fd: i32, srq: u32) -> Result<(), i32> {
+    let mut resp = [0u8; 4];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&srq.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_DESTROY_SRQ, 1, &body))
+}
+
+fn create_qp(
+    fd: i32,
+    pd: u32,
+    send_cq: u32,
+    recv_cq: u32,
+    srq: Option<u32>,
+) -> Result<(u32, u32), i32> {
+    let mut resp = [0u8; 32];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&0u64.to_le_bytes()); // user_handle
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&send_cq.to_le_bytes());
+    body.extend_from_slice(&recv_cq.to_le_bytes());
+    body.extend_from_slice(&srq.unwrap_or(0).to_le_bytes());
+    body.extend_from_slice(&16u32.to_le_bytes()); // max_send_wr
+    body.extend_from_slice(&16u32.to_le_bytes()); // max_recv_wr
+    body.extend_from_slice(&4u32.to_le_bytes()); // max_send_sge
+    body.extend_from_slice(&4u32.to_le_bytes()); // max_recv_sge
+    body.extend_from_slice(&0u32.to_le_bytes()); // max_inline_data
+    body.push(0); // sq_sig_all
+    body.push(IB_QPT_RC);
+    body.push(u8::from(srq.is_some()));
+    body.push(0); // reserved
+    write_cmd(fd, &cmd(CMD_CREATE_QP, 8, &body))?;
+    Ok((u32_le(&resp, 0), u32_le(&resp, 4)))
+}
+
+fn destroy_qp(fd: i32, qp: u32) -> Result<(), i32> {
+    let mut resp = [0u8; 4];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&qp.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_DESTROY_QP, 1, &body))
+}
+
+fn modify_qp(fd: i32, qp: u32, attr_mask: u32, qp_state: u8, dest_qpn: u32) -> Result<(), i32> {
+    let mut body = vec![0u8; 112];
+    body[64..68].copy_from_slice(&qp.to_le_bytes());
+    body[68..72].copy_from_slice(&attr_mask.to_le_bytes());
+    body[84..88].copy_from_slice(&dest_qpn.to_le_bytes());
+    body[96] = qp_state;
+    body[104] = 1; // port_num
+    write_cmd(fd, &cmd(CMD_MODIFY_QP, 0, &body))
+}
+
+fn transition_qp_to_rts(fd: i32, qp: u32, dest_qpn: u32) {
+    modify_qp(fd, qp, IB_QP_STATE | IB_QP_PORT, IB_QPS_INIT, 0).unwrap();
+    let rtr_mask = IB_QP_STATE | if dest_qpn != 0 { IB_QP_DEST_QPN } else { 0 };
+    modify_qp(fd, qp, rtr_mask, IB_QPS_RTR, dest_qpn).unwrap();
+    modify_qp(fd, qp, IB_QP_STATE, IB_QPS_RTS, 0).unwrap();
+}
+
+fn post_recv_cmd(
+    fd: i32,
+    cmd_id: u32,
+    handle: u32,
+    wr_id: u64,
+    addr: u64,
+    len: u32,
+    lkey: u32,
+) -> Result<(), i32> {
+    let mut resp = [0u8; 4];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&handle.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes()); // wr_count
+    body.extend_from_slice(&1u32.to_le_bytes()); // sge_count
+    body.extend_from_slice(&(RECV_WR_SIZE as u32).to_le_bytes());
+    body.extend_from_slice(&wr_id.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes()); // num_sge
+    body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    body.extend_from_slice(&addr.to_le_bytes());
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(&lkey.to_le_bytes());
+    write_cmd(fd, &cmd(cmd_id, 1, &body))
+}
+
+fn post_send_one(
+    fd: i32,
+    qp: u32,
+    wr_id: u64,
+    opcode: u32,
+    imm: u32,
+    remote: (u64, u32),
+    local: (u64, u32, u32),
+) -> Result<(), i32> {
+    let mut resp = [0u8; 4];
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&qp.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes()); // wr_count
+    body.extend_from_slice(&1u32.to_le_bytes()); // sge_count
+    body.extend_from_slice(&(SEND_WR_SIZE as u32).to_le_bytes());
+    body.extend_from_slice(&wr_id.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes()); // num_sge
+    body.extend_from_slice(&opcode.to_le_bytes());
+    body.extend_from_slice(&IB_SEND_SIGNALED.to_le_bytes());
+    body.extend_from_slice(&imm.to_le_bytes());
+    body.extend_from_slice(&remote.0.to_le_bytes());
+    body.extend_from_slice(&remote.1.to_le_bytes());
+    body.extend_from_slice(&[0u8; 20]);
+    body.extend_from_slice(&local.0.to_le_bytes());
+    body.extend_from_slice(&local.1.to_le_bytes());
+    body.extend_from_slice(&local.2.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_POST_SEND, 1, &body))
+}
+
+fn poll_cq(fd: i32, cq: u32, ne: u32) -> Vec<u8> {
+    let mut resp = vec![0u8; 8 + ne as usize * WC_SIZE];
+    let out_words = u16::try_from(resp.len() / 4).unwrap();
+    let mut body = resp_body(&mut resp);
+    body.extend_from_slice(&cq.to_le_bytes());
+    body.extend_from_slice(&ne.to_le_bytes());
+    write_cmd(fd, &cmd(CMD_POLL_CQ, out_words, &body)).unwrap();
+    resp
+}
+
+fn reg_dmabuf_mr(fd: i32, pd: u32, dmabuf_fd: i32, len: u64) -> Result<u32, i32> {
+    let mut resp = [0u8; 16];
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&0u64.to_le_bytes()); // offset
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(&0x10_0000u64.to_le_bytes()); // iova
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&dmabuf_fd.to_le_bytes());
+    body.extend_from_slice(&(IB_ACCESS_LOCAL_WRITE | IB_ACCESS_REMOTE_READ).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    write_cmd(fd, &ex_cmd(CMD_EX_REG_DMABUF_MR, &mut resp, &body))?;
+    Ok(u32_le(&resp, 0))
+}
+
+/// Live QEMU E2E test over `/dev/infiniband/uverbs0`: exercises MR, CQ, QP state machine,
+/// `POST_SEND`/`POST_RECV` (`SEND_WITH_IMM`, `RDMA_WRITE`, `RDMA_READ`), `SRQ`, `POLL_CQ`
+/// byte-for-byte loopback, DAG `EBUSY` checks, and `CMD_EX_REG_DMABUF_MR` validation.
+fn test_uverbs_mr_cq_qp_modify_post_send_recv_srq_loopback() {
+    let fd = open_uverbs();
+    let async_fd = get_context(fd);
+    let pd = alloc_pd(fd).unwrap();
+    let send_cq = create_cq(fd, 16).unwrap();
+    let recv_cq = create_cq(fd, 16).unwrap();
+
+    let tx_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    let rx_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(tx_ptr, libc::MAP_FAILED);
+    assert_ne!(rx_ptr, libc::MAP_FAILED);
+
+    let pattern: [u8; 32] = core::array::from_fn(|i| 0x40u8.wrapping_add(i as u8));
+    unsafe {
+        std::ptr::copy_nonoverlapping(pattern.as_ptr(), tx_ptr.cast::<u8>(), pattern.len());
+        std::ptr::write_bytes(rx_ptr.cast::<u8>(), 0, 4096);
+    }
+
+    let rw = IB_ACCESS_LOCAL_WRITE | IB_ACCESS_REMOTE_READ | IB_ACCESS_REMOTE_WRITE;
+    let tx_addr = tx_ptr as u64;
+    let rx_addr = rx_ptr as u64;
+    let tx_mr = reg_mr(fd, pd, tx_addr, 4096, rw).unwrap();
+    let rx_mr = reg_mr(fd, pd, rx_addr, 4096, rw).unwrap();
+    assert_eq!(dealloc_pd(fd, pd), Err(libc::EBUSY));
+
+    let (qp1, _qpn1) = create_qp(fd, pd, send_cq, recv_cq, None).unwrap();
+    let (qp2, qpn2) = create_qp(fd, pd, send_cq, recv_cq, None).unwrap();
+    assert_eq!(destroy_cq(fd, send_cq), Err(libc::EBUSY));
+    assert_eq!(destroy_cq(fd, recv_cq), Err(libc::EBUSY));
+
+    // Illegal transitions and pre-INIT/pre-RTS work requests are rejected.
+    assert_eq!(
+        post_send_one(fd, qp1, 1, IB_WR_SEND, 0, (0, 0), (tx_addr, 32, tx_mr)),
+        Err(libc::EINVAL)
+    );
+    assert_eq!(
+        modify_qp(fd, qp1, IB_QP_STATE, IB_QPS_RTS, 0),
+        Err(libc::EINVAL)
+    );
+    assert_eq!(
+        post_recv_cmd(fd, CMD_POST_RECV, qp2, 0x201, rx_addr, 32, rx_mr),
+        Err(libc::EINVAL)
+    );
+
+    transition_qp_to_rts(fd, qp1, qpn2);
+    transition_qp_to_rts(fd, qp2, 0);
+
+    // 1. Two-QP SEND_WITH_IMM -> POST_RECV loopback.
+    post_recv_cmd(fd, CMD_POST_RECV, qp2, 0x201, rx_addr, 32, rx_mr).unwrap();
+    post_send_one(
+        fd,
+        qp1,
+        0x101,
+        IB_WR_SEND_WITH_IMM,
+        0x51a7_cafe,
+        (0, 0),
+        (tx_addr, 32, tx_mr),
+    )
+    .unwrap();
+    let scq = poll_cq(fd, send_cq, 4);
+    assert_eq!(u32_le(&scq, 0), 1);
+    assert_eq!(u64_le(&scq, 8), 0x101);
+    assert_eq!(u32_le(&scq, 16), IB_WC_SUCCESS);
+    assert_eq!(u32_le(&scq, 20), IB_WC_SEND);
+    assert_eq!(u32_le(&scq, 28), 32);
+
+    let rcq = poll_cq(fd, recv_cq, 4);
+    assert_eq!(u32_le(&rcq, 0), 1);
+    assert_eq!(u64_le(&rcq, 8), 0x201);
+    assert_eq!(u32_le(&rcq, 16), IB_WC_SUCCESS);
+    assert_eq!(u32_le(&rcq, 20), IB_WC_RECV);
+    assert_eq!(u32_le(&rcq, 28), 32);
+    assert_eq!(u32_le(&rcq, 32), 0x51a7_cafe);
+    assert_eq!(u32_le(&rcq, 44), IB_WC_WITH_IMM);
+    let mut got = [0u8; 32];
+    unsafe { std::ptr::copy_nonoverlapping(rx_ptr.cast::<u8>(), got.as_mut_ptr(), 32) };
+    assert_eq!(got, pattern);
+
+    // 2. RDMA_WRITE (tx[0..32] -> rx[64..96]) and RDMA_READ (rx[64..96] -> tx[128..160]).
+    post_send_one(
+        fd,
+        qp1,
+        0x102,
+        IB_WR_RDMA_WRITE,
+        0,
+        (rx_addr + 64, rx_mr),
+        (tx_addr, 32, tx_mr),
+    )
+    .unwrap();
+    post_send_one(
+        fd,
+        qp1,
+        0x103,
+        IB_WR_RDMA_READ,
+        0,
+        (rx_addr + 64, rx_mr),
+        (tx_addr + 128, 32, tx_mr),
+    )
+    .unwrap();
+    let scq2 = poll_cq(fd, send_cq, 4);
+    assert_eq!(u32_le(&scq2, 0), 2);
+    assert_eq!(u64_le(&scq2, 8), 0x102);
+    assert_eq!(u32_le(&scq2, 20), IB_WC_RDMA_WRITE);
+    assert_eq!(u64_le(&scq2, 8 + WC_SIZE), 0x103);
+    assert_eq!(u32_le(&scq2, 20 + WC_SIZE), IB_WC_RDMA_READ);
+    unsafe {
+        std::ptr::copy_nonoverlapping(rx_ptr.cast::<u8>().add(64), got.as_mut_ptr(), 32);
+    }
+    assert_eq!(got, pattern);
+    unsafe {
+        std::ptr::copy_nonoverlapping(tx_ptr.cast::<u8>().add(128), got.as_mut_ptr(), 32);
+    }
+    assert_eq!(got, pattern);
+
+    // 3. SRQ-backed QP receive loopback.
+    let srq = create_srq(fd, pd, 8, 4).unwrap();
+    let (qp_srq, qpn_srq) = create_qp(fd, pd, send_cq, recv_cq, Some(srq)).unwrap();
+    assert_eq!(destroy_srq(fd, srq), Err(libc::EBUSY));
+    transition_qp_to_rts(fd, qp_srq, 0);
+    modify_qp(fd, qp1, IB_QP_DEST_QPN, IB_QPS_RTS, qpn_srq).unwrap();
+    post_recv_cmd(fd, CMD_POST_SRQ_RECV, srq, 0x301, rx_addr + 256, 32, rx_mr).unwrap();
+    post_send_one(fd, qp1, 0x104, IB_WR_SEND, 0, (0, 0), (tx_addr, 32, tx_mr)).unwrap();
+    let rcq_srq = poll_cq(fd, recv_cq, 4);
+    assert_eq!(u32_le(&rcq_srq, 0), 1);
+    assert_eq!(u64_le(&rcq_srq, 8), 0x301);
+    assert_eq!(u32_le(&rcq_srq, 20), IB_WC_RECV);
+    assert_eq!(u32_le(&rcq_srq, 28), 32);
+    unsafe {
+        std::ptr::copy_nonoverlapping(rx_ptr.cast::<u8>().add(256), got.as_mut_ptr(), 32);
+    }
+    assert_eq!(got, pattern);
+
+    // 4. Negative CMD_EX_REG_DMABUF_MR checks: non-dmabuf fd and negative fd return EINVAL.
+    let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    assert!(null_fd >= 0);
+    assert_eq!(reg_dmabuf_mr(fd, pd, null_fd, 4096), Err(libc::EINVAL));
+    assert_eq!(reg_dmabuf_mr(fd, pd, -1, 4096), Err(libc::EINVAL));
+    unsafe { libc::close(null_fd) };
+
+    // Tear down in DAG order.
+    destroy_qp(fd, qp_srq).unwrap();
+    destroy_qp(fd, qp2).unwrap();
+    destroy_qp(fd, qp1).unwrap();
+    destroy_srq(fd, srq).unwrap();
+    destroy_cq(fd, send_cq).unwrap();
+    destroy_cq(fd, recv_cq).unwrap();
+    dereg_mr(fd, tx_mr).unwrap();
+    dereg_mr(fd, rx_mr).unwrap();
+    dealloc_pd(fd, pd).unwrap();
+    unsafe {
+        libc::close(async_fd);
+        libc::close(fd);
+        libc::munmap(tx_ptr, 4096);
+        libc::munmap(rx_ptr, 4096);
+    }
+}
+
+register_test!(test_uverbs_mr_cq_qp_modify_post_send_recv_srq_loopback);

@@ -15,7 +15,7 @@
 //! live `RLIMIT_MEMLOCK`, bypassed by `CAP_IPC_LOCK`) and the caller's per-partition
 //! `ArenaQuota` (`DEFAULT_PARTITION_PIN_BYTES`).
 
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec};
 use async_trait::async_trait;
 use core::{future::Future, pin::Pin};
 use libkernel::{
@@ -30,15 +30,20 @@ use libkernel_rdma::{
     loopback::{LoopbackCopyOp, PreparedSend, compute_icrc},
     quota::PinLimits,
     sge::Sge,
-    uapi::{CMD_HDR_SIZE, Command, UverbsError, decode_write},
+    uapi::{CMD_HDR_SIZE, Command, UverbsError, decode_write, response_copy},
     uverbs::{
         AsyncFdSlot, DEFAULT_PARTITION_PIN_BYTES, Outcome, PdBudget, Reply, SoftDevice,
-        USER_MAX_PD, UserPdQuotas, UserPinQuotas, UverbsFile,
+        USER_MAX_PD, UndoObject, UserPdQuotas, UserPinQuotas, UverbsFile,
     },
 };
 
 use crate::{
-    drivers::{CharDriver, DriverManager, OpenableDevice, fs::dev::devfs, init::PlatformBus},
+    drivers::{
+        CharDriver, DriverManager, OpenableDevice,
+        display::dma_buf::{self, DmaBuf},
+        fs::dev::devfs,
+        init::PlatformBus,
+    },
     fs::{
         fops::FileOps,
         open_file::{FileCtx, OpenFile},
@@ -46,7 +51,7 @@ use crate::{
     kernel_driver,
     memory::uaccess::{copy_from_user_slice, copy_to_user_slice, validate_user_buf},
     process::{
-        fd_table::{FdFlags, FileDescriptorTable, ReservedFd},
+        fd_table::{Fd, FdFlags, FileDescriptorTable, ReservedFd},
         partition::partition_for_task,
         thread_group::{
             rsrc_lim::{RLIM_INFINITY, RlimitId},
@@ -264,6 +269,8 @@ impl FileOps for AsyncEventFile {
 struct UverbsFileOps {
     dev: Arc<UverbsDevice>,
     file: UverbsFile,
+    /// Retains exported `dma-buf` objects across user fd closes while their MRs remain live.
+    dmabuf_refs: BTreeMap<u32, Arc<DmaBuf>>,
 }
 
 /// The async event fd of one `GET_CONTEXT`, reserved in the caller's fd table and installed
@@ -389,6 +396,43 @@ impl FileOps for UverbsFileOps {
             return Ok(count);
         }
 
+        // RegDmabufMr binds a real dma-buf fd from the caller's fd table under RT-M3 quotas.
+        if let Command::RegDmabufMr { response, req, .. } = cmd.command {
+            let (dmabuf_id, dmabuf) = {
+                let task = current_work();
+                let open = task
+                    .fd_table
+                    .lock_save_irq()
+                    .get(Fd(req.fd))
+                    .ok_or(KernelError::BadFd)?;
+                let id = open.id();
+                let dmabuf = dma_buf::lookup(&open).ok_or(KernelError::InvalidValue)?;
+                (id, dmabuf)
+            };
+            let resp = self
+                .file
+                .reg_dmabuf_mr(&req, dmabuf_id, dmabuf.size())
+                .map_err(errno)?;
+            let encoded = resp.encode();
+            let plan = response_copy(encoded.len(), cmd.core_out);
+            let reply = Reply {
+                response,
+                bytes: encoded[..plan.copy].to_vec(),
+                zero: plan.zero,
+            };
+            if let Err(err) = copy_reply(&reply).await {
+                self.file.undo(UndoObject::Mr(resp.mr_handle));
+                return Err(err);
+            }
+            self.dmabuf_refs.insert(resp.mr_handle, dmabuf);
+            return Ok(count);
+        }
+
+        let dereg_handle = match cmd.command {
+            Command::DeregMr { mr_handle } => Some(mr_handle),
+            _ => None,
+        };
+
         match self.file.execute(&self.dev.soft, cmd).map_err(errno)? {
             Outcome::Context { response, core_out } => self.get_context(response, core_out).await?,
             Outcome::Reply { reply, undo } => {
@@ -400,7 +444,11 @@ impl FileOps for UverbsFileOps {
                 }
             }
             Outcome::PostSend(prepared) => self.finish_post_send(prepared).await?,
-            Outcome::Done => {}
+            Outcome::Done => {
+                if let Some(mr_handle) = dereg_handle {
+                    self.dmabuf_refs.remove(&mr_handle);
+                }
+            }
         }
         Ok(count)
     }
@@ -411,6 +459,7 @@ impl FileOps for UverbsFileOps {
 
     async fn release(&mut self, _ctx: &FileCtx) -> Result<()> {
         self.file.teardown();
+        self.dmabuf_refs.clear();
         Ok(())
     }
 }
@@ -448,6 +497,7 @@ impl OpenableDevice for UverbsOpenable {
             Box::new(UverbsFileOps {
                 dev: Arc::clone(&self.0),
                 file,
+                dmabuf_refs: BTreeMap::new(),
             }),
             flags,
         )))
