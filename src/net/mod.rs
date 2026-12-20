@@ -1,3 +1,4 @@
+pub mod rtl8126;
 mod sops;
 pub mod syscalls;
 mod tcp;
