@@ -31,6 +31,18 @@ pub const BPF_LINK_CREATE_ATTR_SIZE_V1: usize = 24;
 pub const BPF_OBJ_ATTR_SIZE_V1: usize = 24;
 /// Base v1 byte size of `BPF_PROG_RUN` (`BPF_PROG_TEST_RUN`) attributes.
 pub const BPF_PROG_TEST_RUN_ATTR_SIZE_V1: usize = 64;
+/// Base v1 byte size of `BPF_PROG_STREAM_READ_BY_FD` attributes.
+pub const BPF_PROG_STREAM_READ_ATTR_SIZE_V1: usize = 24;
+/// Maximum single `BPF_PROG_STREAM_READ_BY_FD` read length (64 KiB).
+pub const MAX_BPF_STREAM_READ_LEN: u32 = 64 * 1024;
+/// Linux `BPF_PROG_TYPE_STRUCT_OPS` discriminant (`27`, used by `sched_ext`).
+pub const BPF_PROG_TYPE_STRUCT_OPS: u32 = 27;
+/// Linux `BPF_PROG_TYPE_LSM` discriminant (`29`).
+pub const BPF_PROG_TYPE_LSM: u32 = 29;
+/// Maximum time slice budget allowed for `sched_ext` `struct_ops` dispatch (100 ms).
+pub const MAX_SCX_SLICE_NS: u64 = 100_000_000;
+/// Bitmask of recognized `sched_ext` `struct_ops` flags (`0` in v1).
+pub const SCX_OPS_KNOWN_FLAGS: u64 = 0;
 /// Maximum input/output data buffer size accepted by `BPF_PROG_TEST_RUN` (64 KiB).
 pub const MAX_BPF_TEST_RUN_DATA_SIZE: u32 = 64 * 1024;
 /// Maximum input/output context buffer size accepted by `BPF_PROG_TEST_RUN` (4 KiB).
@@ -1105,5 +1117,165 @@ impl BpfProgTestRunAttr {
             i += 1;
         }
         out
+    }
+}
+
+/// Decoded `BPF_PROG_STREAM_READ_BY_FD` attribute prefix (`24` bytes).
+///
+/// Layout:
+/// - `0..4`: `stream_id` (`u32`: `BPF_STREAM_STDOUT = 1` or `BPF_STREAM_STDERR = 2`)
+/// - `4..8`: `prog_fd` (`u32`)
+/// - `8..12`: `len` (`u32`, capped to [`MAX_BPF_STREAM_READ_LEN`])
+/// - `12..16`: `flags` (`u32`, must be `0` in v1)
+/// - `16..24`: `stream_buf` (`u64` user pointer; non-null iff `len > 0`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfProgStreamReadAttr {
+    /// Target stream identifier (`1` stdout, `2` stderr).
+    pub stream_id: u32,
+    /// Verified BPF program FD owning the stream pair.
+    pub prog_fd: u32,
+    /// Requested maximum read byte count.
+    pub len: u32,
+    /// Reserved flags (must be `0` in v1).
+    pub flags: u32,
+    /// Userspace destination buffer pointer (`0` iff `len == 0`).
+    pub stream_buf: u64,
+}
+
+impl BpfProgStreamReadAttr {
+    /// Decode and validate a `BPF_PROG_STREAM_READ_BY_FD` attribute buffer.
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_PROG_STREAM_READ_ATTR_SIZE_V1)?;
+        let attr = Self {
+            stream_id: read_u32_le_zero_ext(prefix, 0),
+            prog_fd: read_u32_le_zero_ext(prefix, 4),
+            len: read_u32_le_zero_ext(prefix, 8),
+            flags: read_u32_le_zero_ext(prefix, 12),
+            stream_buf: read_u64_le_zero_ext(prefix, 16),
+        };
+        attr.validate()?;
+        Ok(attr)
+    }
+
+    /// Validate v1 stream-read invariants (`stream_id`, `flags`, length cap, pointer pairing).
+    pub const fn validate(&self) -> Result<(), BpfError> {
+        if self.stream_id != 1 && self.stream_id != 2 {
+            return Err(BpfError::InvalidArg);
+        }
+        if self.flags != 0 || self.len > MAX_BPF_STREAM_READ_LEN {
+            return Err(BpfError::InvalidArg);
+        }
+        if (self.stream_buf == 0) != (self.len == 0) {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(())
+    }
+
+    /// Encode this attribute into its 24-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_PROG_STREAM_READ_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_PROG_STREAM_READ_ATTR_SIZE_V1];
+        let sid = self.stream_id.to_le_bytes();
+        let pfd = self.prog_fd.to_le_bytes();
+        let len = self.len.to_le_bytes();
+        let fl = self.flags.to_le_bytes();
+        let buf = self.stream_buf.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = sid[i];
+            out[4 + i] = pfd[i];
+            out[8 + i] = len[i];
+            out[12 + i] = fl[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 8 {
+            out[16 + i] = buf[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Request envelope checking `sched_ext` (`BPF_PROG_TYPE_STRUCT_OPS`) `RT-M3` isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScxDispatchRequest {
+    /// Bitmask of CPUs dedicated to hard-RT isolated tasks (`RT-M3`).
+    pub rt_isolated_mask: u64,
+    /// Bitmask of target CPUs the `sched_ext` program attempts to dispatch onto.
+    pub target_cpu_mask: u64,
+    /// Requested dispatch slice budget in nanoseconds.
+    pub slice_ns: u64,
+    /// `sched_ext` `struct_ops` flags (`0` in v1).
+    pub ops_flags: u64,
+}
+
+/// Fail-closed `RT-M3` hard-RT isolation check for `sched_ext` (`BPF_PROG_TYPE_STRUCT_OPS`).
+///
+/// Rejects empty or overlapping target CPU masks touching hard-RT isolated cores,
+/// zero or unbounded slice budgets, and unrecognized flags.
+#[inline]
+pub const fn check_scx_rt_isolation(req: ScxDispatchRequest) -> Result<(), BpfError> {
+    if (req.ops_flags & !SCX_OPS_KNOWN_FLAGS) != 0 {
+        return Err(BpfError::InvalidArg);
+    }
+    if req.slice_ns == 0 || req.slice_ns > MAX_SCX_SLICE_NS {
+        return Err(BpfError::InvalidArg);
+    }
+    if req.target_cpu_mask == 0 {
+        return Err(BpfError::InvalidArg);
+    }
+    if (req.target_cpu_mask & req.rt_isolated_mask) != 0 {
+        return Err(BpfError::Perm);
+    }
+    Ok(())
+}
+
+/// Fail-closed policy validation for loading a `BPF_PROG_TYPE_LSM` program.
+#[inline]
+pub const fn check_lsm_attach_policy(
+    attach_btf_id: u32,
+    hooks_enabled: bool,
+) -> Result<(), BpfError> {
+    if !hooks_enabled {
+        return Err(BpfError::Perm);
+    }
+    if attach_btf_id == 0 {
+        return Err(BpfError::InvalidArg);
+    }
+    Ok(())
+}
+
+/// OpenBSD-style execution gate mode governing eBPF interpreter vs native JIT dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BpfJitGateMode {
+    /// Fail closed: reject both native JIT and interpreter execution.
+    Off,
+    /// Never emit native code; execute verified bytecode in the pure-safe interpreter.
+    InterpreterOnly,
+    /// Permit native JIT only when `W^X` sealing holds and HVCI `VTL1` attestation passes.
+    WxSealedJit,
+}
+
+/// Evaluates whether a verified BPF program may execute via native JIT (`Ok(true)`)
+/// or interpreter (`Ok(false)`), failing closed on any policy or `W^X`/HVCI violation.
+#[inline]
+pub const fn check_jit_exec_gate(
+    mode: BpfJitGateMode,
+    hvci_enforced: bool,
+    wx_sealed: bool,
+    vtl1_attested: bool,
+) -> Result<bool, BpfError> {
+    match mode {
+        BpfJitGateMode::Off => Err(BpfError::Perm),
+        BpfJitGateMode::InterpreterOnly => Ok(false),
+        BpfJitGateMode::WxSealedJit => {
+            if !wx_sealed {
+                return Err(BpfError::Perm);
+            }
+            if hvci_enforced && !vtl1_attested {
+                return Err(BpfError::Perm);
+            }
+            Ok(true)
+        }
     }
 }

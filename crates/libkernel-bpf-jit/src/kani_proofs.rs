@@ -148,3 +148,30 @@ fn kani_branch_disp_and_reloc_bounds() {
         Err(_) => assert!(target_pc >= insn_count),
     }
 }
+
+#[kani::proof]
+fn kani_hvci_jit_gate_fail_closed() {
+    let policy = any_policy();
+    let seal = any_seal_state();
+    let hvci_enforced: bool = kani::any();
+    let vtl1_attested: bool = kani::any();
+
+    match policy.evaluate_hvci_gate(hvci_enforced, seal, vtl1_attested) {
+        Ok(true) => {
+            assert!(policy.allows_jit());
+            assert_eq!(seal, WxSealState::SealedRx);
+            assert!(seal.permissions().is_wx_safe());
+            assert!(!hvci_enforced || vtl1_attested);
+        }
+        Ok(false) => {
+            assert_eq!(policy, BpfJitPolicy::InterpreterOnly);
+        }
+        Err(_) => {
+            assert!(
+                policy == BpfJitPolicy::Off
+                    || (policy.allows_jit()
+                        && (seal != WxSealState::SealedRx || (hvci_enforced && !vtl1_attested)))
+            );
+        }
+    }
+}

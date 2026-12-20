@@ -12,18 +12,20 @@ use libkernel_bpf::isa::{
 };
 use libkernel_bpf::{
     ArenaMap, BPF_ANY, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1,
-    BPF_OBJ_ATTR_SIZE_V1, BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_PROG_TEST_RUN_ATTR_SIZE_V1,
-    BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError, BpfHookProfile, BpfLinkCreateAttr,
-    BpfMap, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType, BpfObjAttr, BpfProgLoadAttr,
-    BpfProgTestRunAttr, BpfQuota, BpfStream, BpfStreamId, BpfTokenCreateAttr, BpffsObject,
-    BpffsTable, HidFixupRule, HidRewriteTarget, HookError, MAX_BPF_PROG_INSNS,
+    BPF_OBJ_ATTR_SIZE_V1, BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_PROG_STREAM_READ_ATTR_SIZE_V1,
+    BPF_PROG_TEST_RUN_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError,
+    BpfHookProfile, BpfJitGateMode, BpfLinkCreateAttr, BpfMap, BpfMapCreateAttr, BpfMapElemAttr,
+    BpfMapType, BpfObjAttr, BpfProgLoadAttr, BpfProgStreamReadAttr, BpfProgTestRunAttr, BpfQuota,
+    BpfStream, BpfStreamId, BpfStreamSet, BpfTokenCreateAttr, BpffsObject, BpffsTable,
+    HidFixupRule, HidRewriteTarget, HookError, MAX_BPF_PROG_INSNS, MAX_BPF_STREAM_READ_LEN,
     MAX_BPF_TEST_RUN_CTX_SIZE, MAX_BPF_TEST_RUN_DATA_SIZE, MAX_BPF_TEST_RUN_REPEAT,
-    MAX_HID_REPORT_LEN, MAX_XATTR_NAME_LEN, PCC_MAGIC, PCC_VERSION, PccCertificate, PccConfig,
-    PccError, PccInsnAnnotation, PccLoopWitness, PccRegFact, PccRegKind, QuotaAccount, RcuEpoch,
-    RcuRetiredList, RegBounds, SchBpfQueue, SkbToken, SockLsmHook, SockPolicyDecision,
-    SockXattrCtx, SockXattrStore, SystemdSockPolicy, TraceHookKind, VerifierConfig,
-    VerifyErrorKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup, apply_hid_fixups,
-    bpf_sock_read_xattr, check_pcc_certificate, check_pcc_certificate_with_config,
+    MAX_HID_REPORT_LEN, MAX_SCX_SLICE_NS, MAX_XATTR_NAME_LEN, PCC_MAGIC, PCC_VERSION,
+    PccCertificate, PccConfig, PccError, PccInsnAnnotation, PccLoopWitness, PccRegFact, PccRegKind,
+    QuotaAccount, RcuEpoch, RcuRetiredList, RegBounds, SchBpfQueue, ScxDispatchRequest, SkbToken,
+    SockLsmHook, SockPolicyDecision, SockXattrCtx, SockXattrStore, SystemdSockPolicy,
+    TraceHookKind, VerifierConfig, VerifyErrorKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup,
+    apply_hid_fixups, bpf_sock_read_xattr, check_jit_exec_gate, check_lsm_attach_policy,
+    check_pcc_certificate, check_pcc_certificate_with_config, check_scx_rt_isolation,
     emit_pcc_certificate_for_linear_prog, evaluate_systemd_sock_policy, sha256_program, verify,
 };
 
@@ -1057,4 +1059,99 @@ fn redteam_bpffs_pin_get_and_prog_test_run_bounds_probes() {
     ab.write(8192, &[3u8; 32]).unwrap();
     assert_eq!(ab.stats().faulted_pages, 1);
     assert_eq!(ab.stats().backed_bytes, 4096);
+}
+
+// ---------------------------------------------------------------------------
+// 11. BPF_PROG_TYPE_LSM, sched_ext RT-M3 Isolation, Stream Read & JIT Gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redteam_lsm_scx_rt_isolation_stream_read_and_jit_gate_probes() {
+    // sched_ext cannot preempt or target hard-RT isolated CPU cores (RT-M3).
+    assert_eq!(
+        check_scx_rt_isolation(ScxDispatchRequest {
+            rt_isolated_mask: 0x000F,
+            target_cpu_mask: 0x0008,
+            slice_ns: 1000,
+            ops_flags: 0,
+        }),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_scx_rt_isolation(ScxDispatchRequest {
+            rt_isolated_mask: 0x000F,
+            target_cpu_mask: 0x0010,
+            slice_ns: 0,
+            ops_flags: 0,
+        }),
+        Err(BpfError::InvalidArg)
+    );
+    assert_eq!(
+        check_scx_rt_isolation(ScxDispatchRequest {
+            rt_isolated_mask: 0x000F,
+            target_cpu_mask: 0x0010,
+            slice_ns: MAX_SCX_SLICE_NS + 1,
+            ops_flags: 0,
+        }),
+        Err(BpfError::InvalidArg)
+    );
+    assert_eq!(
+        check_scx_rt_isolation(ScxDispatchRequest {
+            rt_isolated_mask: 0x000F,
+            target_cpu_mask: 0x0010,
+            slice_ns: 5000,
+            ops_flags: 1,
+        }),
+        Err(BpfError::InvalidArg)
+    );
+
+    // LSM fails closed when hooks disabled or attach_btf_id missing.
+    assert_eq!(check_lsm_attach_policy(12, false), Err(BpfError::Perm));
+    assert_eq!(check_lsm_attach_policy(0, true), Err(BpfError::InvalidArg));
+
+    // BPF_PROG_STREAM_READ_BY_FD rejects unknown flags, bad stream_id, huge len, and non-zero tail.
+    let mut sr_ext = vec![0u8; BPF_PROG_STREAM_READ_ATTR_SIZE_V1 + 4];
+    sr_ext[..BPF_PROG_STREAM_READ_ATTR_SIZE_V1].copy_from_slice(
+        &BpfProgStreamReadAttr {
+            stream_id: 1,
+            prog_fd: 3,
+            len: MAX_BPF_STREAM_READ_LEN,
+            flags: 0,
+            stream_buf: 0x8000,
+        }
+        .encode_le(),
+    );
+    sr_ext[BPF_PROG_STREAM_READ_ATTR_SIZE_V1 + 1] = 1;
+    assert_eq!(
+        BpfProgStreamReadAttr::decode(&sr_ext),
+        Err(BpfError::TooBig)
+    );
+    let streams = BpfStreamSet::with_capacity(64).unwrap();
+    streams.stream(BpfStreamId::Stdout).write(b"ok").unwrap();
+    let mut dst = [0u8; 8];
+    assert_eq!(
+        streams.prog_stream_read(1, &mut dst, 1),
+        Err(BpfError::InvalidArg)
+    );
+    let r = streams.prog_stream_read(1, &mut dst, 0).unwrap();
+    assert_eq!(r.bytes_read, 2);
+    assert_eq!(&dst[..2], b"ok");
+
+    // OpenBSD interpreter-only & HVCI W^X JIT gate deny unsealed / unattested JIT.
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::Off, false, true, true),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::WxSealedJit, true, true, false),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::WxSealedJit, false, false, false),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::InterpreterOnly, true, false, false),
+        Ok(false)
+    );
 }

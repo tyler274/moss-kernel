@@ -19,10 +19,13 @@ use crate::tnum::{RegBounds, Tnum};
 use crate::uapi::{
     BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_LOG_LEVEL_MASK,
     BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST, BPF_OBJ_ATTR_SIZE_V1, BPF_PROG_LOAD_ATTR_SIZE_V1,
-    BPF_PROG_TEST_RUN_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError,
-    BpfLinkCreateAttr, BpfMapElemAttr, BpfObjAttr, BpfProgLoadAttr, BpfProgTestRunAttr,
-    BpfTokenCreateAttr, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS, MAX_BPF_TEST_RUN_CTX_SIZE,
-    MAX_BPF_TEST_RUN_DATA_SIZE, MAX_BPF_TEST_RUN_REPEAT, validate_extensible_attr,
+    BPF_PROG_STREAM_READ_ATTR_SIZE_V1, BPF_PROG_TEST_RUN_ATTR_SIZE_V1,
+    BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError, BpfJitGateMode, BpfLinkCreateAttr,
+    BpfMapElemAttr, BpfObjAttr, BpfProgLoadAttr, BpfProgStreamReadAttr, BpfProgTestRunAttr,
+    BpfTokenCreateAttr, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS, MAX_BPF_STREAM_READ_LEN,
+    MAX_BPF_TEST_RUN_CTX_SIZE, MAX_BPF_TEST_RUN_DATA_SIZE, MAX_BPF_TEST_RUN_REPEAT,
+    MAX_SCX_SLICE_NS, SCX_OPS_KNOWN_FLAGS, ScxDispatchRequest, check_jit_exec_gate,
+    check_scx_rt_isolation, validate_extensible_attr,
 };
 use crate::verifier::consume_timed_may_goto_budget;
 
@@ -867,4 +870,103 @@ fn kani_prog_test_run_attr_bounds_and_tail_rejection() {
         Err(_) => panic!("unexpected error from BpfProgTestRunAttr::validate"),
     }
     let _ = BPF_PROG_TEST_RUN_ATTR_SIZE_V1;
+}
+
+#[kani::proof]
+fn kani_prog_stream_read_attr_bounds_and_tail_rejection() {
+    let mut buf = [0u8; BPF_PROG_STREAM_READ_ATTR_SIZE_V1 + 4];
+    let stream_id: u32 = kani::any();
+    let prog_fd: u32 = kani::any();
+    let len: u32 = kani::any();
+    let flags: u32 = kani::any();
+    let stream_buf: u64 = kani::any();
+    let tail_idx: usize = kani::any();
+    let tail_byte: u8 = kani::any();
+    if tail_idx >= 4 {
+        return;
+    }
+    buf[0..4].copy_from_slice(&stream_id.to_le_bytes());
+    buf[4..8].copy_from_slice(&prog_fd.to_le_bytes());
+    buf[8..12].copy_from_slice(&len.to_le_bytes());
+    buf[12..16].copy_from_slice(&flags.to_le_bytes());
+    buf[16..24].copy_from_slice(&stream_buf.to_le_bytes());
+    buf[BPF_PROG_STREAM_READ_ATTR_SIZE_V1 + tail_idx] = tail_byte;
+
+    let res = BpfProgStreamReadAttr::decode(&buf);
+    if tail_byte != 0 {
+        assert_eq!(res, Err(BpfError::TooBig));
+    } else if (stream_id != 1 && stream_id != 2)
+        || flags != 0
+        || len > MAX_BPF_STREAM_READ_LEN
+        || (stream_buf == 0) != (len == 0)
+    {
+        assert_eq!(res, Err(BpfError::InvalidArg));
+    } else {
+        let decoded = res.unwrap();
+        assert_eq!(decoded.stream_id, stream_id);
+        assert_eq!(decoded.prog_fd, prog_fd);
+        assert_eq!(decoded.len, len);
+        assert_eq!(decoded.stream_buf, stream_buf);
+    }
+}
+
+#[kani::proof]
+fn kani_scx_rt_isolation_never_touches_isolated_cpu() {
+    let req = ScxDispatchRequest {
+        rt_isolated_mask: kani::any(),
+        target_cpu_mask: kani::any(),
+        slice_ns: kani::any(),
+        ops_flags: kani::any(),
+    };
+    match check_scx_rt_isolation(req) {
+        Ok(()) => {
+            assert_eq!(req.ops_flags & !SCX_OPS_KNOWN_FLAGS, 0);
+            assert!(req.slice_ns > 0 && req.slice_ns <= MAX_SCX_SLICE_NS);
+            assert_ne!(req.target_cpu_mask, 0);
+            assert_eq!(req.target_cpu_mask & req.rt_isolated_mask, 0);
+        }
+        Err(BpfError::Perm) => {
+            assert_ne!(req.target_cpu_mask & req.rt_isolated_mask, 0);
+        }
+        Err(BpfError::InvalidArg) => {
+            assert!(
+                (req.ops_flags & !SCX_OPS_KNOWN_FLAGS) != 0
+                    || req.slice_ns == 0
+                    || req.slice_ns > MAX_SCX_SLICE_NS
+                    || req.target_cpu_mask == 0
+            );
+        }
+        Err(_) => panic!("unexpected error from check_scx_rt_isolation"),
+    }
+}
+
+#[kani::proof]
+fn kani_jit_exec_gate_fail_closed_under_hvci() {
+    let mode = match kani::any::<u8>() {
+        0 => BpfJitGateMode::Off,
+        1 => BpfJitGateMode::InterpreterOnly,
+        _ => BpfJitGateMode::WxSealedJit,
+    };
+    let hvci_enforced: bool = kani::any();
+    let wx_sealed: bool = kani::any();
+    let vtl1_attested: bool = kani::any();
+
+    match check_jit_exec_gate(mode, hvci_enforced, wx_sealed, vtl1_attested) {
+        Ok(true) => {
+            assert_eq!(mode, BpfJitGateMode::WxSealedJit);
+            assert!(wx_sealed);
+            assert!(!hvci_enforced || vtl1_attested);
+        }
+        Ok(false) => {
+            assert_eq!(mode, BpfJitGateMode::InterpreterOnly);
+        }
+        Err(BpfError::Perm) => {
+            assert!(
+                mode == BpfJitGateMode::Off
+                    || (mode == BpfJitGateMode::WxSealedJit
+                        && (!wx_sealed || (hvci_enforced && !vtl1_attested)))
+            );
+        }
+        Err(_) => panic!("unexpected error from check_jit_exec_gate"),
+    }
 }

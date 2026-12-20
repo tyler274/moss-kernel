@@ -73,6 +73,36 @@ impl BpfJitPolicy {
     pub const fn requires_hardening(self) -> bool {
         matches!(self, Self::Strict)
     }
+
+    /// Fail-closed `W^X` + HVCI `VTL1` execution gate.
+    ///
+    /// Returns `Ok(true)` to allow executing a native JIT image, `Ok(false)` to
+    /// run in the pure-safe interpreter, or `Err(JitError::PolicyDisabled)` when
+    /// denied by policy, unsealed `W^X` state, or missing `VTL1` attestation.
+    #[inline]
+    pub const fn evaluate_hvci_gate(
+        self,
+        hvci_enforced: bool,
+        seal_state: WxSealState,
+        vtl1_attested: bool,
+    ) -> Result<bool, JitError> {
+        match self {
+            Self::Off => Err(JitError::PolicyDisabled),
+            Self::InterpreterOnly => Ok(false),
+            Self::Strict | Self::Fast => {
+                if !matches!(seal_state, WxSealState::SealedRx) {
+                    return Err(JitError::InvalidSealTransition {
+                        from: seal_state,
+                        to: WxSealState::SealedRx,
+                    });
+                }
+                if hvci_enforced && !vtl1_attested {
+                    return Err(JitError::PolicyDisabled);
+                }
+                Ok(true)
+            }
+        }
+    }
 }
 
 /// Page permission summary derived from [`WxSealState`].

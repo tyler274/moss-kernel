@@ -13,7 +13,7 @@ use elymalloc_core::{ArenaConfig, ArenaQuota};
 use libkernel::{
     error::{FsError, KernelError, Result},
     fs::OpenFlags,
-    memory::address::UA,
+    memory::address::{TUA, UA},
     proc::caps::CapabilitiesFlags,
 };
 use libkernel_bpf::{
@@ -25,9 +25,11 @@ use libkernel_bpf::{
     maps::{BpfMap, DEFAULT_MAX_CPUS, QuotaAccount},
     stream::BpfStreamSet,
     uapi::{
-        BPF_OBJ_NAME_LEN, BpfCmd, BpfCommonAttr, BpfError, BpfLinkCreateAttr, BpfMapCreateAttr,
-        BpfMapElemAttr, BpfMapType, BpfObjAttr, BpfProgLoadAttr, BpfProgTestRunAttr,
-        BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, validate_extensible_attr,
+        BPF_OBJ_NAME_LEN, BPF_PROG_TYPE_LSM, BPF_PROG_TYPE_STRUCT_OPS, BpfCmd, BpfCommonAttr,
+        BpfError, BpfJitGateMode, BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType,
+        BpfObjAttr, BpfProgLoadAttr, BpfProgStreamReadAttr, BpfProgTestRunAttr, BpfSyscallRequest,
+        BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, MAX_SCX_SLICE_NS, ScxDispatchRequest,
+        check_jit_exec_gate, check_lsm_attach_policy, check_scx_rt_isolation,
     },
     verifier::{VerifiedProgram, VerifierConfig, verify},
 };
@@ -39,7 +41,7 @@ use libkernel_security::{
 
 use crate::{
     fs::{fops::FileOps, open_file::OpenFile},
-    memory::uaccess::{copy_from_user_slice, copy_to_user_slice},
+    memory::uaccess::{copy_from_user_slice, copy_to_user_slice, cstr::UserCStr},
     process::{
         capsicum,
         fd_table::{Fd, FdFlags},
@@ -54,6 +56,14 @@ const DEFAULT_BPF_QUOTA_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_ARENA_MAX_PAGES: usize = 4096;
 /// Active kernel hook profile (fail-closed `MinimalTrace` blocks dynamic kprobe/fentry/fmod_ret).
 const ACTIVE_HOOK_PROFILE: BpfHookProfile = BpfHookProfile::MinimalTrace;
+/// OpenBSD-style default execution gate: pure-safe interpreter only (zero native JIT emission).
+const ACTIVE_JIT_GATE_MODE: BpfJitGateMode = BpfJitGateMode::InterpreterOnly;
+/// Default `sched_ext` dispatch slice budget (10 ms, within `MAX_SCX_SLICE_NS`).
+const DEFAULT_SCX_SLICE_NS: u64 = if 10_000_000 < MAX_SCX_SLICE_NS {
+    10_000_000
+} else {
+    MAX_SCX_SLICE_NS
+};
 
 // Linux `enum bpf_attach_type` discriminants for dynamic/mutating trace hooks
 // rejected by `BpfHookProfile::MinimalTrace`.
@@ -232,6 +242,7 @@ impl BpfState {
             }
             BpfObjectRef::Prog(id) => {
                 self.progs.remove(&id);
+                self.streams.remove(&id);
             }
             BpfObjectRef::Token(id) => {
                 self.tokens.remove(&id);
@@ -506,10 +517,7 @@ async fn dispatch_bpf(
         BpfCmd::ProgRun => handle_prog_run(ctx, attr_ua, raw).await,
         BpfCmd::TokenCreate => handle_token_create(ctx, raw),
         BpfCmd::LinkCreate => handle_link_create(ctx, raw),
-        BpfCmd::ProgStreamReadByFd => {
-            let _ = validate_extensible_attr(raw, raw.len()).map_err(bpf_err_to_kernel)?;
-            Err(KernelError::NotSupported)
-        }
+        BpfCmd::ProgStreamReadByFd => handle_prog_stream_read_by_fd(ctx, raw).await,
     }
 }
 
@@ -714,6 +722,34 @@ async fn handle_prog_load(ctx: &ProcessCtx, raw: &[u8], common: BpfCommonAttr) -
     let decoded = BpfProgLoadAttr::decode(raw).map_err(bpf_err_to_kernel)?;
     let attr = validate_single_fetch(decoded, BpfProgLoadAttr::validate)?;
 
+    // Enforce CAP_SYS_ADMIN and policy gates for LSM and sched_ext struct_ops programs.
+    if attr.prog_type == BPF_PROG_TYPE_LSM || attr.prog_type == BPF_PROG_TYPE_STRUCT_OPS {
+        let is_sys_admin = {
+            let caller = current_work();
+            let creds = caller.creds.lock_save_irq();
+            let euid: u32 = creds.euid().into();
+            euid == 0 || creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN)
+        };
+        if !is_sys_admin {
+            return Err(KernelError::NotPermitted);
+        }
+        if attr.prog_type == BPF_PROG_TYPE_LSM {
+            check_lsm_attach_policy(
+                attr.attach_btf_id,
+                !matches!(ACTIVE_HOOK_PROFILE, BpfHookProfile::Off),
+            )
+            .map_err(bpf_err_to_kernel)?;
+        } else {
+            check_scx_rt_isolation(ScxDispatchRequest {
+                rt_isolated_mask: 0,
+                target_cpu_mask: 1,
+                slice_ns: DEFAULT_SCX_SLICE_NS,
+                ops_flags: attr.prog_flags as u64,
+            })
+            .map_err(bpf_err_to_kernel)?;
+        }
+    }
+
     let log_buf = if attr.log_buf != 0 {
         attr.log_buf
     } else {
@@ -753,35 +789,77 @@ async fn handle_prog_load(ctx: &ProcessCtx, raw: &[u8], common: BpfCommonAttr) -
         }
     };
 
+    let streams = BpfStreamSet::new_default().map_err(bpf_err_to_kernel)?;
     let id = NEXT_BPF_ID.fetch_add(1, Ordering::Relaxed);
-    BPF_STATE.lock_save_irq().progs.insert(
-        id,
-        BpfProgEntry {
-            prog_type: attr.prog_type,
-            expected_attach_type: attr.expected_attach_type,
-            prog_name: attr.prog_name,
-            verified,
-        },
-    );
+    {
+        let mut state = BPF_STATE.lock_save_irq();
+        state.progs.insert(
+            id,
+            BpfProgEntry {
+                prog_type: attr.prog_type,
+                expected_attach_type: attr.expected_attach_type,
+                prog_name: attr.prog_name,
+                verified,
+            },
+        );
+        state.streams.insert(id, streams);
+    }
     install_bpf_fd(ctx, BpfObjectRef::Prog(id))
 }
 
-/// Copy a bounded NUL-terminated `bpffs` path once from userspace and normalize
-/// an optional `/sys/fs/bpf/` mount prefix.
+/// Copy a bounded NUL-terminated `bpffs` path once from userspace using
+/// `UserCStr::copy_raw_from_user` (stopping at the terminating NUL so short
+/// valid paths near a page boundary never spuriously fault) and normalize an
+/// optional `/sys/fs/bpf/` mount prefix.
 async fn copy_bpffs_path(user_ptr: u64) -> Result<alloc::string::String> {
     let max_copy = BPFFS_MAX_PATH_LEN + 16;
     let mut buf = Vec::new();
     buf.try_reserve_exact(max_copy)
         .map_err(|_| KernelError::NoMemory)?;
     buf.resize(max_copy, 0);
-    copy_from_user_slice(UA::from_value(user_ptr as usize), &mut buf).await?;
-    let len = buf
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(KernelError::NameTooLong)?;
-    let raw = core::str::from_utf8(&buf[..len]).map_err(|_| KernelError::InvalidValue)?;
+    let raw_bytes = UserCStr::from_ptr(TUA::from_value(user_ptr as usize))
+        .copy_raw_from_user(&mut buf)
+        .await
+        .map_err(|err| match err {
+            KernelError::BufferFull => KernelError::NameTooLong,
+            other => other,
+        })?;
+    let raw = core::str::from_utf8(raw_bytes).map_err(|_| KernelError::InvalidValue)?;
     let rel = raw.strip_prefix("/sys/fs/bpf/").unwrap_or(raw);
     Ok(alloc::string::String::from(rel))
+}
+
+async fn handle_prog_stream_read_by_fd(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
+    let decoded = BpfProgStreamReadAttr::decode(raw).map_err(bpf_err_to_kernel)?;
+    let attr = validate_single_fetch(decoded, BpfProgStreamReadAttr::validate)?;
+    let prog_id = match resolve_bpf_fd(ctx, attr.prog_fd)? {
+        BpfObjectRef::Prog(id) => id,
+        _ => return Err(KernelError::InvalidValue),
+    };
+
+    if attr.len == 0 {
+        return Ok(0);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(attr.len as usize)
+        .map_err(|_| KernelError::NoMemory)?;
+    out.resize(attr.len as usize, 0);
+
+    let read_res = {
+        let state = BPF_STATE.lock_save_irq();
+        let streams = state.streams.get(&prog_id).ok_or(KernelError::BadFd)?;
+        streams
+            .prog_stream_read(attr.stream_id, &mut out, attr.flags)
+            .map_err(bpf_err_to_kernel)?
+    };
+    if read_res.bytes_read > 0 {
+        copy_to_user_slice(
+            &out[..read_res.bytes_read],
+            UA::from_value(attr.stream_buf as usize),
+        )
+        .await?;
+    }
+    Ok(read_res.bytes_read)
 }
 
 async fn handle_obj_pin(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
@@ -829,6 +907,12 @@ async fn handle_obj_get(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
 
 async fn handle_prog_run(ctx: &ProcessCtx, attr_ua: UA, raw: &[u8]) -> Result<usize> {
     require_bpf_privilege(ctx, BpfCapRights::CAP_BPF_LOAD)?;
+    // Enforce OpenBSD-style interpreter-only / HVCI W^X gate before executing.
+    let use_jit =
+        check_jit_exec_gate(ACTIVE_JIT_GATE_MODE, true, false, false).map_err(bpf_err_to_kernel)?;
+    if use_jit {
+        return Err(KernelError::NotSupported);
+    }
     let decoded = BpfProgTestRunAttr::decode(raw).map_err(bpf_err_to_kernel)?;
     let attr = validate_single_fetch(decoded, BpfProgTestRunAttr::validate)?;
     let prog_id = match resolve_bpf_fd(ctx, attr.prog_fd)? {

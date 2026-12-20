@@ -19,11 +19,13 @@ use crate::uapi::{
     BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_F_NO_PREALLOC, BPF_F_RDONLY_PROG,
     BPF_F_WRONLY_PROG, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST,
     BPF_OBJ_ATTR_SIZE_V1, BPF_OBJ_NAME_LEN, BPF_PROG_LOAD_ATTR_SIZE_V1,
-    BPF_PROG_TEST_RUN_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd, BpfCommonAttr, BpfError,
+    BPF_PROG_STREAM_READ_ATTR_SIZE_V1, BPF_PROG_TEST_RUN_ATTR_SIZE_V1,
+    BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd, BpfCommonAttr, BpfError, BpfJitGateMode,
     BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType, BpfObjAttr, BpfProgLoadAttr,
-    BpfProgTestRunAttr, BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE,
-    MAX_BPF_PROG_INSNS, MAX_BPF_TEST_RUN_CTX_SIZE, MAX_BPF_TEST_RUN_DATA_SIZE,
-    MAX_BPF_TEST_RUN_REPEAT, validate_extensible_attr,
+    BpfProgStreamReadAttr, BpfProgTestRunAttr, BpfSyscallRequest, BpfTokenCreateAttr,
+    MAX_BPF_ATTR_SIZE, MAX_BPF_PROG_INSNS, MAX_BPF_STREAM_READ_LEN, MAX_BPF_TEST_RUN_CTX_SIZE,
+    MAX_BPF_TEST_RUN_DATA_SIZE, MAX_BPF_TEST_RUN_REPEAT, MAX_SCX_SLICE_NS, ScxDispatchRequest,
+    check_jit_exec_gate, check_lsm_attach_policy, check_scx_rt_isolation, validate_extensible_attr,
 };
 
 fn mk_attr(
@@ -870,4 +872,100 @@ fn uapi_obj_and_prog_test_run_attrs_and_arena_stats() {
     let s2 = arena.stats();
     assert_eq!(s2.faulted_pages, 0);
     assert_eq!(s2.backed_bytes, 0);
+}
+
+#[test]
+fn uapi_stream_read_lsm_scx_isolation_and_jit_gate() {
+    let sr = BpfProgStreamReadAttr {
+        stream_id: 2,
+        prog_fd: 5,
+        len: 128,
+        flags: 0,
+        stream_buf: 0x7000,
+    };
+    let sr_raw = sr.encode_le();
+    assert_eq!(sr_raw.len(), BPF_PROG_STREAM_READ_ATTR_SIZE_V1);
+    assert_eq!(BpfProgStreamReadAttr::decode(&sr_raw), Ok(sr));
+    let mut bad_sr = sr;
+    bad_sr.stream_id = 3;
+    assert_eq!(
+        BpfProgStreamReadAttr::decode(&bad_sr.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_sr = sr;
+    bad_sr.len = MAX_BPF_STREAM_READ_LEN + 1;
+    assert_eq!(
+        BpfProgStreamReadAttr::decode(&bad_sr.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_sr = sr;
+    bad_sr.stream_buf = 0;
+    assert_eq!(
+        BpfProgStreamReadAttr::decode(&bad_sr.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    let mut ext_sr = vec![0u8; BPF_PROG_STREAM_READ_ATTR_SIZE_V1 + 4];
+    ext_sr[..BPF_PROG_STREAM_READ_ATTR_SIZE_V1].copy_from_slice(&sr_raw);
+    assert_eq!(BpfProgStreamReadAttr::decode(&ext_sr), Ok(sr));
+    ext_sr[BPF_PROG_STREAM_READ_ATTR_SIZE_V1] = 0xAA;
+    assert_eq!(
+        BpfProgStreamReadAttr::decode(&ext_sr),
+        Err(BpfError::TooBig)
+    );
+
+    // sched_ext RT-M3 isolation checks.
+    assert_eq!(
+        check_scx_rt_isolation(ScxDispatchRequest {
+            rt_isolated_mask: 0b0011,
+            target_cpu_mask: 0b1100,
+            slice_ns: 1_000_000,
+            ops_flags: 0,
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        check_scx_rt_isolation(ScxDispatchRequest {
+            rt_isolated_mask: 0b0011,
+            target_cpu_mask: 0b0110,
+            slice_ns: 1_000_000,
+            ops_flags: 0,
+        }),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_scx_rt_isolation(ScxDispatchRequest {
+            rt_isolated_mask: 0,
+            target_cpu_mask: 0b0001,
+            slice_ns: MAX_SCX_SLICE_NS + 1,
+            ops_flags: 0,
+        }),
+        Err(BpfError::InvalidArg)
+    );
+
+    // LSM attach checks.
+    assert_eq!(check_lsm_attach_policy(42, true), Ok(()));
+    assert_eq!(check_lsm_attach_policy(0, true), Err(BpfError::InvalidArg));
+    assert_eq!(check_lsm_attach_policy(42, false), Err(BpfError::Perm));
+
+    // OpenBSD interpreter-only & HVCI W^X JIT gate.
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::Off, true, true, true),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::InterpreterOnly, true, false, false),
+        Ok(false)
+    );
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::WxSealedJit, true, false, true),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::WxSealedJit, true, true, false),
+        Err(BpfError::Perm)
+    );
+    assert_eq!(
+        check_jit_exec_gate(BpfJitGateMode::WxSealedJit, true, true, true),
+        Ok(true)
+    );
 }
