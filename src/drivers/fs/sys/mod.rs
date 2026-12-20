@@ -1,25 +1,78 @@
-//! `sysfs` kernel facade delegating the static hierarchy to pure-safe
-//! `#![forbid(unsafe_code)]` crate `libkernel_fs_sys`.
+//! `sysfs` kernel facade delegating the static hierarchy and `/sys/block`
+//! attribute dispatch to pure-safe `#![forbid(unsafe_code)]` crate
+//! `libkernel_fs_sys`.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use async_trait::async_trait;
 use libkernel::{
     error::{KernelError, Result},
     fs::{BlockDevice, Filesystem},
 };
-pub use libkernel_fs_sys::SysFs;
+pub use libkernel_fs_sys::{SysFs, SysfsAttrOps, SysfsBlockProvider};
 use log::warn;
 
-use crate::{drivers::Driver, fs::FilesystemDriver, sync::OnceLock};
+use crate::{
+    drivers::Driver,
+    fs::FilesystemDriver,
+    sync::{OnceLock, SpinLock},
+};
+
+type BlockAttrMap = BTreeMap<String, BTreeMap<String, Arc<dyn SysfsAttrOps>>>;
+
+struct KernelBlockRegistry;
+
+static BLOCK_REGISTRY: SpinLock<BlockAttrMap> = SpinLock::new(BTreeMap::new());
+
+impl SysfsBlockProvider for KernelBlockRegistry {
+    fn devices(&self) -> Vec<String> {
+        BLOCK_REGISTRY.lock_save_irq().keys().cloned().collect()
+    }
+
+    fn attrs(&self, dev: &str) -> Option<Vec<String>> {
+        BLOCK_REGISTRY
+            .lock_save_irq()
+            .get(dev)
+            .map(|m| m.keys().cloned().collect())
+    }
+
+    fn lookup_attr(&self, dev: &str, attr: &str) -> Option<Arc<dyn SysfsAttrOps>> {
+        BLOCK_REGISTRY
+            .lock_save_irq()
+            .get(dev)
+            .and_then(|m| m.get(attr).cloned())
+    }
+}
 
 static SYSFS_INSTANCE: OnceLock<Arc<SysFs>> = OnceLock::new();
+
+/// Registers a `/sys/block/<dev_name>/<attr_name>` attribute handler.
+///
+/// Safe to invoke either before or after [`sysfs`] is first initialized.
+pub fn register_block_attr(
+    dev_name: &str,
+    attr_name: &str,
+    ops: Arc<dyn SysfsAttrOps>,
+) -> Result<()> {
+    if dev_name.is_empty()
+        || attr_name.is_empty()
+        || dev_name.contains('/')
+        || attr_name.contains('/')
+    {
+        return Err(KernelError::InvalidValue);
+    }
+    let mut reg = BLOCK_REGISTRY.lock_save_irq();
+    reg.entry(String::from(dev_name))
+        .or_default()
+        .insert(String::from(attr_name), ops);
+    Ok(())
+}
 
 /// Initializes and/or returns the global singleton [`SysFs`] instance.
 pub fn sysfs() -> Arc<SysFs> {
     SYSFS_INSTANCE
         .get_or_init(|| {
             log::info!("sysfs initialized");
-            SysFs::new()
+            SysFs::with_block_provider(Arc::new(KernelBlockRegistry))
         })
         .clone()
 }

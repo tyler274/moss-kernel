@@ -76,6 +76,7 @@ def check_forbid_unsafe(repo_root: Path) -> list[str]:
         "crates/libkernel-zswap/src/lib.rs",
         "crates/libkernel-zswap/src/sysfs.rs",
         "crates/libkernel-zswap/src/uapi.rs",
+        "crates/libkernel-fs-sys/src/lib.rs",
     ):
         path = repo_root / rel
         if not path.is_file():
@@ -88,19 +89,33 @@ def check_forbid_unsafe(repo_root: Path) -> list[str]:
 
 
 def check_chrdev_zero_unsafe(repo_root: Path) -> list[str]:
-    path = repo_root / "src/drivers/chrdev/zram.rs"
-    if not path.is_file():
-        return ["missing src/drivers/chrdev/zram.rs"]
     errors: list[str] = []
-    in_test = False
-    for lineno, code in strip_line_comments(path.read_text(encoding="utf-8")):
-        if "#[cfg(test)]" in code:
-            in_test = True
+    for rel in ("src/drivers/chrdev/zram.rs", "src/drivers/fs/sys/mod.rs"):
+        path = repo_root / rel
+        if not path.is_file():
+            errors.append(f"missing {rel}")
             continue
-        if in_test:
-            continue
-        if re.search(r"\bunsafe\b", code):
-            errors.append(f"src/drivers/chrdev/zram.rs:{lineno}: unsafe token: {code.strip()}")
+        in_test = False
+        for lineno, code in strip_line_comments(path.read_text(encoding="utf-8")):
+            if "#[cfg(test)]" in code:
+                in_test = True
+                continue
+            if in_test:
+                continue
+            if re.search(r"\bunsafe\b", code):
+                errors.append(f"{rel}:{lineno}: unsafe token: {code.strip()}")
+    return errors
+
+
+def check_sysfs_mount_wiring(repo_root: Path) -> list[str]:
+    path = repo_root / "src/drivers/chrdev/zram.rs"
+    text = path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    for attr in ("disksize", "comp_algorithm", "mem_limit", "reset", "mm_stat", "initstate"):
+        if f'register_block_attr("zram0", "{attr}"' not in text:
+            errors.append(f"missing /sys/block/zram0/{attr} registration in zram.rs")
+    if "#[expect(dead_code" in text:
+        errors.append("stale #[expect(dead_code)] remains in src/drivers/chrdev/zram.rs")
     return errors
 
 
@@ -161,6 +176,7 @@ def main() -> int:
     errors: list[str] = []
     errors.extend(check_forbid_unsafe(root))
     errors.extend(check_chrdev_zero_unsafe(root))
+    errors.extend(check_sysfs_mount_wiring(root))
     errors.extend(check_uapi_contract(root))
 
     host_rc = None
@@ -205,7 +221,7 @@ def main() -> int:
 
     summary = {
         "status": "pass" if not errors else "fail",
-        "forbid_unsafe_checked": 3,
+        "forbid_unsafe_checked": 4,
         "chrdev_unsafe_tokens": 0 if not any("unsafe token" in e for e in errors) else "nonzero",
         "ioctls_checked": len(EXPECTED_IOCTLS),
         "host_smoke_rc": host_rc,

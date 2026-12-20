@@ -1,7 +1,8 @@
 //! Pure-safe `#![no_std]` static `sysfs` virtual filesystem.
 //!
-//! Exposes `/sys/{dev/{block,char},devices,firmware,fs/cgroup,kernel}` with
-//! deterministic non-zero inode IDs derived via `FxHasher`.
+//! Exposes `/sys/{block,dev/{block,char},devices,firmware,fs/cgroup,kernel}`
+//! with deterministic non-zero inode IDs derived via `FxHasher` and dynamic
+//! `/sys/block/<dev>/<attr>` entries supplied through [`SysfsBlockProvider`].
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -9,17 +10,246 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 use async_trait::async_trait;
 use core::hash::Hasher;
 use libkernel_core::error::{FsError, KernelError, Result};
 use libkernel_vfs::{
     DirStream, Dirent, FileType, Filesystem, Inode, InodeId, SYSFS_ID, SimpleDirStream,
-    attr::FileAttr,
+    attr::{FileAttr, FilePermissions},
 };
 
 /// Linux `SYSFS_MAGIC`.
 pub const SYSFS_MAGIC: u64 = 0x6265_6572;
+
+/// Virtual page size reported for sysfs attribute files (matching Linux).
+const SYSFS_ATTR_SIZE: u64 = 4096;
+
+/// Callbacks implementing a single `/sys/block/<dev>/<attr>` attribute file.
+pub trait SysfsAttrOps: Send + Sync {
+    /// POSIX permission bits (e.g. `0o444`, `0o644`, `0o200`).
+    fn mode(&self) -> u16;
+
+    /// Renders the attribute's current text contents.
+    fn read(&self) -> Result<String> {
+        Err(KernelError::Fs(FsError::PermissionDenied))
+    }
+
+    /// Parses and applies a text write at offset `0`.
+    fn write(&self, _raw: &str) -> Result<()> {
+        Err(KernelError::Fs(FsError::ReadOnlyFilesystem))
+    }
+}
+
+/// Dynamic registry backing `/sys/block/<dev>/<attr>` nodes.
+pub trait SysfsBlockProvider: Send + Sync {
+    /// Sorted names of registered block devices under `/sys/block/`.
+    fn devices(&self) -> Vec<String>;
+
+    /// Sorted attribute names under `/sys/block/<dev>/`, or `None` if unknown.
+    fn attrs(&self, dev: &str) -> Option<Vec<String>>;
+
+    /// Looks up the attribute handler for `/sys/block/<dev>/<attr>`.
+    fn lookup_attr(&self, dev: &str, attr: &str) -> Option<Arc<dyn SysfsAttrOps>>;
+}
+
+struct EmptyBlockProvider;
+
+impl SysfsBlockProvider for EmptyBlockProvider {
+    fn devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn attrs(&self, _dev: &str) -> Option<Vec<String>> {
+        None
+    }
+
+    fn lookup_attr(&self, _dev: &str, _attr: &str) -> Option<Arc<dyn SysfsAttrOps>> {
+        None
+    }
+}
+
+struct SysfsAttrInode {
+    id: InodeId,
+    ops: Arc<dyn SysfsAttrOps>,
+}
+
+impl SysfsAttrInode {
+    fn new(id: InodeId, ops: Arc<dyn SysfsAttrOps>) -> Self {
+        Self { id, ops }
+    }
+}
+
+#[async_trait]
+impl Inode for SysfsAttrInode {
+    fn id(&self) -> InodeId {
+        self.id
+    }
+
+    async fn getattr(&self) -> Result<FileAttr> {
+        Ok(FileAttr {
+            id: self.id,
+            size: SYSFS_ATTR_SIZE,
+            file_type: FileType::File,
+            permissions: FilePermissions::from_bits_retain(self.ops.mode()),
+            ..FileAttr::default()
+        })
+    }
+
+    async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if (self.ops.mode() & 0o444) == 0 {
+            return Err(KernelError::Fs(FsError::PermissionDenied));
+        }
+        let data = self.ops.read()?;
+        let bytes = data.as_bytes();
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= bytes.len() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok(n)
+    }
+
+    async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        if offset != 0 {
+            return Err(KernelError::InvalidValue);
+        }
+        if (self.ops.mode() & 0o222) == 0 {
+            return Err(KernelError::Fs(FsError::ReadOnlyFilesystem));
+        }
+        let raw = core::str::from_utf8(buf).map_err(|_| KernelError::InvalidValue)?;
+        self.ops.write(raw)?;
+        Ok(buf.len())
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+struct BlockDeviceInode {
+    id: InodeId,
+    dev: String,
+    provider: Arc<dyn SysfsBlockProvider>,
+}
+
+impl BlockDeviceInode {
+    fn new(id: InodeId, dev: String, provider: Arc<dyn SysfsBlockProvider>) -> Self {
+        Self { id, dev, provider }
+    }
+}
+
+#[async_trait]
+impl Inode for BlockDeviceInode {
+    fn id(&self) -> InodeId {
+        self.id
+    }
+
+    async fn getattr(&self) -> Result<FileAttr> {
+        Ok(FileAttr {
+            id: self.id,
+            file_type: FileType::Directory,
+            permissions: FilePermissions::from_bits_retain(0o555),
+            ..FileAttr::default()
+        })
+    }
+
+    async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
+        let ops = self
+            .provider
+            .lookup_attr(&self.dev, name)
+            .ok_or(KernelError::Fs(FsError::NotFound))?;
+        let inode_id =
+            InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&["block", &self.dev, name]));
+        Ok(Arc::new(SysfsAttrInode::new(inode_id, ops)))
+    }
+
+    async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
+        let attrs = self.provider.attrs(&self.dev).unwrap_or_default();
+        let mut entries = Vec::with_capacity(attrs.len());
+        for name in attrs {
+            entries.push(Dirent {
+                id: InodeId::from_fsid_and_inodeid(
+                    SYSFS_ID,
+                    get_inode_id(&["block", &self.dev, &name]),
+                ),
+                name,
+                offset: (entries.len() + 1) as u64,
+                file_type: FileType::File,
+            });
+        }
+        Ok(Box::new(SimpleDirStream::new(entries, start_offset)))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+struct BlockInode {
+    id: InodeId,
+    provider: Arc<dyn SysfsBlockProvider>,
+}
+
+impl BlockInode {
+    fn new(id: InodeId, provider: Arc<dyn SysfsBlockProvider>) -> Self {
+        Self { id, provider }
+    }
+}
+
+#[async_trait]
+impl Inode for BlockInode {
+    fn id(&self) -> InodeId {
+        self.id
+    }
+
+    async fn getattr(&self) -> Result<FileAttr> {
+        Ok(FileAttr {
+            id: self.id,
+            file_type: FileType::Directory,
+            permissions: FilePermissions::from_bits_retain(0o555),
+            ..FileAttr::default()
+        })
+    }
+
+    async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
+        if self.provider.attrs(name).is_none() {
+            return Err(KernelError::Fs(FsError::NotFound));
+        }
+        let inode_id = InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&["block", name]));
+        Ok(Arc::new(BlockDeviceInode::new(
+            inode_id,
+            name.to_string(),
+            Arc::clone(&self.provider),
+        )))
+    }
+
+    async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
+        let devices = self.provider.devices();
+        let mut entries = Vec::with_capacity(devices.len());
+        for name in devices {
+            entries.push(Dirent {
+                id: InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&["block", &name])),
+                name,
+                offset: (entries.len() + 1) as u64,
+                file_type: FileType::Directory,
+            });
+        }
+        Ok(Box::new(SimpleDirStream::new(entries, start_offset)))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
 
 /// Deterministically generates a non-zero inode ID for `path_segments`.
 #[must_use]
@@ -149,14 +379,69 @@ static_dir! {
     "kernel",
 }
 
-static_dir! {
-    RootInode,
-    "",
-    "dev" => FileType::Directory, DevInode,
-    "devices" => FileType::Directory, DevicesInode,
-    "firmware" => FileType::Directory, FirmwareInode,
-    "fs" => FileType::Directory, FsInode,
-    "kernel" => FileType::Directory, KernelInode,
+struct RootInode {
+    id: InodeId,
+    attr: FileAttr,
+    block_provider: Arc<dyn SysfsBlockProvider>,
+}
+
+impl RootInode {
+    fn new(id: InodeId, block_provider: Arc<dyn SysfsBlockProvider>) -> Self {
+        Self {
+            id,
+            attr: FileAttr {
+                id,
+                file_type: FileType::Directory,
+                permissions: FilePermissions::from_bits_retain(0o555),
+                ..FileAttr::default()
+            },
+            block_provider,
+        }
+    }
+}
+
+#[async_trait]
+impl Inode for RootInode {
+    fn id(&self) -> InodeId {
+        self.id
+    }
+
+    async fn getattr(&self) -> Result<FileAttr> {
+        Ok(self.attr.clone())
+    }
+
+    async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
+        let inode_id = InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&["", name]));
+        match name {
+            "block" => Ok(Arc::new(BlockInode::new(
+                inode_id,
+                Arc::clone(&self.block_provider),
+            ))),
+            "dev" => Ok(Arc::new(DevInode::new(inode_id))),
+            "devices" => Ok(Arc::new(DevicesInode::new(inode_id))),
+            "firmware" => Ok(Arc::new(FirmwareInode::new(inode_id))),
+            "fs" => Ok(Arc::new(FsInode::new(inode_id))),
+            "kernel" => Ok(Arc::new(KernelInode::new(inode_id))),
+            _ => Err(KernelError::Fs(FsError::NotFound)),
+        }
+    }
+
+    async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
+        let mut entries = Vec::with_capacity(6);
+        for name in ["block", "dev", "devices", "firmware", "fs", "kernel"] {
+            entries.push(Dirent {
+                id: InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&["", name])),
+                name: name.to_string(),
+                offset: (entries.len() + 1) as u64,
+                file_type: FileType::Directory,
+            });
+        }
+        Ok(Box::new(SimpleDirStream::new(entries, start_offset)))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
 }
 
 /// Static virtual `sysfs` filesystem instance.
@@ -165,14 +450,20 @@ pub struct SysFs {
 }
 
 impl SysFs {
-    /// Creates a new [`SysFs`] rooted at the static directory hierarchy.
+    /// Creates a new [`SysFs`] with an empty `/sys/block/` directory.
     #[must_use]
     pub fn new() -> Arc<Self> {
+        Self::with_block_provider(Arc::new(EmptyBlockProvider))
+    }
+
+    /// Creates a new [`SysFs`] whose `/sys/block/` subtree is backed by `provider`.
+    #[must_use]
+    pub fn with_block_provider(provider: Arc<dyn SysfsBlockProvider>) -> Arc<Self> {
         Arc::new(Self {
-            root: Arc::new(RootInode::new(InodeId::from_fsid_and_inodeid(
-                SYSFS_ID,
-                get_inode_id(&[]),
-            ))),
+            root: Arc::new(RootInode::new(
+                InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&[])),
+                provider,
+            )),
         })
     }
 }
@@ -225,7 +516,7 @@ mod tests {
         }
         assert_eq!(
             names,
-            alloc::vec!["dev", "devices", "firmware", "fs", "kernel"]
+            alloc::vec!["block", "dev", "devices", "firmware", "fs", "kernel"]
         );
         assert_eq!(
             get_inode_id(&["dev", "char"]),
@@ -235,5 +526,143 @@ mod tests {
             get_inode_id(&["dev", "char"]),
             get_inode_id(&["dev", "block"])
         );
+    }
+
+    struct MockAttr {
+        mode: u16,
+        value: alloc::sync::Arc<std::sync::Mutex<String>>,
+    }
+
+    impl SysfsAttrOps for MockAttr {
+        fn mode(&self) -> u16 {
+            self.mode
+        }
+
+        fn read(&self) -> Result<String> {
+            Ok(self.value.lock().expect("lock").clone())
+        }
+
+        fn write(&self, raw: &str) -> Result<()> {
+            if raw.trim() == "bad" {
+                return Err(KernelError::InvalidValue);
+            }
+            *self.value.lock().expect("lock") = raw.to_string();
+            Ok(())
+        }
+    }
+
+    struct MockBlockProvider {
+        disksize: Arc<MockAttr>,
+        mm_stat: Arc<MockAttr>,
+        reset: Arc<MockAttr>,
+    }
+
+    impl SysfsBlockProvider for MockBlockProvider {
+        fn devices(&self) -> Vec<String> {
+            alloc::vec!["zram0".to_string()]
+        }
+
+        fn attrs(&self, dev: &str) -> Option<Vec<String>> {
+            (dev == "zram0").then(|| {
+                alloc::vec![
+                    "disksize".to_string(),
+                    "mm_stat".to_string(),
+                    "reset".to_string(),
+                ]
+            })
+        }
+
+        fn lookup_attr(&self, dev: &str, attr: &str) -> Option<Arc<dyn SysfsAttrOps>> {
+            if dev != "zram0" {
+                return None;
+            }
+            match attr {
+                "disksize" => Some(self.disksize.clone()),
+                "mm_stat" => Some(self.mm_stat.clone()),
+                "reset" => Some(self.reset.clone()),
+                _ => None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sysfs_block_zram0_lookup_read_write_and_mode_enforcement() {
+        let provider = Arc::new(MockBlockProvider {
+            disksize: Arc::new(MockAttr {
+                mode: 0o644,
+                value: Arc::new(std::sync::Mutex::new("16777216\n".to_string())),
+            }),
+            mm_stat: Arc::new(MockAttr {
+                mode: 0o444,
+                value: Arc::new(std::sync::Mutex::new(
+                    "0 0 0 4194304 0 0 0 0 0\n".to_string(),
+                )),
+            }),
+            reset: Arc::new(MockAttr {
+                mode: 0o200,
+                value: Arc::new(std::sync::Mutex::new(String::new())),
+            }),
+        });
+        let fs = SysFs::with_block_provider(provider);
+        let root = fs.root_inode().await.expect("root");
+        let block = root.lookup("block").await.expect("block");
+        let zram0 = block.lookup("zram0").await.expect("zram0");
+        assert!(block.lookup("missing").await.is_err());
+
+        let mut dir_names = Vec::new();
+        let mut ds = zram0.readdir(0).await.expect("readdir zram0");
+        while let Some(d) = ds.next_entry().await.expect("entry") {
+            dir_names.push(d.name);
+        }
+        assert_eq!(dir_names, alloc::vec!["disksize", "mm_stat", "reset"]);
+
+        // Read/write attribute round-trip, offset slice, EOF, invalid UTF-8, and error propagation.
+        let disksize = zram0.lookup("disksize").await.expect("disksize");
+        assert_eq!(
+            disksize.getattr().await.expect("attr").permissions.bits(),
+            0o644
+        );
+        let mut buf = [0u8; 64];
+        let n = disksize.read_at(0, &mut buf).await.expect("read");
+        assert_eq!(&buf[..n], b"16777216\n");
+        assert_eq!(disksize.read_at(n as u64, &mut buf).await, Ok(0));
+        assert_eq!(
+            disksize.write_at(1, b"4096").await,
+            Err(KernelError::InvalidValue)
+        );
+        assert_eq!(
+            disksize.write_at(0, &[0xFF]).await,
+            Err(KernelError::InvalidValue)
+        );
+        assert_eq!(
+            disksize.write_at(0, b"bad").await,
+            Err(KernelError::InvalidValue)
+        );
+        assert_eq!(disksize.write_at(0, b"65536\n").await, Ok(6));
+        let n2 = disksize.read_at(0, &mut buf).await.expect("read updated");
+        assert_eq!(&buf[..n2], b"65536\n");
+
+        // Read-only attribute refuses writes.
+        let mm_stat = zram0.lookup("mm_stat").await.expect("mm_stat");
+        assert_eq!(
+            mm_stat.getattr().await.expect("attr").permissions.bits(),
+            0o444
+        );
+        assert_eq!(
+            mm_stat.write_at(0, b"0").await,
+            Err(KernelError::Fs(FsError::ReadOnlyFilesystem))
+        );
+
+        // Write-only attribute refuses reads.
+        let reset = zram0.lookup("reset").await.expect("reset");
+        assert_eq!(
+            reset.getattr().await.expect("attr").permissions.bits(),
+            0o200
+        );
+        assert_eq!(
+            reset.read_at(0, &mut buf).await,
+            Err(KernelError::Fs(FsError::PermissionDenied))
+        );
+        assert_eq!(reset.write_at(0, b"1\n").await, Ok(2));
     }
 }
