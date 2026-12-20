@@ -9,7 +9,7 @@
 pub mod gpt;
 pub mod hmb;
 
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     mem::size_of,
     sync::atomic::{AtomicU64, Ordering, fence},
@@ -111,6 +111,7 @@ const _: () = {
 };
 
 static NVME_DEVICES: SpinLock<Vec<Arc<NvmeDevice>>> = SpinLock::new(Vec::new());
+static NVME_PARTITIONS: SpinLock<Vec<Arc<NvmePartitionHandle>>> = SpinLock::new(Vec::new());
 static NVME_MSI_HOOK_HITS: AtomicU64 = AtomicU64::new(0);
 
 fn on_nvme_msi(_vec: u8) {
@@ -759,6 +760,180 @@ impl BlockDevice for NvmeBlockHandle {
     }
 }
 
+/// Bounds-checked `BlockDevice` handle covering one validated GPT partition
+/// extent `[first_lba, last_lba]` on an [`NvmeDevice`].
+pub struct NvmePartitionHandle {
+    parent: Arc<NvmeDevice>,
+    dev_name: String,
+    first_lba: u64,
+    last_lba: u64,
+    lba_size: usize,
+    kind: gpt::PartitionKind,
+}
+
+impl NvmePartitionHandle {
+    /// Logical partition name (e.g. `"nvme0n1p2"`).
+    pub fn dev_name(&self) -> &str {
+        &self.dev_name
+    }
+
+    /// Decoded GPT partition type classification.
+    pub fn kind(&self) -> gpt::PartitionKind {
+        self.kind
+    }
+
+    /// Resolves a partition-relative I/O request to an absolute parent LBA.
+    fn resolve_abs_lba(&self, rel_lba: u64, byte_len: usize) -> Result<u64> {
+        gpt::resolve_partition_io(
+            self.first_lba,
+            self.last_lba,
+            rel_lba,
+            byte_len,
+            self.lba_size,
+        )
+        .map_err(|err| match err {
+            gpt::GptError::InvalidLbaSize { .. } => KernelError::InvalidValue,
+            _ => KernelError::Io(IoError::OutOfBounds),
+        })
+    }
+}
+
+#[async_trait]
+impl BlockDevice for NvmePartitionHandle {
+    async fn read(&self, block_id: u64, buf: &mut [u8]) -> Result<()> {
+        let abs_lba = self.resolve_abs_lba(block_id, buf.len())?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        self.parent.rw_blocks_sync(false, abs_lba, buf)
+    }
+
+    async fn write(&self, block_id: u64, buf: &[u8]) -> Result<()> {
+        let abs_lba = self.resolve_abs_lba(block_id, buf.len())?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = buf.to_vec();
+        self.parent.rw_blocks_sync(true, abs_lba, &mut scratch)
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.parent.sync().await
+    }
+
+    fn block_size(&self) -> usize {
+        self.lba_size
+    }
+
+    fn size_bytes(&self) -> Option<u64> {
+        self.last_lba
+            .checked_sub(self.first_lba)
+            .and_then(|diff| diff.checked_add(1))
+            .and_then(|count| count.checked_mul(self.lba_size as u64))
+    }
+}
+
+/// Boxed `BlockDevice` wrapper cloning a shared [`NvmePartitionHandle`].
+struct NvmePartitionRef(Arc<NvmePartitionHandle>);
+
+#[async_trait]
+impl BlockDevice for NvmePartitionRef {
+    async fn read(&self, block_id: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read(block_id, buf).await
+    }
+
+    async fn write(&self, block_id: u64, buf: &[u8]) -> Result<()> {
+        self.0.write(block_id, buf).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.0.sync().await
+    }
+
+    fn block_size(&self) -> usize {
+        self.0.block_size()
+    }
+
+    fn size_bytes(&self) -> Option<u64> {
+        self.0.size_bytes()
+    }
+}
+
+fn try_read_gpt_table(
+    nvme: &NvmeDevice,
+    header_lba: u64,
+    source: gpt::GptHeaderSource,
+) -> Option<gpt::GptTable> {
+    if header_lba >= nvme.num_lbas {
+        return None;
+    }
+    let lba_size = nvme.lba_size;
+    let mut hdr_buf = vec![0u8; lba_size];
+    nvme.rw_blocks_sync(false, header_lba, &mut hdr_buf).ok()?;
+    let hdr = gpt::parse_gpt_header(&hdr_buf, lba_size, source).ok()?;
+    let entry_count = usize::try_from(hdr.num_partition_entries).ok()?;
+    let entry_size = usize::try_from(hdr.size_of_partition_entry).ok()?;
+    let array_bytes = entry_count.checked_mul(entry_size)?;
+    if array_bytes == 0 || array_bytes > gpt::MAX_GPT_ARRAY_BYTES {
+        return None;
+    }
+    let array_lbas = array_bytes.div_ceil(lba_size);
+    let array_end = hdr.partition_entry_lba.checked_add(array_lbas as u64)?;
+    if array_end > nvme.num_lbas {
+        return None;
+    }
+    let read_bytes = array_lbas.checked_mul(lba_size)?;
+    let mut entries_buf = vec![0u8; read_bytes];
+    nvme.rw_blocks_sync(false, hdr.partition_entry_lba, &mut entries_buf)
+        .ok()?;
+    gpt::parse_gpt(&hdr_buf, &entries_buf, lba_size, source).ok()
+}
+
+fn probe_partitions_for(nvme: &Arc<NvmeDevice>) -> Vec<Arc<NvmePartitionHandle>> {
+    if nvme.lba_size < gpt::MIN_LBA_SIZE || !nvme.lba_size.is_power_of_two() || nvme.num_lbas < 3 {
+        return Vec::new();
+    }
+    let mut mbr = vec![0u8; nvme.lba_size];
+    if nvme.rw_blocks_sync(false, 0, &mut mbr).is_err() {
+        return Vec::new();
+    }
+    if gpt::validate_protective_mbr(&mbr).is_err() {
+        return Vec::new();
+    }
+    let Some(table) = try_read_gpt_table(nvme, 1, gpt::GptHeaderSource::Primary)
+        .or_else(|| try_read_gpt_table(nvme, nvme.num_lbas - 1, gpt::GptHeaderSource::Backup))
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for part in table.partitions {
+        if part.last_lba >= nvme.num_lbas || part.lba_count().is_none() {
+            continue;
+        }
+        let Some(part_num) = part.slot_index.checked_add(1) else {
+            continue;
+        };
+        let dev_name = format!("{}p{part_num}", nvme.dev_name);
+        let size_mib = part
+            .size_bytes(nvme.lba_size)
+            .map_or(0, |b| b / (1024 * 1024));
+        info!(
+            "nvme: partition {dev_name} (lba {}..={}, {size_mib} MiB, kind={:?})",
+            part.first_lba, part.last_lba, part.kind
+        );
+        out.push(Arc::new(NvmePartitionHandle {
+            parent: Arc::clone(nvme),
+            dev_name,
+            first_lba: part.first_lba,
+            last_lba: part.last_lba,
+            lba_size: nvme.lba_size,
+            kind: part.kind,
+        }));
+    }
+    out
+}
+
 /// Returns the first attached NVMe namespace as a boxed VFS `BlockDevice`.
 pub fn primary_nvme_block_device() -> Option<Box<dyn BlockDevice>> {
     primary_nvme_device().map(|dev| Box::new(NvmeBlockHandle(dev)) as Box<dyn BlockDevice>)
@@ -775,9 +950,25 @@ pub fn nvme_device_by_name(name: &str) -> Option<Arc<NvmeDevice>> {
         .cloned()
 }
 
-/// Looks up an attached NVMe namespace by name as a boxed VFS `BlockDevice`.
+/// Looks up a discovered GPT partition on an attached NVMe namespace by name
+/// (e.g. `"nvme0n1p2"` or `"/dev/nvme0n1p2"`).
+pub fn nvme_partition_by_name(name: &str) -> Option<Arc<NvmePartitionHandle>> {
+    let short = name.strip_prefix("/dev/").unwrap_or(name);
+    NVME_PARTITIONS
+        .lock_save_irq()
+        .iter()
+        .find(|part| part.dev_name == short)
+        .cloned()
+}
+
+/// Looks up an attached NVMe namespace or GPT partition by name as a boxed
+/// VFS `BlockDevice`.
 pub fn nvme_block_device_by_name(name: &str) -> Option<Box<dyn BlockDevice>> {
-    nvme_device_by_name(name).map(|dev| Box::new(NvmeBlockHandle(dev)) as Box<dyn BlockDevice>)
+    if let Some(dev) = nvme_device_by_name(name) {
+        return Some(Box::new(NvmeBlockHandle(dev)) as Box<dyn BlockDevice>);
+    }
+    nvme_partition_by_name(name)
+        .map(|part| Box::new(NvmePartitionRef(part)) as Box<dyn BlockDevice>)
 }
 
 /// Returns the logical names of all attached NVMe namespaces in probe order.
@@ -789,19 +980,35 @@ pub fn nvme_device_names() -> Vec<String> {
         .collect()
 }
 
+/// Returns the logical names of all discovered NVMe GPT partitions in probe order.
+pub fn nvme_partition_names() -> Vec<String> {
+    NVME_PARTITIONS
+        .lock_save_irq()
+        .iter()
+        .map(|part| part.dev_name.clone())
+        .collect()
+}
+
 /// Returns the number of attached NVMe controllers in the registry.
 pub fn nvme_device_count() -> usize {
     NVME_DEVICES.lock_save_irq().len()
 }
 
-/// Probes all discovered PCIe devices for NVM Express controllers (`01:08:02`)
-/// and attaches each namespace 1 as `nvme0n1`, `nvme1n1`, `nvme2n1`, `nvme3n1`, ...
+/// Probes all discovered PCIe devices for NVM Express controllers (`01:08:02`),
+/// attaches each namespace 1 as `nvme0n1`, `nvme1n1`, ..., and registers any
+/// validated GPT partitions as `nvme0n1p1`, `nvme0n1p2`, ...
 pub fn probe_pci_nvme() {
     for dev in pci::devices() {
         if dev.class_code == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02 {
             let next_idx = NVME_DEVICES.lock_save_irq().len();
             match NvmeDevice::attach_pci(&dev, next_idx) {
-                Ok(nvme) => NVME_DEVICES.lock_save_irq().push(nvme),
+                Ok(nvme) => {
+                    let parts = probe_partitions_for(&nvme);
+                    NVME_DEVICES.lock_save_irq().push(nvme);
+                    if !parts.is_empty() {
+                        NVME_PARTITIONS.lock_save_irq().extend(parts);
+                    }
+                }
                 Err(e) => warn!(
                     "nvme: failed to attach {:02x}:{:02x}.{}: {e}",
                     dev.bdf.bus, dev.bdf.device, dev.bdf.function

@@ -266,7 +266,10 @@ async fn mount_first_zfs_block_device(
         }
         scan_idx += 1;
     }
-    for nvme_name in drivers::nvme::nvme_device_names() {
+    for nvme_name in drivers::nvme::nvme_partition_names()
+        .into_iter()
+        .chain(drivers::nvme::nvme_device_names())
+    {
         if skip_nvme_name == Some(nvme_name.as_str()) {
             continue;
         }
@@ -354,7 +357,10 @@ async fn launch_x86_64_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             }
         }
         if root_disk.is_none() {
-            for nvme_name in drivers::nvme::nvme_device_names() {
+            for nvme_name in drivers::nvme::nvme_partition_names()
+                .into_iter()
+                .chain(drivers::nvme::nvme_device_names())
+            {
                 let Some(blk_dev) = drivers::nvme::nvme_block_device_by_name(&nvme_name) else {
                     continue;
                 };

@@ -32,7 +32,7 @@
 #       [--pool-img <path> --key-file <path> --dataset <rpool/root>] \
 #       [--unenc-img <path> --unenc-dataset <pool/ds>] \
 #       [--tpm-handle <0x81000001>] \
-#       [--bus <virtio|nvme>] \
+#       [--bus <virtio|nvme>] [--gpt] \
 #       [--timeout <sec>] [--accel <auto|kvm|tcg>]
 set -euo pipefail
 
@@ -45,6 +45,7 @@ UNENC_IMG=""
 UNENC_DATASET=""
 TPM_HANDLE="0x81000001"
 POOL_BUS="virtio"
+GPT_MODE=0
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-60}"
 QEMU_ACCEL="${QEMU_ACCEL:-auto}"
 
@@ -59,6 +60,7 @@ while [ "$#" -gt 0 ]; do
         --unenc-dataset) UNENC_DATASET="$2"; shift 2 ;;
         --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
         --bus) POOL_BUS="$2"; shift 2 ;;
+        --gpt) GPT_MODE=1; shift ;;
         --timeout) QEMU_TIMEOUT="$2"; shift 2 ;;
         --accel) QEMU_ACCEL="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -457,12 +459,48 @@ write_sprout_toml "${WORK_DIR}/verify.toml" "${DATASET}" "verify"
 build_esp_image "${WORK_DIR}/esp-write.img" "${WORK_DIR}/write.toml"
 build_esp_image "${WORK_DIR}/esp-verify.img" "${WORK_DIR}/verify.toml"
 
+# Optionally wrap the raw pool image inside a GPT disk (`p1`: dummy 8 MiB ESP,
+# `p2`: encrypted ZFS pool) matching Cyrene's partitioned NVMe layout.
+GPT_P2_START_MIB=9
+GPT_POOL_MIB=0
+wrap_pool_in_gpt() {
+    local raw_pool="$1"
+    local out_gpt="$2"
+    local pool_bytes pool_mib total_mib end_mib esp_part
+    pool_bytes="$(wc -c <"${raw_pool}" | tr -d '[:space:]')"
+    pool_mib="$(( (pool_bytes + 1048575) / 1048576 ))"
+    GPT_POOL_MIB="${pool_mib}"
+    end_mib="$(( GPT_P2_START_MIB + pool_mib ))"
+    total_mib="$(( end_mib + 4 ))"
+    esp_part="${out_gpt}.esp"
+    rm -f "${out_gpt}" "${esp_part}"
+    truncate -s "${total_mib}M" "${out_gpt}"
+    "${PARTED_BIN}" --script "${out_gpt}" mklabel gpt >/dev/null 2>&1
+    "${PARTED_BIN}" --script "${out_gpt}" mkpart ESP fat32 1MiB "${GPT_P2_START_MIB}MiB" >/dev/null 2>&1
+    "${PARTED_BIN}" --script "${out_gpt}" set 1 esp on >/dev/null 2>&1
+    "${PARTED_BIN}" --script "${out_gpt}" mkpart zfs "${GPT_P2_START_MIB}MiB" "${end_mib}MiB" >/dev/null 2>&1
+    truncate -s 8M "${esp_part}"
+    "${MKFS_VFAT_BIN}" -F 32 -n DUMMY "${esp_part}" >/dev/null
+    dd if="${esp_part}" of="${out_gpt}" bs=1M seek=1 conv=notrunc status=none
+    dd if="${raw_pool}" of="${out_gpt}" bs=1M seek="${GPT_P2_START_MIB}" conv=notrunc status=none
+    rm -f "${esp_part}"
+}
+
+if [ "${GPT_MODE}" -eq 1 ]; then
+    mv "${WORK_DIR}/rpool.img" "${WORK_DIR}/rpool.raw.img"
+    wrap_pool_in_gpt "${WORK_DIR}/rpool.raw.img" "${WORK_DIR}/rpool.img"
+    rm -f "${WORK_DIR}/rpool.raw.img"
+fi
+
 sha_before="$(sha256sum "${WORK_DIR}/rpool.img" | awk '{print $1}')"
 
 echo "[case 1] positive encrypted rpool/root RW boot + write + fsync"
 run_vm_case "pos-write" "${WORK_DIR}/esp-write.img" "${WORK_DIR}/tpm-good" "${WORK_DIR}/rpool.img" "CURIE_FC_EXIT="
 assert_grep '\[moss-uefi\] TPM2 unseal OK' "${SERIAL_LOG}" "moss-uefi TPM2 unseal"
 assert_grep "zfs: mounted encrypted root dataset \"${DATASET}\".*mode=rw, encryption=aes-gcm" "${SERIAL_LOG}" "encrypted RW root mount"
+if [ "${GPT_MODE}" -eq 1 ] && [ "${POOL_BUS}" = "nvme" ]; then
+    assert_grep "from NVMe device nvme0n1p2" "${SERIAL_LOG}" "mounted from GPT partition nvme0n1p2"
+fi
 assert_grep "RPOOL_WRITE_OK" "${SERIAL_LOG}" "write+fsync to encrypted root"
 assert_grep "CURIE_FC_EXIT=0" "${SERIAL_LOG}" "clean exit after write"
 sha_after="$(sha256sum "${WORK_DIR}/rpool.img" | awk '{print $1}')"
@@ -514,9 +552,13 @@ fi
 if command -v zdb >/dev/null 2>&1; then
     POOL_NAME="${DATASET%%/*}"
     echo "[case 6] OpenZFS zdb -e -bbcc and zdb -e -d on mutated image"
-    cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/${POOL_NAME}.img"
     mkdir -p "${WORK_DIR}/zdb-dir"
-    mv "${WORK_DIR}/${POOL_NAME}.img" "${WORK_DIR}/zdb-dir/${POOL_NAME}.img"
+    if [ "${GPT_MODE}" -eq 1 ]; then
+        dd if="${WORK_DIR}/rpool.img" of="${WORK_DIR}/zdb-dir/${POOL_NAME}.img" \
+            bs=1M skip="${GPT_P2_START_MIB}" count="${GPT_POOL_MIB}" status=none
+    else
+        cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/zdb-dir/${POOL_NAME}.img"
+    fi
     zdb -e -bbcc -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
     zdb -e -d -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
     echo "  PASS: zdb -e -bbcc and zdb -e -d exited 0"
@@ -535,4 +577,4 @@ if [ "$(id -u)" -eq 0 ] && command -v zpool >/dev/null 2>&1 && command -v zfs >/
     echo "  PASS: host zfs load-key readback verified"
 fi
 
-echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED (bus=${POOL_BUS})"
+echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED (bus=${POOL_BUS}, gpt=${GPT_MODE})"

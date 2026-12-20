@@ -42,6 +42,9 @@ pub const GPT_HEADER_MIN_SIZE: usize = 92;
 /// Minimum GPT partition entry size in bytes (UEFI 2.10 Table 5.6).
 pub const GPT_ENTRY_MIN_SIZE: usize = 128;
 
+/// Maximum GPT partition entry array byte size allocated during live disk probing.
+pub const MAX_GPT_ARRAY_BYTES: usize = 1024 * 1024;
+
 /// Zero GUID indicating an unused GPT partition entry.
 pub const GUID_UNUSED: [u8; 16] = [0u8; 16];
 
@@ -480,6 +483,37 @@ pub fn slice_bytes<'a>(
     let end_usize = usize::try_from(abs_end).map_err(|_| GptError::Overflow)?;
     disk.get(start_usize..end_usize)
         .ok_or(GptError::SliceOutOfBounds)
+}
+
+/// Resolves a block-device I/O request `(rel_lba, byte_len)` within a
+/// validated GPT partition extent `[first_lba, last_lba]`.
+///
+/// Enforces power-of-two `lba_size >= MIN_LBA_SIZE`, sector-aligned `byte_len`,
+/// non-inverted partition bounds, and overflow-free containment, returning the
+/// absolute disk LBA to pass to the parent namespace driver.
+pub fn resolve_partition_io(
+    first_lba: u64,
+    last_lba: u64,
+    rel_lba: u64,
+    byte_len: usize,
+    lba_size: usize,
+) -> Result<u64, GptError> {
+    if lba_size < MIN_LBA_SIZE || !lba_size.is_power_of_two() {
+        return Err(GptError::InvalidLbaSize { lba_size });
+    }
+    if !byte_len.is_multiple_of(lba_size) {
+        return Err(GptError::SliceOutOfBounds);
+    }
+    let total_lbas = last_lba
+        .checked_sub(first_lba)
+        .and_then(|diff| diff.checked_add(1))
+        .ok_or(GptError::Overflow)?;
+    let block_count = (byte_len / lba_size) as u64;
+    let rel_end = rel_lba.checked_add(block_count).ok_or(GptError::Overflow)?;
+    if rel_end > total_lbas {
+        return Err(GptError::SliceOutOfBounds);
+    }
+    first_lba.checked_add(rel_lba).ok_or(GptError::Overflow)
 }
 
 /// Parses and validates a single GPT header (without reading the entry array).
@@ -1100,6 +1134,33 @@ mod tests {
         assert_eq!(
             table.slice_partition_bytes(&disk, 0, 7 * 512, 1),
             Err(GptError::SliceOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn resolve_partition_io_enforces_bounds_alignment_and_no_overflow() {
+        assert_eq!(resolve_partition_io(2048, 4095, 0, 512, 512), Ok(2048));
+        assert_eq!(resolve_partition_io(2048, 4095, 2047, 512, 512), Ok(4095));
+        assert_eq!(resolve_partition_io(2048, 4095, 2048, 0, 512), Ok(4096));
+        assert_eq!(
+            resolve_partition_io(2048, 4095, 2047, 1024, 512),
+            Err(GptError::SliceOutOfBounds)
+        );
+        assert_eq!(
+            resolve_partition_io(2048, 4095, u64::MAX, 512, 512),
+            Err(GptError::Overflow)
+        );
+        assert_eq!(
+            resolve_partition_io(4096, 2048, 0, 512, 512),
+            Err(GptError::Overflow)
+        );
+        assert_eq!(
+            resolve_partition_io(2048, 4095, 0, 513, 512),
+            Err(GptError::SliceOutOfBounds)
+        );
+        assert_eq!(
+            resolve_partition_io(2048, 4095, 0, 512, 500),
+            Err(GptError::InvalidLbaSize { lba_size: 500 })
         );
     }
 }
