@@ -1,5 +1,10 @@
-//! x86_64 SMP topology discovery via ACPI MADT (`APIC`) with Intel MP
-//! Specification (`_MP_` / `PCMP`) fallback for Firecracker microVMs.
+//! x86_64 SMP topology and platform table discovery via ACPI (`MADT`, `MCFG`,
+//! `FADT`, `IVRS`, `DMAR`) with Intel MP Specification (`_MP_` / `PCMP`)
+//! fallback for Firecracker microVMs.
+//!
+//! All header validation, checksum verification, and record parsing are
+//! delegated to the pure-safe `#![forbid(unsafe_code)]` [`moss_fw_tables`]
+//! crate. Volatile physical-memory reads are isolated behind [`EarlyPhysMem`].
 
 use core::{
     cell::SyncUnsafeCell,
@@ -9,6 +14,19 @@ use core::{
 
 use super::{cpu_ops, percpu::MAX_CPUS};
 use libkernel::pci::EcamSegment;
+use moss_fw_tables::{
+    TableCursor,
+    acpi::{
+        ChecksumAcc, FADT_RESET_MIN_LEN, MADT_HEADER_LEN, MCFG_ENTRY_LEN, MCFG_HEADER_LEN,
+        RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_MIN_LEN, Rsdp, SDT_HEADER_LEN, parse_fadt_fields,
+        parse_madt_header_fields, parse_madt_record, parse_mcfg_entry, parse_rsdp_v1,
+        parse_rsdp_v2_fields, parse_sdt_header,
+    },
+    mp::{
+        MP_FP_SIGNATURE, MpEntry, PCMP_HEADER_LEN, PCMP_SIGNATURE, parse_mp_config_header,
+        parse_mp_entry, parse_mp_floating_ptr,
+    },
+};
 
 /// Maximum number of PCIe ECAM allocation segments tracked from ACPI `MCFG`.
 pub const MAX_ECAM_SEGMENTS: usize = 4;
@@ -187,158 +205,185 @@ fn range_in_early_identity(pa: usize, len: usize) -> bool {
             .is_some_and(|end| end <= EARLY_IDENTITY_LIMIT)
 }
 
-#[inline]
-unsafe fn read_u8(pa: usize) -> u8 {
-    unsafe { ptr::with_exposed_provenance::<u8>(pa).read_volatile() }
-}
+/// Scoped capability token for volatile reads from the early bootstrap
+/// identity-mapped physical window (`(0, EARLY_IDENTITY_LIMIT]`).
+struct EarlyPhysMem;
 
-#[inline]
-unsafe fn read_u16_le(pa: usize) -> u16 {
-    let mut buf = [0u8; 2];
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = unsafe { read_u8(pa + i) };
+impl EarlyPhysMem {
+    /// Creates a token authorizing reads from early identity-mapped firmware memory.
+    ///
+    /// # Safety
+    /// Must only be constructed during single-core BSP early boot while
+    /// `[0, EARLY_IDENTITY_LIMIT)` is identity-mapped.
+    unsafe fn early_identity() -> Self {
+        Self
     }
-    u16::from_le_bytes(buf)
-}
 
-#[inline]
-unsafe fn read_u32_le(pa: usize) -> u32 {
-    let mut buf = [0u8; 4];
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = unsafe { read_u8(pa + i) };
-    }
-    u32::from_le_bytes(buf)
-}
-
-#[inline]
-unsafe fn read_u64_le(pa: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = unsafe { read_u8(pa + i) };
-    }
-    u64::from_le_bytes(buf)
-}
-
-unsafe fn matches_sig(pa: usize, sig: &[u8]) -> bool {
-    if !range_in_early_identity(pa, sig.len()) {
-        return false;
-    }
-    for (i, &expected) in sig.iter().enumerate() {
-        if unsafe { read_u8(pa + i) } != expected {
+    /// Copies `dst.len()` volatile bytes from physical address `pa` into `dst`.
+    ///
+    /// Returns `false` if `[pa, pa + dst.len())` falls outside `(0, EARLY_IDENTITY_LIMIT]`.
+    fn read_phys_bytes(&self, pa: usize, dst: &mut [u8]) -> bool {
+        if !range_in_early_identity(pa, dst.len()) {
             return false;
         }
-    }
-    true
-}
-
-unsafe fn checksum_ok(pa: usize, len: usize) -> bool {
-    if !range_in_early_identity(pa, len) {
-        return false;
-    }
-    let mut sum = 0u8;
-    for i in 0..len {
-        sum = sum.wrapping_add(unsafe { read_u8(pa + i) });
-    }
-    sum == 0
-}
-
-unsafe fn ebda_base() -> Option<usize> {
-    let seg = unsafe { read_u16_le(0x040E) } as usize;
-    let pa = seg << 4;
-    if (0x0008_0000..0x000A_0000).contains(&pa) {
-        Some(pa)
-    } else {
-        None
-    }
-}
-
-/// Validates an ACPI RSDP at `pa` and returns `(revision, rsdt_pa, xsdt_pa)`.
-unsafe fn validate_rsdp(pa: usize) -> Option<(u8, u32, u64)> {
-    if !unsafe { matches_sig(pa, b"RSD PTR ") } {
-        return None;
-    }
-    if !unsafe { checksum_ok(pa, 20) } {
-        return None;
-    }
-    let revision = unsafe { read_u8(pa + 15) };
-    let rsdt_pa = unsafe { read_u32_le(pa + 16) };
-    if revision >= 2 {
-        let len = unsafe { read_u32_le(pa + 20) } as usize;
-        if len < 36 || !unsafe { checksum_ok(pa, len) } {
-            return None;
+        let src = ptr::with_exposed_provenance::<u8>(pa);
+        for (i, slot) in dst.iter_mut().enumerate() {
+            // SAFETY: `EarlyPhysMem` guarantees `[0, EARLY_IDENTITY_LIMIT)` is
+            // identity-mapped during early boot, and `range_in_early_identity`
+            // bounds `pa + i < EARLY_IDENTITY_LIMIT` without overflow.
+            *slot = unsafe { src.add(i).read_volatile() };
         }
-        let xsdt_pa = unsafe { read_u64_le(pa + 24) };
-        Some((revision, rsdt_pa, xsdt_pa))
-    } else {
-        Some((revision, rsdt_pa, 0))
+        true
+    }
+
+    fn matches_sig(&self, pa: usize, sig: &[u8]) -> bool {
+        let mut buf = [0u8; 8];
+        let Some(dst) = buf.get_mut(..sig.len()) else {
+            return false;
+        };
+        self.read_phys_bytes(pa, dst) && dst == sig
+    }
+
+    fn checksum_ok(&self, pa: usize, len: usize) -> bool {
+        if !range_in_early_identity(pa, len) {
+            return false;
+        }
+        let mut acc = ChecksumAcc::new();
+        let mut chunk = [0u8; 128];
+        let mut off = 0usize;
+        while off < len {
+            let n = (len - off).min(chunk.len());
+            if !self.read_phys_bytes(pa + off, &mut chunk[..n]) {
+                return false;
+            }
+            acc.update(&chunk[..n]);
+            off += n;
+        }
+        acc.is_valid()
+    }
+
+    fn read_u16_le(&self, pa: usize) -> Option<u16> {
+        let mut buf = [0u8; 2];
+        self.read_phys_bytes(pa, &mut buf).then_some(())?;
+        TableCursor::new(&buf).read_u16_le().ok()
+    }
+
+    fn read_u32_le(&self, pa: usize) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        self.read_phys_bytes(pa, &mut buf).then_some(())?;
+        TableCursor::new(&buf).read_u32_le().ok()
+    }
+
+    fn read_u64_le(&self, pa: usize) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        self.read_phys_bytes(pa, &mut buf).then_some(())?;
+        TableCursor::new(&buf).read_u64_le().ok()
     }
 }
 
-unsafe fn find_rsdp(rsdp_hint: usize) -> Option<(u8, u32, u64)> {
+fn ebda_base(mem: &EarlyPhysMem) -> Option<usize> {
+    let seg = mem.read_u16_le(0x040E)? as usize;
+    let pa = seg << 4;
+    (0x0008_0000..0x000A_0000).contains(&pa).then_some(pa)
+}
+
+fn validate_rsdp(mem: &EarlyPhysMem, pa: usize) -> Option<Rsdp> {
+    if !mem.matches_sig(pa, RSDP_SIGNATURE) {
+        return None;
+    }
+    let mut v1_buf = [0u8; RSDP_V1_LEN];
+    if !mem.read_phys_bytes(pa, &mut v1_buf) {
+        return None;
+    }
+    let rsdp = parse_rsdp_v1(&v1_buf).ok()?;
+    if rsdp.revision < 2 {
+        return Some(rsdp);
+    }
+    let mut v2_buf = [0u8; RSDP_V2_MIN_LEN];
+    if !mem.read_phys_bytes(pa, &mut v2_buf) {
+        return None;
+    }
+    let declared_len = TableCursor::new(&v2_buf[RSDP_V1_LEN..])
+        .read_u32_le()
+        .ok()? as usize;
+    if declared_len < RSDP_V2_MIN_LEN || !mem.checksum_ok(pa, declared_len) {
+        return None;
+    }
+    parse_rsdp_v2_fields(&v2_buf, true).ok()
+}
+
+fn find_rsdp(mem: &EarlyPhysMem, rsdp_hint: usize) -> Option<Rsdp> {
     if rsdp_hint != 0
-        && let Some(r) = unsafe { validate_rsdp(rsdp_hint) }
+        && let Some(r) = validate_rsdp(mem, rsdp_hint)
     {
         return Some(r);
     }
-
-    if let Some(ebda) = unsafe { ebda_base() } {
+    if let Some(ebda) = ebda_base(mem) {
         for off in (0..1024).step_by(16) {
-            if let Some(r) = unsafe { validate_rsdp(ebda + off) } {
+            if let Some(r) = validate_rsdp(mem, ebda + off) {
                 return Some(r);
             }
         }
     }
-
     for pa in (0x000E_0000..0x0010_0000).step_by(16) {
-        if let Some(r) = unsafe { validate_rsdp(pa) } {
+        if let Some(r) = validate_rsdp(mem, pa) {
             return Some(r);
         }
     }
-
     None
 }
 
-unsafe fn find_acpi_table(
+fn validate_acpi_table(
+    mem: &EarlyPhysMem,
+    pa: usize,
+    expected_sig: &[u8; 4],
+    min_len: usize,
+) -> Option<usize> {
+    let mut hdr_buf = [0u8; SDT_HEADER_LEN];
+    if !mem.read_phys_bytes(pa, &mut hdr_buf) {
+        return None;
+    }
+    let hdr = parse_sdt_header(&hdr_buf).ok()?;
+    let len = hdr.length as usize;
+    if &hdr.signature != expected_sig || len < min_len || !mem.checksum_ok(pa, len) {
+        return None;
+    }
+    Some(len)
+}
+
+fn find_acpi_table(
+    mem: &EarlyPhysMem,
     rsdp_hint: usize,
     sig: &[u8; 4],
     min_len: usize,
 ) -> Option<(usize, usize)> {
-    let (revision, rsdt_pa, xsdt_pa) = unsafe { find_rsdp(rsdp_hint)? };
+    let rsdp = find_rsdp(mem, rsdp_hint)?;
 
     // Prefer XSDT when ACPI 2.0+ provides a valid address within early identity memory.
-    if revision >= 2 && xsdt_pa != 0 && xsdt_pa < EARLY_IDENTITY_LIMIT as u64 {
-        let xsdt = xsdt_pa as usize;
-        if unsafe { matches_sig(xsdt, b"XSDT") } {
-            let len = unsafe { read_u32_le(xsdt + 4) } as usize;
-            if len >= 36 && unsafe { checksum_ok(xsdt, len) } {
-                let entries = (len - 36) / 8;
-                for i in 0..entries {
-                    let sdt_pa = unsafe { read_u64_le(xsdt + 36 + i * 8) } as usize;
-                    if unsafe { matches_sig(sdt_pa, sig) } {
-                        let sdt_len = unsafe { read_u32_le(sdt_pa + 4) } as usize;
-                        if sdt_len >= min_len && unsafe { checksum_ok(sdt_pa, sdt_len) } {
-                            return Some((sdt_pa, sdt_len));
-                        }
-                    }
+    if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 && rsdp.xsdt_addr < EARLY_IDENTITY_LIMIT as u64 {
+        let xsdt = rsdp.xsdt_addr as usize;
+        if let Some(len) = validate_acpi_table(mem, xsdt, b"XSDT", SDT_HEADER_LEN) {
+            let entries = (len - SDT_HEADER_LEN) / 8;
+            for i in 0..entries {
+                if let Some(sdt_pa) = mem.read_u64_le(xsdt + SDT_HEADER_LEN + i * 8)
+                    && let Ok(sdt_pa) = usize::try_from(sdt_pa)
+                    && let Some(sdt_len) = validate_acpi_table(mem, sdt_pa, sig, min_len)
+                {
+                    return Some((sdt_pa, sdt_len));
                 }
             }
         }
     }
 
-    if rsdt_pa != 0 && (rsdt_pa as usize) < EARLY_IDENTITY_LIMIT {
-        let rsdt = rsdt_pa as usize;
-        if unsafe { matches_sig(rsdt, b"RSDT") } {
-            let len = unsafe { read_u32_le(rsdt + 4) } as usize;
-            if len >= 36 && unsafe { checksum_ok(rsdt, len) } {
-                let entries = (len - 36) / 4;
-                for i in 0..entries {
-                    let sdt_pa = unsafe { read_u32_le(rsdt + 36 + i * 4) } as usize;
-                    if unsafe { matches_sig(sdt_pa, sig) } {
-                        let sdt_len = unsafe { read_u32_le(sdt_pa + 4) } as usize;
-                        if sdt_len >= min_len && unsafe { checksum_ok(sdt_pa, sdt_len) } {
-                            return Some((sdt_pa, sdt_len));
-                        }
-                    }
+    if rsdp.rsdt_addr != 0 && (rsdp.rsdt_addr as usize) < EARLY_IDENTITY_LIMIT {
+        let rsdt = rsdp.rsdt_addr as usize;
+        if let Some(len) = validate_acpi_table(mem, rsdt, b"RSDT", SDT_HEADER_LEN) {
+            let entries = (len - SDT_HEADER_LEN) / 4;
+            for i in 0..entries {
+                if let Some(sdt_pa) = mem.read_u32_le(rsdt + SDT_HEADER_LEN + i * 4)
+                    && let Some(sdt_len) = validate_acpi_table(mem, sdt_pa as usize, sig, min_len)
+                {
+                    return Some((sdt_pa as usize, sdt_len));
                 }
             }
         }
@@ -347,117 +392,130 @@ unsafe fn find_acpi_table(
     None
 }
 
-unsafe fn find_madt(rsdp_hint: usize) -> Option<usize> {
-    unsafe { find_acpi_table(rsdp_hint, b"APIC", 44).map(|(pa, _)| pa) }
-}
-
-unsafe fn discover_platform_tables(rsdp_hint: usize) -> AcpiTables {
+fn discover_platform_tables(mem: &EarlyPhysMem, rsdp_hint: usize) -> (AcpiTables, usize) {
     let mut out = AcpiTables::empty();
+    let mut ivrs_copied_len = 0usize;
 
     // Parse PCIe MCFG (36B ACPI header + 8B reserved + N * 16B allocation entries).
-    if let Some((mcfg_pa, mcfg_len)) = unsafe { find_acpi_table(rsdp_hint, b"MCFG", 44) } {
-        let mut off = 44usize;
-        while off + 16 <= mcfg_len && out.ecam_count < MAX_ECAM_SEGMENTS {
-            let base_phys = unsafe { read_u64_le(mcfg_pa + off) };
-            let segment = unsafe { read_u16_le(mcfg_pa + off + 8) };
-            let start_bus = unsafe { read_u8(mcfg_pa + off + 10) };
-            let end_bus = unsafe { read_u8(mcfg_pa + off + 11) };
-            if base_phys != 0 && start_bus <= end_bus {
+    if let Some((mcfg_pa, mcfg_len)) = find_acpi_table(mem, rsdp_hint, b"MCFG", MCFG_HEADER_LEN) {
+        let mut off = MCFG_HEADER_LEN;
+        let mut entry_buf = [0u8; MCFG_ENTRY_LEN];
+        while off.saturating_add(MCFG_ENTRY_LEN) <= mcfg_len && out.ecam_count < MAX_ECAM_SEGMENTS {
+            if !mem.read_phys_bytes(mcfg_pa + off, &mut entry_buf) {
+                break;
+            }
+            if let Ok(entry) = parse_mcfg_entry(&entry_buf)
+                && entry.base_phys != 0
+                && entry.start_bus <= entry.end_bus
+            {
                 out.ecam_segments[out.ecam_count] = EcamSegment {
-                    base_phys,
-                    segment,
-                    start_bus,
-                    end_bus,
+                    base_phys: entry.base_phys,
+                    segment: entry.segment,
+                    start_bus: entry.start_bus,
+                    end_bus: entry.end_bus,
                 };
                 out.ecam_count += 1;
             }
-            off += 16;
+            off += MCFG_ENTRY_LEN;
         }
     }
 
     // Parse FADT (`FACP`) for PM timer port, flags, and ACPI reset register.
-    if let Some((fadt_pa, fadt_len)) = unsafe { find_acpi_table(rsdp_hint, b"FACP", 116) } {
-        out.fadt.present = true;
-        out.fadt.pm_timer_blk = unsafe { read_u32_le(fadt_pa + 76) };
-        out.fadt.flags = unsafe { read_u32_le(fadt_pa + 112) };
-        if fadt_len >= 129 {
-            out.fadt.reset_reg_space = unsafe { read_u8(fadt_pa + 116) };
-            out.fadt.reset_reg_addr = unsafe { read_u64_le(fadt_pa + 120) };
-            out.fadt.reset_value = unsafe { read_u8(fadt_pa + 128) };
+    if let Some((fadt_pa, fadt_len)) = find_acpi_table(mem, rsdp_hint, b"FACP", 116) {
+        let read_len = fadt_len.min(FADT_RESET_MIN_LEN);
+        let mut fadt_buf = [0u8; FADT_RESET_MIN_LEN];
+        if mem.read_phys_bytes(fadt_pa, &mut fadt_buf[..read_len])
+            && let Ok(fadt) = parse_fadt_fields(&fadt_buf[..read_len])
+        {
+            out.fadt.present = true;
+            out.fadt.pm_timer_blk = fadt.pm_timer_blk;
+            out.fadt.flags = fadt.flags;
+            if fadt.has_reset_reg {
+                out.fadt.reset_reg_space = fadt.reset_reg_space;
+                out.fadt.reset_reg_addr = fadt.reset_reg_addr;
+                out.fadt.reset_value = fadt.reset_value;
+            }
         }
     }
 
     // Record AMD-Vi `IVRS` and Intel VT-d `DMAR` table locations for IOMMU bringup,
     // and snapshot raw `IVRS` bytes while the early identity map is still active.
-    if let Some((ivrs_pa, ivrs_len)) = unsafe { find_acpi_table(rsdp_hint, b"IVRS", 48) } {
+    if let Some((ivrs_pa, ivrs_len)) = find_acpi_table(mem, rsdp_hint, b"IVRS", 48) {
         out.ivrs = Some(AcpiTableSpan {
             phys_addr: ivrs_pa as u64,
             length: ivrs_len as u32,
         });
-        if ivrs_len <= MAX_IVRS_BYTES && range_in_early_identity(ivrs_pa, ivrs_len) {
+        if ivrs_len <= MAX_IVRS_BYTES {
             // SAFETY: Single-core BSP early boot before `TOPOLOGY_READY` is published.
-            let buf = unsafe { &mut *IVRS_DATA.get() };
-            for (i, dst) in buf[..ivrs_len].iter_mut().enumerate() {
-                *dst = unsafe { read_u8(ivrs_pa + i) };
+            let dst = unsafe { &mut *IVRS_DATA.get() };
+            if mem.read_phys_bytes(ivrs_pa, &mut dst[..ivrs_len]) {
+                ivrs_copied_len = ivrs_len;
             }
-            unsafe { *IVRS_LEN.get() = ivrs_len };
         }
     }
-    if let Some((dmar_pa, dmar_len)) = unsafe { find_acpi_table(rsdp_hint, b"DMAR", 48) } {
+    if let Some((dmar_pa, dmar_len)) = find_acpi_table(mem, rsdp_hint, b"DMAR", 48) {
         out.dmar = Some(AcpiTableSpan {
             phys_addr: dmar_pa as u64,
             length: dmar_len as u32,
         });
     }
 
-    out
+    (out, ivrs_copied_len)
 }
 
-unsafe fn parse_acpi_madt(rsdp_hint: usize, bsp_apic_id: u32) -> Option<SmpTopology> {
-    let madt_pa = unsafe { find_madt(rsdp_hint)? };
-    let total_len = unsafe { read_u32_le(madt_pa + 4) } as usize;
-    if total_len < 44 || !range_in_early_identity(madt_pa, total_len) {
+fn parse_acpi_madt(mem: &EarlyPhysMem, rsdp_hint: usize, bsp_apic_id: u32) -> Option<SmpTopology> {
+    let (madt_pa, total_len) = find_acpi_table(mem, rsdp_hint, b"APIC", MADT_HEADER_LEN)?;
+    let mut hdr_buf = [0u8; MADT_HEADER_LEN];
+    if !mem.read_phys_bytes(madt_pa, &mut hdr_buf) {
         return None;
     }
-
-    let mut lapic_phys = unsafe { read_u32_le(madt_pa + 36) } as u64;
+    let (_hdr, lapic32, _flags) = parse_madt_header_fields(&hdr_buf).ok()?;
+    let mut lapic_phys = lapic32 as u64;
     let mut ioapic_phys = DEFAULT_IOAPIC_PHYS;
     let mut ioapic_id = 0u8;
     let mut ioapic_gsi_base = 0u32;
     let mut raw_apics = [0u32; MAX_CPUS];
     let mut raw_count = 0usize;
 
-    let mut offset = 44usize;
-    while offset + 2 <= total_len {
-        let entry_type = unsafe { read_u8(madt_pa + offset) };
-        let entry_len = unsafe { read_u8(madt_pa + offset + 1) } as usize;
-        if entry_len < 2 || offset + entry_len > total_len {
+    let mut offset = MADT_HEADER_LEN;
+    let mut rec_buf = [0u8; 256];
+    while offset.saturating_add(2) <= total_len {
+        let mut rec_hdr = [0u8; 2];
+        if !mem.read_phys_bytes(madt_pa + offset, &mut rec_hdr) {
             break;
         }
-        match entry_type {
-            // Processor Local APIC
-            0 if entry_len >= 8 => {
-                let apic_id = unsafe { read_u8(madt_pa + offset + 3) } as u32;
-                let flags = unsafe { read_u32_le(madt_pa + offset + 4) };
+        let rec_len = rec_hdr[1] as usize;
+        if rec_len < 2 || offset.saturating_add(rec_len) > total_len {
+            break;
+        }
+        if !mem.read_phys_bytes(madt_pa + offset, &mut rec_buf[..rec_len]) {
+            break;
+        }
+        let Ok((entry, consumed)) = parse_madt_record(&rec_buf[..rec_len]) else {
+            break;
+        };
+        match entry {
+            moss_fw_tables::acpi::MadtEntry::LocalApic { apic_id, flags, .. } => {
                 if (flags & 0x3) != 0 && raw_count < MAX_CPUS {
-                    raw_apics[raw_count] = apic_id;
+                    raw_apics[raw_count] = apic_id as u32;
                     raw_count += 1;
                 }
             }
-            // I/O APIC
-            1 if entry_len >= 12 => {
-                ioapic_id = unsafe { read_u8(madt_pa + offset + 2) };
-                ioapic_phys = unsafe { read_u32_le(madt_pa + offset + 4) } as u64;
-                ioapic_gsi_base = unsafe { read_u32_le(madt_pa + offset + 8) };
+            moss_fw_tables::acpi::MadtEntry::IoApic {
+                ioapic_id: id,
+                ioapic_addr,
+                gsi_base,
+            } => {
+                ioapic_id = id;
+                ioapic_phys = ioapic_addr as u64;
+                ioapic_gsi_base = gsi_base;
             }
-            // Local APIC Address Override
-            5 if entry_len >= 12 => {
-                lapic_phys = unsafe { read_u64_le(madt_pa + offset + 4) };
+            moss_fw_tables::acpi::MadtEntry::LocalApicAddressOverride { lapic_addr } => {
+                lapic_phys = lapic_addr;
             }
-            // Processor Local x2APIC
-            9 if entry_len >= 16 => {
-                let x2apic_id = unsafe { read_u32_le(madt_pa + offset + 4) };
-                let flags = unsafe { read_u32_le(madt_pa + offset + 8) };
+            moss_fw_tables::acpi::MadtEntry::LocalX2Apic {
+                x2apic_id, flags, ..
+            } => {
                 if (flags & 0x3) != 0 && raw_count < MAX_CPUS {
                     raw_apics[raw_count] = x2apic_id;
                     raw_count += 1;
@@ -465,7 +523,7 @@ unsafe fn parse_acpi_madt(rsdp_hint: usize, bsp_apic_id: u32) -> Option<SmpTopol
             }
             _ => {}
         }
-        offset += entry_len;
+        offset += consumed;
     }
 
     if raw_count == 0 {
@@ -483,87 +541,99 @@ unsafe fn parse_acpi_madt(rsdp_hint: usize, bsp_apic_id: u32) -> Option<SmpTopol
     ))
 }
 
-unsafe fn find_mp_floating_ptr() -> Option<usize> {
-    let scan = |start: usize, end: usize| -> Option<usize> {
+fn find_mp_floating_ptr(mem: &EarlyPhysMem) -> Option<u32> {
+    let scan = |start: usize, end: usize| -> Option<u32> {
+        let mut buf = [0u8; 256];
         for pa in (start..end).step_by(16) {
-            if unsafe { matches_sig(pa, b"_MP_") } {
-                let len_paras = unsafe { read_u8(pa + 8) } as usize;
-                if len_paras >= 1 && unsafe { checksum_ok(pa, len_paras * 16) } {
-                    return Some(pa);
-                }
+            if !mem.matches_sig(pa, MP_FP_SIGNATURE) {
+                continue;
+            }
+            let mut hdr = [0u8; 16];
+            if !mem.read_phys_bytes(pa, &mut hdr) {
+                continue;
+            }
+            let len_bytes = (hdr[8] as usize).saturating_mul(16);
+            if len_bytes < 16 || len_bytes > buf.len() {
+                continue;
+            }
+            if !mem.read_phys_bytes(pa, &mut buf[..len_bytes]) {
+                continue;
+            }
+            if let Ok(fp) = parse_mp_floating_ptr(&buf[..len_bytes]) {
+                return Some(fp.config_table_addr);
             }
         }
         None
     };
 
     // Firecracker places the MP floating pointer table at 0x9FC00 (top 1 KiB of 640 KiB RAM).
-    if let Some(pa) = scan(0x0009_FC00, 0x000A_0000) {
-        return Some(pa);
+    if let Some(cfg_pa) = scan(0x0009_FC00, 0x000A_0000) {
+        return Some(cfg_pa);
     }
-    if let Some(ebda) = unsafe { ebda_base() }
-        && let Some(pa) = scan(ebda, ebda + 1024)
+    if let Some(ebda) = ebda_base(mem)
+        && let Some(cfg_pa) = scan(ebda, ebda + 1024)
     {
-        return Some(pa);
+        return Some(cfg_pa);
     }
     scan(0x000F_0000, 0x0010_0000)
 }
 
-unsafe fn parse_mp_table(bsp_apic_id: u32) -> Option<SmpTopology> {
-    let mp_fp = unsafe { find_mp_floating_ptr()? };
-    let cfg_pa = unsafe { read_u32_le(mp_fp + 4) } as usize;
-    if cfg_pa == 0 || !unsafe { matches_sig(cfg_pa, b"PCMP") } {
+fn parse_mp_table(mem: &EarlyPhysMem, bsp_apic_id: u32) -> Option<SmpTopology> {
+    let cfg_pa = find_mp_floating_ptr(mem)? as usize;
+    if cfg_pa == 0 || !mem.matches_sig(cfg_pa, PCMP_SIGNATURE) {
         return None;
     }
-    let base_len = unsafe { read_u16_le(cfg_pa + 4) } as usize;
-    if base_len < 44 || !unsafe { checksum_ok(cfg_pa, base_len) } {
+    let mut hdr_buf = [0u8; PCMP_HEADER_LEN];
+    if !mem.read_phys_bytes(cfg_pa, &mut hdr_buf) {
+        return None;
+    }
+    let hdr = parse_mp_config_header(&hdr_buf).ok()?;
+    let base_len = hdr.base_length as usize;
+    if !mem.checksum_ok(cfg_pa, base_len) {
         return None;
     }
 
-    let entry_count = unsafe { read_u16_le(cfg_pa + 34) } as usize;
-    let lapic_phys = unsafe { read_u32_le(cfg_pa + 36) } as u64;
     let mut ioapic_phys = DEFAULT_IOAPIC_PHYS;
     let mut ioapic_id = 0u8;
     let mut raw_apics = [0u32; MAX_CPUS];
     let mut raw_count = 0usize;
 
-    let mut offset = 44usize;
-    for _ in 0..entry_count {
+    let mut offset = PCMP_HEADER_LEN;
+    let mut entry_buf = [0u8; 20];
+    for _ in 0..hdr.entry_count {
         if offset >= base_len {
             break;
         }
-        let entry_type = unsafe { read_u8(cfg_pa + offset) };
-        match entry_type {
-            // Processor entry (20 bytes)
-            0 => {
-                if offset + 20 > base_len {
-                    break;
-                }
-                let apic_id = unsafe { read_u8(cfg_pa + offset + 1) } as u32;
-                let flags = unsafe { read_u8(cfg_pa + offset + 3) };
+        let avail = (base_len - offset).min(entry_buf.len());
+        if !mem.read_phys_bytes(cfg_pa + offset, &mut entry_buf[..avail]) {
+            break;
+        }
+        let Ok((entry, consumed)) = parse_mp_entry(&entry_buf[..avail]) else {
+            break;
+        };
+        match entry {
+            MpEntry::Processor { apic_id, flags, .. } => {
                 if (flags & 0x1) != 0 && raw_count < MAX_CPUS {
-                    raw_apics[raw_count] = apic_id;
+                    raw_apics[raw_count] = apic_id as u32;
                     raw_count += 1;
                 }
-                offset += 20;
             }
-            // Bus entry (8 bytes)
-            1 => offset += 8,
-            // I/O APIC entry (8 bytes)
-            2 => {
-                if offset + 8 > base_len {
-                    break;
-                }
-                let flags = unsafe { read_u8(cfg_pa + offset + 3) };
+            MpEntry::IoApic {
+                ioapic_id: id,
+                flags,
+                ioapic_addr,
+                ..
+            } => {
                 if (flags & 0x1) != 0 {
-                    ioapic_id = unsafe { read_u8(cfg_pa + offset + 1) };
-                    ioapic_phys = unsafe { read_u32_le(cfg_pa + offset + 4) } as u64;
+                    ioapic_id = id;
+                    ioapic_phys = ioapic_addr as u64;
                 }
-                offset += 8;
             }
-            // I/O Interrupt Assignment or Local Interrupt Assignment (8 bytes)
-            3 | 4 => offset += 8,
-            _ => break,
+            MpEntry::Bus { .. }
+            | MpEntry::IoInterruptAssignment { .. }
+            | MpEntry::LocalInterruptAssignment { .. } => {}
         }
+        offset += consumed;
     }
 
     if raw_count == 0 {
@@ -572,8 +642,8 @@ unsafe fn parse_mp_table(bsp_apic_id: u32) -> Option<SmpTopology> {
 
     Some(finalize_topology(
         TopologySource::IntelMpTable,
-        if lapic_phys != 0 {
-            lapic_phys
+        if hdr.lapic_addr != 0 {
+            hdr.lapic_addr as u64
         } else {
             DEFAULT_LAPIC_PHYS
         },
@@ -644,9 +714,11 @@ fn finalize_topology(
 /// Must be called once on the BSP during early boot before unmapping `PML4[0]`.
 pub unsafe fn discover_early(rsdp_hint: usize) -> &'static SmpTopology {
     let bsp_apic_id = cpu_ops::initial_apic_id();
+    // SAFETY: Caller guarantees single-core BSP early boot with `[0, EARLY_IDENTITY_LIMIT)` mapped.
+    let mem = unsafe { EarlyPhysMem::early_identity() };
 
-    let discovered = unsafe { parse_acpi_madt(rsdp_hint, bsp_apic_id) }
-        .or_else(|| unsafe { parse_mp_table(bsp_apic_id) })
+    let discovered = parse_acpi_madt(&mem, rsdp_hint, bsp_apic_id)
+        .or_else(|| parse_mp_table(&mem, bsp_apic_id))
         .unwrap_or_else(|| {
             let mut fallback = SmpTopology::default_bsp();
             fallback.bsp_apic_id = bsp_apic_id;
@@ -654,10 +726,11 @@ pub unsafe fn discover_early(rsdp_hint: usize) -> &'static SmpTopology {
             fallback
         });
 
-    let platform = unsafe { discover_platform_tables(rsdp_hint) };
+    let (platform, ivrs_len) = discover_platform_tables(&mem, rsdp_hint);
 
-    // SAFETY: Single-core BSP early boot before APs are started.
+    // SAFETY: Single-core BSP early boot before APs are started or `TOPOLOGY_READY` is set.
     unsafe {
+        *IVRS_LEN.get() = ivrs_len;
         *TOPOLOGY.get() = discovered;
         *ACPI_TABLES.get() = platform;
     }

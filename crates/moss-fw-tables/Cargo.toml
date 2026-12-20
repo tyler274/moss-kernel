@@ -1,0 +1,9 @@
+[package]
+name = "moss-fw-tables"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std firmware table cursor and parsers for ACPI, Intel MP, PVH, and FDT"
+license = "MIT"
+
+[lints]
+workspace = true

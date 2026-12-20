@@ -35,6 +35,7 @@ members = [
     "crates/libkernel-rdma",
     "crates/libkernel-zswap",
     "crates/moss-bhyve",
+    "crates/moss-fw-tables",
     "crates/moss-ttd",
     "crates/moss-ostd",
     "libkernel",
@@ -73,6 +74,7 @@ libkernel-fs-squashfs = { path = "crates/libkernel-fs-squashfs" }
 libkernel-fs-tmpfs = { path = "crates/libkernel-fs-tmpfs" }
 libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
 libkernel-vmm = { path = "crates/libkernel-vmm" }
+moss-fw-tables = { path = "crates/moss-fw-tables" }
 moss-ostd = { path = "crates/moss-ostd" }
 
 [workspace.lints.rust]
@@ -131,6 +133,7 @@ arm-pl011-uart = { version = "0.5.0", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 libkernel-vmm = { workspace = true }
+moss-fw-tables = { workspace = true }
 zerocopy = { version = "0.8.48", default-features = false }
 
 [build-dependencies]
