@@ -423,3 +423,42 @@ fn verify_hid_evdev_map_and_psc_roundtrip() {
         _ => assert!(false),
     }
 }
+
+#[kani::proof]
+fn verify_portsc_reset_never_sets_ped_or_w1c() {
+    use crate::enum_sm::{portsc_begin_reset, portsc_clear_change_bits};
+    use crate::xhci::{XHCI_PORTSC_PED, XHCI_PORTSC_PP, XHCI_PORTSC_PR, XHCI_PORTSC_W1C_MASK};
+
+    let raw: u32 = kani::any();
+    let begin = portsc_begin_reset(raw);
+    assert!((begin & XHCI_PORTSC_PR) != 0);
+    assert!((begin & XHCI_PORTSC_PED) == 0);
+    assert!((begin & XHCI_PORTSC_W1C_MASK) == 0);
+    assert!((begin & XHCI_PORTSC_PP) == (raw & XHCI_PORTSC_PP));
+
+    let clear_req: u32 = kani::any();
+    let cleared = portsc_clear_change_bits(raw, clear_req);
+    assert!((cleared & XHCI_PORTSC_PED) == 0);
+    assert!((cleared & XHCI_PORTSC_W1C_MASK) == (clear_req & XHCI_PORTSC_W1C_MASK));
+    assert!((cleared & XHCI_PORTSC_PP) == (raw & XHCI_PORTSC_PP));
+}
+
+#[kani::proof]
+fn verify_enum_state_fail_closed() {
+    use crate::enum_sm::{EnumError, XhciEnumState};
+
+    let mut s = XhciEnumState::EnablingSlot;
+    let slot_id: u8 = kani::any();
+    let cc = CompletionCode::from_u8(kani::any());
+    let res = s.on_command_completion(slot_id, cc);
+    if !cc.is_ok() {
+        assert!(matches!(res, Err(EnumError::CommandFailed(_))));
+        assert!(matches!(s, XhciEnumState::Fault(_)));
+    } else if slot_id == 0 {
+        assert!(matches!(res, Err(EnumError::InvalidSlotId)));
+        assert!(matches!(s, XhciEnumState::Fault(EnumError::InvalidSlotId)));
+    } else {
+        assert!(res.is_ok());
+        assert!(matches!(s, XhciEnumState::SlotEnabled { slot_id: id } if id == slot_id));
+    }
+}

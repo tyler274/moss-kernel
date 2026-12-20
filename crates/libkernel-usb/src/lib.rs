@@ -13,12 +13,23 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod enum_sm;
 pub mod hid;
 pub mod quirks;
 pub mod xhci;
 
 #[cfg(kani)]
 mod kani_proofs;
+
+pub use enum_sm::{
+    AddressDeviceInputCtx, ConfigureInterruptInCtx, EnumError, HID_BOOT_KBD_REPORT_LEN,
+    HID_PROTOCOL_BOOT, HID_REQ_SET_IDLE, HID_REQ_SET_PROTOCOL, HidPollOutcome, PortMmio,
+    PortResetResult, USB_REQ_SET_CONFIGURATION, XHCI_PORTSC_PRESERVE_MASK, XhciEnumState,
+    build_address_device_input_ctx, build_configure_interrupt_in_ctx, device_context_bytes,
+    hid_kbd_interrupt_in_trb, hid_set_boot_protocol_trbs, hid_set_configuration_trbs,
+    hid_set_idle_trbs, portsc_begin_reset, portsc_clear_change_bits, portsc_reset_done,
+    reset_root_port,
+};
 
 pub use hid::{
     CYRENE_HID_DEVICES, HidDeviceClass, HidDeviceEntry, HidError, KEY_ERR_ROLL_OVER,
