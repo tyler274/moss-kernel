@@ -20,6 +20,8 @@ use libkernel_rt::{
         CoreBudget, CoreMonitor, MAX_MEMGUARD_CORES, MemGuardConfig, PmuSupport, Regulation,
     },
 };
+#[cfg(target_arch = "x86_64")]
+use moss_ostd::typed_io::MsrBackend;
 
 use crate::{
     arch::{Arch, ArchImpl},
@@ -27,6 +29,25 @@ use crate::{
     kernel::cpu_id::CpuId,
     sync::SpinLock,
 };
+
+#[cfg(target_arch = "x86_64")]
+// SAFETY: Used only on Ring-0 x86_64 cores with MSR addresses validated by CPUID
+// capability probing (`select_{amd,intel}_memguard_counter`).
+const PMU_MSR: crate::arch::x86_64::typed_io::X86Msr =
+    unsafe { crate::arch::x86_64::typed_io::X86Msr::new() };
+
+#[cfg(target_arch = "x86_64")]
+fn plan_msrs(plan: MemGuardCounterPlan) -> libkernel_rt::memguard::PmuCounterMsrs {
+    libkernel_rt::memguard::PmuCounterMsrs {
+        counter_index: plan.counter_index,
+        ctl_msr: plan.ctl_msr,
+        ctr_msr: plan.ctr_msr,
+        global_ctl_msr: plan.global_ctl_msr,
+        global_status_clr_msr: plan.global_status_clr_msr,
+        raw_evtsel: plan.raw_evtsel,
+        counter_bits: plan.counter_bits,
+    }
+}
 
 /// `prctl(PR_MOSS_SET_MEMGUARD, core, budget, period_ns, flags)` flag:
 /// enforce throttling on overflow (clear = monitor-only mode).
@@ -208,9 +229,9 @@ fn availability_str(pmu: PmuSupport) -> &'static str {
 fn hw_read_counter(plan: MemGuardCounterPlan) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `plan.ctr_msr` was validated via CPUID capability probing.
-        let raw = unsafe { crate::arch::x86_64::cpu_ops::rdmsr(plan.ctr_msr) };
-        raw & plan.counter_mask()
+        let msrs = plan_msrs(plan);
+        let raw = PMU_MSR.read_msr(msrs.ctr_msr).unwrap_or(0);
+        raw & msrs.counter_mask()
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -222,33 +243,33 @@ fn hw_read_counter(plan: MemGuardCounterPlan) -> u64 {
 fn hw_program_counter(plan: MemGuardCounterPlan, preload: u64, irq_enabled: bool) {
     #[cfg(target_arch = "x86_64")]
     {
-        use crate::arch::x86_64::{apic, cpu_ops};
-        let bit = 1u64 << plan.counter_index;
-        let evtsel = if irq_enabled {
-            plan.raw_evtsel | (1u64 << 20)
-        } else {
-            plan.raw_evtsel & !(1u64 << 20)
+        use crate::arch::x86_64::apic;
+        let msrs = plan_msrs(plan);
+        let (Some(bit), Some(masked_preload)) =
+            (msrs.counter_bit(), msrs.validate_program_request(preload))
+        else {
+            return;
         };
-        // SAFETY: MSRs were selected from validated CPUID capabilities on this core.
-        unsafe {
-            apic::mask_perf_lvt();
-            if plan.global_ctl_msr != 0 {
-                let gctl = cpu_ops::rdmsr(plan.global_ctl_msr);
-                cpu_ops::wrmsr(plan.global_ctl_msr, gctl & !bit);
-            }
-            cpu_ops::wrmsr(plan.ctl_msr, 0);
-            cpu_ops::wrmsr(plan.ctr_msr, preload & plan.counter_mask());
-            if plan.global_status_clr_msr != 0 {
-                cpu_ops::wrmsr(plan.global_status_clr_msr, bit);
-            }
-            cpu_ops::wrmsr(plan.ctl_msr, evtsel);
-            if irq_enabled {
-                apic::unmask_perf_lvt();
-            }
-            if plan.global_ctl_msr != 0 {
-                let gctl = cpu_ops::rdmsr(plan.global_ctl_msr);
-                cpu_ops::wrmsr(plan.global_ctl_msr, gctl | bit);
-            }
+        let evtsel = msrs.effective_evtsel(irq_enabled);
+        apic::mask_perf_lvt();
+        if msrs.global_ctl_msr != 0
+            && let Ok(gctl) = PMU_MSR.read_msr(msrs.global_ctl_msr)
+        {
+            let _ = PMU_MSR.write_msr(msrs.global_ctl_msr, gctl & !bit);
+        }
+        let _ = PMU_MSR.write_msr(msrs.ctl_msr, 0);
+        let _ = PMU_MSR.write_msr(msrs.ctr_msr, masked_preload);
+        if msrs.global_status_clr_msr != 0 {
+            let _ = PMU_MSR.write_msr(msrs.global_status_clr_msr, bit);
+        }
+        let _ = PMU_MSR.write_msr(msrs.ctl_msr, evtsel);
+        if irq_enabled {
+            apic::unmask_perf_lvt();
+        }
+        if msrs.global_ctl_msr != 0
+            && let Ok(gctl) = PMU_MSR.read_msr(msrs.global_ctl_msr)
+        {
+            let _ = PMU_MSR.write_msr(msrs.global_ctl_msr, gctl | bit);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -260,19 +281,20 @@ fn hw_program_counter(plan: MemGuardCounterPlan, preload: u64, irq_enabled: bool
 fn hw_stop_counter(plan: MemGuardCounterPlan) {
     #[cfg(target_arch = "x86_64")]
     {
-        use crate::arch::x86_64::{apic, cpu_ops};
-        let bit = 1u64 << plan.counter_index;
-        // SAFETY: MSRs were selected from validated CPUID capabilities on this core.
-        unsafe {
-            apic::mask_perf_lvt();
-            if plan.global_ctl_msr != 0 {
-                let gctl = cpu_ops::rdmsr(plan.global_ctl_msr);
-                cpu_ops::wrmsr(plan.global_ctl_msr, gctl & !bit);
-            }
-            cpu_ops::wrmsr(plan.ctl_msr, 0);
-            if plan.global_status_clr_msr != 0 {
-                cpu_ops::wrmsr(plan.global_status_clr_msr, bit);
-            }
+        use crate::arch::x86_64::apic;
+        let msrs = plan_msrs(plan);
+        let Some(bit) = msrs.counter_bit() else {
+            return;
+        };
+        apic::mask_perf_lvt();
+        if msrs.global_ctl_msr != 0
+            && let Ok(gctl) = PMU_MSR.read_msr(msrs.global_ctl_msr)
+        {
+            let _ = PMU_MSR.write_msr(msrs.global_ctl_msr, gctl & !bit);
+        }
+        let _ = PMU_MSR.write_msr(msrs.ctl_msr, 0);
+        if msrs.global_status_clr_msr != 0 {
+            let _ = PMU_MSR.write_msr(msrs.global_status_clr_msr, bit);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -285,15 +307,15 @@ fn hw_stop_counter(plan: MemGuardCounterPlan) {
 fn hw_clear_overflow_and_unmask(plan: MemGuardCounterPlan) {
     #[cfg(target_arch = "x86_64")]
     {
-        use crate::arch::x86_64::{apic, cpu_ops};
-        let bit = 1u64 << plan.counter_index;
-        // SAFETY: MSR was selected from validated CPUID capabilities on this core.
-        unsafe {
-            if plan.global_status_clr_msr != 0 {
-                cpu_ops::wrmsr(plan.global_status_clr_msr, bit);
-            }
-            apic::unmask_perf_lvt();
+        use crate::arch::x86_64::apic;
+        let msrs = plan_msrs(plan);
+        let Some(bit) = msrs.counter_bit() else {
+            return;
+        };
+        if msrs.global_status_clr_msr != 0 {
+            let _ = PMU_MSR.write_msr(msrs.global_status_clr_msr, bit);
         }
+        apic::unmask_perf_lvt();
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

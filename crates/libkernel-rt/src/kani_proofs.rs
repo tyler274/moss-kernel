@@ -568,6 +568,76 @@ mod rt_m8_1 {
         assert!(m.stats().overruns <= 1);
         assert_eq!(m.stats().throttles, 0);
     }
+
+    #[kani::proof]
+    fn kani_zen5_pmu_msr_pair_and_evtsel_sound() {
+        use crate::memguard::{
+            AMD_PERFMON_V2_CTL_BASE, AMD_PERFMON_V2_CTR_BASE, AMD_PERFMON_V2_NUM_COUNTERS,
+            PERF_EVT_SEL_IRQ_ENABLE, PmuCounterMsrs,
+        };
+
+        let idx: u8 = kani::any();
+        match PmuCounterMsrs::zen5_msr_pair(idx) {
+            Some((ctl, ctr)) => {
+                assert!(idx < AMD_PERFMON_V2_NUM_COUNTERS);
+                assert_eq!(ctl, AMD_PERFMON_V2_CTL_BASE + u32::from(idx) * 2);
+                assert_eq!(ctr, AMD_PERFMON_V2_CTR_BASE + u32::from(idx) * 2);
+                assert_eq!(ctr, ctl + 1);
+            }
+            None => {
+                assert!(idx >= AMD_PERFMON_V2_NUM_COUNTERS);
+            }
+        }
+
+        let raw_evtsel: u64 = kani::any();
+        let desc = PmuCounterMsrs {
+            counter_index: idx,
+            ctl_msr: AMD_PERFMON_V2_CTL_BASE,
+            ctr_msr: AMD_PERFMON_V2_CTR_BASE,
+            global_ctl_msr: 0,
+            global_status_clr_msr: 0,
+            raw_evtsel,
+            counter_bits: 48,
+        };
+        let on = desc.effective_evtsel(true);
+        let off = desc.effective_evtsel(false);
+        assert_ne!(on & PERF_EVT_SEL_IRQ_ENABLE, 0);
+        assert_eq!(off & PERF_EVT_SEL_IRQ_ENABLE, 0);
+        assert_eq!(
+            on & !PERF_EVT_SEL_IRQ_ENABLE,
+            raw_evtsel & !PERF_EVT_SEL_IRQ_ENABLE
+        );
+        assert_eq!(off, raw_evtsel & !PERF_EVT_SEL_IRQ_ENABLE);
+    }
+
+    #[kani::proof]
+    fn kani_zen5_pmu_preload_mask_never_overflows() {
+        use crate::memguard::PmuCounterMsrs;
+
+        let counter_index: u8 = kani::any();
+        let counter_bits: u32 = kani::any();
+        let preload: u64 = kani::any();
+        let desc = PmuCounterMsrs {
+            counter_index,
+            ctl_msr: 0,
+            ctr_msr: 0,
+            global_ctl_msr: 0,
+            global_status_clr_msr: 0,
+            raw_evtsel: 0,
+            counter_bits,
+        };
+
+        if let Some(masked) = desc.validate_program_request(preload) {
+            assert!(counter_index < 64);
+            assert!((1..=64).contains(&counter_bits));
+            let mask = u64::MAX >> (64 - counter_bits);
+            assert_eq!(masked, preload & mask);
+            assert_eq!(masked & !mask, 0);
+            assert_eq!(desc.counter_bit(), Some(1u64 << counter_index));
+        } else {
+            assert!(counter_index >= 64 || counter_bits == 0 || counter_bits > 64);
+        }
+    }
 }
 
 mod sched_ext_proofs {

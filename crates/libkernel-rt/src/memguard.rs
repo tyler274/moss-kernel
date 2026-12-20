@@ -685,6 +685,96 @@ impl CoreMonitor {
     }
 }
 
+/// Base MSR for AMD `PerfMonV2` `PERF_CTL` event selectors (`0xC001_0200 + 2 * idx`).
+pub const AMD_PERFMON_V2_CTL_BASE: u32 = 0xC001_0200;
+/// Base MSR for AMD `PerfMonV2` `PERF_CTR` counters (`0xC001_0201 + 2 * idx`).
+pub const AMD_PERFMON_V2_CTR_BASE: u32 = 0xC001_0201;
+/// Number of core performance counters in AMD Zen 5 `PerfMonV2` (`0..=5`).
+pub const AMD_PERFMON_V2_NUM_COUNTERS: u8 = 6;
+/// `PerfEvtSel` bit enabling APIC performance-monitoring interrupt (PMI) on overflow.
+pub const PERF_EVT_SEL_IRQ_ENABLE: u64 = 1u64 << 20;
+/// `PerfEvtSel` bit enabling counting on the selected hardware counter.
+pub const PERF_EVT_SEL_ENABLE: u64 = 1u64 << 22;
+
+/// Pure-safe hardware MSR descriptor for a single MemGuard PMU counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmuCounterMsrs {
+    /// Architectural counter slot index (`0..64`).
+    pub counter_index: u8,
+    /// `PerfEvtSel` / `PERF_CTL` MSR address.
+    pub ctl_msr: u32,
+    /// `PerfCtr` / `PERF_CTR` MSR address.
+    pub ctr_msr: u32,
+    /// Optional global enable control MSR (`0` if unused).
+    pub global_ctl_msr: u32,
+    /// Optional global overflow status-clear MSR (`0` if unused).
+    pub global_status_clr_msr: u32,
+    /// Pre-validated raw `PerfEvtSel` selector word.
+    pub raw_evtsel: u64,
+    /// Architectural counter width in bits (`1..=64`).
+    pub counter_bits: u32,
+}
+
+impl PmuCounterMsrs {
+    /// Returns the AMD Zen 5 `PerfMonV2` `(PERF_CTL, PERF_CTR)` MSR pair for
+    /// `index`, or `None` if `index >= AMD_PERFMON_V2_NUM_COUNTERS`.
+    #[inline]
+    pub const fn zen5_msr_pair(index: u8) -> Option<(u32, u32)> {
+        if index >= AMD_PERFMON_V2_NUM_COUNTERS {
+            return None;
+        }
+        let offset = (index as u32) * 2;
+        Some((
+            AMD_PERFMON_V2_CTL_BASE + offset,
+            AMD_PERFMON_V2_CTR_BASE + offset,
+        ))
+    }
+
+    /// Returns the bitmask matching the low `counter_bits` bits of the counter,
+    /// or `0` if `counter_bits` is outside `1..=64`.
+    #[inline]
+    pub const fn counter_mask(self) -> u64 {
+        if self.counter_bits == 0 || self.counter_bits > 64 {
+            0
+        } else {
+            u64::MAX >> (64 - self.counter_bits)
+        }
+    }
+
+    /// Returns the single-bit mask `1 << counter_index` for global control/status
+    /// MSRs, or `None` if `counter_index >= 64`.
+    #[inline]
+    pub const fn counter_bit(self) -> Option<u64> {
+        if self.counter_index >= 64 {
+            None
+        } else {
+            Some(1u64 << self.counter_index)
+        }
+    }
+
+    /// Returns `raw_evtsel` with `PERF_EVT_SEL_IRQ_ENABLE` (bit 20) set or
+    /// cleared according to `irq_enabled`, leaving all other bits unchanged.
+    #[inline]
+    pub const fn effective_evtsel(self, irq_enabled: bool) -> u64 {
+        if irq_enabled {
+            self.raw_evtsel | PERF_EVT_SEL_IRQ_ENABLE
+        } else {
+            self.raw_evtsel & !PERF_EVT_SEL_IRQ_ENABLE
+        }
+    }
+
+    /// Validates counter geometry and returns `preload` masked to
+    /// [`Self::counter_mask`], or `None` if `counter_index >= 64` or
+    /// `counter_bits` is outside `1..=64`.
+    #[inline]
+    pub const fn validate_program_request(self, preload: u64) -> Option<u64> {
+        if self.counter_index >= 64 || self.counter_bits == 0 || self.counter_bits > 64 {
+            return None;
+        }
+        Some(preload & self.counter_mask())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,5 +956,64 @@ mod tests {
         // A clock reading before the period start replenishes nothing.
         assert_eq!(m.tick(100, start), None);
         assert_eq!(m.period_start_ns(), 3_000);
+    }
+
+    #[test]
+    fn zen5_pmu_msr_helpers_validate_bounds_and_toggle_irq() {
+        for idx in 0..AMD_PERFMON_V2_NUM_COUNTERS {
+            assert_eq!(
+                PmuCounterMsrs::zen5_msr_pair(idx),
+                Some((
+                    AMD_PERFMON_V2_CTL_BASE + u32::from(idx) * 2,
+                    AMD_PERFMON_V2_CTR_BASE + u32::from(idx) * 2,
+                ))
+            );
+        }
+        assert_eq!(PmuCounterMsrs::zen5_msr_pair(6), None);
+        assert_eq!(PmuCounterMsrs::zen5_msr_pair(u8::MAX), None);
+
+        let desc = PmuCounterMsrs {
+            counter_index: 3,
+            ctl_msr: AMD_PERFMON_V2_CTL_BASE + 6,
+            ctr_msr: AMD_PERFMON_V2_CTR_BASE + 6,
+            global_ctl_msr: 0xC001_0300,
+            global_status_clr_msr: 0xC001_0302,
+            raw_evtsel: PERF_EVT_SEL_ENABLE | 0x0041,
+            counter_bits: 48,
+        };
+        assert_eq!(desc.counter_bit(), Some(1 << 3));
+        assert_eq!(desc.counter_mask(), (1u64 << 48) - 1);
+        assert_eq!(
+            desc.effective_evtsel(true),
+            desc.raw_evtsel | PERF_EVT_SEL_IRQ_ENABLE
+        );
+        assert_eq!(
+            desc.effective_evtsel(false),
+            desc.raw_evtsel & !PERF_EVT_SEL_IRQ_ENABLE
+        );
+        assert_eq!(
+            desc.validate_program_request(u64::MAX),
+            Some((1u64 << 48) - 1)
+        );
+
+        let bad_idx = PmuCounterMsrs {
+            counter_index: 64,
+            ..desc
+        };
+        assert_eq!(bad_idx.counter_bit(), None);
+        assert_eq!(bad_idx.validate_program_request(123), None);
+
+        let bad_bits = PmuCounterMsrs {
+            counter_bits: 0,
+            ..desc
+        };
+        assert_eq!(bad_bits.counter_mask(), 0);
+        assert_eq!(bad_bits.validate_program_request(123), None);
+        let wide_bits = PmuCounterMsrs {
+            counter_bits: 65,
+            ..desc
+        };
+        assert_eq!(wide_bits.counter_mask(), 0);
+        assert_eq!(wide_bits.validate_program_request(123), None);
     }
 }
