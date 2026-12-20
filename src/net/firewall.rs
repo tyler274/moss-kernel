@@ -28,7 +28,7 @@ use crate::fs::open_file::FileCtx;
 use crate::memory::uaccess::{copy_from_user_slice, copy_to_user_slice};
 use crate::net::sops::{RecvFlags, SendFlags, SocketOps};
 use crate::net::{SockAddr, SockAddrNl};
-use crate::sync::{OnceLock, SpinLock};
+use crate::sync::SpinLock;
 
 /// Address family for netlink sockets (`AF_NETLINK = 16`).
 pub const AF_NETLINK: i32 = 16;
@@ -60,6 +60,7 @@ pub struct FirewallStats {
 
 struct LiveFirewall {
     ctrl: NftControlPlane,
+    initialized: bool,
     rx_accepted: u64,
     rx_dropped: u64,
     rx_malformed: u64,
@@ -70,9 +71,10 @@ struct LiveFirewall {
 }
 
 impl LiveFirewall {
-    fn new() -> Self {
+    const fn new_const() -> Self {
         Self {
-            ctrl: NftControlPlane::new_cyrene(),
+            ctrl: NftControlPlane::new_empty(),
+            initialized: false,
             rx_accepted: 0,
             rx_dropped: 0,
             rx_malformed: 0,
@@ -82,12 +84,24 @@ impl LiveFirewall {
             tx_dropped: 0,
         }
     }
+
+    fn ensure_init(&mut self) {
+        if !self.initialized {
+            self.ctrl.init_cyrene_in_place();
+            self.initialized = true;
+        }
+    }
 }
 
-static FIREWALL: OnceLock<SpinLock<LiveFirewall>> = OnceLock::new();
+// Stored directly in `.bss` so initializing the firewall never stages tens of KiB
+// on constrained kernel task stacks (e.g. `arm64`'s 32 KiB stack).
+static FIREWALL: SpinLock<LiveFirewall> = SpinLock::new(LiveFirewall::new_const());
 
-fn firewall() -> &'static SpinLock<LiveFirewall> {
-    FIREWALL.get_or_init(|| SpinLock::new(LiveFirewall::new()))
+fn lock_firewall()
+-> libkernel::sync::spinlock::SpinLockIrqGuard<'static, LiveFirewall, crate::arch::ArchImpl> {
+    let mut guard = FIREWALL.lock_save_irq();
+    guard.ensure_init();
+    guard
 }
 
 const fn map_control_err(err: ControlError) -> KernelError {
@@ -118,7 +132,7 @@ const fn fail_closed_drop(parse_error: Option<PacketError>) -> FirewallDecision 
 
 /// Initializes the global stateful firewall with the default Cyrene policy.
 pub fn init_firewall() {
-    let fw = firewall().lock_save_irq();
+    let fw = lock_firewall();
     let active_tables = fw.ctrl.table_count();
     drop(fw);
     info!(
@@ -130,10 +144,7 @@ pub fn init_firewall() {
 /// message and returns the encoded `NLMSG_ERROR` reply bytes.
 pub fn handle_netlink_msg(msg: &[u8]) -> Result<Vec<u8>> {
     let mut reply = [0u8; NLMSG_ERROR_LEN];
-    let res = firewall()
-        .lock_save_irq()
-        .ctrl
-        .handle_netlink_msg(msg, &mut reply);
+    let res = lock_firewall().ctrl.handle_netlink_msg(msg, &mut reply);
     match res {
         Ok(n) => Ok(reply[..n].to_vec()),
         Err(err) => Err(map_control_err(err)),
@@ -144,28 +155,25 @@ pub fn handle_netlink_msg(msg: &[u8]) -> Result<Vec<u8>> {
 /// wire frame (errno `0` on success, negative POSIX errno on failure) for socket replies.
 pub fn handle_netlink_msg_with_reply(msg: &[u8]) -> Vec<u8> {
     let mut reply = [0u8; NLMSG_ERROR_LEN];
-    let _ = firewall()
-        .lock_save_irq()
-        .ctrl
-        .handle_netlink_msg(msg, &mut reply);
+    let _ = lock_firewall().ctrl.handle_netlink_msg(msg, &mut reply);
     reply.to_vec()
 }
 
 /// Rolls back any uncommitted `NFNL_MSG_BATCH_BEGIN` transaction (e.g. on socket close).
 pub fn abort_netlink_batch() {
-    firewall().lock_save_irq().ctrl.abort_batch();
+    lock_firewall().ctrl.abort_batch();
 }
 
 /// Evaluates an ingress IP packet on `in_if` against `Hook::Input` (`rpfilter`,
 /// conntrack, and active `nftables` chains). Fails closed to `Drop`.
 pub fn filter_ingress(in_if: &str, pkt: &[u8], now_ms: u64) -> FirewallDecision {
     let Some(if_name) = IfName::from_name(in_if) else {
-        let mut fw = firewall().lock_save_irq();
+        let mut fw = lock_firewall();
         fw.rx_dropped = fw.rx_dropped.saturating_add(1);
         fw.rx_malformed = fw.rx_malformed.saturating_add(1);
         return fail_closed_drop(Some(PacketError::Truncated));
     };
-    let mut fw = firewall().lock_save_irq();
+    let mut fw = lock_firewall();
     let decision =
         fw.ctrl
             .engine
@@ -185,11 +193,11 @@ pub fn filter_ingress(in_if: &str, pkt: &[u8], now_ms: u64) -> FirewallDecision 
 pub fn filter_forward(in_if: &str, out_if: &str, pkt: &[u8], now_ms: u64) -> FirewallDecision {
     let (Some(in_name), Some(out_name)) = (IfName::from_name(in_if), IfName::from_name(out_if))
     else {
-        let mut fw = firewall().lock_save_irq();
+        let mut fw = lock_firewall();
         fw.fwd_dropped = fw.fwd_dropped.saturating_add(1);
         return fail_closed_drop(Some(PacketError::Truncated));
     };
-    let mut fw = firewall().lock_save_irq();
+    let mut fw = lock_firewall();
     let decision =
         fw.ctrl
             .engine
@@ -205,11 +213,11 @@ pub fn filter_forward(in_if: &str, out_if: &str, pkt: &[u8], now_ms: u64) -> Fir
 /// Evaluates an outbound IP packet on `out_if` against `Hook::Output`.
 pub fn filter_egress(out_if: &str, pkt: &[u8], now_ms: u64) -> FirewallDecision {
     let Some(out_name) = IfName::from_name(out_if) else {
-        let mut fw = firewall().lock_save_irq();
+        let mut fw = lock_firewall();
         fw.tx_dropped = fw.tx_dropped.saturating_add(1);
         return fail_closed_drop(Some(PacketError::Truncated));
     };
-    let mut fw = firewall().lock_save_irq();
+    let mut fw = lock_firewall();
     let decision =
         fw.ctrl
             .engine
@@ -231,11 +239,11 @@ pub fn filter_and_rewrite_postrouting(
 ) -> FirewallDecision {
     let (Some(in_name), Some(out_name)) = (IfName::from_name(in_if), IfName::from_name(out_if))
     else {
-        let mut fw = firewall().lock_save_irq();
+        let mut fw = lock_firewall();
         fw.tx_dropped = fw.tx_dropped.saturating_add(1);
         return fail_closed_drop(Some(PacketError::Truncated));
     };
-    let mut fw = firewall().lock_save_irq();
+    let mut fw = lock_firewall();
     let decision =
         fw.ctrl
             .engine
@@ -253,16 +261,11 @@ pub fn configure_route(prefix: IpPrefix, out_if: &str, metric: u32) -> bool {
     let Some(if_name) = IfName::from_name(out_if) else {
         return false;
     };
-    firewall()
-        .lock_save_irq()
-        .ctrl
-        .engine
-        .routes
-        .add_route(RouteEntry {
-            prefix,
-            out_if: if_name,
-            metric,
-        })
+    lock_firewall().ctrl.engine.routes.add_route(RouteEntry {
+        prefix,
+        out_if: if_name,
+        metric,
+    })
 }
 
 /// Configures the egress masquerade IP address for `out_if`.
@@ -270,27 +273,27 @@ pub fn configure_masquerade(out_if: &str, ip: IpAddr) -> bool {
     let Some(if_name) = IfName::from_name(out_if) else {
         return false;
     };
-    firewall().lock_save_irq().ctrl.engine.masq.set(if_name, ip)
+    lock_firewall().ctrl.engine.masq.set(if_name, ip)
 }
 
 /// Updates the active reverse-path filter mode (`Strict`, `Loose`, or `Disabled`).
 pub fn set_rpfilter_mode(mode: RpFilterMode) {
-    firewall().lock_save_irq().ctrl.engine.rpfilter_mode = mode;
+    lock_firewall().ctrl.engine.rpfilter_mode = mode;
 }
 
 /// Reclaims expired connection tracking entries as of `now_ms`.
 pub fn gc_conntrack(now_ms: u64) -> usize {
-    firewall().lock_save_irq().ctrl.engine.conntrack.gc(now_ms)
+    lock_firewall().ctrl.engine.conntrack.gc(now_ms)
 }
 
 /// Clears all entries from the connection tracking table.
 pub fn flush_conntrack() {
-    firewall().lock_save_irq().ctrl.engine.conntrack.flush();
+    lock_firewall().ctrl.engine.conntrack.flush();
 }
 
 /// Returns a consistent snapshot of firewall packet, control-plane, and conntrack statistics.
 pub fn stats() -> FirewallStats {
-    let fw = firewall().lock_save_irq();
+    let fw = lock_firewall();
     FirewallStats {
         rx_accepted: fw.rx_accepted,
         rx_dropped: fw.rx_dropped,
@@ -357,10 +360,7 @@ impl NetfilterNetlinkSocket {
         }
 
         let mut reply = [0u8; NLMSG_ERROR_LEN];
-        let res = firewall()
-            .lock_save_irq()
-            .ctrl
-            .handle_netlink_msg(&msg, &mut reply);
+        let res = lock_firewall().ctrl.handle_netlink_msg(&msg, &mut reply);
 
         if let Ok(hdr) = NlMsgHdr::parse(&msg) {
             if is_batch_begin(hdr) && res.is_ok() {

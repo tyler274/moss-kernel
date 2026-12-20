@@ -9,7 +9,7 @@ use crate::netlink::{
     parse_nft_message,
 };
 use crate::rpfilter::RpFilterMode;
-use crate::rules::{Chain, Hook, IpSet, Policy, Rule, Table, Verdict, build_cyrene_table};
+use crate::rules::{Hook, IpSet, Policy, Rule, Table, Verdict, init_cyrene_table_in_place};
 
 /// Netlink error message type (`NLMSG_ERROR = 2`).
 pub const NLMSG_ERROR: u16 = 2;
@@ -156,6 +156,18 @@ struct StagedState {
     next_handle: u64,
 }
 
+impl StagedState {
+    const fn new_empty() -> Self {
+        Self {
+            table: Table::new(),
+            tables: [None; MAX_TABLES],
+            sets: [None; MAX_SETS_REGISTRY],
+            handles: [None; MAX_RULE_HANDLES],
+            next_handle: 1,
+        }
+    }
+}
+
 /// Operational statistics reported by [`NftControlPlane`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlStats {
@@ -180,7 +192,10 @@ pub struct NftControlPlane {
     sets: [Option<SetRecord>; MAX_SETS_REGISTRY],
     handles: [Option<RuleHandleRecord>; MAX_RULE_HANDLES],
     next_handle: u64,
-    staged: Option<StagedState>,
+    // Stored inline rather than behind `Option` so beginning/committing a batch
+    // copies and swaps in place without placing a ~18+ KiB table on small kernel stacks.
+    staged: StagedState,
+    batch_active: bool,
     stats: ControlStats,
 }
 
@@ -194,30 +209,49 @@ impl NftControlPlane {
     /// Creates a new control plane initialized with the default Cyrene policy
     /// (`tailscale0` TCP `6768`, sandbox `veth*` isolation, `RpFilterMode::Strict`).
     pub fn new_cyrene() -> Self {
-        let mut tables = [None; MAX_TABLES];
-        tables[0] = Some(TableRecord {
-            name: ObjName::from_bytes(b"cyrene").unwrap(),
-            family: crate::netlink::NFPROTO_INET,
-        });
-        Self {
-            engine: FirewallEngine::new(
-                build_cyrene_table(),
-                CtQuota::default(),
-                RpFilterMode::Strict,
-            ),
-            tables,
-            sets: [None; MAX_SETS_REGISTRY],
-            handles: [None; MAX_RULE_HANDLES],
-            next_handle: 1,
-            staged: None,
-            stats: ControlStats {
-                netlink_cmds: 0,
-                batches_committed: 0,
-                batches_aborted: 0,
-                netlink_errors: 0,
-                batch_active: false,
-            },
+        let mut ctrl = Self::new_empty();
+        ctrl.init_cyrene_in_place();
+        ctrl
+    }
+
+    /// Initializes an existing control plane in place with the default Cyrene policy
+    /// (`tailscale0` TCP `6768`, sandbox `veth*` isolation, `RpFilterMode::Strict`).
+    ///
+    /// Keeps stack usage minimal so callers storing the control plane in `.bss` can
+    /// initialize it safely on constrained kernel task stacks (e.g. `arm64` 32 KiB).
+    pub fn init_cyrene_in_place(&mut self) {
+        init_cyrene_table_in_place(&mut self.engine.table);
+        self.engine.rpfilter_mode = RpFilterMode::Strict;
+        let mut i = 0;
+        while i < MAX_TABLES {
+            self.tables[i] = None;
+            i += 1;
         }
+        if let Some(name) = ObjName::from_bytes(b"cyrene") {
+            self.tables[0] = Some(TableRecord {
+                name,
+                family: crate::netlink::NFPROTO_INET,
+            });
+        }
+        let mut si = 0;
+        while si < MAX_SETS_REGISTRY {
+            self.sets[si] = None;
+            si += 1;
+        }
+        let mut hi = 0;
+        while hi < MAX_RULE_HANDLES {
+            self.handles[hi] = None;
+            hi += 1;
+        }
+        self.next_handle = 1;
+        self.batch_active = false;
+        self.stats = ControlStats {
+            netlink_cmds: 0,
+            batches_committed: 0,
+            batches_aborted: 0,
+            netlink_errors: 0,
+            batch_active: false,
+        };
     }
 
     /// Creates a minimal empty control plane (used for compact Kani harnesses and tests).
@@ -243,7 +277,8 @@ impl NftControlPlane {
             sets: [None; MAX_SETS_REGISTRY],
             handles: [None; MAX_RULE_HANDLES],
             next_handle: 1,
-            staged: None,
+            staged: StagedState::new_empty(),
+            batch_active: false,
             stats: ControlStats {
                 netlink_cmds: 0,
                 batches_committed: 0,
@@ -258,19 +293,20 @@ impl NftControlPlane {
     #[inline]
     pub const fn stats(&self) -> ControlStats {
         let mut s = self.stats;
-        s.batch_active = self.staged.is_some();
+        s.batch_active = self.batch_active;
         s
     }
 
     /// Returns `true` if a `NFNL_MSG_BATCH_BEGIN` transaction is currently active.
     #[inline]
     pub const fn is_batch_active(&self) -> bool {
-        self.staged.is_some()
+        self.batch_active
     }
 
     /// Rolls back any in-progress batch transaction without modifying live rules or conntrack.
     pub fn abort_batch(&mut self) {
-        if self.staged.take().is_some() {
+        if self.batch_active {
+            self.batch_active = false;
             self.stats.batches_aborted = self.stats.batches_aborted.saturating_add(1);
         }
     }
@@ -463,9 +499,10 @@ impl NftControlPlane {
             }
             return Ok(h);
         }
-        let next_ref = match self.staged.as_mut() {
-            Some(s) => &mut s.next_handle,
-            None => &mut self.next_handle,
+        let next_ref = if self.batch_active {
+            &mut self.staged.next_handle
+        } else {
+            &mut self.next_handle
         };
         let assigned = *next_ref;
         *next_ref = assigned.saturating_add(1);
@@ -473,26 +510,52 @@ impl NftControlPlane {
     }
 
     fn begin_batch(&mut self) -> Result<(), ControlError> {
-        if self.staged.is_some() {
+        if self.batch_active {
             return Err(ControlError::Busy);
         }
-        self.staged = Some(StagedState {
-            table: self.engine.table.clone(),
-            tables: self.tables,
-            sets: self.sets,
-            handles: self.handles,
-            next_handle: self.next_handle,
-        });
+        self.staged.table.copy_from_in_place(&self.engine.table);
+        let mut ti = 0;
+        while ti < MAX_TABLES {
+            self.staged.tables[ti] = self.tables[ti];
+            ti += 1;
+        }
+        let mut si = 0;
+        while si < MAX_SETS_REGISTRY {
+            self.staged.sets[si] = self.sets[si];
+            si += 1;
+        }
+        let mut hi = 0;
+        while hi < MAX_RULE_HANDLES {
+            self.staged.handles[hi] = self.handles[hi];
+            hi += 1;
+        }
+        self.staged.next_handle = self.next_handle;
+        self.batch_active = true;
         Ok(())
     }
 
     fn commit_batch(&mut self) -> Result<(), ControlError> {
-        let state = self.staged.take().ok_or(ControlError::InvalidArg)?;
-        self.engine.table = state.table;
-        self.tables = state.tables;
-        self.sets = state.sets;
-        self.handles = state.handles;
-        self.next_handle = state.next_handle;
+        if !self.batch_active {
+            return Err(ControlError::InvalidArg);
+        }
+        self.engine.table.swap_in_place(&mut self.staged.table);
+        let mut ti = 0;
+        while ti < MAX_TABLES {
+            core::mem::swap(&mut self.tables[ti], &mut self.staged.tables[ti]);
+            ti += 1;
+        }
+        let mut si = 0;
+        while si < MAX_SETS_REGISTRY {
+            core::mem::swap(&mut self.sets[si], &mut self.staged.sets[si]);
+            si += 1;
+        }
+        let mut hi = 0;
+        while hi < MAX_RULE_HANDLES {
+            core::mem::swap(&mut self.handles[hi], &mut self.staged.handles[hi]);
+            hi += 1;
+        }
+        core::mem::swap(&mut self.next_handle, &mut self.staged.next_handle);
+        self.batch_active = false;
         self.stats.batches_committed = self.stats.batches_committed.saturating_add(1);
         Ok(())
     }
@@ -503,9 +566,10 @@ impl NftControlPlane {
         family: u8,
         excl: bool,
     ) -> Result<(), ControlError> {
-        let tables = match self.staged.as_mut() {
-            Some(s) => &mut s.tables,
-            None => &mut self.tables,
+        let tables = if self.batch_active {
+            &mut self.staged.tables
+        } else {
+            &mut self.tables
         };
         for slot in tables.iter() {
             if let Some(rec) = slot
@@ -529,14 +593,20 @@ impl NftControlPlane {
     }
 
     fn apply_del_table(&mut self, name: ObjName) -> Result<(), ControlError> {
-        let (table, tables, sets, handles) = match self.staged.as_mut() {
-            Some(s) => (&mut s.table, &mut s.tables, &mut s.sets, &mut s.handles),
-            None => (
+        let (table, tables, sets, handles) = if self.batch_active {
+            (
+                &mut self.staged.table,
+                &mut self.staged.tables,
+                &mut self.staged.sets,
+                &mut self.staged.handles,
+            )
+        } else {
+            (
                 &mut self.engine.table,
                 &mut self.tables,
                 &mut self.sets,
                 &mut self.handles,
-            ),
+            )
         };
         let mut found = false;
         let mut is_primary = false;
@@ -568,7 +638,7 @@ impl NftControlPlane {
             }
         }
         if is_primary {
-            *table = Table::new();
+            table.clear_in_place();
         }
         Ok(())
     }
@@ -587,9 +657,10 @@ impl NftControlPlane {
         priority: i32,
         policy: Policy,
     ) -> Result<(), ControlError> {
-        let (table, tables) = match self.staged.as_mut() {
-            Some(s) => (&mut s.table, &s.tables),
-            None => (&mut self.engine.table, &self.tables),
+        let (table, tables) = if self.batch_active {
+            (&mut self.staged.table, &self.staged.tables)
+        } else {
+            (&mut self.engine.table, &self.tables)
         };
         if !Self::table_exists(tables, table_name) {
             return Err(ControlError::NotFound);
@@ -598,11 +669,9 @@ impl NftControlPlane {
             return Err(ControlError::AlreadyExists);
         }
         let name_str = core::str::from_utf8(chain_name).map_err(|_| ControlError::InvalidArg)?;
-        let chain = match hook {
-            Some(h) => Chain::new_base(name_str, h, priority, policy),
-            None => Chain::new_regular(name_str),
-        };
-        table.add_chain(chain).ok_or(ControlError::NoSpace)?;
+        table
+            .add_chain_in_place(name_str, hook, priority, policy)
+            .ok_or(ControlError::NoSpace)?;
         Ok(())
     }
 
@@ -611,9 +680,14 @@ impl NftControlPlane {
         table_name: ObjName,
         chain_name: &[u8],
     ) -> Result<(), ControlError> {
-        let (table, tables, handles) = match self.staged.as_mut() {
-            Some(s) => (&mut s.table, &s.tables, &mut s.handles),
-            None => (&mut self.engine.table, &self.tables, &mut self.handles),
+        let (table, tables, handles) = if self.batch_active {
+            (
+                &mut self.staged.table,
+                &self.staged.tables,
+                &mut self.staged.handles,
+            )
+        } else {
+            (&mut self.engine.table, &self.tables, &mut self.handles)
         };
         if !Self::table_exists(tables, table_name) {
             return Err(ControlError::NotFound);
@@ -653,9 +727,10 @@ impl NftControlPlane {
                 h
             }
             None => {
-                let next_ref = match self.staged.as_mut() {
-                    Some(s) => &mut s.next_handle,
-                    None => &mut self.next_handle,
+                let next_ref = if self.batch_active {
+                    &mut self.staged.next_handle
+                } else {
+                    &mut self.next_handle
                 };
                 let h = *next_ref;
                 *next_ref = h.saturating_add(1);
@@ -663,9 +738,14 @@ impl NftControlPlane {
             }
         };
 
-        let (table, tables, handles) = match self.staged.as_mut() {
-            Some(s) => (&mut s.table, &s.tables, &mut s.handles),
-            None => (&mut self.engine.table, &self.tables, &mut self.handles),
+        let (table, tables, handles) = if self.batch_active {
+            (
+                &mut self.staged.table,
+                &self.staged.tables,
+                &mut self.staged.handles,
+            )
+        } else {
+            (&mut self.engine.table, &self.tables, &mut self.handles)
         };
         if !Self::table_exists(tables, table_name) {
             return Err(ControlError::NotFound);
@@ -691,9 +771,14 @@ impl NftControlPlane {
     }
 
     fn apply_del_rule(&mut self, table_name: ObjName, handle: u64) -> Result<(), ControlError> {
-        let (table, tables, handles) = match self.staged.as_mut() {
-            Some(s) => (&mut s.table, &s.tables, &mut s.handles),
-            None => (&mut self.engine.table, &self.tables, &mut self.handles),
+        let (table, tables, handles) = if self.batch_active {
+            (
+                &mut self.staged.table,
+                &self.staged.tables,
+                &mut self.staged.handles,
+            )
+        } else {
+            (&mut self.engine.table, &self.tables, &mut self.handles)
         };
         if !Self::table_exists(tables, table_name) {
             return Err(ControlError::NotFound);
@@ -718,9 +803,14 @@ impl NftControlPlane {
         table_name: ObjName,
         set_name: ObjName,
     ) -> Result<(), ControlError> {
-        let (table, tables, sets) = match self.staged.as_mut() {
-            Some(s) => (&mut s.table, &s.tables, &mut s.sets),
-            None => (&mut self.engine.table, &self.tables, &mut self.sets),
+        let (table, tables, sets) = if self.batch_active {
+            (
+                &mut self.staged.table,
+                &self.staged.tables,
+                &mut self.staged.sets,
+            )
+        } else {
+            (&mut self.engine.table, &self.tables, &mut self.sets)
         };
         if !Self::table_exists(tables, table_name) {
             return Err(ControlError::NotFound);
@@ -751,9 +841,10 @@ impl NftControlPlane {
         table_name: ObjName,
         set_name: ObjName,
     ) -> Result<(), ControlError> {
-        let (tables, sets) = match self.staged.as_mut() {
-            Some(s) => (&s.tables, &mut s.sets),
-            None => (&self.tables, &mut self.sets),
+        let (tables, sets) = if self.batch_active {
+            (&self.staged.tables, &mut self.staged.sets)
+        } else {
+            (&self.tables, &mut self.sets)
         };
         if !Self::table_exists(tables, table_name) {
             return Err(ControlError::NotFound);
@@ -773,9 +864,10 @@ impl NftControlPlane {
 
     /// Returns the number of registered tables (active or staged).
     pub fn table_count(&self) -> usize {
-        let tables = match self.staged.as_ref() {
-            Some(s) => &s.tables,
-            None => &self.tables,
+        let tables = if self.batch_active {
+            &self.staged.tables
+        } else {
+            &self.tables
         };
         tables.iter().filter(|s| s.is_some()).count()
     }

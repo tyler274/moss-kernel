@@ -173,6 +173,36 @@ impl<const CAP: usize> IpSet<CAP> {
     pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
+
+    /// Clears all entries in place without allocating a replacement set on the stack.
+    pub fn clear_in_place(&mut self) {
+        let mut i = 0;
+        while i < CAP {
+            self.entries[i] = None;
+            i += 1;
+        }
+        self.count = 0;
+    }
+
+    /// Copies all entries from `src` into `self` element-by-element.
+    pub fn copy_from_in_place(&mut self, src: &Self) {
+        self.count = src.count;
+        let mut i = 0;
+        while i < CAP {
+            self.entries[i] = src.entries[i];
+            i += 1;
+        }
+    }
+
+    /// Swaps all entries with `other` element-by-element.
+    pub fn swap_in_place(&mut self, other: &mut Self) {
+        core::mem::swap(&mut self.count, &mut other.count);
+        let mut i = 0;
+        while i < CAP {
+            core::mem::swap(&mut self.entries[i], &mut other.entries[i]);
+            i += 1;
+        }
+    }
 }
 
 /// Inclusive port range (`min..=max`).
@@ -416,6 +446,58 @@ impl<const MAX_RULES: usize, const MAX_MATCHES: usize> Chain<MAX_RULES, MAX_MATC
         self.rules[idx] = None;
         true
     }
+
+    /// Reinitializes chain metadata and clears rules in place.
+    pub fn reinit_in_place(
+        &mut self,
+        name: &str,
+        hook: Option<Hook>,
+        priority: i32,
+        policy: Policy,
+    ) {
+        let (buf, len) = copy_chain_name(name);
+        self.name = buf;
+        self.name_len = len;
+        self.hook = hook;
+        self.priority = priority;
+        self.policy = policy;
+        let mut i = 0;
+        while i < MAX_RULES {
+            self.rules[i] = None;
+            i += 1;
+        }
+        self.rule_count = 0;
+    }
+
+    /// Copies chain metadata and rules from `src` into `self` one rule at a time.
+    pub fn copy_from_in_place(&mut self, src: &Self) {
+        self.name = src.name;
+        self.name_len = src.name_len;
+        self.hook = src.hook;
+        self.priority = src.priority;
+        self.policy = src.policy;
+        self.rule_count = src.rule_count;
+        let mut i = 0;
+        while i < MAX_RULES {
+            self.rules[i] = src.rules[i];
+            i += 1;
+        }
+    }
+
+    /// Swaps chain metadata and rules with `other` one rule at a time.
+    pub fn swap_in_place(&mut self, other: &mut Self) {
+        core::mem::swap(&mut self.name, &mut other.name);
+        core::mem::swap(&mut self.name_len, &mut other.name_len);
+        core::mem::swap(&mut self.hook, &mut other.hook);
+        core::mem::swap(&mut self.priority, &mut other.priority);
+        core::mem::swap(&mut self.policy, &mut other.policy);
+        core::mem::swap(&mut self.rule_count, &mut other.rule_count);
+        let mut i = 0;
+        while i < MAX_RULES {
+            core::mem::swap(&mut self.rules[i], &mut other.rules[i]);
+            i += 1;
+        }
+    }
 }
 
 const fn copy_chain_name(s: &str) -> ([u8; MAX_CHAIN_NAME], usize) {
@@ -443,7 +525,11 @@ pub struct Table<
     const MAX_SETS: usize,
     const SET_CAP: usize,
 > {
-    chains: [Option<Chain<MAX_RULES, MAX_MATCHES>>; MAX_CHAINS],
+    chains: [Chain<MAX_RULES, MAX_MATCHES>; MAX_CHAINS],
+    // Track slot occupancy separately from `Option<Chain<..>>` so clearing,
+    // initializing, copying, and swapping chains in place never materialize a
+    // multi-KiB `Option<Chain>` temporary on constrained kernel stacks.
+    chain_present: [bool; MAX_CHAINS],
     chain_count: usize,
     sets: [Option<IpSet<SET_CAP>>; MAX_SETS],
     set_count: usize,
@@ -473,7 +559,8 @@ impl<
     /// Creates an empty table with no chains or sets.
     pub const fn new() -> Self {
         Self {
-            chains: [const { None }; MAX_CHAINS],
+            chains: [const { Chain::new_regular("") }; MAX_CHAINS],
+            chain_present: [false; MAX_CHAINS],
             chain_count: 0,
             sets: [const { None }; MAX_SETS],
             set_count: 0,
@@ -486,7 +573,8 @@ impl<
             return None;
         }
         let idx = self.chain_count;
-        self.chains[idx] = Some(chain);
+        self.chains[idx] = chain;
+        self.chain_present[idx] = true;
         self.chain_count += 1;
         Some(idx)
     }
@@ -494,13 +582,21 @@ impl<
     /// Returns an immutable reference to chain `idx`.
     #[inline]
     pub fn chain(&self, idx: usize) -> Option<&Chain<MAX_RULES, MAX_MATCHES>> {
-        self.chains.get(idx).and_then(|c| c.as_ref())
+        if idx < MAX_CHAINS && self.chain_present[idx] {
+            Some(&self.chains[idx])
+        } else {
+            None
+        }
     }
 
     /// Returns a mutable reference to chain `idx`.
     #[inline]
     pub fn chain_mut(&mut self, idx: usize) -> Option<&mut Chain<MAX_RULES, MAX_MATCHES>> {
-        self.chains.get_mut(idx).and_then(|c| c.as_mut())
+        if idx < MAX_CHAINS && self.chain_present[idx] {
+            Some(&mut self.chains[idx])
+        } else {
+            None
+        }
     }
 
     /// Returns the number of chains in this table.
@@ -513,9 +609,7 @@ impl<
     pub fn find_chain_by_name(&self, name: &[u8]) -> Option<usize> {
         let mut i = 0;
         while i < self.chain_count {
-            if let Some(ch) = &self.chains[i]
-                && ch.name_bytes() == name
-            {
+            if self.chain_present[i] && self.chains[i].name_bytes() == name {
                 return Some(i);
             }
             i += 1;
@@ -527,7 +621,8 @@ impl<
     pub fn is_chain_referenced(&self, chain_idx: usize) -> bool {
         let mut ci = 0;
         while ci < self.chain_count {
-            if let Some(ch) = &self.chains[ci] {
+            if self.chain_present[ci] {
+                let ch = &self.chains[ci];
                 let mut ri = 0;
                 while ri < ch.rule_count {
                     if let Some(rule) = &ch.rules[ri]
@@ -545,11 +640,99 @@ impl<
 
     /// Removes the chain at `idx` unless referenced by a `Jump`/`Goto` rule.
     pub fn remove_chain(&mut self, idx: usize) -> bool {
-        if idx >= self.chain_count || self.chains[idx].is_none() || self.is_chain_referenced(idx) {
+        if idx >= self.chain_count || !self.chain_present[idx] || self.is_chain_referenced(idx) {
             return false;
         }
-        self.chains[idx] = None;
+        self.chain_present[idx] = false;
         true
+    }
+
+    /// Clears all chains and sets in place with minimal stack usage.
+    pub fn clear_in_place(&mut self) {
+        let mut ci = 0;
+        while ci < MAX_CHAINS {
+            self.chain_present[ci] = false;
+            ci += 1;
+        }
+        self.chain_count = 0;
+        let mut si = 0;
+        while si < MAX_SETS {
+            self.sets[si] = None;
+            si += 1;
+        }
+        self.set_count = 0;
+    }
+
+    /// Adds a chain in place, avoiding large stack temporaries on constrained kernel stacks.
+    pub fn add_chain_in_place(
+        &mut self,
+        name: &str,
+        hook: Option<Hook>,
+        priority: i32,
+        policy: Policy,
+    ) -> Option<usize> {
+        if self.chain_count >= MAX_CHAINS {
+            return None;
+        }
+        let idx = self.chain_count;
+        self.chains[idx].reinit_in_place(name, hook, priority, policy);
+        self.chain_present[idx] = true;
+        self.chain_count += 1;
+        Some(idx)
+    }
+
+    /// Copies all chains and sets from `src` into `self` element-by-element.
+    ///
+    /// Avoids cloning a full [`Table`] onto small kernel stacks (such as `arm64`'s 32 KiB stack).
+    pub fn copy_from_in_place(&mut self, src: &Self) {
+        self.chain_count = src.chain_count;
+        let mut ci = 0;
+        while ci < MAX_CHAINS {
+            self.chain_present[ci] = src.chain_present[ci];
+            if src.chain_present[ci] {
+                self.chains[ci].copy_from_in_place(&src.chains[ci]);
+            }
+            ci += 1;
+        }
+        self.set_count = src.set_count;
+        let mut si = 0;
+        while si < MAX_SETS {
+            match (&mut self.sets[si], &src.sets[si]) {
+                (Some(dst), Some(s)) => dst.copy_from_in_place(s),
+                (None, Some(s)) => {
+                    let mut set = IpSet::new();
+                    set.copy_from_in_place(s);
+                    self.sets[si] = Some(set);
+                }
+                (dst, None) => *dst = None,
+            }
+            si += 1;
+        }
+    }
+
+    /// Swaps all chains and sets with `other` element-by-element.
+    ///
+    /// Avoids swapping a full [`Table`] through a stack temporary on constrained kernel stacks.
+    pub fn swap_in_place(&mut self, other: &mut Self) {
+        core::mem::swap(&mut self.chain_count, &mut other.chain_count);
+        let mut ci = 0;
+        while ci < MAX_CHAINS {
+            let need_swap = self.chain_present[ci] || other.chain_present[ci];
+            core::mem::swap(&mut self.chain_present[ci], &mut other.chain_present[ci]);
+            if need_swap {
+                self.chains[ci].swap_in_place(&mut other.chains[ci]);
+            }
+            ci += 1;
+        }
+        core::mem::swap(&mut self.set_count, &mut other.set_count);
+        let mut si = 0;
+        while si < MAX_SETS {
+            match (&mut self.sets[si], &mut other.sets[si]) {
+                (Some(a), Some(b)) => a.swap_in_place(b),
+                (a, b) => core::mem::swap(a, b),
+            }
+            si += 1;
+        }
     }
 
     /// Adds an IP prefix set and returns its index, or `None` if full.
@@ -612,17 +795,17 @@ impl<
         let mut base_count = 0usize;
         let mut ci = 0;
         while ci < self.chain_count {
-            if let Some(ch) = &self.chains[ci]
-                && ch.hook == Some(hook)
-            {
+            if self.chain_present[ci] && self.chains[ci].hook == Some(hook) {
+                let ch_prio = self.chains[ci].priority;
                 let mut pos = base_count;
                 while pos > 0 {
                     let prev_idx = base_order[pos - 1];
-                    let prev_prio = self.chains[prev_idx]
-                        .as_ref()
-                        .map(|c| c.priority)
-                        .unwrap_or(0);
-                    if ch.priority < prev_prio {
+                    let prev_prio = if self.chain_present[prev_idx] {
+                        self.chains[prev_idx].priority
+                    } else {
+                        0
+                    };
+                    if ch_prio < prev_prio {
                         base_order[pos] = prev_idx;
                         pos -= 1;
                     } else {
@@ -690,10 +873,11 @@ impl<
         max_depth: &mut usize,
         selected_nat: &mut Option<NatAction>,
     ) -> EvalTrace {
-        let base_policy = self.chains[base_chain_idx]
-            .as_ref()
-            .map(|c| c.policy)
-            .unwrap_or(Policy::Drop);
+        let base_policy = if base_chain_idx < MAX_CHAINS && self.chain_present[base_chain_idx] {
+            self.chains[base_chain_idx].policy
+        } else {
+            Policy::Drop
+        };
 
         let mut stack = [(0usize, 0usize); MAX_JUMP_DEPTH];
         let mut sp = 0usize;
@@ -713,19 +897,18 @@ impl<
                 };
             }
 
-            let rule_count = match self.chains.get(cur_chain).and_then(|c| c.as_ref()) {
-                Some(c) => c.rule_count,
-                None => {
-                    return EvalTrace {
-                        verdict: EvalVerdict::Drop,
-                        nat: None,
-                        rules_evaluated: *total_steps,
-                        max_depth_reached: *max_depth,
-                        matched_rule: None,
-                        loop_or_depth_exceeded: false,
-                        fail_closed: true,
-                    };
-                }
+            let rule_count = if cur_chain < MAX_CHAINS && self.chain_present[cur_chain] {
+                self.chains[cur_chain].rule_count
+            } else {
+                return EvalTrace {
+                    verdict: EvalVerdict::Drop,
+                    nat: None,
+                    rules_evaluated: *total_steps,
+                    max_depth_reached: *max_depth,
+                    matched_rule: None,
+                    loop_or_depth_exceeded: false,
+                    fail_closed: true,
+                };
             };
 
             if cur_rule >= rule_count {
@@ -753,9 +936,11 @@ impl<
 
             *total_steps += 1;
 
-            let rule_opt = self.chains[cur_chain]
-                .as_ref()
-                .and_then(|c| c.rules[cur_rule]);
+            let rule_opt = if self.chain_present[cur_chain] {
+                self.chains[cur_chain].rules[cur_rule]
+            } else {
+                None
+            };
             let Some(rule) = rule_opt else {
                 cur_rule += 1;
                 continue;
@@ -771,8 +956,8 @@ impl<
             }
 
             // Update counters on match.
-            if let Some(ch) = self.chains[cur_chain].as_mut()
-                && let Some(r_mut) = ch.rules[cur_rule].as_mut()
+            if self.chain_present[cur_chain]
+                && let Some(r_mut) = self.chains[cur_chain].rules[cur_rule].as_mut()
             {
                 r_mut.counter_packets = r_mut.counter_packets.saturating_add(1);
                 r_mut.counter_bytes = r_mut.counter_bytes.saturating_add(pkt.total_len as u64);
@@ -980,59 +1165,79 @@ pub const CYRENE_TAILSCALE_TCP_PORT: u16 = 6768;
 ///   interfaces (when an egress masquerade IP is configured).
 pub fn build_cyrene_table() -> Table<8, 16, 4, 4, 8> {
     let mut table: Table<8, 16, 4, 4, 8> = Table::new();
+    init_cyrene_table_in_place(&mut table);
+    table
+}
+
+/// Initializes an existing table in place with the default Cyrene stateful firewall policy,
+/// keeping stack usage minimal on constrained kernel stacks.
+pub fn init_cyrene_table_in_place(table: &mut Table<8, 16, 4, 4, 8>) {
+    table.clear_in_place();
 
     let pat_lo = IfPattern::from_str("lo").unwrap();
     let pat_ts0 = IfPattern::from_str("tailscale0").unwrap();
     let pat_veth = IfPattern::from_str("veth*").unwrap();
 
     // Base chain: input (default drop)
-    let mut input = Chain::new_base("input", Hook::Input, 0, Policy::Drop);
-    input.add_rule(Rule::new(Verdict::Drop).with_matches(&[Match::CtState(CtStateMask::INVALID)]));
-    input.add_rule(
-        Rule::new(Verdict::Accept)
-            .with_matches(&[Match::CtState(CtStateMask::ESTABLISHED_RELATED)]),
-    );
-    input.add_rule(Rule::new(Verdict::Accept).with_matches(&[Match::InIf(pat_lo)]));
-    input.add_rule(Rule::new(Verdict::Accept).with_matches(&[
-        Match::InIf(pat_ts0),
-        Match::Proto(L4Proto::Tcp),
-        Match::DstPort(PortRange::exact(CYRENE_TAILSCALE_TCP_PORT)),
-    ]));
-    // Explicit fail-closed drop for sandbox veth* reaching host services.
-    input.add_rule(Rule::new(Verdict::Drop).with_matches(&[Match::InIf(pat_veth)]));
-    table.add_chain(input);
+    if let Some(idx) = table.add_chain_in_place("input", Some(Hook::Input), 0, Policy::Drop)
+        && let Some(input) = table.chain_mut(idx)
+    {
+        input.add_rule(
+            Rule::new(Verdict::Drop).with_matches(&[Match::CtState(CtStateMask::INVALID)]),
+        );
+        input.add_rule(
+            Rule::new(Verdict::Accept)
+                .with_matches(&[Match::CtState(CtStateMask::ESTABLISHED_RELATED)]),
+        );
+        input.add_rule(Rule::new(Verdict::Accept).with_matches(&[Match::InIf(pat_lo)]));
+        input.add_rule(Rule::new(Verdict::Accept).with_matches(&[
+            Match::InIf(pat_ts0),
+            Match::Proto(L4Proto::Tcp),
+            Match::DstPort(PortRange::exact(CYRENE_TAILSCALE_TCP_PORT)),
+        ]));
+        // Explicit fail-closed drop for sandbox veth* reaching host services.
+        input.add_rule(Rule::new(Verdict::Drop).with_matches(&[Match::InIf(pat_veth)]));
+    }
 
     // Base chain: forward (default drop, sandbox veth isolation)
-    let mut forward = Chain::new_base("forward", Hook::Forward, 0, Policy::Drop);
-    forward
-        .add_rule(Rule::new(Verdict::Drop).with_matches(&[Match::CtState(CtStateMask::INVALID)]));
-    forward.add_rule(
-        Rule::new(Verdict::Accept)
-            .with_matches(&[Match::CtState(CtStateMask::ESTABLISHED_RELATED)]),
-    );
-    // Block sandbox-to-sandbox lateral movement.
-    forward.add_rule(
-        Rule::new(Verdict::Drop).with_matches(&[Match::InIf(pat_veth), Match::OutIf(pat_veth)]),
-    );
-    // Block sandbox-to-tailscale0 cross-plane access.
-    forward.add_rule(
-        Rule::new(Verdict::Drop).with_matches(&[Match::InIf(pat_veth), Match::OutIf(pat_ts0)]),
-    );
-    table.add_chain(forward);
+    if let Some(idx) = table.add_chain_in_place("forward", Some(Hook::Forward), 0, Policy::Drop)
+        && let Some(forward) = table.chain_mut(idx)
+    {
+        forward.add_rule(
+            Rule::new(Verdict::Drop).with_matches(&[Match::CtState(CtStateMask::INVALID)]),
+        );
+        forward.add_rule(
+            Rule::new(Verdict::Accept)
+                .with_matches(&[Match::CtState(CtStateMask::ESTABLISHED_RELATED)]),
+        );
+        // Block sandbox-to-sandbox lateral movement.
+        forward.add_rule(
+            Rule::new(Verdict::Drop).with_matches(&[Match::InIf(pat_veth), Match::OutIf(pat_veth)]),
+        );
+        // Block sandbox-to-tailscale0 cross-plane access.
+        forward.add_rule(
+            Rule::new(Verdict::Drop).with_matches(&[Match::InIf(pat_veth), Match::OutIf(pat_ts0)]),
+        );
+    }
 
     // Base chain: output (default accept, drop invalid)
-    let mut output = Chain::new_base("output", Hook::Output, 0, Policy::Accept);
-    output.add_rule(Rule::new(Verdict::Drop).with_matches(&[Match::CtState(CtStateMask::INVALID)]));
-    table.add_chain(output);
+    if let Some(idx) = table.add_chain_in_place("output", Some(Hook::Output), 0, Policy::Accept)
+        && let Some(output) = table.chain_mut(idx)
+    {
+        output.add_rule(
+            Rule::new(Verdict::Drop).with_matches(&[Match::CtState(CtStateMask::INVALID)]),
+        );
+    }
 
     // Base chain: postrouting (masquerade egress for non-tailscale sandbox traffic)
-    let mut postrouting = Chain::new_base("postrouting", Hook::Postrouting, 100, Policy::Accept);
-    postrouting.add_rule(
-        Rule::new(Verdict::Continue)
-            .with_matches(&[Match::InIf(pat_veth), Match::OutIfNot(pat_ts0)])
-            .with_nat(NatAction::Masquerade),
-    );
-    table.add_chain(postrouting);
-
-    table
+    if let Some(idx) =
+        table.add_chain_in_place("postrouting", Some(Hook::Postrouting), 100, Policy::Accept)
+        && let Some(postrouting) = table.chain_mut(idx)
+    {
+        postrouting.add_rule(
+            Rule::new(Verdict::Continue)
+                .with_matches(&[Match::InIf(pat_veth), Match::OutIfNot(pat_ts0)])
+                .with_nat(NatAction::Masquerade),
+        );
+    }
 }

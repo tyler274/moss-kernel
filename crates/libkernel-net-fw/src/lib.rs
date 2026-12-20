@@ -68,5 +68,5 @@ pub use rpfilter::{RouteEntry, RouteTable, RpFilterMode, RpFilterResult, check_r
 pub use rules::{
     CYRENE_TAILSCALE_TCP_PORT, Chain, EvalTrace, EvalVerdict, Hook, IfPattern, IpSet,
     MAX_CHAIN_NAME, MAX_EVAL_STEPS, MAX_JUMP_DEPTH, Match, Policy, PortRange, RejectReason, Rule,
-    Table, Verdict, build_cyrene_table,
+    Table, Verdict, build_cyrene_table, init_cyrene_table_in_place,
 };
