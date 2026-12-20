@@ -1039,6 +1039,42 @@ pub unsafe fn restore_fpu(buf: *const u8) {
     }
 }
 
+/// Reads a byte from an x86 I/O port (`in al, dx`).
+///
+/// # Safety
+/// Reading from hardware I/O ports can have device-specific side effects.
+#[inline]
+pub unsafe fn inb(port: u16) -> u8 {
+    let value: u8;
+    unsafe {
+        asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+/// Reads a 16-bit word from an x86 I/O port (`in ax, dx`).
+///
+/// # Safety
+/// Reading from hardware I/O ports can have device-specific side effects.
+#[inline]
+pub unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    unsafe {
+        asm!(
+            "in ax, dx",
+            in("dx") port,
+            out("ax") value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
+}
+
 /// Writes a 16-bit word to an x86 I/O port (`out dx, ax`).
 ///
 /// # Safety
