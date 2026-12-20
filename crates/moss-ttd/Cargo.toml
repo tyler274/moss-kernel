@@ -6,6 +6,7 @@ description = "Host time-travel debugging engine, Pernosco WriteIndex queries, G
 license = "MIT"
 
 [dependencies]
+clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 libkernel-ttd = { path = "../libkernel-ttd" }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]

@@ -1,8 +1,5 @@
-//! Linux `eventfd(2)` / `eventfd2(2)` implementation.
-//!
-//! Supports `EFD_SEMAPHORE`, `EFD_NONBLOCK`, `EFD_CLOEXEC`, blocking and
-//! non-blocking 8-byte `u64` counter `read`/`write`, and `epoll` readiness via
-//! `poll_read_ready` / `poll_write_ready`.
+//! Linux `eventfd(2)` / `eventfd2(2)` kernel facade backed by
+//! [`libkernel_fs_anon::eventfd`].
 
 use alloc::{boxed::Box, sync::Arc};
 use async_trait::async_trait;
@@ -12,6 +9,9 @@ use libkernel::{
     fs::OpenFlags,
     memory::address::UA,
     sync::waker_set::WakerSet,
+};
+use libkernel_fs_anon::eventfd::{
+    EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EventFdCore, validate_create_flags,
 };
 
 use crate::{
@@ -28,13 +28,8 @@ use crate::{
     sync::SpinLock,
 };
 
-const EFD_SEMAPHORE: u32 = 0x1;
-const EFD_NONBLOCK: u32 = 0o4000;
-const EFD_CLOEXEC: u32 = 0o200_0000;
-
 struct EventFdState {
-    counter: u64,
-    semaphore: bool,
+    core: EventFdCore,
     read_wakers: WakerSet,
     write_wakers: WakerSet,
 }
@@ -52,8 +47,7 @@ impl EventFd {
         Self {
             inner: Arc::new(EventFdInner {
                 state: SpinLock::new(EventFdState {
-                    counter: initval,
-                    semaphore,
+                    core: EventFdCore::new(initval, semaphore),
                     read_wakers: WakerSet::new(),
                     write_wakers: WakerSet::new(),
                 }),
@@ -65,39 +59,26 @@ impl EventFd {
         if count < size_of::<u64>() {
             return Err(KernelError::InvalidValue);
         }
-
         loop {
             let val = {
                 let mut st = self.inner.state.lock_save_irq();
-                if st.counter > 0 {
-                    let out = if st.semaphore {
-                        st.counter -= 1;
-                        1
-                    } else {
-                        let v = st.counter;
-                        st.counter = 0;
-                        v
-                    };
+                let out = st.core.try_read();
+                if out.is_some() {
                     st.write_wakers.wake_all();
-                    Some(out)
-                } else {
-                    None
                 }
+                out
             };
-
             if let Some(v) = val {
                 copy_to_user(buf.cast::<u64>(), v).await?;
                 return Ok(size_of::<u64>());
             }
-
             if nonblock {
                 return Err(KernelError::TryAgain);
             }
-
             let inner = self.inner.clone();
             let res = poll_fn(|cx| {
                 let mut st = inner.state.lock_save_irq();
-                if st.counter > 0 {
+                if st.core.is_readable() {
                     Poll::Ready(())
                 } else {
                     st.read_wakers.register(cx.waker());
@@ -106,7 +87,6 @@ impl EventFd {
             })
             .interruptable()
             .await;
-
             if matches!(res, InterruptResult::Interrupted) {
                 return Err(KernelError::Interrupted);
             }
@@ -117,38 +97,31 @@ impl EventFd {
         if count < size_of::<u64>() {
             return Err(KernelError::InvalidValue);
         }
-
         let add: u64 = copy_from_user(buf.cast::<u64>()).await?;
-        if add == u64::MAX {
-            return Err(KernelError::InvalidValue);
-        }
-
         loop {
             let done = {
                 let mut st = self.inner.state.lock_save_irq();
-                if add <= (u64::MAX - 1) - st.counter {
-                    st.counter += add;
-                    if st.counter > 0 {
-                        st.read_wakers.wake_all();
-                    }
-                    true
-                } else {
-                    false
+                let ok = st
+                    .core
+                    .try_write(add)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                if ok && st.core.is_readable() {
+                    st.read_wakers.wake_all();
                 }
+                ok
             };
-
             if done {
                 return Ok(size_of::<u64>());
             }
-
             if nonblock {
                 return Err(KernelError::TryAgain);
             }
-
             let inner = self.inner.clone();
             let res = poll_fn(|cx| {
                 let mut st = inner.state.lock_save_irq();
-                if add <= (u64::MAX - 1) - st.counter {
+                if st.core.try_write(0).is_ok()
+                    && add <= libkernel_fs_anon::eventfd::EFD_MAX_COUNTER - st.core.counter()
+                {
                     Poll::Ready(())
                 } else {
                     st.write_wakers.register(cx.waker());
@@ -157,7 +130,6 @@ impl EventFd {
             })
             .interruptable()
             .await;
-
             if matches!(res, InterruptResult::Interrupted) {
                 return Err(KernelError::Interrupted);
             }
@@ -172,8 +144,8 @@ impl FileOps for EventFd {
     }
 
     async fn read(&mut self, ctx: &mut FileCtx, buf: UA, count: usize) -> Result<usize> {
-        let nonblock = ctx.flags.contains(OpenFlags::O_NONBLOCK);
-        self.read_impl(buf, count, nonblock).await
+        self.read_impl(buf, count, ctx.flags.contains(OpenFlags::O_NONBLOCK))
+            .await
     }
 
     async fn readat(&mut self, buf: UA, count: usize, _offset: u64) -> Result<usize> {
@@ -181,8 +153,8 @@ impl FileOps for EventFd {
     }
 
     async fn write(&mut self, ctx: &mut FileCtx, buf: UA, count: usize) -> Result<usize> {
-        let nonblock = ctx.flags.contains(OpenFlags::O_NONBLOCK);
-        self.write_impl(buf, count, nonblock).await
+        self.write_impl(buf, count, ctx.flags.contains(OpenFlags::O_NONBLOCK))
+            .await
     }
 
     async fn writeat(&mut self, buf: UA, count: usize, _offset: u64) -> Result<usize> {
@@ -194,7 +166,7 @@ impl FileOps for EventFd {
         Box::pin(async move {
             poll_fn(|cx| {
                 let mut st = inner.state.lock_save_irq();
-                if st.counter > 0 {
+                if st.core.is_readable() {
                     Poll::Ready(Ok(()))
                 } else {
                     st.read_wakers.register(cx.waker());
@@ -210,7 +182,7 @@ impl FileOps for EventFd {
         Box::pin(async move {
             poll_fn(|cx| {
                 let mut st = inner.state.lock_save_irq();
-                if st.counter < u64::MAX - 1 {
+                if st.core.is_writable() {
                     Poll::Ready(Ok(()))
                 } else {
                     st.write_wakers.register(cx.waker());
@@ -223,12 +195,9 @@ impl FileOps for EventFd {
 }
 
 pub async fn sys_eventfd2(ctx: &ProcessCtx, initval: u32, flags: u32) -> Result<usize> {
-    let allowed = EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC;
-    if flags & !allowed != 0 {
+    if !validate_create_flags(flags) {
         return Err(KernelError::InvalidValue);
     }
-
-    let semaphore = (flags & EFD_SEMAPHORE) != 0;
     let open_flags = if (flags & EFD_NONBLOCK) != 0 {
         OpenFlags::O_RDWR | OpenFlags::O_NONBLOCK
     } else {
@@ -239,14 +208,12 @@ pub async fn sys_eventfd2(ctx: &ProcessCtx, initval: u32, flags: u32) -> Result<
     } else {
         FdFlags::empty()
     };
-
-    let efd = EventFd::new(initval as u64, semaphore);
+    let efd = EventFd::new(initval as u64, (flags & EFD_SEMAPHORE) != 0);
     let open_file = Arc::new(OpenFile::new(Box::new(efd), open_flags));
     let fd = ctx
         .shared()
         .fd_table
         .lock_save_irq()
         .insert_with_flags(open_file, fd_flags)?;
-
     Ok(fd.as_raw() as usize)
 }

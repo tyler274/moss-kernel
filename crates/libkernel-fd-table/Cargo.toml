@@ -1,0 +1,13 @@
+[package]
+name = "libkernel-fd-table"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std POSIX file-descriptor table and generation-tagged reservation guards"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+libkernel-security = { path = "../libkernel-security" }
+
+[lints]
+workspace = true

@@ -1,5 +1,9 @@
 //! `moss-ttd` host Time-Travel Debugging CLI (`M7.7b`).
 
+#![forbid(unsafe_code)]
+
+use clap::error::ErrorKind;
+use clap::{Parser, Subcommand};
 use libkernel_ttd::gdb_rsp::{encode_packet_alloc, parse_packet};
 use libkernel_ttd::trace::{TraceEventKind, TraceRecord};
 use libkernel_ttd::wire::{WireChannel, encode_frame_alloc};
@@ -17,44 +21,119 @@ use std::path::PathBuf;
 use std::process;
 use std::thread;
 
-fn parse_hex_or_dec_u64(s: &str) -> Result<u64, TtdError> {
+fn parse_hex_or_dec_u64(s: &str) -> Result<u64, String> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
-            .map_err(|_| TtdError::InvalidArgument(format!("invalid hex u64: {s}")))
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex u64: {s}"))
     } else {
-        s.parse::<u64>()
-            .map_err(|_| TtdError::InvalidArgument(format!("invalid u64: {s}")))
+        s.parse::<u64>().map_err(|_| format!("invalid u64: {s}"))
     }
 }
 
-fn usage() -> &'static str {
-    "Usage:
-  moss-ttd inspect <trace> [--json]
-  moss-ttd reverse-watch <trace> --addr 0x<hex> --seq <N>
-  moss-ttd serve --trace <trace> --listen <host:port>
-  moss-ttd demux-wire --input <bin> --out-trace <mosstrace> [--out-console <path>] [--out-gdb <path>] [--out-mcp <path>]
-  moss-ttd export-perfetto --trace <path> --out <file.json>
-  moss-ttd folded --trace <path> [--out <file.folded>]
-  moss-ttd capture --listen <host:port> --out-trace <path> [--console-log <path>] [--max-frames <N>]
-  moss-ttd --tcp-smoke"
+#[derive(Debug, Parser)]
+#[command(
+    name = "moss-ttd",
+    about = "Host time-travel debugging engine, Pernosco WriteIndex queries, GDB RSP reverse server, and moss-wire demux CLI",
+    disable_version_flag = true,
+    subcommand_negates_reqs = true,
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    /// Run an in-process TCP wire-mux + RSP reverse-watchpoint smoke check.
+    #[arg(long = "tcp-smoke")]
+    tcp_smoke: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-fn cmd_inspect(args: &[String]) -> Result<(), TtdError> {
-    let mut trace_path: Option<PathBuf> = None;
-    let mut json = false;
-    for arg in args {
-        if arg == "--json" {
-            json = true;
-        } else if arg.starts_with('-') {
-            return Err(TtdError::InvalidArgument(format!("unknown flag: {arg}")));
-        } else if trace_path.is_none() {
-            trace_path = Some(PathBuf::from(arg));
-        } else {
-            return Err(TtdError::InvalidArgument(format!("unexpected arg: {arg}")));
-        }
-    }
-    let path = trace_path.ok_or_else(|| TtdError::InvalidArgument("missing <trace>".into()))?;
-    let stream = TraceStream::from_file(&path)?;
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Summarize records, checkpoints, and WriteIndex bounds in a `.mosstrace` file.
+    Inspect {
+        /// Path to the `.mosstrace` file.
+        trace: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query the last memory write to `--addr` at or before `--seq`.
+    ReverseWatch {
+        /// Path to the `.mosstrace` file.
+        trace: PathBuf,
+        /// Target address (decimal or `0x`-prefixed hex).
+        #[arg(long, value_parser = parse_hex_or_dec_u64)]
+        addr: u64,
+        /// Maximum sequence number (decimal or `0x`-prefixed hex).
+        #[arg(long, value_parser = parse_hex_or_dec_u64)]
+        seq: u64,
+    },
+    /// Serve a single GDB RSP reverse-debugging session over TCP.
+    Serve {
+        /// Path to the `.mosstrace` file.
+        #[arg(long)]
+        trace: PathBuf,
+        /// Listen address (`host:port`).
+        #[arg(long)]
+        listen: String,
+    },
+    /// Demux a raw `moss-wire` binary stream into per-channel files.
+    DemuxWire {
+        /// Path to the raw `moss-wire` binary input.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output path for the `.mosstrace` telemetry channel.
+        #[arg(long = "out-trace")]
+        out_trace: PathBuf,
+        /// Optional output path for the console channel.
+        #[arg(long = "out-console")]
+        out_console: Option<PathBuf>,
+        /// Optional output path for the GDB RSP channel.
+        #[arg(long = "out-gdb")]
+        out_gdb: Option<PathBuf>,
+        /// Optional output path for the MCP RPC channel.
+        #[arg(long = "out-mcp")]
+        out_mcp: Option<PathBuf>,
+    },
+    /// Export a `.mosstrace` file as Chrome/Perfetto JSON.
+    ExportPerfetto {
+        /// Path to the `.mosstrace` file.
+        #[arg(long)]
+        trace: PathBuf,
+        /// Output JSON file path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Export folded stack samples from a `.mosstrace` file.
+    Folded {
+        /// Path to the `.mosstrace` file.
+        #[arg(long)]
+        trace: PathBuf,
+        /// Optional output file path (writes to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Capture one live `moss-wire` TCP session to disk.
+    Capture {
+        /// Listen address (`host:port`).
+        #[arg(long)]
+        listen: String,
+        /// Output path for the `.mosstrace` telemetry channel.
+        #[arg(long = "out-trace")]
+        out_trace: PathBuf,
+        /// Optional output path for the console log.
+        #[arg(long = "console-log")]
+        console_log: Option<PathBuf>,
+        /// Optional limit on decoded frames.
+        #[arg(long = "max-frames")]
+        max_frames: Option<usize>,
+    },
+    /// Run an in-process TCP wire-mux + RSP reverse-watchpoint smoke check.
+    #[command(name = "tcp-smoke")]
+    TcpSmoke,
+}
+
+fn cmd_inspect(trace: PathBuf, json: bool) -> Result<(), TtdError> {
+    let stream = TraceStream::from_file(&trace)?;
     let recs = stream.records();
     let min_seq = recs.first().map_or(0, |r| r.seq);
     let max_seq = recs.last().map_or(0, |r| r.seq);
@@ -82,45 +161,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), TtdError> {
     Ok(())
 }
 
-fn cmd_reverse_watch(args: &[String]) -> Result<(), TtdError> {
-    let mut trace_path: Option<PathBuf> = None;
-    let mut addr: Option<u64> = None;
-    let mut seq: Option<u64> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--addr" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| TtdError::InvalidArgument("missing --addr value".into()))?;
-                addr = Some(parse_hex_or_dec_u64(v)?);
-            }
-            "--seq" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| TtdError::InvalidArgument("missing --seq value".into()))?;
-                seq = Some(parse_hex_or_dec_u64(v)?);
-            }
-            a if a.starts_with('-') => {
-                return Err(TtdError::InvalidArgument(format!("unknown flag: {a}")));
-            }
-            a => {
-                if trace_path.is_none() {
-                    trace_path = Some(PathBuf::from(a));
-                } else {
-                    return Err(TtdError::InvalidArgument(format!("unexpected arg: {a}")));
-                }
-            }
-        }
-        i += 1;
-    }
-    let path = trace_path.ok_or_else(|| TtdError::InvalidArgument("missing <trace>".into()))?;
-    let addr = addr.ok_or_else(|| TtdError::InvalidArgument("missing --addr".into()))?;
-    let seq = seq.ok_or_else(|| TtdError::InvalidArgument("missing --seq".into()))?;
-
-    let stream = TraceStream::from_file(&path)?;
+fn cmd_reverse_watch(trace: PathBuf, addr: u64, seq: u64) -> Result<(), TtdError> {
+    let stream = TraceStream::from_file(&trace)?;
     match stream.last_writer_before(addr, seq) {
         Some(entry) => {
             println!(
@@ -135,87 +177,18 @@ fn cmd_reverse_watch(args: &[String]) -> Result<(), TtdError> {
     }
 }
 
-fn cmd_serve(args: &[String]) -> Result<(), TtdError> {
-    let mut trace_path: Option<PathBuf> = None;
-    let mut listen: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--trace" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| TtdError::InvalidArgument("missing --trace value".into()))?;
-                trace_path = Some(PathBuf::from(v));
-            }
-            "--listen" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| TtdError::InvalidArgument("missing --listen value".into()))?;
-                listen = Some(v.clone());
-            }
-            other => {
-                return Err(TtdError::InvalidArgument(format!("unknown arg: {other}")));
-            }
-        }
-        i += 1;
-    }
-    let path = trace_path.ok_or_else(|| TtdError::InvalidArgument("missing --trace".into()))?;
-    let listen = listen.ok_or_else(|| TtdError::InvalidArgument("missing --listen".into()))?;
-    let stream = TraceStream::from_file(&path)?;
+fn cmd_serve(trace: PathBuf, listen: String) -> Result<(), TtdError> {
+    let stream = TraceStream::from_file(&trace)?;
     serve_tcp_once(&listen, stream)
 }
 
-fn cmd_demux_wire(args: &[String]) -> Result<(), TtdError> {
-    let mut input: Option<PathBuf> = None;
-    let mut out_trace: Option<PathBuf> = None;
-    let mut out_console: Option<PathBuf> = None;
-    let mut out_gdb: Option<PathBuf> = None;
-    let mut out_mcp: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--input" => {
-                i += 1;
-                input = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --input value".into())
-                })?));
-            }
-            "--out-trace" => {
-                i += 1;
-                out_trace = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --out-trace value".into())
-                })?));
-            }
-            "--out-console" => {
-                i += 1;
-                out_console = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --out-console value".into())
-                })?));
-            }
-            "--out-gdb" => {
-                i += 1;
-                out_gdb = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --out-gdb value".into())
-                })?));
-            }
-            "--out-mcp" => {
-                i += 1;
-                out_mcp = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --out-mcp value".into())
-                })?));
-            }
-            other => {
-                return Err(TtdError::InvalidArgument(format!("unknown arg: {other}")));
-            }
-        }
-        i += 1;
-    }
-    let input = input.ok_or_else(|| TtdError::InvalidArgument("missing --input".into()))?;
-    let out_trace =
-        out_trace.ok_or_else(|| TtdError::InvalidArgument("missing --out-trace".into()))?;
-
+fn cmd_demux_wire(
+    input: PathBuf,
+    out_trace: PathBuf,
+    out_console: Option<PathBuf>,
+    out_gdb: Option<PathBuf>,
+    out_mcp: Option<PathBuf>,
+) -> Result<(), TtdError> {
     let raw = fs::read(&input)?;
     let muxed = demux_wire_bytes(&raw);
     fs::write(&out_trace, &muxed.telemetry)?;
@@ -240,34 +213,10 @@ fn cmd_demux_wire(args: &[String]) -> Result<(), TtdError> {
     Ok(())
 }
 
-fn cmd_export_perfetto(args: &[String]) -> Result<(), TtdError> {
-    let mut trace_path: Option<PathBuf> = None;
-    let mut out_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--trace" => {
-                i += 1;
-                trace_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --trace value".into())
-                })?));
-            }
-            "--out" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --out value".into())
-                })?));
-            }
-            other => return Err(TtdError::InvalidArgument(format!("unknown arg: {other}"))),
-        }
-        i += 1;
-    }
-    let trace_path =
-        trace_path.ok_or_else(|| TtdError::InvalidArgument("missing --trace".into()))?;
-    let out_path = out_path.ok_or_else(|| TtdError::InvalidArgument("missing --out".into()))?;
-    let stream = TraceStream::from_file(&trace_path)?;
+fn cmd_export_perfetto(trace: PathBuf, out: PathBuf) -> Result<(), TtdError> {
+    let stream = TraceStream::from_file(&trace)?;
     let json = export_perfetto_json(&stream);
-    fs::write(&out_path, json)?;
+    fs::write(&out, json)?;
     let summary = EventAnalyzer::summarize(&stream);
     println!(
         "exported_records={} duration_ns={}",
@@ -276,84 +225,22 @@ fn cmd_export_perfetto(args: &[String]) -> Result<(), TtdError> {
     Ok(())
 }
 
-fn cmd_folded(args: &[String]) -> Result<(), TtdError> {
-    let mut trace_path: Option<PathBuf> = None;
-    let mut out_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--trace" => {
-                i += 1;
-                trace_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --trace value".into())
-                })?));
-            }
-            "--out" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --out value".into())
-                })?));
-            }
-            other => return Err(TtdError::InvalidArgument(format!("unknown arg: {other}"))),
-        }
-        i += 1;
-    }
-    let trace_path =
-        trace_path.ok_or_else(|| TtdError::InvalidArgument("missing --trace".into()))?;
-    let stream = TraceStream::from_file(&trace_path)?;
+fn cmd_folded(trace: PathBuf, out: Option<PathBuf>) -> Result<(), TtdError> {
+    let stream = TraceStream::from_file(&trace)?;
     let folded = export_folded_stacks(&stream);
-    match out_path {
+    match out {
         Some(p) => fs::write(p, folded)?,
         None => print!("{folded}"),
     }
     Ok(())
 }
 
-fn cmd_capture(args: &[String]) -> Result<(), TtdError> {
-    let mut listen: Option<String> = None;
-    let mut out_trace: Option<PathBuf> = None;
-    let mut console_log: Option<PathBuf> = None;
-    let mut max_frames: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--listen" => {
-                i += 1;
-                listen = Some(
-                    args.get(i)
-                        .ok_or_else(|| TtdError::InvalidArgument("missing --listen value".into()))?
-                        .clone(),
-                );
-            }
-            "--out-trace" => {
-                i += 1;
-                out_trace = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --out-trace value".into())
-                })?));
-            }
-            "--console-log" => {
-                i += 1;
-                console_log = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --console-log value".into())
-                })?));
-            }
-            "--max-frames" => {
-                i += 1;
-                let raw = args.get(i).ok_or_else(|| {
-                    TtdError::InvalidArgument("missing --max-frames value".into())
-                })?;
-                max_frames = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| TtdError::InvalidArgument(format!("invalid u64: {raw}")))?,
-                );
-            }
-            other => return Err(TtdError::InvalidArgument(format!("unknown arg: {other}"))),
-        }
-        i += 1;
-    }
-    let listen = listen.ok_or_else(|| TtdError::InvalidArgument("missing --listen".into()))?;
-    let out_trace =
-        out_trace.ok_or_else(|| TtdError::InvalidArgument("missing --out-trace".into()))?;
+fn cmd_capture(
+    listen: String,
+    out_trace: PathBuf,
+    console_log: Option<PathBuf>,
+    max_frames: Option<usize>,
+) -> Result<(), TtdError> {
     let cfg = BridgeConfig {
         max_frames,
         ..BridgeConfig::default()
@@ -474,31 +361,51 @@ fn cmd_tcp_smoke() -> Result<(), TtdError> {
     Ok(())
 }
 
-fn run() -> Result<(), TtdError> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("{}", usage());
-        return Err(TtdError::InvalidArgument("missing subcommand".into()));
+fn parse_cli<I, T>(args: I) -> Result<Option<Cli>, TtdError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    match Cli::try_parse_from(args) {
+        Ok(cli) => Ok(Some(cli)),
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                print!("{err}");
+                Ok(None)
+            }
+            _ => Err(TtdError::InvalidArgument(err.to_string())),
+        },
     }
-    match args[1].as_str() {
-        "inspect" => cmd_inspect(&args[2..]),
-        "reverse-watch" => cmd_reverse_watch(&args[2..]),
-        "serve" => cmd_serve(&args[2..]),
-        "demux-wire" => cmd_demux_wire(&args[2..]),
-        "export-perfetto" => cmd_export_perfetto(&args[2..]),
-        "folded" => cmd_folded(&args[2..]),
-        "capture" => cmd_capture(&args[2..]),
-        "--tcp-smoke" | "tcp-smoke" => cmd_tcp_smoke(),
-        "-h" | "--help" | "help" => {
-            println!("{}", usage());
-            Ok(())
-        }
-        other => {
-            eprintln!("{}", usage());
-            Err(TtdError::InvalidArgument(format!(
-                "unknown subcommand: {other}"
-            )))
-        }
+}
+
+fn run() -> Result<(), TtdError> {
+    let Some(cli) = parse_cli(env::args_os())? else {
+        return Ok(());
+    };
+    if cli.tcp_smoke {
+        return cmd_tcp_smoke();
+    }
+    match cli.command {
+        Some(Command::Inspect { trace, json }) => cmd_inspect(trace, json),
+        Some(Command::ReverseWatch { trace, addr, seq }) => cmd_reverse_watch(trace, addr, seq),
+        Some(Command::Serve { trace, listen }) => cmd_serve(trace, listen),
+        Some(Command::DemuxWire {
+            input,
+            out_trace,
+            out_console,
+            out_gdb,
+            out_mcp,
+        }) => cmd_demux_wire(input, out_trace, out_console, out_gdb, out_mcp),
+        Some(Command::ExportPerfetto { trace, out }) => cmd_export_perfetto(trace, out),
+        Some(Command::Folded { trace, out }) => cmd_folded(trace, out),
+        Some(Command::Capture {
+            listen,
+            out_trace,
+            console_log,
+            max_frames,
+        }) => cmd_capture(listen, out_trace, console_log, max_frames),
+        Some(Command::TcpSmoke) => cmd_tcp_smoke(),
+        None => Err(TtdError::InvalidArgument("missing subcommand".into())),
     }
 }
 
@@ -506,5 +413,159 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("moss-ttd error: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_inspect_and_json_flag() {
+        let cli = parse_cli(["moss-ttd", "inspect", "a.mosstrace", "--json"])
+            .unwrap()
+            .unwrap();
+        match cli.command {
+            Some(Command::Inspect { trace, json }) => {
+                assert_eq!(trace, PathBuf::from("a.mosstrace"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_reverse_watch_hex_and_decimal() {
+        let cli = parse_cli([
+            "moss-ttd",
+            "reverse-watch",
+            "t.mosstrace",
+            "--addr",
+            "0x4000",
+            "--seq",
+            "42",
+        ])
+        .unwrap()
+        .unwrap();
+        match cli.command {
+            Some(Command::ReverseWatch { trace, addr, seq }) => {
+                assert_eq!(trace, PathBuf::from("t.mosstrace"));
+                assert_eq!(addr, 0x4000);
+                assert_eq!(seq, 42);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_demux_wire_and_capture_and_exports() {
+        let demux = parse_cli([
+            "moss-ttd",
+            "demux-wire",
+            "--input",
+            "wire.bin",
+            "--out-trace",
+            "t.mosstrace",
+            "--out-console",
+            "c.log",
+            "--out-gdb",
+            "g.bin",
+            "--out-mcp",
+            "m.bin",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            demux.command,
+            Some(Command::DemuxWire {
+                out_console: Some(_),
+                out_gdb: Some(_),
+                out_mcp: Some(_),
+                ..
+            })
+        ));
+
+        let cap = parse_cli([
+            "moss-ttd",
+            "capture",
+            "--listen",
+            "127.0.0.1:9000",
+            "--out-trace",
+            "out.mosstrace",
+            "--max-frames",
+            "16",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            cap.command,
+            Some(Command::Capture {
+                max_frames: Some(16),
+                console_log: None,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            parse_cli([
+                "moss-ttd",
+                "serve",
+                "--trace",
+                "t",
+                "--listen",
+                "127.0.0.1:1"
+            ])
+            .unwrap()
+            .unwrap()
+            .command,
+            Some(Command::Serve { .. })
+        ));
+        assert!(matches!(
+            parse_cli([
+                "moss-ttd",
+                "export-perfetto",
+                "--trace",
+                "t",
+                "--out",
+                "o.json"
+            ])
+            .unwrap()
+            .unwrap()
+            .command,
+            Some(Command::ExportPerfetto { .. })
+        ));
+        assert!(matches!(
+            parse_cli(["moss-ttd", "folded", "--trace", "t"])
+                .unwrap()
+                .unwrap()
+                .command,
+            Some(Command::Folded { out: None, .. })
+        ));
+    }
+
+    #[test]
+    fn parse_tcp_smoke_variants_and_errors() {
+        let flag = parse_cli(["moss-ttd", "--tcp-smoke"]).unwrap().unwrap();
+        assert!(flag.tcp_smoke);
+        assert!(flag.command.is_none());
+
+        let sub = parse_cli(["moss-ttd", "tcp-smoke"]).unwrap().unwrap();
+        assert!(matches!(sub.command, Some(Command::TcpSmoke)));
+
+        assert!(parse_cli(["moss-ttd", "--unknown"]).is_err());
+        assert!(
+            parse_cli([
+                "moss-ttd",
+                "reverse-watch",
+                "t",
+                "--addr",
+                "0xzz",
+                "--seq",
+                "1"
+            ])
+            .is_err()
+        );
+        assert!(parse_cli(["moss-ttd", "inspect"]).is_err());
+        assert!(parse_cli(["moss-ttd", "--tcp-smoke", "inspect", "t"]).is_err());
     }
 }

@@ -37,20 +37,12 @@ pub async fn sys_fcntl(ctx: &ProcessCtx, fd: Fd, op: u32, arg: usize) -> Result<
         }
         F_GETFD => {
             let fds = task.fd_table.lock_save_irq();
-            let fd = fds
-                .entries
-                .get(fd.as_raw() as usize)
-                .and_then(|entry| entry.as_ref())
-                .ok_or(KernelError::BadFd)?;
+            let fd = fds.slot(fd).ok_or(KernelError::BadFd)?;
             Ok(fd.flags.bits() as _)
         }
         F_SETFD => {
             let mut fds = task.fd_table.lock_save_irq();
-            let fd = fds
-                .entries
-                .get_mut(fd.as_raw() as usize)
-                .and_then(|entry| entry.as_mut())
-                .ok_or(KernelError::BadFd)?;
+            let fd = fds.slot_mut(fd).ok_or(KernelError::BadFd)?;
 
             let new_flags = FdFlags::from_bits_retain(arg as _);
             if new_flags.contains_unknown_bits() {
@@ -61,14 +53,8 @@ pub async fn sys_fcntl(ctx: &ProcessCtx, fd: Fd, op: u32, arg: usize) -> Result<
         }
         F_GETFL => {
             let open_fd = {
-                let mut fds = task.fd_table.lock_save_irq();
-                let fd = fds
-                    .entries
-                    .get_mut(fd.as_raw() as usize)
-                    .and_then(|entry| entry.as_mut())
-                    .ok_or(KernelError::BadFd)?;
-
-                fd.file.clone()
+                let fds = task.fd_table.lock_save_irq();
+                fds.slot(fd).ok_or(KernelError::BadFd)?.file.clone()
             };
 
             Ok(open_fd.flags().await.bits() as _)
@@ -79,14 +65,8 @@ pub async fn sys_fcntl(ctx: &ProcessCtx, fd: Fd, op: u32, arg: usize) -> Result<
                 return Err(KernelError::InvalidValue);
             }
             let open_fd = {
-                let mut fds = task.fd_table.lock_save_irq();
-                let fd = fds
-                    .entries
-                    .get_mut(fd.as_raw() as usize)
-                    .and_then(|entry| entry.as_mut())
-                    .ok_or(KernelError::BadFd)?;
-
-                fd.file.clone()
+                let fds = task.fd_table.lock_save_irq();
+                fds.slot(fd).ok_or(KernelError::BadFd)?.file.clone()
             };
             // TODO: Ignore sync/dsync when implemented
             open_fd.set_status_flags(fl).await;

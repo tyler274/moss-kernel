@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-fs-anon"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std memfd sealing/seek and eventfd counter/semaphore state machines"
+license = "MIT"
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-timerfd"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe Linux timerfd state machine, deadline arithmetic, and cancel-on-set tracking"
+license = "MIT"
+
+[lints]
+workspace = true

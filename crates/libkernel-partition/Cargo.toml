@@ -1,0 +1,14 @@
+[package]
+name = "libkernel-partition"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std INTEGRITY-style partition registry, checkpoint quota guard, CBS accounting, and fault recovery helpers"
+license = "MIT"
+
+[dependencies]
+elymalloc-core = { git = "https://github.com/tyler274/ElyMalloc.git", branch = "main3", default-features = false, features = ["kernel"] }
+libkernel-cpu = { workspace = true }
+libkernel-rt = { path = "../libkernel-rt" }
+
+[lints]
+workspace = true

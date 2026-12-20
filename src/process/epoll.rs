@@ -1,14 +1,23 @@
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+//! Linux `epoll` kernel facade backed by the pure-safe `#![forbid(unsafe_code)]`
+//! crate [`libkernel_epoll`].
+
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     future::{Future, poll_fn},
     pin::Pin,
     task::Poll,
+    time::Duration,
 };
 use libkernel::{
     error::{FsError, KernelError, Result},
     fs::OpenFlags,
     memory::address::TUA,
 };
+use libkernel_epoll::{
+    EPOLL_CLOEXEC, EpollError, EpollEventDesc, EpollTable, validate_create_flags,
+    validate_maxevents,
+};
+pub use libkernel_epoll::{EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD};
 
 use crate::{
     clock::timespec::TimeSpec,
@@ -16,18 +25,12 @@ use crate::{
     fs::{fops::FileOps, open_file::OpenFile},
     memory::uaccess::{copy_from_user, copy_objs_to_user},
     process::{
-        fd_table::Fd,
-        fd_table::select::PollFlags,
+        fd_table::{Fd, FdFlags, select::PollFlags},
         thread_group::signal::{InterruptResult, Interruptable, SigSet},
     },
     sched::syscall_ctx::ProcessCtx,
     sync::Mutex,
 };
-use core::time::Duration;
-
-pub const EPOLL_CTL_ADD: i32 = 1;
-pub const EPOLL_CTL_DEL: i32 = 2;
-pub const EPOLL_CTL_MOD: i32 = 3;
 
 #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
 #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
@@ -49,12 +52,38 @@ const _: () = {
 
 crate::impl_user_copyable_pod!(EpollEvent);
 
+impl EpollEvent {
+    fn to_desc(self) -> EpollEventDesc {
+        EpollEventDesc {
+            events: self.events,
+            data: self.data,
+        }
+    }
+
+    fn from_desc(desc: EpollEventDesc) -> Self {
+        Self {
+            events: desc.events,
+            #[cfg(not(target_arch = "x86_64"))]
+            _pad: 0,
+            data: desc.data,
+        }
+    }
+}
+
+fn map_err(err: EpollError) -> KernelError {
+    match err {
+        EpollError::InvalidValue => KernelError::InvalidValue,
+        EpollError::AlreadyExists => FsError::AlreadyExists.into(),
+        EpollError::NotFound => FsError::NotFound.into(),
+    }
+}
+
 pub trait EpollOps: Send + Sync {
     fn get_epoll(&mut self) -> &mut Epoll;
 }
 
 pub struct Epoll {
-    watches: Mutex<BTreeMap<Fd, (EpollEvent, Arc<OpenFile>)>>,
+    watches: Mutex<EpollTable<Arc<OpenFile>>>,
 }
 
 impl Default for Epoll {
@@ -66,7 +95,7 @@ impl Default for Epoll {
 impl Epoll {
     pub fn new() -> Self {
         Self {
-            watches: Mutex::new(BTreeMap::new()),
+            watches: Mutex::new(EpollTable::new()),
         }
     }
 }
@@ -103,24 +132,20 @@ impl FileOps for Epoll {
 }
 
 pub async fn sys_epoll_create1(ctx: &ProcessCtx, flags: u32) -> Result<usize> {
-    const EPOLL_CLOEXEC: u32 = 0x80000;
-    if flags & !EPOLL_CLOEXEC != 0 {
+    if !validate_create_flags(flags) {
         return Err(KernelError::InvalidValue);
     }
-
     let task = ctx.shared();
-    let epoll = Box::new(Epoll::new());
-    let file = Arc::new(OpenFile::new(epoll, OpenFlags::empty()));
+    let file = Arc::new(OpenFile::new(Box::new(Epoll::new()), OpenFlags::empty()));
     let fd_flags = if flags & EPOLL_CLOEXEC != 0 {
-        crate::process::fd_table::FdFlags::CLOEXEC
+        FdFlags::CLOEXEC
     } else {
-        crate::process::fd_table::FdFlags::empty()
+        FdFlags::empty()
     };
     let fd = task
         .fd_table
         .lock_save_irq()
         .insert_with_flags(file, fd_flags)?;
-
     Ok(fd.as_raw() as usize)
 }
 
@@ -132,13 +157,11 @@ pub async fn sys_epoll_ctl(
     event_ptr: TUA<EpollEvent>,
 ) -> Result<usize> {
     let task = ctx.shared();
-
     let epoll_file = task
         .fd_table
         .lock_save_irq()
         .get(epfd)
         .ok_or(KernelError::BadFd)?;
-
     let target_file = task
         .fd_table
         .lock_save_irq()
@@ -147,34 +170,33 @@ pub async fn sys_epoll_ctl(
 
     let mut lock = epoll_file.lock().await;
     let ops = &mut lock.0;
-
     let epoll = ops.as_epoll().ok_or(KernelError::InvalidValue)?.get_epoll();
-
     let mut watches = epoll.watches.lock().await;
 
     match op {
         EPOLL_CTL_ADD => {
-            if watches.contains_key(&fd) {
+            if watches.contains(fd.as_raw()) {
                 return Err(FsError::AlreadyExists.into());
             }
             let event = copy_from_user(event_ptr).await?;
-            watches.insert(fd, (event, target_file.clone()));
+            watches
+                .add(fd.as_raw(), event.to_desc(), target_file)
+                .map_err(map_err)?;
         }
         EPOLL_CTL_MOD => {
-            if !watches.contains_key(&fd) {
+            if !watches.contains(fd.as_raw()) {
                 return Err(FsError::NotFound.into());
             }
             let event = copy_from_user(event_ptr).await?;
-            watches.insert(fd, (event, target_file.clone()));
+            watches
+                .modify(fd.as_raw(), event.to_desc(), target_file)
+                .map_err(map_err)?;
         }
         EPOLL_CTL_DEL => {
-            if watches.remove(&fd).is_none() {
-                return Err(FsError::NotFound.into());
-            }
+            watches.remove(fd.as_raw()).map_err(map_err)?;
         }
         _ => return Err(KernelError::InvalidValue),
     }
-
     Ok(0)
 }
 
@@ -223,12 +245,8 @@ async fn epoll_pwait_inner(
     sigmask: TUA<SigSet>,
     _sigsetsize: usize,
 ) -> Result<usize> {
-    if maxevents <= 0 {
-        return Err(KernelError::InvalidValue);
-    }
-
+    let max_ev = validate_maxevents(maxevents).ok_or(KernelError::InvalidValue)?;
     let task = ctx.shared();
-
     let epoll_file = task
         .fd_table
         .lock_save_irq()
@@ -250,32 +268,24 @@ async fn epoll_pwait_inner(
     let immediate = timeout.is_some_and(|d| d.is_zero());
     let mut timeout_fut = timeout.filter(|d| !d.is_zero()).map(|d| Box::pin(sleep(d)));
 
-    // We take a snapshot of the watches.
-    // we map over them and create polling futures.
-
-    // TODO: Real implementation should perhaps be more efficient, but this works for now.
-    let fds_and_events = {
+    let fds_and_events: Vec<(EpollEvent, Arc<OpenFile>, PollFlags)> = {
         let mut lock = epoll_file.lock().await;
         let ops = &mut lock.0;
         let epoll = ops.as_epoll().ok_or(KernelError::InvalidValue)?.get_epoll();
         let watches = epoll.watches.lock().await;
-
-        let mut list = Vec::new();
-        for (watch_fd, (event, file)) in watches.iter() {
-            let poll_flags = PollFlags::from_bits_truncate(event.events as _);
-            list.push((*watch_fd, *event, file.clone(), poll_flags));
-        }
-        list
+        watches
+            .iter()
+            .map(|(_fd, desc, file)| {
+                let flags = PollFlags::from_bits_truncate(desc.events as _);
+                (EpollEvent::from_desc(desc), file.clone(), flags)
+            })
+            .collect()
     };
 
-    // Construct and pin each watched file's readiness future *before* entering
-    // `poll_fn` so waker registrations (timerfd, signalfd, pidfd, pipes, etc.)
-    // stay alive across `Poll::Pending` suspensions instead of being dropped at
-    // the end of a single poll iteration.
     type PollFut = Pin<Box<dyn Future<Output = Result<PollFlags>> + Send>>;
     let mut poll_futs: Vec<(EpollEvent, PollFlags, Option<PollFut>)> =
         Vec::with_capacity(fds_and_events.len());
-    for (_watch_fd, event, file, poll_flags) in fds_and_events {
+    for (event, file, poll_flags) in fds_and_events {
         let inner_fut = file.poll(poll_flags).await;
         poll_futs.push((event, poll_flags, Some(Box::pin(inner_fut))));
     }
@@ -293,14 +303,12 @@ async fn epoll_pwait_inner(
                         let mut out_event = *event;
                         out_event.events = revents.bits() as u32;
                         ready_events.push(out_event);
-                        if ready_events.len() == maxevents as usize {
+                        if ready_events.len() == max_ev {
                             break;
                         }
                     }
                 }
-                Poll::Ready(Err(_)) => {
-                    *fut_slot = None;
-                }
+                Poll::Ready(Err(_)) => *fut_slot = None,
                 Poll::Pending => {}
             }
         }
@@ -308,17 +316,14 @@ async fn epoll_pwait_inner(
         if !ready_events.is_empty() {
             return Poll::Ready(true);
         }
-
         if immediate {
             return Poll::Ready(false);
         }
-
         if let Some(ref mut t) = timeout_fut
             && t.as_mut().poll(cx).is_ready()
         {
             return Poll::Ready(false);
         }
-
         Poll::Pending
     })
     .interruptable()

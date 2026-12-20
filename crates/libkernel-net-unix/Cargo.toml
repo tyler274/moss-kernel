@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-net-unix"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe AF_UNIX address parsing, datagram queue, endpoint registry, and socket state machine"
+license = "MIT"
+
+[lints]
+workspace = true

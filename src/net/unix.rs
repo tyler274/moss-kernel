@@ -1,3 +1,6 @@
+//! `AF_UNIX` socket kernel facade backed by the pure-safe
+//! `#![forbid(unsafe_code)]` crate [`libkernel_net_unix`].
+
 use crate::fs::open_file::FileCtx;
 use crate::kernel::kpipe::KPipe;
 use crate::memory::uaccess::{copy_from_user_slice, copy_to_user_slice};
@@ -7,7 +10,7 @@ use crate::process::fd_table::PassedFd;
 use crate::process::thread_group::signal::{InterruptResult, Interruptable};
 use crate::sync::{CondVar, OnceLock, SpinLock};
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,10 +24,18 @@ use libkernel::fs::OpenFlags;
 use libkernel::memory::address::UA;
 use libkernel::sync::condvar::WakeupType;
 use libkernel::sync::waker_set::WakerSet;
+use libkernel_net_unix::{
+    DEFAULT_UNIX_BUF_SIZE, UnixDgramQueue, UnixEndpointTable, UnixError, UnixShutdownState,
+    UnixSocketType, extract_unix_path,
+};
 
-struct Message {
-    sender: SockAddrUn,
-    data: Vec<u8>,
+fn map_err(err: UnixError) -> KernelError {
+    match err {
+        UnixError::InvalidValue => KernelError::InvalidValue,
+        UnixError::NotFound => KernelError::Fs(FsError::NotFound),
+        UnixError::TryAgain => KernelError::TryAgain,
+        UnixError::NotSupported => KernelError::NotSupported,
+    }
 }
 
 struct UnixPipeChannel {
@@ -60,7 +71,7 @@ impl UnixPipeChannel {
 }
 
 struct UnixDgramChannel {
-    queue: SpinLock<VecDeque<Message>>,
+    queue: SpinLock<UnixDgramQueue<SockAddrUn>>,
     wakers: SpinLock<WakerSet>,
     peer_closed: CondVar<bool>,
     rights: SpinLock<VecDeque<Vec<PassedFd>>>,
@@ -69,7 +80,7 @@ struct UnixDgramChannel {
 impl UnixDgramChannel {
     fn new() -> Self {
         Self {
-            queue: SpinLock::new(VecDeque::new()),
+            queue: SpinLock::new(UnixDgramQueue::new()),
             wakers: SpinLock::new(WakerSet::new()),
             peer_closed: CondVar::new(false),
             rights: SpinLock::new(VecDeque::new()),
@@ -77,6 +88,7 @@ impl UnixDgramChannel {
     }
 
     fn mark_peer_closed(&self) {
+        self.queue.lock_save_irq().mark_peer_closed();
         self.peer_closed.update(|c| {
             *c = true;
             WakeupType::All
@@ -92,12 +104,12 @@ enum Inbox {
 }
 
 impl Inbox {
-    fn new(socket_type: SocketType) -> Self {
+    fn new(socket_type: UnixSocketType) -> Self {
         match socket_type {
-            SocketType::Stream | SocketType::SeqPacket => {
+            UnixSocketType::Stream | UnixSocketType::SeqPacket => {
                 Inbox::Pipe(Arc::new(UnixPipeChannel::new()))
             }
-            SocketType::Datagram => Inbox::Datagram(Arc::new(UnixDgramChannel::new())),
+            UnixSocketType::Datagram => Inbox::Datagram(Arc::new(UnixDgramChannel::new())),
         }
     }
 
@@ -131,11 +143,7 @@ impl Inbox {
             Inbox::Datagram(ch) => {
                 let mut data = vec![0u8; count];
                 copy_from_user_slice(buf, &mut data).await?;
-                let msg = Message {
-                    sender: origin,
-                    data,
-                };
-                ch.queue.lock_save_irq().push_back(msg);
+                ch.queue.lock_save_irq().push(origin, data);
                 ch.wakers.lock_save_irq().wake_all();
                 Ok(count)
             }
@@ -161,7 +169,6 @@ impl Inbox {
                         Err(KernelError::TryAgain)
                     };
                 }
-
                 let mut read_fut = pin!(ch.pipe.copy_to_user(buf, count));
                 let mut closed_fut = pin!(ch.peer_closed.wait_until(|c| (*c).then_some(())));
                 match poll_fn(|cx| {
@@ -181,7 +188,7 @@ impl Inbox {
                 }
             }
             Inbox::Datagram(ch) => {
-                let msg = ch.queue.lock_save_irq().pop_front();
+                let msg = ch.queue.lock_save_irq().pop();
                 if let Some(msg) = msg {
                     let n = msg.data.len().min(count);
                     copy_to_user_slice(&msg.data[..n], buf).await?;
@@ -213,18 +220,11 @@ impl Inbox {
                 let ch = ch.clone();
                 Box::pin(async move {
                     poll_fn(|cx| {
-                        let has_msg = !ch.queue.lock_save_irq().is_empty();
-                        if has_msg {
+                        let q = ch.queue.lock_save_irq();
+                        if !q.is_empty() || q.is_peer_closed() {
                             return Poll::Ready(Ok(()));
                         }
-                        let mut closed = false;
-                        ch.peer_closed.update(|c| {
-                            closed = *c;
-                            WakeupType::None
-                        });
-                        if closed {
-                            return Poll::Ready(Ok(()));
-                        }
+                        drop(q);
                         ch.wakers.lock_save_irq().register(cx.waker());
                         Poll::Pending
                     })
@@ -235,44 +235,22 @@ impl Inbox {
     }
 }
 
-/// Registry mapping Unix socket path bytes to endpoint inbox and listening state
-struct Endpoint {
-    inbox: Inbox,
-    listening: bool,
-    backlog_max: usize,
-    pending: Vec<UnixSocket>,
-    /// Wakers for tasks waiting in accept
-    waiters: Vec<Waker>,
-}
+type EndpointRegistry = UnixEndpointTable<Inbox, UnixSocket, Waker>;
+static UNIX_ENDPOINTS: OnceLock<SpinLock<EndpointRegistry>> = OnceLock::new();
 
-/// Registry mapping Unix socket path bytes to endpoint inbox
-static UNIX_ENDPOINTS: OnceLock<SpinLock<BTreeMap<Vec<u8>, Endpoint>>> = OnceLock::new();
-
-fn endpoints() -> &'static SpinLock<BTreeMap<Vec<u8>, Endpoint>> {
-    UNIX_ENDPOINTS.get_or_init(|| SpinLock::new(BTreeMap::new()))
-}
-
-#[derive(Copy, Clone)]
-enum SocketType {
-    Stream,
-    Datagram,
-    SeqPacket,
+fn endpoints() -> &'static SpinLock<EndpointRegistry> {
+    UNIX_ENDPOINTS.get_or_init(|| SpinLock::new(UnixEndpointTable::new()))
 }
 
 pub struct UnixSocket {
-    socket_type: SocketType,
-    /// Recv inbox
+    socket_type: UnixSocketType,
     inbox: Inbox,
-    /// The peer endpoint's inbox
     peer_inbox: SpinLock<Option<Inbox>>,
     local_addr: SpinLock<Option<SockAddrUn>>,
     connected: SpinLock<bool>,
     listening: SpinLock<bool>,
     backlog: SpinLock<usize>,
-    // Shutdown state
-    rd_shutdown: SpinLock<bool>,
-    wr_shutdown: SpinLock<bool>,
-    // Socket options
+    shutdown: SpinLock<UnixShutdownState>,
     passcred: bool,
     sndbuf: usize,
     rcvbuf: usize,
@@ -287,8 +265,8 @@ impl Drop for UnixSocket {
 }
 
 impl UnixSocket {
-    fn new(socket_type: SocketType) -> Self {
-        UnixSocket {
+    fn new(socket_type: UnixSocketType) -> Self {
+        Self {
             socket_type,
             inbox: Inbox::new(socket_type),
             peer_inbox: SpinLock::new(None),
@@ -296,25 +274,24 @@ impl UnixSocket {
             connected: SpinLock::new(false),
             listening: SpinLock::new(false),
             backlog: SpinLock::new(0),
-            rd_shutdown: SpinLock::new(false),
-            wr_shutdown: SpinLock::new(false),
+            shutdown: SpinLock::new(UnixShutdownState::default()),
             passcred: false,
-            sndbuf: 212_992,
-            rcvbuf: 212_992,
+            sndbuf: DEFAULT_UNIX_BUF_SIZE,
+            rcvbuf: DEFAULT_UNIX_BUF_SIZE,
         }
     }
 
     pub fn new_stream() -> Self {
-        Self::new(SocketType::Stream)
+        Self::new(UnixSocketType::Stream)
     }
     pub fn new_datagram() -> Self {
-        Self::new(SocketType::Datagram)
+        Self::new(UnixSocketType::Datagram)
     }
     pub fn new_seqpacket() -> Self {
-        Self::new(SocketType::SeqPacket)
+        Self::new(UnixSocketType::SeqPacket)
     }
 
-    fn new_pair_with_type(socket_type: SocketType) -> (Self, Self) {
+    fn new_pair_with_type(socket_type: UnixSocketType) -> (Self, Self) {
         let a = Self::new(socket_type);
         let b = Self::new(socket_type);
         *a.peer_inbox.lock_save_irq() = Some(b.inbox.clone());
@@ -325,171 +302,121 @@ impl UnixSocket {
     }
 
     pub fn new_stream_pair() -> (Self, Self) {
-        Self::new_pair_with_type(SocketType::Stream)
+        Self::new_pair_with_type(UnixSocketType::Stream)
     }
-
     pub fn new_datagram_pair() -> (Self, Self) {
-        Self::new_pair_with_type(SocketType::Datagram)
+        Self::new_pair_with_type(UnixSocketType::Datagram)
     }
-
     pub fn new_seqpacket_pair() -> (Self, Self) {
-        Self::new_pair_with_type(SocketType::SeqPacket)
+        Self::new_pair_with_type(UnixSocketType::SeqPacket)
     }
 
-    fn path_bytes(saun: &crate::net::SockAddrUn) -> Option<Vec<u8>> {
-        // Unix path is a sun_path-like fixed-size buffer which may be null-terminated
-        let mut end = saun.path.len();
-        for (i, b) in saun.path.iter().enumerate() {
-            if *b == 0 {
-                end = i;
-                break;
-            }
-        }
-        if end == 0 {
-            None
-        } else {
-            Some(saun.path[..end].to_vec())
-        }
+    fn path_bytes(saun: &SockAddrUn) -> Option<Vec<u8>> {
+        extract_unix_path(&saun.path)
+    }
+
+    fn local_un(&self) -> SockAddrUn {
+        self.local_addr.lock_save_irq().unwrap_or(SockAddrUn {
+            family: crate::net::AF_UNIX as u16,
+            path: [0; 108],
+        })
     }
 }
 
 #[async_trait]
 impl SocketOps for UnixSocket {
     async fn bind(&self, addr: SockAddr) -> Result<()> {
-        match addr {
-            SockAddr::Un(saun) => {
-                let Some(path) = UnixSocket::path_bytes(&saun) else {
-                    return Err(KernelError::InvalidValue);
-                };
-                // Register endpoint; if already exists, return error
-                let mut reg = endpoints().lock_save_irq();
-                if reg.contains_key(&path) {
-                    return Err(KernelError::InvalidValue);
-                }
-                reg.insert(
-                    path,
-                    Endpoint {
-                        inbox: self.inbox.clone(),
-                        listening: false,
-                        backlog_max: 4096,
-                        pending: Vec::new(),
-                        waiters: Vec::new(),
-                    },
-                );
-                *self.local_addr.lock_save_irq() = Some(saun);
-                Ok(())
-            }
-            _ => Err(KernelError::InvalidValue),
-        }
+        let SockAddr::Un(saun) = addr else {
+            return Err(KernelError::InvalidValue);
+        };
+        let path = Self::path_bytes(&saun).ok_or(KernelError::InvalidValue)?;
+        endpoints()
+            .lock_save_irq()
+            .bind(path, self.inbox.clone())
+            .map_err(map_err)?;
+        *self.local_addr.lock_save_irq() = Some(saun);
+        Ok(())
     }
 
     async fn connect(&self, addr: SockAddr) -> Result<()> {
-        match addr {
-            SockAddr::Un(saun) => {
-                let Some(path) = UnixSocket::path_bytes(&saun) else {
-                    return Err(KernelError::InvalidValue);
-                };
-                let mut reg = endpoints().lock_save_irq();
-                let Some(ep) = reg.get_mut(&path) else {
-                    return Err(KernelError::Fs(FsError::NotFound));
-                };
-                if ep.listening {
-                    if ep.pending.len() >= ep.backlog_max {
-                        return Err(KernelError::TryAgain);
-                    }
-                    let server_sock = UnixSocket::new(SocketType::Stream);
-                    // For accepted sockets, local address matches the listening path (Linux getsockname).
-                    *server_sock.local_addr.lock_save_irq() = Some(saun);
-                    *server_sock.peer_inbox.lock_save_irq() = Some(self.inbox.clone());
-                    *server_sock.connected.lock_save_irq() = true;
+        let SockAddr::Un(saun) = addr else {
+            return Err(KernelError::InvalidValue);
+        };
+        let path = Self::path_bytes(&saun).ok_or(KernelError::InvalidValue)?;
+        let mut reg = endpoints().lock_save_irq();
+        let ep = reg.get(&path).ok_or(KernelError::Fs(FsError::NotFound))?;
+        if ep.listening {
+            let server_sock = UnixSocket::new(UnixSocketType::Stream);
+            *server_sock.local_addr.lock_save_irq() = Some(saun);
+            *server_sock.peer_inbox.lock_save_irq() = Some(self.inbox.clone());
+            *server_sock.connected.lock_save_irq() = true;
+            let server_inbox = server_sock.inbox.clone();
 
-                    // Client links to accepted socket inbox.
-                    *self.peer_inbox.lock_save_irq() = Some(server_sock.inbox.clone());
-                    *self.connected.lock_save_irq() = true;
-
-                    ep.pending.push(server_sock);
-                    // Wake all waiters (accept + epoll)
-                    for w in ep.waiters.drain(..) {
-                        w.wake();
-                    }
-                    Ok(())
-                } else {
-                    // Non-listening endpoint: treat as datagram or pre-bound stream endpoint
-                    *self.peer_inbox.lock_save_irq() = Some(ep.inbox.clone());
-                    *self.connected.lock_save_irq() = true;
-                    Ok(())
-                }
+            let waiters = reg.enqueue_pending(&path, server_sock).map_err(map_err)?;
+            *self.peer_inbox.lock_save_irq() = Some(server_inbox);
+            *self.connected.lock_save_irq() = true;
+            for w in waiters {
+                w.wake();
             }
-            _ => Err(KernelError::InvalidValue),
+            Ok(())
+        } else {
+            *self.peer_inbox.lock_save_irq() = Some(ep.inbox.clone());
+            *self.connected.lock_save_irq() = true;
+            Ok(())
         }
     }
 
-    async fn listen(&self, mut backlog: i32) -> Result<()> {
-        match self.socket_type {
-            SocketType::Stream | SocketType::SeqPacket => {}
-            SocketType::Datagram => return Err(KernelError::NotSupported),
+    async fn listen(&self, backlog: i32) -> Result<()> {
+        if !self.socket_type.supports_listen() {
+            return Err(KernelError::NotSupported);
         }
-        if backlog <= 0 {
-            backlog = 4096;
-        }
-        let Some(saun) = &*self.local_addr.lock_save_irq() else {
-            return Err(KernelError::InvalidValue);
-        };
-        let Some(path) = UnixSocket::path_bytes(saun) else {
-            return Err(KernelError::InvalidValue);
-        };
-        let mut reg = endpoints().lock_save_irq();
-        let Some(ep) = reg.get_mut(&path) else {
-            return Err(KernelError::InvalidValue);
-        };
-        ep.listening = true;
-        ep.backlog_max = backlog as usize;
+        let path = self
+            .local_addr
+            .lock_save_irq()
+            .as_ref()
+            .and_then(Self::path_bytes)
+            .ok_or(KernelError::InvalidValue)?;
+        let cap = endpoints()
+            .lock_save_irq()
+            .listen(&path, backlog)
+            .map_err(map_err)?;
         *self.listening.lock_save_irq() = true;
-        *self.backlog.lock_save_irq() = backlog as usize;
+        *self.backlog.lock_save_irq() = cap;
         Ok(())
     }
 
     async fn accept(&self) -> Result<(Box<dyn SocketOps>, SockAddr)> {
-        {
-            if !*self.listening.lock_save_irq() {
-                return Err(KernelError::InvalidValue);
-            }
+        if !*self.listening.lock_save_irq() {
+            return Err(KernelError::InvalidValue);
         }
-        let path_vec: Vec<u8> = {
-            let guard = self.local_addr.lock_save_irq();
-            let Some(saun) = &*guard else {
-                return Err(KernelError::InvalidValue);
-            };
-            let Some(pv) = UnixSocket::path_bytes(saun) else {
-                return Err(KernelError::InvalidValue);
-            };
-            pv
-        };
+        let path = self
+            .local_addr
+            .lock_save_irq()
+            .as_ref()
+            .and_then(Self::path_bytes)
+            .ok_or(KernelError::InvalidValue)?;
 
         let sock = poll_fn(|cx| {
             let mut reg = endpoints().lock_save_irq();
-            let Some(ep) = reg.get_mut(&path_vec) else {
-                return Poll::Ready(Err(KernelError::InvalidValue));
-            };
-            // Linux accept dequeues in FIFO order.
-            if !ep.pending.is_empty() {
-                let sock = ep.pending.remove(0);
-                Poll::Ready(Ok(sock))
-            } else {
-                ep.waiters.push(cx.waker().clone());
-                Poll::Pending
+            match reg.dequeue_pending(&path) {
+                Ok(Some(sock)) => Poll::Ready(Ok(sock)),
+                Ok(None) => {
+                    if let Err(e) = reg.push_waiter(&path, cx.waker().clone()) {
+                        Poll::Ready(Err(map_err(e)))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+                Err(e) => Poll::Ready(Err(map_err(e))),
             }
         })
         .await?;
 
-        let peer_addr = {
-            let guard = sock.local_addr.lock_save_irq();
-            let Some(saun) = &*guard else {
-                return Err(KernelError::InvalidValue);
-            };
-            SockAddr::Un(*saun)
-        };
-
+        let peer_addr = sock
+            .local_addr
+            .lock_save_irq()
+            .map(SockAddr::Un)
+            .ok_or(KernelError::InvalidValue)?;
         Ok((Box::new(sock), peer_addr))
     }
 
@@ -500,10 +427,7 @@ impl SocketOps for UnixSocket {
         count: usize,
         flags: RecvFlags,
     ) -> Result<(usize, Option<SockAddr>)> {
-        if count == 0 {
-            return Ok((0, None));
-        }
-        if *self.rd_shutdown.lock_save_irq() {
+        if count == 0 || self.shutdown.lock_save_irq().read {
             return Ok((0, None));
         }
         let nonblock =
@@ -511,10 +435,7 @@ impl SocketOps for UnixSocket {
         self.inbox
             .recv(buf, count, nonblock)
             .await
-            .map(|(n, peer)| {
-                let peer_addr = peer.map(SockAddr::Un);
-                (n, peer_addr)
-            })
+            .map(|(n, peer)| (n, peer.map(SockAddr::Un)))
     }
 
     async fn recvfrom(
@@ -525,8 +446,7 @@ impl SocketOps for UnixSocket {
         flags: RecvFlags,
         _addr: Option<SockAddr>,
     ) -> Result<(usize, Option<SockAddr>)> {
-        let n = self.recv(ctx, buf, count, flags).await?;
-        Ok(n)
+        self.recv(ctx, buf, count, flags).await
     }
 
     async fn send(
@@ -539,27 +459,18 @@ impl SocketOps for UnixSocket {
         if count == 0 {
             return Ok(0);
         }
-        if *self.wr_shutdown.lock_save_irq() {
+        if self.shutdown.lock_save_irq().write {
             return Err(KernelError::BrokenPipe);
         }
-        match self.socket_type {
-            SocketType::Stream | SocketType::SeqPacket => {
-                if !*self.connected.lock_save_irq() {
-                    return Err(KernelError::InvalidValue);
-                }
-            }
-            SocketType::Datagram => {}
-        }
-        let Some(peer) = self.peer_inbox.lock_save_irq().clone() else {
+        if self.socket_type.requires_connect_on_send() && !*self.connected.lock_save_irq() {
             return Err(KernelError::InvalidValue);
-        };
-        let local_addr = {
-            self.local_addr.lock_save_irq().unwrap_or(SockAddrUn {
-                family: crate::net::AF_UNIX as u16,
-                path: [0; 108],
-            })
-        };
-        peer.send(local_addr, buf, count).await
+        }
+        let peer = self
+            .peer_inbox
+            .lock_save_irq()
+            .clone()
+            .ok_or(KernelError::InvalidValue)?;
+        peer.send(self.local_un(), buf, count).await
     }
 
     async fn sendto(
@@ -570,85 +481,77 @@ impl SocketOps for UnixSocket {
         _flags: SendFlags,
         addr: SockAddr,
     ) -> Result<usize> {
-        let peer_inbox = match addr {
-            SockAddr::Un(saun) => {
-                let Some(path) = UnixSocket::path_bytes(&saun) else {
-                    return Err(KernelError::InvalidValue);
-                };
-                let reg = endpoints().lock_save_irq();
-                let Some(ep) = reg.get(&path) else {
-                    return Err(KernelError::Fs(FsError::NotFound));
-                };
-                ep.inbox.clone()
-            }
-            _ => return Err(KernelError::InvalidValue),
+        let SockAddr::Un(saun) = addr else {
+            return Err(KernelError::InvalidValue);
         };
-        let local_addr = {
-            self.local_addr.lock_save_irq().unwrap_or(SockAddrUn {
-                family: crate::net::AF_UNIX as u16,
-                path: [0; 108],
-            })
-        };
-        peer_inbox.send(local_addr, buf, count).await
+        let path = Self::path_bytes(&saun).ok_or(KernelError::InvalidValue)?;
+        let peer_inbox = endpoints()
+            .lock_save_irq()
+            .get(&path)
+            .ok_or(KernelError::Fs(FsError::NotFound))?
+            .inbox
+            .clone();
+        peer_inbox.send(self.local_un(), buf, count).await
     }
 
     async fn shutdown(&self, how: crate::net::ShutdownHow) -> Result<()> {
-        match how {
-            crate::net::ShutdownHow::Read => {
-                *self.rd_shutdown.lock_save_irq() = true;
-            }
-            crate::net::ShutdownHow::Write => {
-                *self.wr_shutdown.lock_save_irq() = true;
-                if let Some(peer) = self.peer_inbox.lock_save_irq().as_ref() {
-                    peer.mark_peer_closed();
+        let mut notify_peer = false;
+        {
+            let mut sd = self.shutdown.lock_save_irq();
+            match how {
+                crate::net::ShutdownHow::Read => sd.shutdown_read(),
+                crate::net::ShutdownHow::Write => {
+                    sd.shutdown_write();
+                    notify_peer = true;
+                }
+                crate::net::ShutdownHow::ReadWrite => {
+                    sd.shutdown_both();
+                    notify_peer = true;
                 }
             }
-            crate::net::ShutdownHow::ReadWrite => {
-                *self.rd_shutdown.lock_save_irq() = true;
-                *self.wr_shutdown.lock_save_irq() = true;
-                if let Some(peer) = self.peer_inbox.lock_save_irq().as_ref() {
-                    peer.mark_peer_closed();
-                }
-            }
+        }
+        if notify_peer && let Some(peer) = self.peer_inbox.lock_save_irq().as_ref() {
+            peer.mark_peer_closed();
         }
         Ok(())
     }
 
     fn poll_read_ready(&self) -> Pin<Box<dyn Future<Output = Result<()>> + 'static + Send>> {
-        if *self.listening.lock_save_irq() {
-            let path_vec = self
+        if *self.listening.lock_save_irq()
+            && let Some(path) = self
                 .local_addr
                 .lock_save_irq()
                 .as_ref()
-                .and_then(UnixSocket::path_bytes);
-            if let Some(path_vec) = path_vec {
-                return Box::pin(async move {
-                    poll_fn(|cx| {
-                        let mut reg = endpoints().lock_save_irq();
-                        let Some(ep) = reg.get_mut(&path_vec) else {
-                            return Poll::Ready(Ok(()));
-                        };
-                        if !ep.pending.is_empty() {
-                            Poll::Ready(Ok(()))
-                        } else {
-                            ep.waiters.push(cx.waker().clone());
-                            Poll::Pending
-                        }
-                    })
-                    .await
-                });
-            }
+                .and_then(Self::path_bytes)
+        {
+            return Box::pin(async move {
+                poll_fn(|cx| {
+                    let mut reg = endpoints().lock_save_irq();
+                    let Some(ep) = reg.get_mut(&path) else {
+                        return Poll::Ready(Ok(()));
+                    };
+                    if !ep.pending.is_empty() {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        ep.waiters.push(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await
+            });
         }
         self.inbox.poll_read_ready()
     }
 
     fn send_rights(&mut self, rights: Vec<PassedFd>) -> Result<()> {
-        if *self.wr_shutdown.lock_save_irq() {
+        if self.shutdown.lock_save_irq().write {
             return Err(KernelError::BrokenPipe);
         }
-        let Some(peer) = self.peer_inbox.lock_save_irq().clone() else {
-            return Err(KernelError::InvalidValue);
-        };
+        let peer = self
+            .peer_inbox
+            .lock_save_irq()
+            .clone()
+            .ok_or(KernelError::InvalidValue)?;
         peer.push_rights(rights);
         Ok(())
     }
@@ -663,40 +566,33 @@ impl SocketOps for UnixSocket {
 
     fn socket_type(&self) -> i32 {
         match self.socket_type {
-            SocketType::Stream => crate::net::SOCK_STREAM,
-            SocketType::Datagram => crate::net::SOCK_DGRAM,
-            SocketType::SeqPacket => crate::net::SOCK_SEQPACKET,
+            UnixSocketType::Stream => crate::net::SOCK_STREAM,
+            UnixSocketType::Datagram => crate::net::SOCK_DGRAM,
+            UnixSocketType::SeqPacket => crate::net::SOCK_SEQPACKET,
         }
     }
 
     fn is_listening(&self) -> bool {
         *self.listening.lock_save_irq()
     }
-
     fn passcred(&self) -> bool {
         self.passcred
     }
-
     fn set_passcred(&mut self, enabled: bool) {
         self.passcred = enabled;
     }
-
     fn sndbuf(&self) -> usize {
         self.sndbuf
     }
-
     fn set_sndbuf(&mut self, size: usize) {
         self.sndbuf = size;
     }
-
     fn rcvbuf(&self) -> usize {
         self.rcvbuf
     }
-
     fn set_rcvbuf(&mut self, size: usize) {
         self.rcvbuf = size;
     }
-
     fn as_file(self: Box<Self>) -> Box<dyn crate::fs::fops::FileOps> {
         self
     }

@@ -1,0 +1,13 @@
+[package]
+name = "libkernel-ptrace"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std ptrace options, trace points, request decoder, and trap state machine"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+libkernel-security = { path = "../libkernel-security" }
+
+[lints]
+workspace = true

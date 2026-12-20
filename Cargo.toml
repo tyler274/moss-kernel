@@ -11,6 +11,8 @@ members = [
     "crates/libkernel-bpf-jit",
     "crates/libkernel-core",
     "crates/libkernel-cpu",
+    "crates/libkernel-epoll",
+    "crates/libkernel-fd-table",
     "crates/libkernel-pci",
     "crates/libkernel-proc",
     "crates/libkernel-sync",
@@ -18,6 +20,7 @@ members = [
     "crates/libkernel-arch",
     "crates/libkernel-vfs",
     "crates/libkernel-fs-ext4",
+    "crates/libkernel-fs-anon",
     "crates/libkernel-fs-cgroup",
     "crates/libkernel-fs-dev",
     "crates/libkernel-fs-fat32",
@@ -25,12 +28,17 @@ members = [
     "crates/libkernel-fs-squashfs",
     "crates/libkernel-fs-sys",
     "crates/libkernel-fs-tmpfs",
+    "crates/libkernel-inotify",
     "crates/libkernel-media",
+    "crates/libkernel-net-unix",
     "crates/libkernel-net-wg",
     "crates/libkernel-iommu",
     "crates/libkernel-nvme",
     "crates/libkernel-nvme-core",
+    "crates/libkernel-partition",
     "crates/libkernel-proc-vm",
+    "crates/libkernel-proc-fmt",
+    "crates/libkernel-ptrace",
     "crates/libkernel-riscv64",
     "crates/libkernel-rtl8126",
     "crates/libkernel-rt",
@@ -38,7 +46,9 @@ members = [
     "crates/libkernel-ntsync",
     "crates/libkernel-security",
     "crates/libkernel-ttd",
+    "crates/libkernel-timerfd",
     "crates/libkernel-usb",
+    "crates/libkernel-userfaultfd",
     "crates/libkernel-vbs",
     "crates/libkernel-vmm",
     "crates/libkernel-wireless",
@@ -74,6 +84,13 @@ tokio = { version = "1.47.1", features = ["full"] }
 
 libkernel-core = { path = "crates/libkernel-core" }
 libkernel-cpu = { path = "crates/libkernel-cpu" }
+libkernel-epoll = { path = "crates/libkernel-epoll" }
+libkernel-fd-table = { path = "crates/libkernel-fd-table" }
+libkernel-inotify = { path = "crates/libkernel-inotify" }
+libkernel-net-unix = { path = "crates/libkernel-net-unix" }
+libkernel-partition = { path = "crates/libkernel-partition" }
+libkernel-timerfd = { path = "crates/libkernel-timerfd" }
+libkernel-userfaultfd = { path = "crates/libkernel-userfaultfd" }
 libkernel-pci = { path = "crates/libkernel-pci" }
 libkernel-proc = { path = "crates/libkernel-proc" }
 libkernel-sync = { path = "crates/libkernel-sync" }
@@ -82,6 +99,7 @@ libkernel-nvme-core = { path = "crates/libkernel-nvme-core" }
 libkernel-arch = { path = "crates/libkernel-arch" }
 libkernel-vfs = { path = "crates/libkernel-vfs" }
 libkernel-fs-ext4 = { path = "crates/libkernel-fs-ext4" }
+libkernel-fs-anon = { path = "crates/libkernel-fs-anon" }
 libkernel-fs-cgroup = { path = "crates/libkernel-fs-cgroup" }
 libkernel-fs-dev = { path = "crates/libkernel-fs-dev" }
 libkernel-fs-fat32 = { path = "crates/libkernel-fs-fat32" }
@@ -92,6 +110,8 @@ libkernel-fs-tmpfs = { path = "crates/libkernel-fs-tmpfs" }
 libkernel-nvme = { path = "crates/libkernel-nvme" }
 libkernel-iommu = { path = "crates/libkernel-iommu" }
 libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
+libkernel-proc-fmt = { path = "crates/libkernel-proc-fmt" }
+libkernel-ptrace = { path = "crates/libkernel-ptrace" }
 libkernel-rtl8126 = { path = "crates/libkernel-rtl8126" }
 libkernel-usb = { path = "crates/libkernel-usb" }
 libkernel-vmm = { path = "crates/libkernel-vmm" }
@@ -119,11 +139,19 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
+libkernel-epoll = { workspace = true }
+libkernel-fd-table = { workspace = true }
+libkernel-fs-anon = { workspace = true }
 libkernel-fs-cgroup = { workspace = true }
 libkernel-fs-dev = { workspace = true }
 libkernel-fs-overlay = { workspace = true }
 libkernel-fs-sys = { workspace = true }
+libkernel-inotify = { workspace = true }
 libkernel-media = { path = "crates/libkernel-media" }
+libkernel-net-unix = { workspace = true }
+libkernel-partition = { workspace = true }
+libkernel-proc-fmt = { workspace = true }
+libkernel-ptrace = { workspace = true }
 libkernel-perf = { path = "crates/libkernel-perf" }
 libkernel-ntsync = { path = "crates/libkernel-ntsync" }
 libkernel-nvme-core = { workspace = true }
@@ -131,7 +159,9 @@ libkernel-rdma = { path = "crates/libkernel-rdma" }
 libkernel-rtl8126 = { workspace = true }
 libkernel-rt = { path = "crates/libkernel-rt" }
 libkernel-security = { path = "crates/libkernel-security" }
+libkernel-timerfd = { workspace = true }
 libkernel-ttd = { path = "crates/libkernel-ttd" }
+libkernel-userfaultfd = { workspace = true }
 libkernel-wireless = { path = "crates/libkernel-wireless" }
 libkernel-zswap = { workspace = true }
 moss-macros = { path = "moss-macros" }

@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-epoll"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe Linux epoll interest table, ctl operations, and event wire layout"
+license = "MIT"
+
+[lints]
+workspace = true

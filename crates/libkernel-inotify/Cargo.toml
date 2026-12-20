@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-inotify"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe Linux inotify event encoding, mask validation, watch state, and inode registry"
+license = "MIT"
+
+[lints]
+workspace = true

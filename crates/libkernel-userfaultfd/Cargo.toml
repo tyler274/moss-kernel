@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-userfaultfd"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe Linux userfaultfd ABI constants, range tracking, event queue, and validation"
+license = "MIT"
+
+[lints]
+workspace = true

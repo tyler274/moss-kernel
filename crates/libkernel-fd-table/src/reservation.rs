@@ -1,14 +1,4 @@
 //! Generation-tagged descriptor reservations and RAII guard.
-//!
-//! Each `FileDescriptorTable` owns a [`Reservations`] set with a unique
-//! monotonic generation assigned on creation and clone (including `execve`).
-//! Every [`ReservationToken`] carries both the descriptor index and the
-//! generation that issued it, so installing or releasing a stale token after
-//! `execve` replaced the table never touches a same-numbered reservation in
-//! the new table.
-
-#[cfg(all(test, not(target_os = "none")))]
-extern crate alloc;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -27,11 +17,15 @@ pub struct ReservationToken {
 }
 
 impl ReservationToken {
+    /// Returns the reserved descriptor index.
+    #[must_use]
     #[inline]
     pub const fn idx(self) -> usize {
         self.idx
     }
 
+    /// Returns the table generation that issued this reservation.
+    #[must_use]
     #[inline]
     pub const fn generation(self) -> u64 {
         self.generation
@@ -47,6 +41,7 @@ pub struct Reservations {
 
 impl Reservations {
     /// Creates an empty reservation set with a fresh monotonic generation.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             generation: next_table_generation(),
@@ -54,25 +49,29 @@ impl Reservations {
         }
     }
 
-    #[cfg(all(test, not(target_os = "none")))]
+    /// Returns this table's unique monotonic generation.
+    #[must_use]
     #[inline]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
+    /// Returns whether `idx` is currently reserved.
+    #[must_use]
     #[inline]
     pub fn contains(&self, idx: usize) -> bool {
         self.indices.contains(&idx)
     }
 
-    #[cfg(all(test, not(target_os = "none")))]
+    /// Returns whether no indices are currently reserved.
+    #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
 
-    /// Lowest reserved index, if any. Used on table clone to pull
-    /// `next_fd_hint` back to newly freed slots.
+    /// Lowest reserved index, if any.
+    #[must_use]
     pub fn min_index(&self) -> Option<usize> {
         self.indices.iter().copied().min()
     }
@@ -110,15 +109,14 @@ pub trait ReservationStore {
 }
 
 /// RAII guard for one [`ReservationToken`].
-///
-/// Dropping an unconsumed guard releases the token via `S`, so a faulting or
-/// cancelled async operation never leaks a reserved descriptor number.
 pub struct ReservedGuard<S: ReservationStore> {
     store: Option<S>,
     token: ReservationToken,
 }
 
 impl<S: ReservationStore> ReservedGuard<S> {
+    /// Wraps `store` and `token` in an RAII reservation guard.
+    #[must_use]
     pub const fn new(store: S, token: ReservationToken) -> Self {
         Self {
             store: Some(store),
@@ -126,6 +124,8 @@ impl<S: ReservationStore> ReservedGuard<S> {
         }
     }
 
+    /// Returns the guarded [`ReservationToken`].
+    #[must_use]
     #[inline]
     pub const fn token(&self) -> ReservationToken {
         self.token
@@ -145,15 +145,16 @@ impl<S: ReservationStore> Drop for ReservedGuard<S> {
     }
 }
 
-#[cfg(all(test, not(target_os = "none")))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::rc::Rc;
     use core::{
+        cell::RefCell,
         future::Future,
         pin::pin,
         task::{Context, Poll, Waker},
     };
-    use std::{cell::RefCell, rc::Rc};
 
     #[derive(Clone)]
     struct MockStore(Rc<RefCell<Reservations>>);
@@ -197,8 +198,6 @@ mod tests {
             let poll = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
             assert_eq!(poll, Poll::Pending);
             assert!(store.0.borrow().contains(3));
-            // Leaving this block drops the pending future, mimicking a
-            // cancelled PRIME_HANDLE_TO_FD ioctl.
         }
         assert!(store.0.borrow().is_empty());
     }
@@ -219,25 +218,20 @@ mod tests {
         let pre_exec_guard = store.reserve(3);
         let pre_exec_token = pre_exec_guard.token();
 
-        // execve swaps in a cloned table with a fresh monotonic generation.
         let post_exec_gen = store.replace_for_exec();
         assert!(post_exec_gen > pre_exec_token.generation());
 
-        // Another thread reserves the same descriptor number in the new table.
         let post_exec_guard = store.reserve(3);
         let post_exec_token = post_exec_guard.token();
         assert_eq!(pre_exec_token.idx(), post_exec_token.idx());
         assert_ne!(pre_exec_token.generation(), post_exec_token.generation());
 
-        // A stale install attempt must fail without touching the new reservation.
         assert_eq!(store.0.borrow_mut().take(pre_exec_token), None);
         assert!(store.0.borrow().contains(3));
 
-        // Dropping the stale guard must not free the new table's slot either.
         drop(pre_exec_guard);
         assert!(store.0.borrow().contains(3));
 
-        // The new table's owner can still install its own reservation.
         let (target, token) = post_exec_guard.disarm().expect("disarm yields token");
         assert_eq!(target.0.borrow_mut().take(token), Some(3));
         assert!(target.0.borrow().is_empty());

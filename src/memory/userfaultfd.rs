@@ -1,23 +1,19 @@
-//! User-mode page fault handling (`userfaultfd(2)` with `UFFD_USER_MODE_ONLY`).
+//! User-mode page fault handling (`userfaultfd(2)`) kernel facade backed by
+//! the pure-safe `#![forbid(unsafe_code)]` crate [`libkernel_userfaultfd`].
 
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{boxed::Box, sync::Arc, sync::Weak, vec::Vec};
 use async_trait::async_trait;
 use core::{
     mem::size_of,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use libkernel::{
     error::{FsError, KernelError, MapError, Result},
     fs::OpenFlags,
     memory::{
         PAGE_SIZE,
-        address::VA,
+        address::{TUA, UA, VA},
         address_space::{AccessKind, UserAddressSpace},
         paging::permissions::PtePermissions,
     },
@@ -26,40 +22,28 @@ use libkernel::{
         once_lock::OnceLock,
     },
 };
+use libkernel_userfaultfd::{
+    O_CLOEXEC_RAW, O_NONBLOCK_RAW, PagefaultEvent, RegisteredRangeSet, UFFD_API_IOCTLS,
+    UFFD_API_RANGE_IOCTLS, UFFD_EVENT_PAGEFAULT, UFFD_USER_MODE_ONLY, UFFDIO_API, UFFDIO_COPY,
+    UFFDIO_COPY_MODE_DONTWAKE, UFFDIO_REGISTER, UFFDIO_REGISTER_MODE_MISSING, UFFDIO_UNREGISTER,
+    UFFDIO_WAKE, UFFDIO_ZEROPAGE, UFFDIO_ZEROPAGE_MODE_DONTWAKE, UffdReadQueue, UffdRegistry,
+    validate_api_handshake, validate_create_flags, validate_page_range,
+};
 
 use crate::{
     arch::ArchImpl,
-    fs::{fops::FileOps, open_file::FileCtx, open_file::OpenFile},
+    fs::{
+        fops::FileOps,
+        open_file::{FileCtx, OpenFile},
+    },
     memory::{
         page::ClaimedPage,
         uaccess::{copy_from_user, copy_from_user_slice, copy_to_user},
     },
-    process::ProcVM,
+    process::{ProcVM, fd_table::FdFlags},
     sched::syscall_ctx::ProcessCtx,
     sync::SpinLock,
 };
-use libkernel::memory::address::{TUA, UA};
-
-const O_NONBLOCK_RAW: u32 = 0o4000;
-const O_CLOEXEC_RAW: u32 = 0o2000000;
-const UFFD_USER_MODE_ONLY: u32 = 1;
-
-const UFFD_API: u64 = 0xAA;
-const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
-const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
-const UFFD_PAGEFAULT_FLAG_WRITE: u64 = 1 << 0;
-const UFFDIO_COPY_MODE_DONTWAKE: u64 = 1 << 0;
-const UFFDIO_ZEROPAGE_MODE_DONTWAKE: u64 = 1 << 0;
-
-const UFFD_API_IOCTLS: u64 = (1u64 << 0) | (1u64 << 1) | (1u64 << 63);
-const UFFD_API_RANGE_IOCTLS: u64 = (1u64 << 2) | (1u64 << 3) | (1u64 << 4);
-
-const UFFDIO_REGISTER: usize = 0xC020_AA00;
-const UFFDIO_UNREGISTER: usize = 0x8010_AA01;
-const UFFDIO_WAKE: usize = 0x8010_AA02;
-const UFFDIO_COPY: usize = 0xC028_AA03;
-const UFFDIO_ZEROPAGE: usize = 0xC020_AA04;
-const UFFDIO_API: usize = 0xC018_AA3F;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, libkernel::pod::Pod)]
@@ -127,15 +111,8 @@ crate::impl_user_copyable_pod!(
     UffdMsg
 );
 
-#[derive(Clone, Copy)]
-struct RegisteredRange {
-    start: usize,
-    end: usize,
-}
-
-struct ReadQueue {
-    events: VecDeque<UffdMsg>,
-    closed: bool,
+fn check_range(start: u64, len: u64) -> Result<(usize, usize)> {
+    validate_page_range(start, len, PAGE_SIZE).map_err(|_| KernelError::InvalidValue)
 }
 
 struct FaultWaitState {
@@ -147,9 +124,9 @@ pub struct UffdState {
     vm_key: usize,
     proc_vm: Weak<SpinLock<ProcVM>>,
     user_mode_only: bool,
-    api_initialized: core::sync::atomic::AtomicBool,
-    ranges: SpinLock<Vec<RegisteredRange>>,
-    read_cv: CondVar<ReadQueue, ArchImpl>,
+    api_initialized: AtomicBool,
+    ranges: SpinLock<RegisteredRangeSet>,
+    read_cv: CondVar<UffdReadQueue<UffdMsg>, ArchImpl>,
     fault_cv: CondVar<FaultWaitState, ArchImpl>,
     wake_seq: AtomicU64,
 }
@@ -160,12 +137,9 @@ impl UffdState {
             vm_key,
             proc_vm,
             user_mode_only,
-            api_initialized: core::sync::atomic::AtomicBool::new(false),
-            ranges: SpinLock::new(Vec::new()),
-            read_cv: CondVar::new(ReadQueue {
-                events: VecDeque::new(),
-                closed: false,
-            }),
+            api_initialized: AtomicBool::new(false),
+            ranges: SpinLock::new(RegisteredRangeSet::new()),
+            read_cv: CondVar::new(UffdReadQueue::new()),
             fault_cv: CondVar::new(FaultWaitState {
                 wake_seq: 0,
                 closed: false,
@@ -175,10 +149,7 @@ impl UffdState {
     }
 
     fn covers(&self, page_addr: usize) -> bool {
-        self.ranges
-            .lock_save_irq()
-            .iter()
-            .any(|r| page_addr >= r.start && page_addr < r.end)
+        self.ranges.lock_save_irq().covers(page_addr)
     }
 
     fn notify_fault_waiters(&self) {
@@ -190,97 +161,50 @@ impl UffdState {
     }
 
     fn enqueue_pagefault(&self, page_va: VA, access_kind: AccessKind) {
-        let flags = if access_kind == AccessKind::Write {
-            UFFD_PAGEFAULT_FLAG_WRITE
-        } else {
-            0
-        };
+        let ev = PagefaultEvent::new(page_va.value() as u64, access_kind == AccessKind::Write);
         let msg = UffdMsg {
             event: UFFD_EVENT_PAGEFAULT,
             reserved1: 0,
             reserved2: 0,
             reserved3: 0,
-            arg: [flags, page_va.value() as u64, 0],
+            arg: [ev.flags, ev.address, 0],
         };
         self.read_cv.update(|q| {
-            q.events.push_back(msg);
+            q.push(msg);
             WakeupType::All
         });
     }
 }
 
-type UffdRegistryMap = BTreeMap<usize, Vec<Weak<UffdState>>>;
+static UFFD_REGISTRY: OnceLock<SpinLock<UffdRegistry<Weak<UffdState>>>, ArchImpl> = OnceLock::new();
 
-static UFFD_REGISTRY: OnceLock<SpinLock<UffdRegistryMap>, ArchImpl> = OnceLock::new();
-
-fn registry() -> &'static SpinLock<UffdRegistryMap> {
-    UFFD_REGISTRY.get_or_init(|| SpinLock::new(BTreeMap::new()))
+fn registry() -> &'static SpinLock<UffdRegistry<Weak<UffdState>>> {
+    UFFD_REGISTRY.get_or_init(|| SpinLock::new(UffdRegistry::new()))
 }
 
 fn find_covering_uffd(vm_key: usize, page_addr: usize, from_user: bool) -> Option<Arc<UffdState>> {
-    let mut reg = registry().lock_save_irq();
-    let list = reg.get_mut(&vm_key)?;
-    list.retain(|w| w.strong_count() > 0);
-    for weak in list.iter() {
-        if let Some(state) = weak.upgrade()
-            && (from_user || !state.user_mode_only)
-            && state.covers(page_addr)
-        {
-            return Some(state);
-        }
-    }
-    None
+    let states = registry()
+        .lock_save_irq()
+        .collect_live(vm_key, Weak::upgrade);
+    states
+        .into_iter()
+        .find(|state| (from_user || !state.user_mode_only) && state.covers(page_addr))
 }
 
-/// Removes any `userfaultfd` registrations covering `[start, end)` when a
-/// process unmaps memory (`munmap`) and wakes any waiting faulted threads.
+/// Removes any `userfaultfd` registrations covering `[start, end)` on `munmap`.
 pub fn unregister_range(vm_key: usize, start: usize, end: usize) {
     let Some(reg) = UFFD_REGISTRY.get() else {
         return;
     };
-    let states: Vec<Arc<UffdState>> = {
-        let mut guard = reg.lock_save_irq();
-        let Some(list) = guard.get_mut(&vm_key) else {
-            return;
-        };
-        list.retain(|w| w.strong_count() > 0);
-        list.iter().filter_map(|w| w.upgrade()).collect()
-    };
-
+    let states: Vec<Arc<UffdState>> = reg.lock_save_irq().collect_live(vm_key, Weak::upgrade);
     for state in states {
-        let mut changed = false;
-        {
-            let mut ranges = state.ranges.lock_save_irq();
-            let mut next = Vec::with_capacity(ranges.len());
-            for r in ranges.iter().copied() {
-                if r.end <= start || r.start >= end {
-                    next.push(r);
-                    continue;
-                }
-                changed = true;
-                if r.start < start {
-                    next.push(RegisteredRange {
-                        start: r.start,
-                        end: start,
-                    });
-                }
-                if r.end > end {
-                    next.push(RegisteredRange {
-                        start: end,
-                        end: r.end,
-                    });
-                }
-            }
-            *ranges = next;
-        }
-        if changed {
+        if state.ranges.lock_save_irq().unregister_range(start, end) {
             state.notify_fault_waiters();
         }
     }
 }
 
-/// Checks whether a missing-page fault on `page_va` is handled by a registered
-/// `userfaultfd` instance and returns a deferred resolution future if so.
+/// Checks whether a missing-page fault is handled by a registered `userfaultfd`.
 pub fn maybe_defer_fault(
     proc_vm: &Arc<SpinLock<ProcVM>>,
     page_va: VA,
@@ -293,11 +217,14 @@ pub fn maybe_defer_fault(
 
     Some(Box::new(async move {
         let mut seen_seq = uffd.wake_seq.load(Ordering::Acquire);
+        if proc_vm
+            .lock_save_irq()
+            .mm_mut()
+            .address_space_mut()
+            .translate(page_va)
+            .is_some()
         {
-            let mut vm = proc_vm.lock_save_irq();
-            if vm.mm_mut().address_space_mut().translate(page_va).is_some() {
-                return Ok(());
-            }
+            return Ok(());
         }
         if !uffd.covers(page_va.value()) {
             return Ok(());
@@ -306,11 +233,14 @@ pub fn maybe_defer_fault(
         uffd.enqueue_pagefault(page_va, access_kind);
 
         loop {
+            if proc_vm
+                .lock_save_irq()
+                .mm_mut()
+                .address_space_mut()
+                .translate(page_va)
+                .is_some()
             {
-                let mut vm = proc_vm.lock_save_irq();
-                if vm.mm_mut().address_space_mut().translate(page_va).is_some() {
-                    return Ok(());
-                }
+                return Ok(());
             }
             if !uffd.covers(page_va.value()) {
                 return Ok(());
@@ -318,17 +248,9 @@ pub fn maybe_defer_fault(
 
             let next_seq = uffd
                 .fault_cv
-                .wait_until(|st| {
-                    if st.closed || st.wake_seq != seen_seq {
-                        Some(st.wake_seq)
-                    } else {
-                        None
-                    }
-                })
+                .wait_until(|st| (st.closed || st.wake_seq != seen_seq).then_some(st.wake_seq))
                 .await;
-
             if next_seq == seen_seq {
-                // `closed == true`
                 return Ok(());
             }
             seen_seq = next_seq;
@@ -343,7 +265,7 @@ impl Drop for UffdFileOps {
         let state = &self.0;
         state.ranges.lock_save_irq().clear();
         state.read_cv.update(|q| {
-            q.closed = true;
+            q.close();
             WakeupType::All
         });
         state.fault_cv.update(|st| {
@@ -351,27 +273,11 @@ impl Drop for UffdFileOps {
             WakeupType::All
         });
         if let Some(reg) = UFFD_REGISTRY.get() {
-            let mut guard = reg.lock_save_irq();
-            if let Some(list) = guard.get_mut(&state.vm_key) {
-                list.retain(|w| {
-                    w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(state))
-                });
-                if list.is_empty() {
-                    guard.remove(&state.vm_key);
-                }
-            }
+            reg.lock_save_irq().prune(state.vm_key, |w| {
+                w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(state))
+            });
         }
     }
-}
-
-fn validate_page_range(start: u64, len: u64) -> Result<(usize, usize)> {
-    let start = usize::try_from(start).map_err(|_| KernelError::InvalidValue)?;
-    let len = usize::try_from(len).map_err(|_| KernelError::InvalidValue)?;
-    if len == 0 || !start.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
-        return Err(KernelError::InvalidValue);
-    }
-    let end = start.checked_add(len).ok_or(KernelError::InvalidValue)?;
-    Ok((start, end))
 }
 
 #[async_trait]
@@ -392,12 +298,11 @@ impl FileOps for UffdFileOps {
         if count < size_of::<UffdMsg>() {
             return Err(KernelError::InvalidValue);
         }
-
         let nonblock = ctx.flags.contains(OpenFlags::O_NONBLOCK);
         let msg = if nonblock {
             let mut popped = None;
             self.0.read_cv.update(|q| {
-                popped = q.events.pop_front();
+                popped = q.pop();
                 WakeupType::None
             });
             popped.ok_or(KernelError::TryAgain)?
@@ -405,9 +310,9 @@ impl FileOps for UffdFileOps {
             self.0
                 .read_cv
                 .wait_until(|q| {
-                    if let Some(m) = q.events.pop_front() {
+                    if let Some(m) = q.pop() {
                         Some(Ok(m))
-                    } else if q.closed {
+                    } else if q.is_closed() {
                         Some(Err(KernelError::InvalidValue))
                     } else {
                         None
@@ -415,7 +320,6 @@ impl FileOps for UffdFileOps {
                 })
                 .await?
         };
-
         copy_to_user(TUA::from_value(buf.value()), msg).await?;
         Ok(size_of::<UffdMsg>())
     }
@@ -425,7 +329,7 @@ impl FileOps for UffdFileOps {
         Box::pin(async move {
             state
                 .read_cv
-                .wait_until(|q| (!q.events.is_empty() || q.closed).then_some(()))
+                .wait_until(|q| (!q.is_empty() || q.is_closed()).then_some(()))
                 .await;
             Ok(())
         })
@@ -439,7 +343,7 @@ impl FileOps for UffdFileOps {
         match request {
             UFFDIO_API => {
                 let mut uapi = copy_from_user(TUA::<UffdioApi>::from_value(argp)).await?;
-                if uapi.api != UFFD_API || uapi.features != 0 {
+                if !validate_api_handshake(uapi.api, uapi.features) {
                     return Err(KernelError::InvalidValue);
                 }
                 uapi.features = 0;
@@ -453,35 +357,30 @@ impl FileOps for UffdFileOps {
                 if ureg.mode != UFFDIO_REGISTER_MODE_MISSING {
                     return Err(KernelError::InvalidValue);
                 }
-                let (start, end) = validate_page_range(ureg.range.start, ureg.range.len)?;
-
+                let (start, end) = check_range(ureg.range.start, ureg.range.len)?;
                 let proc_vm = self.0.proc_vm.upgrade().ok_or(KernelError::InvalidValue)?;
+                if proc_vm
+                    .lock_save_irq()
+                    .mm()
+                    .find_vma(VA::from_value(start))
+                    .is_none()
                 {
-                    let vm = proc_vm.lock_save_irq();
-                    // Require at least the start address to lie inside a valid VMA.
-                    if vm.mm().find_vma(VA::from_value(start)).is_none() {
-                        return Err(KernelError::NoMemory);
-                    }
+                    return Err(KernelError::NoMemory);
                 }
-
-                {
-                    let mut ranges = self.0.ranges.lock_save_irq();
-                    ranges.push(RegisteredRange { start, end });
-                }
-
+                self.0.ranges.lock_save_irq().push(start, end);
                 ureg.ioctls = UFFD_API_RANGE_IOCTLS;
                 copy_to_user(TUA::from_value(argp), ureg).await?;
                 Ok(0)
             }
             UFFDIO_UNREGISTER => {
                 let range = copy_from_user(TUA::<UffdioRange>::from_value(argp)).await?;
-                let (start, end) = validate_page_range(range.start, range.len)?;
+                let (start, end) = check_range(range.start, range.len)?;
                 unregister_range(self.0.vm_key, start, end);
                 Ok(0)
             }
             UFFDIO_WAKE => {
                 let range = copy_from_user(TUA::<UffdioRange>::from_value(argp)).await?;
-                let _ = validate_page_range(range.start, range.len)?;
+                let _ = check_range(range.start, range.len)?;
                 self.0.notify_fault_waiters();
                 Ok(0)
             }
@@ -490,40 +389,26 @@ impl FileOps for UffdFileOps {
                 if (uc.mode & !UFFDIO_COPY_MODE_DONTWAKE) != 0 {
                     return Err(KernelError::InvalidValue);
                 }
-                let (dst_start, dst_end) = validate_page_range(uc.dst, uc.len)?;
+                let (dst_start, dst_end) = check_range(uc.dst, uc.len)?;
                 let len = dst_end - dst_start;
                 let src_start = usize::try_from(uc.src).map_err(|_| KernelError::InvalidValue)?;
                 if src_start.checked_add(len).is_none() {
                     return Err(KernelError::InvalidValue);
                 }
-
                 let proc_vm = self.0.proc_vm.upgrade().ok_or(KernelError::InvalidValue)?;
-                let num_pages = len / PAGE_SIZE;
-
-                for page_idx in 0..num_pages {
+                for page_idx in 0..(len / PAGE_SIZE) {
                     let page_va = VA::from_value(dst_start + page_idx * PAGE_SIZE);
                     let page_src = src_start + page_idx * PAGE_SIZE;
-
-                    // Validate destination VMA before allocating/copying, then re-verify
-                    // under proc_vm lock after copy_from_user_slice finishes so OOM cannot
-                    // be triggered with a huge uc.len and no lock is held across .await.
-                    {
-                        let vm = proc_vm.lock_save_irq();
-                        if vm.mm().find_vma(page_va).is_none() {
-                            return Err(KernelError::Fault);
-                        }
+                    if proc_vm.lock_save_irq().mm().find_vma(page_va).is_none() {
+                        return Err(KernelError::Fault);
                     }
-
                     let mut page = ClaimedPage::alloc_zeroed()?;
                     copy_from_user_slice(UA::from_value(page_src), page.as_slice_mut()).await?;
-
                     let mut vm = proc_vm.lock_save_irq();
                     map_uffd_page(&mut vm, page, page_va)?;
                 }
-
                 uc.copy = len as i64;
                 copy_to_user(TUA::from_value(argp), uc).await?;
-
                 if (uc.mode & UFFDIO_COPY_MODE_DONTWAKE) == 0 {
                     self.0.notify_fault_waiters();
                 }
@@ -534,24 +419,19 @@ impl FileOps for UffdFileOps {
                 if (uz.mode & !UFFDIO_ZEROPAGE_MODE_DONTWAKE) != 0 {
                     return Err(KernelError::InvalidValue);
                 }
-                let (start, end) = validate_page_range(uz.range.start, uz.range.len)?;
+                let (start, end) = check_range(uz.range.start, uz.range.len)?;
                 let len = end - start;
-
                 let proc_vm = self.0.proc_vm.upgrade().ok_or(KernelError::InvalidValue)?;
-                let num_pages = len / PAGE_SIZE;
-
                 {
                     let mut vm = proc_vm.lock_save_irq();
-                    for page_idx in 0..num_pages {
+                    for page_idx in 0..(len / PAGE_SIZE) {
                         let page_va = VA::from_value(start + page_idx * PAGE_SIZE);
                         let page = ClaimedPage::alloc_zeroed()?;
                         map_uffd_page(&mut vm, page, page_va)?;
                     }
                 }
-
                 uz.zeropage = len as i64;
                 copy_to_user(TUA::from_value(argp), uz).await?;
-
                 if (uz.mode & UFFDIO_ZEROPAGE_MODE_DONTWAKE) == 0 {
                     self.0.notify_fault_waiters();
                 }
@@ -584,44 +464,34 @@ fn map_uffd_page(vm: &mut ProcVM, page: ClaimedPage, page_va: VA) -> Result<()> 
 }
 
 pub fn sys_userfaultfd(ctx: &ProcessCtx, flags: u32) -> Result<usize> {
-    if (flags & !(O_CLOEXEC_RAW | O_NONBLOCK_RAW | UFFD_USER_MODE_ONLY)) != 0 {
+    if !validate_create_flags(flags) {
         return Err(KernelError::InvalidValue);
     }
-
     let proc_vm = ctx.shared().vm.shared_vm();
     let vm_key = Arc::as_ptr(&proc_vm) as usize;
-    let user_mode_only = (flags & UFFD_USER_MODE_ONLY) != 0;
-
     let state = Arc::new(UffdState::new(
         vm_key,
         Arc::downgrade(&proc_vm),
-        user_mode_only,
+        (flags & UFFD_USER_MODE_ONLY) != 0,
     ));
-
-    {
-        let mut reg = registry().lock_save_irq();
-        let list = reg.entry(vm_key).or_default();
-        list.retain(|w| w.strong_count() > 0);
-        list.push(Arc::downgrade(&state));
-    }
+    registry()
+        .lock_save_irq()
+        .insert(vm_key, Arc::downgrade(&state), |w| w.strong_count() > 0);
 
     let mut open_flags = OpenFlags::O_RDWR;
     if (flags & O_NONBLOCK_RAW) != 0 {
         open_flags |= OpenFlags::O_NONBLOCK;
     }
-
     let fd_flags = if (flags & O_CLOEXEC_RAW) != 0 {
-        crate::process::fd_table::FdFlags::CLOEXEC
+        FdFlags::CLOEXEC
     } else {
-        crate::process::fd_table::FdFlags::empty()
+        FdFlags::empty()
     };
-
     let file = Arc::new(OpenFile::new(Box::new(UffdFileOps(state)), open_flags));
     let fd = ctx
         .shared()
         .fd_table
         .lock_save_irq()
         .insert_with_flags(file, fd_flags)?;
-
     Ok(fd.as_raw() as usize)
 }
