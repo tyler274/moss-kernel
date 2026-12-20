@@ -862,25 +862,6 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-const READONLY_POOL_PROPS: &[&str] = &[
-    "allocated",
-    "available",
-    "capacity",
-    "checkpoint",
-    "dedupratio",
-    "expandsize",
-    "fragmentation",
-    "free",
-    "freeing",
-    "guid",
-    "health",
-    "leaked",
-    "load_guid",
-    "name",
-    "size",
-    "used",
-];
-
 fn validate_pool_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
     let (prop, val) = prop_kv
         .split_once('=')
@@ -889,7 +870,7 @@ fn validate_pool_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
         .map_err(|_| format!("invalid property name `{prop}`"))?;
     moss_zfs_ioctl::validate_prop_value(val)
         .map_err(|_| format!("invalid property value for `{prop}`"))?;
-    if READONLY_POOL_PROPS.contains(&prop) {
+    if moss_zfs_ioctl::is_readonly_pool_prop(prop) {
         return Err(format!("cannot set '{prop}': property is read-only"));
     }
     Ok((prop, val))

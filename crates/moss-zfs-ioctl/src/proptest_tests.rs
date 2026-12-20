@@ -340,6 +340,21 @@ fn key_load_and_snapshot_validation_rules() {
 fn reply_status_busy_roundtrips_as_ebusy() {
     assert_eq!(ReplyStatus::Busy as u32, 16);
     assert_eq!(ReplyStatus::from_raw(16), Ok(ReplyStatus::Busy));
+    assert_eq!(ReplyStatus::from_raw(95), Ok(ReplyStatus::NotSupported));
+    let nsup = ZfsIoctlReply {
+        cmd: ZfsIoctlCmd::PoolSetProps,
+        seq: 100,
+        status: ReplyStatus::NotSupported,
+        txg: 0,
+        checksum_errors: 0,
+        bytes: 0,
+    };
+    let nsup_wire = nsup.encode();
+    assert_eq!(ZfsIoctlReply::decode(&nsup_wire).unwrap(), nsup);
+    assert!(crate::is_readonly_pool_prop("available"));
+    assert!(!crate::is_readonly_pool_prop("bootfs"));
+    assert!(crate::is_readonly_dataset_prop("used"));
+    assert!(!crate::is_readonly_dataset_prop("compression"));
     let reply = ZfsIoctlReply {
         cmd: ZfsIoctlCmd::UnloadKey,
         seq: 7,

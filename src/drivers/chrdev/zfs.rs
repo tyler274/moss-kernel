@@ -83,9 +83,10 @@ fn reply_status_to_result(status: ReplyStatus) -> Result<usize> {
         ReplyStatus::Ok => Ok(0),
         ReplyStatus::NotFound => Err(FsError::NotFound.into()),
         ReplyStatus::InvalidArg => Err(KernelError::InvalidValue),
-        ReplyStatus::ReadOnly => Err(FsError::PermissionDenied.into()),
+        ReplyStatus::ReadOnly => Err(FsError::ReadOnlyFilesystem.into()),
         ReplyStatus::IoChecksum => Err(FsError::Io.into()),
         ReplyStatus::Busy => Err(FsError::Busy.into()),
+        ReplyStatus::NotSupported => Err(KernelError::OpNotSupported),
     }
 }
 
@@ -253,7 +254,7 @@ mod tests {
     use super::{is_read_only_zfs_cmd, reply_status_to_result};
     use libkernel::error::{
         FsError, KernelError,
-        syscall_error::{EACCES, EBUSY, EINVAL, EIO, ENOENT, kern_err_to_syscall},
+        syscall_error::{EBUSY, EINVAL, EIO, ENOENT, EOPNOTSUPP, EROFS, kern_err_to_syscall},
     };
     use moss_macros::ktest;
     use moss_zfs_ioctl::{ReplyStatus, ZfsIoctlCmd};
@@ -299,10 +300,15 @@ mod tests {
             ),
             (
                 ReplyStatus::ReadOnly,
-                KernelError::Fs(FsError::PermissionDenied),
-                EACCES,
+                KernelError::Fs(FsError::ReadOnlyFilesystem),
+                EROFS,
             ),
             (ReplyStatus::Busy, KernelError::Fs(FsError::Busy), EBUSY),
+            (
+                ReplyStatus::NotSupported,
+                KernelError::OpNotSupported,
+                EOPNOTSUPP,
+            ),
         ];
 
         for (status, expected_err, expected_errno) in cases {

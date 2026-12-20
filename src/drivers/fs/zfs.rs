@@ -243,6 +243,91 @@ fn find_mount_for_name<'a>(
     mounts.iter().find(|m| m.pool_name == pool_prefix)
 }
 
+fn resolve_pool_get_prop(
+    prop_name: &str,
+    pool: &moss_zfs::ZfsPool<SharedZfsDev>,
+    dev_size: u64,
+    is_read_only: bool,
+) -> (moss_zfs_ioctl::ReplyStatus, u64, u64, u64) {
+    use moss_zfs_ioctl::ReplyStatus;
+    let txg = pool.txg();
+    match prop_name {
+        "" | "all" | "size" => (ReplyStatus::Ok, txg, 0, dev_size),
+        "guid" => (ReplyStatus::Ok, txg, 0, pool.pool_guid()),
+        "txg" => (ReplyStatus::Ok, txg, 0, txg),
+        "version" => (
+            ReplyStatus::Ok,
+            txg,
+            0,
+            pool.probe().best_label().config.version,
+        ),
+        "ashift" => (ReplyStatus::Ok, txg, 0, pool.ashift()),
+        "bootfs" => (
+            ReplyStatus::Ok,
+            txg,
+            0,
+            u64::from(pool.bootfs().ok().flatten().is_some()),
+        ),
+        "readonly" => (ReplyStatus::Ok, txg, 0, u64::from(is_read_only)),
+        _ => (ReplyStatus::NotSupported, txg, 0, 0),
+    }
+}
+
+const fn classify_mutating_prop_status(
+    is_read_only_mount: bool,
+    is_readonly_prop: bool,
+) -> moss_zfs_ioctl::ReplyStatus {
+    use moss_zfs_ioctl::ReplyStatus;
+    if is_read_only_mount {
+        ReplyStatus::ReadOnly
+    } else if is_readonly_prop {
+        ReplyStatus::InvalidArg
+    } else {
+        ReplyStatus::NotSupported
+    }
+}
+
+const fn classify_pool_destroy_status(
+    is_read_only_mount: bool,
+    force: bool,
+) -> moss_zfs_ioctl::ReplyStatus {
+    use moss_zfs_ioctl::ReplyStatus;
+    if is_read_only_mount {
+        ReplyStatus::ReadOnly
+    } else if !force {
+        ReplyStatus::Busy
+    } else {
+        ReplyStatus::NotSupported
+    }
+}
+
+fn handle_dataset_prop_mutation(
+    mounts: &[Arc<ZfsMountState>],
+    dataset_name: &str,
+    prop_name: &str,
+) -> (moss_zfs_ioctl::ReplyStatus, u64, u64, u64) {
+    use moss_zfs_ioctl::ReplyStatus;
+    let Some(m) = find_mount_for_name(mounts, dataset_name) else {
+        return (ReplyStatus::NotFound, 0, 0, 0);
+    };
+    let is_ro = m.rw.lock_save_irq().writer.is_none();
+    let st =
+        classify_mutating_prop_status(is_ro, moss_zfs_ioctl::is_readonly_dataset_prop(prop_name));
+    if st != ReplyStatus::NotSupported {
+        return (st, 0, 0, 0);
+    }
+    match m.dev.open_pool() {
+        Ok(pool) => match pool.list_datasets() {
+            Ok(ds_list) if ds_list.iter().any(|d| d.name == dataset_name) => {
+                (ReplyStatus::NotSupported, pool.txg(), 0, 0)
+            }
+            Ok(_) => (ReplyStatus::NotFound, 0, 0, 0),
+            Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+        },
+        Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+    }
+}
+
 /// Dispatches one packed `/dev/zfs` `DevZfsTransportCodec` frame against live
 /// mounted `Moss-ZFS` instances and returns `(encoded_reply, reply)`.
 pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl::ZfsIoctlReply)> {
@@ -253,6 +338,79 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
     let mounts = active_zfs_mounts();
 
     let (status, txg, checksum_errors, bytes) = match &req {
+        ZfsIoctlRequest::PoolConfigs(_) => {
+            let max_txg = mounts
+                .iter()
+                .map(|m| m.rw.lock_save_irq().dataset.dsl_dataset.creation_txg)
+                .max()
+                .unwrap_or(0);
+            (ReplyStatus::Ok, max_txg, 0, mounts.len() as u64)
+        }
+        ZfsIoctlRequest::PoolTryImport(r) => {
+            if r.pool_name.is_empty() {
+                if mounts.is_empty() {
+                    (ReplyStatus::NotFound, 0, 0, 0)
+                } else {
+                    let max_txg = mounts
+                        .iter()
+                        .map(|m| m.rw.lock_save_irq().dataset.dsl_dataset.creation_txg)
+                        .max()
+                        .unwrap_or(0);
+                    (ReplyStatus::Ok, max_txg, 0, mounts.len() as u64)
+                }
+            } else if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                match m.dev.open_pool() {
+                    Ok(pool) => {
+                        if r.pool_guid != 0 && pool.pool_guid() != r.pool_guid {
+                            (ReplyStatus::NotFound, 0, 0, 0)
+                        } else {
+                            (ReplyStatus::Ok, pool.txg(), 0, m.dev.size())
+                        }
+                    }
+                    Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+                }
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::PoolGetProps(r) => {
+            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                m.flush_if_dirty()?;
+                let is_ro = m.rw.lock_save_irq().writer.is_none();
+                match m.dev.open_pool() {
+                    Ok(pool) => resolve_pool_get_prop(&r.prop_name, &pool, m.dev.size(), is_ro),
+                    Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+                }
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::PoolSetProps(r) => {
+            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                let is_ro = m.rw.lock_save_irq().writer.is_none();
+                let st = classify_mutating_prop_status(
+                    is_ro,
+                    moss_zfs_ioctl::is_readonly_pool_prop(&r.prop_name),
+                );
+                (st, 0, 0, 0)
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
+        ZfsIoctlRequest::SetProp(r) => {
+            handle_dataset_prop_mutation(&mounts, &r.dataset_name, &r.prop_name)
+        }
+        ZfsIoctlRequest::InheritProp(r) => {
+            handle_dataset_prop_mutation(&mounts, &r.dataset_name, &r.prop_name)
+        }
+        ZfsIoctlRequest::PoolDestroy(r) => {
+            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+                let is_ro = m.rw.lock_save_irq().writer.is_none();
+                (classify_pool_destroy_status(is_ro, r.force), 0, 0, 0)
+            } else {
+                (ReplyStatus::NotFound, 0, 0, 0)
+            }
+        }
         ZfsIoctlRequest::PoolStats(r) => {
             if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
                 m.flush_if_dirty()?;
@@ -1502,5 +1660,44 @@ mod tests {
         for (err, expected_errno) in unchanged_cases {
             assert_eq!(kern_err_to_syscall(zfs_err_to_kernel(err)), expected_errno);
         }
+    }
+
+    #[ktest]
+    fn p0_mutating_ioctl_status_rules_enforce_ro_and_busy() {
+        use super::{classify_mutating_prop_status, classify_pool_destroy_status};
+        use moss_zfs_ioctl::ReplyStatus;
+
+        assert_eq!(
+            classify_mutating_prop_status(true, false),
+            ReplyStatus::ReadOnly
+        );
+        assert_eq!(
+            classify_mutating_prop_status(true, true),
+            ReplyStatus::ReadOnly
+        );
+        assert_eq!(
+            classify_mutating_prop_status(false, true),
+            ReplyStatus::InvalidArg
+        );
+        assert_eq!(
+            classify_mutating_prop_status(false, false),
+            ReplyStatus::NotSupported
+        );
+        assert_eq!(
+            classify_pool_destroy_status(true, false),
+            ReplyStatus::ReadOnly
+        );
+        assert_eq!(
+            classify_pool_destroy_status(true, true),
+            ReplyStatus::ReadOnly
+        );
+        assert_eq!(
+            classify_pool_destroy_status(false, false),
+            ReplyStatus::Busy
+        );
+        assert_eq!(
+            classify_pool_destroy_status(false, true),
+            ReplyStatus::NotSupported
+        );
     }
 }

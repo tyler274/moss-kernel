@@ -974,16 +974,6 @@ fn cmd_destroy(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     ))
 }
 
-const READONLY_DATASET_PROPS: &[&str] = &[
-    "available",
-    "compressratio",
-    "creation",
-    "guid",
-    "referenced",
-    "type",
-    "used",
-];
-
 fn validate_dataset_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
     let (prop, val) = prop_kv
         .split_once('=')
@@ -992,7 +982,7 @@ fn validate_dataset_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
         .map_err(|_| format!("invalid property name `{prop}`"))?;
     moss_zfs_ioctl::validate_prop_value(val)
         .map_err(|_| format!("invalid property value for `{prop}`"))?;
-    if READONLY_DATASET_PROPS.contains(&prop) {
+    if moss_zfs_ioctl::is_readonly_dataset_prop(prop) {
         return Err(format!("cannot set '{prop}': property is read-only"));
     }
     Ok((prop, val))
@@ -1053,7 +1043,7 @@ fn cmd_inherit(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     let ds_name = &pos[2];
     moss_zfs_ioctl::validate_prop_name(prop)
         .map_err(|_| format!("invalid property name `{prop}`"))?;
-    if READONLY_DATASET_PROPS.contains(&prop.as_str()) {
+    if moss_zfs_ioctl::is_readonly_dataset_prop(prop) {
         return Err(format!("'{prop}' property cannot be inherited"));
     }
     let req = moss_zfs_ioctl::ZfsIoctlRequest::InheritProp(moss_zfs_ioctl::InheritPropReq {

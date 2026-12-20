@@ -373,6 +373,47 @@ pub fn validate_prop_value(value: &str) -> Result<(), IoctlError> {
     Ok(())
 }
 
+/// Read-only OpenZFS pool properties rejected by `ZFS_IOC_POOL_SET_PROPS` / `zpool set`.
+pub const READONLY_POOL_PROPS: &[&str] = &[
+    "allocated",
+    "available",
+    "capacity",
+    "checkpoint",
+    "dedupratio",
+    "expandsize",
+    "fragmentation",
+    "free",
+    "freeing",
+    "guid",
+    "health",
+    "leaked",
+    "load_guid",
+    "name",
+    "size",
+    "used",
+];
+
+/// Returns `true` if `name` is a read-only OpenZFS pool property.
+pub fn is_readonly_pool_prop(name: &str) -> bool {
+    READONLY_POOL_PROPS.contains(&name)
+}
+
+/// Read-only OpenZFS dataset properties rejected by `ZFS_IOC_SET_PROP` / `ZFS_IOC_INHERIT_PROP`.
+pub const READONLY_DATASET_PROPS: &[&str] = &[
+    "available",
+    "compressratio",
+    "creation",
+    "guid",
+    "referenced",
+    "type",
+    "used",
+];
+
+/// Returns `true` if `name` is a read-only OpenZFS dataset property.
+pub fn is_readonly_dataset_prop(name: &str) -> bool {
+    READONLY_DATASET_PROPS.contains(&name)
+}
+
 /// Request payload for `ZFS_IOC_POOL_DESTROY`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolDestroyReq {
@@ -1515,6 +1556,8 @@ pub enum ReplyStatus {
     IoChecksum = 5,
     /// Target is still in use, e.g. a key with mounted datasets (`EBUSY`).
     Busy = 16,
+    /// Operation or property is not yet supported (`EOPNOTSUPP`).
+    NotSupported = 95,
 }
 
 impl ReplyStatus {
@@ -1527,6 +1570,7 @@ impl ReplyStatus {
             16 => Ok(Self::Busy),
             22 => Ok(Self::InvalidArg),
             30 => Ok(Self::ReadOnly),
+            95 => Ok(Self::NotSupported),
             _ => Err(IoctlError::InvalidStatus),
         }
     }
