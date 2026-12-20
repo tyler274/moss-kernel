@@ -256,7 +256,7 @@ fn pool_list_property(property: &str) -> Result<String, String> {
     let key = property.trim().to_ascii_lowercase();
     match key.as_str() {
         "name" | "size" | "alloc" | "free" | "cap" | "capacity" | "health" | "guid" | "txg"
-        | "ashift" => Ok(key),
+        | "ashift" | "altroot" => Ok(key),
         _ => Err(format!("unsupported zpool property `{property}`")),
     }
 }
@@ -271,6 +271,7 @@ struct PoolListRow {
     guid: u64,
     txg: u64,
     ashift: u64,
+    altroot: String,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -291,6 +292,7 @@ impl PoolListRow {
             "guid" => PoolListValue::Num(self.guid),
             "txg" => PoolListValue::Num(self.txg),
             "ashift" => PoolListValue::Num(self.ashift),
+            "altroot" => PoolListValue::Text(&self.altroot),
             _ => unreachable!("validated zpool list property"),
         }
     }
@@ -335,6 +337,11 @@ fn cmd_list(
         } else {
             "DEGRADED"
         };
+        let altroot = pool
+            .pool_props()
+            .ok()
+            .and_then(|props| props.get("altroot").cloned())
+            .unwrap_or_else(|| String::from("-"));
         rows.push(PoolListRow {
             name: cfg.name.clone(),
             size,
@@ -345,6 +352,7 @@ fn cmd_list(
             guid: cfg.pool_guid,
             txg: pool.probe().active_uberblock.uberblock.txg,
             ashift: pool.probe().ashift,
+            altroot,
         });
     }
 
@@ -383,6 +391,7 @@ fn cmd_list(
                 "guid" => format!("{}", row.guid),
                 "txg" => format!("{}", row.txg),
                 "ashift" => format!("{}", row.ashift),
+                "altroot" => row.altroot.clone(),
                 _ => unreachable!("validated zpool list property"),
             };
             fields.push(val);

@@ -388,13 +388,29 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     assert!(run_cli(&["zfs", "hold", "keep", tmp_img_str, "plain@m6b"]).is_err());
     assert!(run_cli(&["zfs", "release", "keep", tmp_img_str, "plain@m6b"]).is_err());
     assert!(run_cli(&["zfs", "rollback", tmp_img_str, "plain@m6b"]).is_err());
+    run_cli(&[
+        "zfs",
+        "rename",
+        tmp_img_str,
+        "plain/m6c_clone",
+        "plain/m6e_renamed",
+    ])
+    .unwrap();
+    run_cli(&[
+        "zfs",
+        "rename",
+        tmp_img_str,
+        "plain/m6e_renamed",
+        "plain/m6c_clone",
+    ])
+    .unwrap();
     assert!(
         run_cli(&[
             "zfs",
             "rename",
             tmp_img_str,
             "plain/m6c_clone",
-            "plain/m6e_renamed"
+            "plain/other/m6e_renamed"
         ])
         .is_err()
     );
@@ -1856,6 +1872,143 @@ fn zfs_create_destroy_roundtrip_and_openzfs_zdb_oracle() {
     ])
     .unwrap();
     assert_eq!(listed_after.lines().collect::<Vec<_>>(), vec!["tank"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zfs_rename_and_altroot_openzfs_zdb_oracle() {
+    let dir = std::env::temp_dir().join(format!(
+        "moss_zfs_rename_altroot_oracle_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("disk.img");
+    let img_str = img.to_str().unwrap();
+
+    let assert_zdb_clean = |stage: &str| {
+        if let Ok(zdb_out) = std::process::Command::new("zdb")
+            .args([
+                "-e",
+                "-p",
+                dir.to_str().unwrap(),
+                "-bbcc",
+                "-U",
+                "/dev/null",
+                "tank",
+            ])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_out.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_out.stderr);
+            assert!(
+                zdb_out.status.success(),
+                "[{stage}] OpenZFS zdb -e -bbcc tank failed: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.contains("No leaks (block sum matches space maps exactly)"),
+                "[{stage}] OpenZFS leak check failed: stdout={stdout} stderr={stderr}"
+            );
+        }
+    };
+
+    run_cli(&["zpool", "create", "tank", img_str]).unwrap();
+
+    // zpool list altroot column support
+    let list_hdr = run_cli(&["zpool", "list", "-o", "name,health,altroot", img_str]).unwrap();
+    let lines: Vec<&str> = list_hdr.lines().collect();
+    assert_eq!(lines.len(), 2, "{list_hdr}");
+    assert_eq!(lines[0], "NAME\tHEALTH\tALTROOT");
+    assert_eq!(lines[1], "tank\tONLINE\t-");
+    let list_h = run_cli(&["zpool", "list", "-H", "-o", "name,altroot", img_str]).unwrap();
+    assert_eq!(list_h, "tank\t-\n");
+
+    // Fixed validate_zfs_name bugs
+    for bad in [
+        "tank/blah^blah",
+        "tank/blah%blah",
+        "tank/blah*blah",
+        "tank/.",
+        "tank/..",
+        "tank/./x",
+        "tank/../x",
+    ] {
+        assert!(
+            run_cli(&["zfs", "create", img_str, bad]).is_err(),
+            "expected create `{bad}` to fail"
+        );
+    }
+
+    // Create tank/a, tank/a/nested, tank/other, write file, and snapshot tank/a@s1
+    run_cli(&["zfs", "create", img_str, "tank/a"]).unwrap();
+    run_cli(&["zfs", "create", img_str, "tank/a/nested"]).unwrap();
+    run_cli(&["zfs", "create", img_str, "tank/other"]).unwrap();
+    {
+        let dev = moss_zfs::FileDeviceMut::open(img_str).unwrap();
+        let mut w = moss_zfs::ZfsDatasetWriter::open(dev, "tank/a").unwrap();
+        let root_ino = w.root_ino();
+        let _ = w
+            .create_file(root_ino, "payload.txt", 0o644, 0, 0, b"survives rename")
+            .unwrap();
+        w.commit_txg().unwrap();
+    }
+    run_cli(&["zfs", "snapshot", img_str, "tank/a@s1"]).unwrap();
+
+    // Fail-closed rename checks
+    for (src, dst) in [
+        ("tank/a", "tank/a"),
+        ("tank/a", "tank/other"),
+        ("tank/missing", "tank/b"),
+        ("tank/a", "tank/b@s1"),
+        ("tank/a@s1", "tank/b"),
+        ("tank/a@s1", "tank/other@s1"),
+        ("tank/a@missing", "tank/a@s2"),
+        ("tank/a", "tank/other/b"),
+        ("tank", "tank2"),
+        ("tank/a", "tank/bad^name"),
+        ("tank/a", "tank/bad%name"),
+        ("tank/a", "tank/bad*name"),
+        ("tank/a", "tank/."),
+        ("tank/a", "tank/.."),
+    ] {
+        assert!(
+            run_cli(&["zfs", "rename", img_str, src, dst]).is_err(),
+            "expected rename `{src}` -> `{dst}` to fail"
+        );
+    }
+    assert!(run_cli(&["zfs", "rename", "-r", img_str, "tank/a@s1", "tank/a@s2"]).is_err());
+
+    // Live dataset rename preserves child + snapshot + file bytes
+    run_cli(&["zfs", "rename", img_str, "tank/a", "tank/b"]).unwrap();
+    let listed = run_cli(&[
+        "zfs", "list", "-H", "-p", "-r", "-t", "all", "-s", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        vec!["tank", "tank/b", "tank/b/nested", "tank/b@s1", "tank/other"]
+    );
+    {
+        let dev = moss_zfs::FileDevice::open(img_str).unwrap();
+        let pool = moss_zfs::ZfsPool::open(&dev).unwrap();
+        let ds = pool
+            .open_dataset("tank/b", moss_zfs::DatasetKey::None)
+            .unwrap();
+        let zpl = moss_zfs::ZplFilesystem::open(&dev, &ds).unwrap();
+        let ent = zpl.lookup(zpl.root_ino(), "payload.txt").unwrap();
+        assert_eq!(zpl.read_file_all(ent.ino).unwrap(), b"survives rename");
+    }
+    assert_zdb_clean("after dataset rename tank/a -> tank/b");
+
+    // Live snapshot rename preserves snapshot listing + integrity
+    run_cli(&["zfs", "rename", img_str, "tank/b@s1", "tank/b@s2"]).unwrap();
+    let listed_snap = run_cli(&[
+        "zfs", "list", "-H", "-p", "-r", "-t", "snapshot", "-s", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(listed_snap.lines().collect::<Vec<_>>(), vec!["tank/b@s2"]);
+    assert_zdb_clean("after snapshot rename tank/b@s1 -> tank/b@s2");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

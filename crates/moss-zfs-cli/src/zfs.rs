@@ -6,7 +6,8 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
 use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream, validate_recursive_drr_stream};
 use moss_zfs_ioctl::{
-    DatasetCreateReq, DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, ZfsIoctlRequest,
+    DatasetCreateReq, DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, RenameReq,
+    ZfsIoctlRequest,
 };
 
 use crate::key::SecretKeyMaterial;
@@ -160,7 +161,7 @@ struct RollbackArgs {
 #[derive(Debug, Args)]
 struct RenameArgs {
     #[arg(short = 'r')]
-    _r: bool,
+    recursive: bool,
     #[arg(short = 'f')]
     _f: bool,
     #[command(flatten)]
@@ -1834,32 +1835,91 @@ fn cmd_rollback(parsed: RollbackArgs, _out: &mut dyn Write) -> Result<(), String
     ))
 }
 
-fn cmd_rename(parsed: RenameArgs, _out: &mut dyn Write) -> Result<(), String> {
-    let _key_mat = parsed.key.material()?;
-    let pos = parsed.pos;
-    if pos.len() < 3 {
+fn cmd_rename(parsed: RenameArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.recursive {
         return Err(String::from(
-            "usage: zfs rename [-r] [--key <file>|--passphrase <pw>] <pool.img> <src> <dst>",
+            "zfs rename `-r` (recursive snapshot rename) is not yet supported",
+        ));
+    }
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
+    if pos.len() != 3 {
+        return Err(String::from(
+            "usage: zfs rename [-f] [--key <file>|--passphrase <pw>] <pool.img> <src> <dst>",
         ));
     }
     let img = &pos[0];
     let src = &pos[1];
     let dst = &pos[2];
 
-    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
-    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
-    let datasets = pool
-        .list_datasets()
-        .map_err(|e| format!("list datasets `{img}`: {e}"))?;
-    if !datasets.iter().any(|d| d.name == *src) {
-        return Err(format!("source dataset `{src}` does not exist"));
+    let req = ZfsIoctlRequest::Rename(RenameReq {
+        src_name: src.clone(),
+        dst_name: dst.clone(),
+        recursive: parsed.recursive,
+    });
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("invalid ZFS_IOC_RENAME request `{src}` -> `{dst}`: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_RENAME: {e:?}"))?;
+
+    if src == dst {
+        return Err(format!("cannot rename '{src}' to '{dst}': identical names"));
     }
-    if datasets.iter().any(|d| d.name == *dst) {
-        return Err(format!("destination dataset `{dst}` already exists"));
+
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    match (src.split_once('@'), dst.split_once('@')) {
+        (Some((src_ds, old_snap)), Some((dst_ds, new_snap))) => {
+            if src_ds != dst_ds {
+                return Err(format!(
+                    "cannot rename '{src}' to '{dst}': snapshots must be within the same dataset"
+                ));
+            }
+            let mut writer = match key_mat.as_dataset_key() {
+                DatasetKey::None => ZfsDatasetWriter::open(dev, src_ds),
+                key => ZfsDatasetWriter::open_with_key(dev, src_ds, key),
+            }
+            .map_err(|e| format!("open writer `{src_ds}`: {e}"))?;
+            let summary = writer
+                .rename_snapshot(old_snap, new_snap)
+                .map_err(|e| format!("cannot rename '{src}' to '{dst}': {e}"))?;
+            let _ = writeln!(
+                out,
+                "renamed snapshot {src} -> {dst} (txg={}, obj={})",
+                summary.txg_summary.committed_txg, summary.obj
+            );
+            Ok(())
+        }
+        (Some(_), None) | (None, Some(_)) => Err(format!(
+            "cannot rename '{src}' to '{dst}': cannot rename between dataset and snapshot"
+        )),
+        (None, None) => {
+            let (src_parent, old_child) = src
+                .rsplit_once('/')
+                .ok_or_else(|| format!("cannot rename '{src}': cannot rename root pool dataset"))?;
+            let (dst_parent, new_child) = dst.rsplit_once('/').ok_or_else(|| {
+                format!("cannot rename '{dst}': cannot rename to root pool dataset")
+            })?;
+            if src_parent != dst_parent {
+                return Err(format!(
+                    "cannot rename '{src}' to '{dst}': cross-parent rename is not yet supported"
+                ));
+            }
+            let mut writer = match key_mat.as_dataset_key() {
+                DatasetKey::None => ZfsDatasetWriter::open(dev, src_parent),
+                key => ZfsDatasetWriter::open_with_key(dev, src_parent, key),
+            }
+            .map_err(|e| format!("open writer `{src_parent}`: {e}"))?;
+            let summary = writer
+                .rename_dataset(old_child, new_child)
+                .map_err(|e| format!("cannot rename '{src}' to '{dst}': {e}"))?;
+            let _ = writeln!(
+                out,
+                "renamed dataset {src} -> {dst} (txg={}, obj={})",
+                summary.txg_summary.committed_txg, summary.obj
+            );
+            Ok(())
+        }
     }
-    Err(format!(
-        "rename `{src}` -> `{dst}` is not yet supported by moss_zfs::ZfsDatasetWriter"
-    ))
 }
 
 fn cmd_hold(parsed: KeyPosArgs, _out: &mut dyn Write, is_hold: bool) -> Result<(), String> {

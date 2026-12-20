@@ -371,7 +371,27 @@ fn reply_status_busy_roundtrips_as_ebusy() {
 
 #[test]
 fn create_destroy_request_roundtrip_and_invalid_names() {
-    for bad in ["", "/a", "a/", "a//b", "a/@b", "a@b@c", "a@b/c", "a b"] {
+    for bad in [
+        "",
+        "/a",
+        "a/",
+        "a//b",
+        "a/@b",
+        "a@b@c",
+        "a@b/c",
+        "a b",
+        "tank/blah^blah",
+        "tank/blah%blah",
+        "tank/blah*blah",
+        "tank/.",
+        "tank/..",
+        "tank/./a",
+        "tank/../a",
+        "tank/a/./b",
+        "tank/a/../b",
+        "tank@.",
+        "tank@..",
+    ] {
         assert_eq!(crate::validate_zfs_name(bad), Err(IoctlError::InvalidName));
         let create_req = ZfsIoctlRequest::Create(crate::DatasetCreateReq {
             dataset_name: bad.into(),

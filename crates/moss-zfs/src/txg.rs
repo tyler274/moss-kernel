@@ -653,6 +653,15 @@ pub struct DestroySummary {
     pub freed_blocks: usize,
 }
 
+/// Summary returned by [`ZfsDatasetWriter::rename_dataset`] and [`ZfsDatasetWriter::rename_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenameSummary {
+    /// Committed TXG summary of the rename.
+    pub txg_summary: TxgCommitSummary,
+    /// MOS object ID of the renamed `dsl_dir` or snapshot `dsl_dataset`.
+    pub obj: u64,
+}
+
 /// Internal commit hook passed through [`ZfsDatasetWriter::commit_txg_with_action`].
 enum CommitAction {
     Normal,
@@ -665,6 +674,14 @@ enum CommitAction {
     },
     DestroySnapshot {
         snap_name: String,
+    },
+    RenameDataset {
+        old_name: String,
+        new_name: String,
+    },
+    RenameSnapshot {
+        old_snap: String,
+        new_snap: String,
     },
     CreateSnapshot {
         snap_name: String,
@@ -2085,14 +2102,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
     /// Atomically create a writable, empty, unencrypted child ZPL filesystem
     /// `<dataset>/<child_name>` in the next TXG.
     pub fn create_dataset(&mut self, child_name: &str) -> Result<DatasetCreateSummary, ZfsError> {
-        if child_name.is_empty()
-            || child_name.contains('/')
-            || child_name.contains('@')
-            || child_name.len() >= 50
-            || child_name
-                .bytes()
-                .any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
-        {
+        if !is_valid_zfs_leaf_name(child_name) {
             return Err(ZfsError::InvalidDmuObject("invalid child dataset name"));
         }
         if self.crypt_key.is_some() {
@@ -2162,6 +2172,56 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             destroyed_obj,
             freed_blocks,
         })
+    }
+
+    /// Atomically rename a child dataset `<dataset>/<old_name>` to `<dataset>/<new_name>`
+    /// within the same parent directory in the next TXG.
+    pub fn rename_dataset(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<RenameSummary, ZfsError> {
+        if old_name.is_empty()
+            || old_name.contains('/')
+            || old_name.contains('@')
+            || old_name.len() >= 50
+            || !is_valid_zfs_leaf_name(new_name)
+            || old_name == new_name
+        {
+            return Err(ZfsError::InvalidDmuObject("invalid dataset rename name"));
+        }
+        let (txg_summary, _, _, rename_info) =
+            self.commit_txg_with_action(CommitAction::RenameDataset {
+                old_name: String::from(old_name),
+                new_name: String::from(new_name),
+            })?;
+        let (obj, _, _) = rename_info.expect("RenameDataset always produces rename metadata");
+        Ok(RenameSummary { txg_summary, obj })
+    }
+
+    /// Atomically rename a snapshot `<dataset>@<old_snap>` to `<dataset>@<new_snap>`
+    /// in the next TXG.
+    pub fn rename_snapshot(
+        &mut self,
+        old_snap: &str,
+        new_snap: &str,
+    ) -> Result<RenameSummary, ZfsError> {
+        if old_snap.is_empty()
+            || old_snap.contains('/')
+            || old_snap.contains('@')
+            || old_snap.len() >= 50
+            || !is_valid_zfs_leaf_name(new_snap)
+            || old_snap == new_snap
+        {
+            return Err(ZfsError::InvalidDmuObject("invalid snapshot rename name"));
+        }
+        let (txg_summary, _, _, rename_info) =
+            self.commit_txg_with_action(CommitAction::RenameSnapshot {
+                old_snap: String::from(old_snap),
+                new_snap: String::from(new_snap),
+            })?;
+        let (obj, _, _) = rename_info.expect("RenameSnapshot always produces rename metadata");
+        Ok(RenameSummary { txg_summary, obj })
     }
 
     /// Atomically create a read-only CoW snapshot `<dataset>@<snap_name>` in the next TXG.
@@ -2467,6 +2527,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let mut rollback_plan: Option<RollbackPreflight> = None;
         let mut destroy_ds_plan: Option<DestroyDatasetPreflight> = None;
         let mut destroy_snap_plan: Option<DestroySnapshotPreflight> = None;
+        let mut rename_plan: Option<RenameZapPreflight> = None;
 
         // Preflight validate snapshot/clone/rollback preconditions before mutating dataset
         // state or writing Phase 1 blocks so failures remain 100% atomic.
@@ -2640,6 +2701,35 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     child_head_phys,
                     free_bps,
                 });
+            }
+            CommitAction::RenameDataset { old_name, new_name } => {
+                let parent_dir_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dsl_dir_obj, &mos_ctx)?;
+                let parent_dir_phys =
+                    DslDirPhys::parse(&parent_dir_dn.bonus, parent_dir_dn.endian)?;
+                rename_plan = Some(preflight_micro_zap_rename(
+                    &self.dev,
+                    &self.mos,
+                    parent_dir_phys.child_dir_zapobj,
+                    old_name,
+                    new_name,
+                    ZfsError::DatasetNotFound,
+                    &mos_ctx,
+                )?);
+            }
+            CommitAction::RenameSnapshot { old_snap, new_snap } => {
+                if self.dsl_dataset.snapnames_zapobj == 0 {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                rename_plan = Some(preflight_micro_zap_rename(
+                    &self.dev,
+                    &self.mos,
+                    self.dsl_dataset.snapnames_zapobj,
+                    old_snap,
+                    new_snap,
+                    ZfsError::SnapshotNotFound,
+                    &mos_ctx,
+                )?);
             }
             CommitAction::DestroySnapshot { snap_name } => {
                 if self.dsl_dataset.snapnames_zapobj == 0 {
@@ -4129,6 +4219,35 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                 }
 
                 rollback_out = Some((plan.target_snap_obj, 1, freed_count));
+            }
+            CommitAction::RenameDataset { .. } | CommitAction::RenameSnapshot { .. } => {
+                let plan = rename_plan
+                    .take()
+                    .expect("Rename preflight must succeed before Phase 2");
+                let is_snap = usize::from(matches!(action, CommitAction::RenameSnapshot { .. }));
+                let mut zap_blk_sz = plan.zap_dn.data_block_size().max(512);
+                while (zap_blk_sz - 64) / 64 < plan.renamed_entries.len() {
+                    zap_blk_sz = zap_blk_sz.checked_mul(2).ok_or(ZfsError::NoSpace)?;
+                }
+                let borrowed: Vec<(&str, u64)> = plan
+                    .renamed_entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                let zap_encoded =
+                    encode_micro_zap(&borrowed, plan.zap_salt, zap_blk_sz, plan.zap_dn.endian)?;
+                let mut zap_dn = plan.zap_dn;
+                for bp in zap_dn.blkptrs.iter().skip(1) {
+                    queue_free_bp_dvas(&mut self.allocator, bp)?;
+                }
+                zap_dn.dn_nlevels = 1;
+                zap_dn.dn_nblkptr = 1;
+                zap_dn.dn_maxblkid = 0;
+                zap_dn.blkptrs.truncate(1);
+                zap_dn.dn_datablkszsec = (zap_blk_sz / SPA_MINBLOCKSIZE as usize) as u16;
+                mos_dirty_blocks.insert((plan.zap_obj, 0), zap_encoded);
+                mos_dirty_dnodes.insert(plan.zap_obj, zap_dn);
+                rollback_out = Some((plan.target_obj, is_snap, 0));
             }
             CommitAction::Rollback { .. } => {
                 let mut rb = rollback_plan
@@ -5843,6 +5962,65 @@ struct DestroySnapshotPreflight {
     surviving_dl_bpobjs: BTreeSet<u64>,
     free_bps: Vec<Blkptr>,
     newly_unique_head_asize: u64,
+}
+
+struct RenameZapPreflight {
+    zap_dn: DnodePhys,
+    zap_obj: u64,
+    zap_salt: u64,
+    target_obj: u64,
+    renamed_entries: Vec<(String, u64)>,
+}
+
+fn is_valid_zfs_leaf_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 50
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn preflight_micro_zap_rename<D: BlockDevice>(
+    dev: &D,
+    mos: &ObjsetPhys,
+    zap_obj: u64,
+    old_name: &str,
+    new_name: &str,
+    not_found_err: ZfsError,
+    mos_ctx: &ZioReadContext<'_>,
+) -> Result<RenameZapPreflight, ZfsError> {
+    let zap_dn = read_dnode(dev, &mos.meta_dnode, zap_obj, mos_ctx)?;
+    let blk = read_dnode_block(dev, &zap_dn, 0, mos_ctx)?;
+    let zbt = zap_dn.endian.read_u64(blk[0..8].try_into().unwrap());
+    if zbt != ZBT_MICRO {
+        return Err(ZfsError::InvalidDmuObject("rename requires microZAP"));
+    }
+    let zap_salt = zap_dn.endian.read_u64(blk[8..16].try_into().unwrap());
+    let entries = parse_micro_zap(&blk, zap_dn.endian)?;
+    let mut target_obj = None;
+    let mut renamed_entries = Vec::with_capacity(entries.len());
+    for ent in entries {
+        let v = ent.as_u64()?;
+        if ent.name == new_name {
+            return Err(ZfsError::AlreadyExists);
+        }
+        if ent.name == old_name {
+            target_obj = Some(v);
+            renamed_entries.push((String::from(new_name), v));
+        } else {
+            renamed_entries.push((ent.name, v));
+        }
+    }
+    let target_obj = target_obj.ok_or(not_found_err)?;
+    Ok(RenameZapPreflight {
+        zap_dn,
+        zap_obj,
+        zap_salt,
+        target_obj,
+        renamed_entries,
+    })
 }
 
 /// Locate the pool's internal `$ORIGIN@origin` snapshot (`(snap_obj, creation_txg)`), if present.

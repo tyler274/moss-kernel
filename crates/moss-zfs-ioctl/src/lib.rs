@@ -318,31 +318,40 @@ impl ZfsIoctlHeader {
     }
 }
 
-/// Validates a ZFS pool/dataset/snapshot name (non-empty, `<= 255` bytes, no control/whitespace, valid `@` snap).
+/// Validates a ZFS pool/dataset/snapshot name (non-empty, `<= 255` bytes, allowed OpenZFS
+/// name bytes only, no `.` or `..` components, no control/whitespace, valid `@` snap).
 pub fn validate_zfs_name(name: &str) -> Result<(), IoctlError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() >= ZFS_MAX_NAME_LEN {
         return Err(IoctlError::InvalidName);
     }
-    if bytes
+    if !bytes
         .iter()
-        .any(|&b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@'))
     {
         return Err(IoctlError::InvalidName);
     }
     if bytes.starts_with(b"/") || bytes.ends_with(b"/") || bytes.windows(2).any(|w| w == b"//") {
         return Err(IoctlError::InvalidName);
     }
-    if let Some(at) = bytes.iter().position(|&b| b == b'@') {
+    let ds = if let Some(at) = bytes.iter().position(|&b| b == b'@') {
         let ds = &bytes[..at];
         let snap = &bytes[at + 1..];
         if ds.is_empty()
             || ds.ends_with(b"/")
             || snap.is_empty()
+            || snap == b"."
+            || snap == b".."
             || snap.iter().any(|&b| b == b'@' || b == b'/')
         {
             return Err(IoctlError::InvalidName);
         }
+        ds
+    } else {
+        bytes
+    };
+    if ds.split(|&b| b == b'/').any(|c| c == b"." || c == b"..") {
+        return Err(IoctlError::InvalidName);
     }
     Ok(())
 }

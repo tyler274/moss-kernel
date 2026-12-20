@@ -611,6 +611,118 @@ fn handle_dataset_destroy(
     }
 }
 
+fn handle_dataset_rename(
+    mounts: &[Arc<ZfsMountState>],
+    src: &str,
+    dst: &str,
+    recursive: bool,
+) -> (moss_zfs_ioctl::ReplyStatus, u64, u64, u64) {
+    use moss_zfs_ioctl::ReplyStatus;
+    if recursive {
+        return (ReplyStatus::NotSupported, 0, 0, 0);
+    }
+    if src == dst {
+        return (ReplyStatus::InvalidArg, 0, 0, 0);
+    }
+    let (owner_ds, is_snapshot, old_leaf, new_leaf) =
+        match (src.split_once('@'), dst.split_once('@')) {
+            (Some((src_ds, old_s)), Some((dst_ds, new_s))) => {
+                if src_ds != dst_ds {
+                    return (ReplyStatus::InvalidArg, 0, 0, 0);
+                }
+                (src_ds, true, old_s, new_s)
+            }
+            (Some(_), None) | (None, Some(_)) => return (ReplyStatus::InvalidArg, 0, 0, 0),
+            (None, None) => match (src.rsplit_once('/'), dst.rsplit_once('/')) {
+                (Some((src_p, old_c)), Some((dst_p, new_c))) => {
+                    if src_p != dst_p {
+                        return (ReplyStatus::InvalidArg, 0, 0, 0);
+                    }
+                    (src_p, false, old_c, new_c)
+                }
+                (None, _) => {
+                    return if find_mount_for_pool(mounts, src).is_some() {
+                        (ReplyStatus::Busy, 0, 0, 0)
+                    } else {
+                        (ReplyStatus::InvalidArg, 0, 0, 0)
+                    };
+                }
+                (_, None) => return (ReplyStatus::InvalidArg, 0, 0, 0),
+            },
+        };
+    let Some(m) = find_mount_for_name(mounts, owner_ds) else {
+        return (ReplyStatus::NotFound, 0, 0, 0);
+    };
+    let mut rw = m.rw.lock_save_irq();
+    if rw.writer.is_none() {
+        return (ReplyStatus::ReadOnly, 0, 0, 0);
+    }
+    if !is_snapshot && rw.writer.as_ref().is_some_and(|w| w.dataset_name() == src) {
+        return (ReplyStatus::Busy, 0, 0, 0);
+    }
+    if m.flush_locked(&mut rw).is_err() {
+        return (ReplyStatus::IoChecksum, 0, 1, 0);
+    }
+    let is_mounted_owner = rw
+        .writer
+        .as_ref()
+        .is_some_and(|w| w.dataset_name() == owner_ds);
+    let result = if is_mounted_owner {
+        let Some(writer) = rw.writer.as_mut() else {
+            return (ReplyStatus::ReadOnly, 0, 0, 0);
+        };
+        if is_snapshot {
+            writer.rename_snapshot(old_leaf, new_leaf)
+        } else {
+            writer.rename_dataset(old_leaf, new_leaf)
+        }
+    } else {
+        let loaded = loaded_key_for(owner_ds).map(|(_, k)| k);
+        let key = loaded
+            .as_ref()
+            .map_or(DatasetKey::None, LoadedKey::dataset_key);
+        let mut tmp_writer = match ZfsDatasetWriter::open_with_key(m.dev.clone(), owner_ds, key) {
+            Ok(w) => w,
+            Err(ZfsError::DatasetNotFound) => return (ReplyStatus::NotFound, 0, 0, 0),
+            Err(ZfsError::MissingEncryptionKey | ZfsError::MacVerificationFailed) => {
+                return (ReplyStatus::InvalidArg, 0, 0, 0);
+            }
+            Err(_) => return (ReplyStatus::IoChecksum, 0, 1, 0),
+        };
+        let res = if is_snapshot {
+            tmp_writer.rename_snapshot(old_leaf, new_leaf)
+        } else {
+            tmp_writer.rename_dataset(old_leaf, new_leaf)
+        };
+        if let Some(old) = rw.writer.take() {
+            let mounted_name = String::from(old.dataset_name());
+            drop(old);
+            let m_loaded = loaded_key_for(&mounted_name).map(|(_, k)| k);
+            let m_key = m_loaded
+                .as_ref()
+                .map_or(DatasetKey::None, LoadedKey::dataset_key);
+            rw.writer = ZfsDatasetWriter::open_with_key(m.dev.clone(), &mounted_name, m_key).ok();
+        }
+        res
+    };
+    match result {
+        Ok(summary) => (
+            ReplyStatus::Ok,
+            summary.txg_summary.committed_txg,
+            0,
+            summary.obj,
+        ),
+        Err(ZfsError::ReadOnlyDataset) => (ReplyStatus::ReadOnly, 0, 0, 0),
+        Err(ZfsError::DatasetNotFound | ZfsError::SnapshotNotFound) => {
+            (ReplyStatus::NotFound, 0, 0, 0)
+        }
+        Err(ZfsError::AlreadyExists | ZfsError::InvalidDmuObject(_)) => {
+            (ReplyStatus::InvalidArg, 0, 0, 0)
+        }
+        Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+    }
+}
+
 /// Dispatches one packed `/dev/zfs` `DevZfsTransportCodec` frame against live
 /// mounted `Moss-ZFS` instances and returns `(encoded_reply, reply)`.
 pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl::ZfsIoctlReply)> {
@@ -796,6 +908,9 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         ZfsIoctlRequest::UnloadKey(ds) => (handle_unload_key(&mounts, ds), 0, 0, 0),
         ZfsIoctlRequest::Create(r) => handle_dataset_create(&mounts, &r.dataset_name, r.encrypted),
         ZfsIoctlRequest::Destroy(target) => handle_dataset_destroy(&mounts, target),
+        ZfsIoctlRequest::Rename(r) => {
+            handle_dataset_rename(&mounts, &r.src_name, &r.dst_name, r.recursive)
+        }
         ZfsIoctlRequest::Send(_) => (ReplyStatus::Ok, 0, 0, 0),
         _ => (ReplyStatus::ReadOnly, 0, 0, 0),
     };
