@@ -180,10 +180,8 @@ fn verify_oracle_args(
         args.push(OsString::from("--key"));
         args.push(root_key_file.as_os_str().to_owned());
     } else {
-        args.push(OsString::from("--passphrase"));
-        args.push(OsString::from(
-            fs::read_to_string(root_key_file).unwrap().trim_end(),
-        ));
+        args.push(OsString::from("--passphrase-file"));
+        args.push(root_key_file.as_os_str().to_owned());
     }
     args.push(OsString::from("--child-key"));
     args.push(OsString::from(format!(
@@ -573,11 +571,21 @@ fn verify_command_args_never_embed_child_key() {
     );
     let pass_flag_idx = oracle_pass
         .iter()
-        .position(|a| a == &OsString::from("--passphrase"))
-        .expect("oracle_pass must include --passphrase");
+        .position(|a| a == &OsString::from("--passphrase-file"))
+        .expect("oracle_pass must include --passphrase-file");
     assert_eq!(
         oracle_pass.get(pass_flag_idx + 1),
-        Some(&OsString::from("fixture-root-passphrase"))
+        Some(&root_pass_file.path().as_os_str().to_owned())
+    );
+    assert!(
+        oracle_pass
+            .iter()
+            .all(|a| a != &OsString::from("--passphrase"))
+    );
+    assert!(
+        oracle_pass
+            .iter()
+            .all(|a| !a.to_string_lossy().contains("fixture-root-passphrase"))
     );
     assert!(
         oracle_pass
