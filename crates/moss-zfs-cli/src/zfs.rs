@@ -4,7 +4,9 @@ use std::io::{Read, Write};
 
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
 use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream, validate_recursive_drr_stream};
-use moss_zfs_ioctl::{DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, ZfsIoctlRequest};
+use moss_zfs_ioctl::{
+    DatasetCreateReq, DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, ZfsIoctlRequest,
+};
 
 use crate::format_bytes;
 use crate::key::SecretKeyMaterial;
@@ -12,7 +14,7 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
+            "usage: zfs <list|get|ls|cat|create|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
         ));
     };
     let rest = &args[1..];
@@ -20,7 +22,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]"
+                "usage: zfs <list|get|ls|cat|create|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]"
             );
             Ok(())
         }
@@ -28,6 +30,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "get" => cmd_get(rest, out),
         "ls" => cmd_ls(rest, out),
         "cat" => cmd_cat(rest, out),
+        "create" => cmd_create(rest, out),
         "snapshot" => cmd_snapshot(rest, out),
         "clone" => cmd_clone(rest, out),
         "destroy" => cmd_destroy(rest, out),
@@ -1406,35 +1409,113 @@ fn cmd_recv(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_destroy(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
-    let mut recursive = false;
+fn cmd_create(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let (key_mat, pos) = parse_key_and_positionals(args)?;
+    if pos.len() != 2 {
+        return Err(String::from(
+            "usage: zfs create [--key <file>|--passphrase <pw>] <pool.img> <pool/dataset>",
+        ));
+    }
+    let img = &pos[0];
+    let dataset_name = &pos[1];
+    let req = ZfsIoctlRequest::Create(DatasetCreateReq {
+        dataset_name: dataset_name.clone(),
+        encrypted: false,
+    });
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("invalid ZFS_IOC_CREATE request `{dataset_name}`: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_CREATE: {e:?}"))?;
+    if dataset_name.contains('@') {
+        return Err(format!(
+            "cannot create '{dataset_name}': snapshots must be created with 'zfs snapshot'"
+        ));
+    }
+    let (parent, child) = dataset_name
+        .rsplit_once('/')
+        .ok_or_else(|| format!("cannot create '{dataset_name}': missing parent dataset"))?;
+
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let mut writer = match key_mat.as_dataset_key() {
+        DatasetKey::None => ZfsDatasetWriter::open(dev, parent),
+        key => ZfsDatasetWriter::open_with_key(dev, parent, key),
+    }
+    .map_err(|e| format!("open writer `{parent}`: {e}"))?;
+
+    let summary = writer
+        .create_dataset(child)
+        .map_err(|e| format!("cannot create '{dataset_name}': {e}"))?;
+    let _ = writeln!(
+        out,
+        "created dataset {dataset_name} (txg={}, dir_obj={}, head_obj={})",
+        summary.txg_summary.committed_txg, summary.child_dir_obj, summary.child_head_obj
+    );
+    Ok(())
+}
+
+fn cmd_destroy(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut filtered = Vec::with_capacity(args.len());
     for arg in args {
         match arg.as_str() {
-            "-r" | "-R" | "-f" => recursive = true,
+            "-r" | "-R" => {
+                return Err(format!(
+                    "zfs destroy `{arg}` (recursive destroy) is not yet supported"
+                ));
+            }
+            "-f" => {}
             _ => filtered.push(arg.clone()),
         }
     }
     let (key_mat, pos) = parse_key_and_positionals(&filtered)?;
-    if pos.len() < 2 {
+    if pos.len() != 2 {
         return Err(String::from(
-            "usage: zfs destroy [-r] [-f] [--key <file>|--passphrase <pw>] <pool.img> <dataset[@snap]>",
+            "usage: zfs destroy [-f] [--key <file>|--passphrase <pw>] <pool.img> <dataset[@snap]>",
         ));
     }
-    let _ = recursive;
     let img = &pos[0];
     let target = &pos[1];
+    let req = ZfsIoctlRequest::Destroy(target.clone());
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("invalid ZFS_IOC_DESTROY request `{target}`: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_DESTROY: {e:?}"))?;
+
     let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
-    let ds_name = target.split_once('@').map_or(target.as_str(), |(d, _)| d);
-    let writer = match key_mat.as_dataset_key() {
-        DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
-        key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
+    if let Some((ds_name, snap_name)) = target.split_once('@') {
+        let mut writer = match key_mat.as_dataset_key() {
+            DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
+            key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
+        }
+        .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
+        let summary = writer
+            .destroy_snapshot(snap_name)
+            .map_err(|e| format!("cannot destroy '{target}': {e}"))?;
+        let _ = writeln!(
+            out,
+            "destroyed snapshot {target} (txg={}, obj={}, freed_blocks={})",
+            summary.txg_summary.committed_txg, summary.destroyed_obj, summary.freed_blocks
+        );
+        Ok(())
+    } else if let Some((parent, child)) = target.rsplit_once('/') {
+        let mut writer = match key_mat.as_dataset_key() {
+            DatasetKey::None => ZfsDatasetWriter::open(dev, parent),
+            key => ZfsDatasetWriter::open_with_key(dev, parent, key),
+        }
+        .map_err(|e| format!("open writer `{parent}`: {e}"))?;
+        let summary = writer
+            .destroy_dataset(child)
+            .map_err(|e| format!("cannot destroy '{target}': {e}"))?;
+        let _ = writeln!(
+            out,
+            "destroyed dataset {target} (txg={}, obj={}, freed_blocks={})",
+            summary.txg_summary.committed_txg, summary.destroyed_obj, summary.freed_blocks
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot destroy '{target}': cannot destroy root dataset (use zpool destroy)"
+        ))
     }
-    .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
-    drop(writer);
-    Err(format!(
-        "destroy `{target}` is not yet supported by moss_zfs::ZfsDatasetWriter"
-    ))
 }
 
 fn validate_dataset_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {

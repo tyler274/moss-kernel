@@ -368,3 +368,46 @@ fn reply_status_busy_roundtrips_as_ebusy() {
     };
     assert_eq!(ZfsIoctlReply::decode(&reply.encode()), Ok(reply));
 }
+
+#[test]
+fn create_destroy_request_roundtrip_and_invalid_names() {
+    for bad in ["", "/a", "a/", "a//b", "a/@b", "a@b@c", "a@b/c", "a b"] {
+        assert_eq!(crate::validate_zfs_name(bad), Err(IoctlError::InvalidName));
+        let create_req = ZfsIoctlRequest::Create(crate::DatasetCreateReq {
+            dataset_name: bad.into(),
+            encrypted: false,
+        });
+        assert!(create_req.encode(1, 0).is_err());
+        let destroy_req = ZfsIoctlRequest::Destroy(bad.into());
+        assert!(destroy_req.encode(1, 0).is_err());
+    }
+
+    for encrypted in [false, true] {
+        let req = ZfsIoctlRequest::Create(crate::DatasetCreateReq {
+            dataset_name: "tank/child".into(),
+            encrypted,
+        });
+        let wire = req.encode(42, 0).unwrap();
+        let (hdr, dec) = ZfsIoctlRequest::decode(&wire).unwrap();
+        assert_eq!(hdr.cmd, ZfsIoctlCmd::Create);
+        assert_eq!(hdr.seq, 42);
+        assert_eq!(dec, req);
+        assert_eq!(
+            ZfsIoctlRequest::decode(&wire[..wire.len() - 1]),
+            Err(IoctlError::Truncated)
+        );
+    }
+
+    for target in ["tank/child", "tank/child@s1"] {
+        let req = ZfsIoctlRequest::Destroy(target.into());
+        let wire = req.encode(99, 0).unwrap();
+        let (hdr, dec) = ZfsIoctlRequest::decode(&wire).unwrap();
+        assert_eq!(hdr.cmd, ZfsIoctlCmd::Destroy);
+        assert_eq!(hdr.seq, 99);
+        assert_eq!(dec, req);
+        assert_eq!(
+            ZfsIoctlRequest::decode(&wire[..wire.len() - 1]),
+            Err(IoctlError::Truncated)
+        );
+    }
+}

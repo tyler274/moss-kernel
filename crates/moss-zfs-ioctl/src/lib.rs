@@ -333,10 +333,16 @@ pub fn validate_zfs_name(name: &str) -> Result<(), IoctlError> {
     if bytes.starts_with(b"/") || bytes.ends_with(b"/") || bytes.windows(2).any(|w| w == b"//") {
         return Err(IoctlError::InvalidName);
     }
-    if let Some((ds, snap)) = name.split_once('@')
-        && (ds.is_empty() || snap.is_empty() || snap.contains('@') || snap.contains('/'))
-    {
-        return Err(IoctlError::InvalidName);
+    if let Some(at) = bytes.iter().position(|&b| b == b'@') {
+        let ds = &bytes[..at];
+        let snap = &bytes[at + 1..];
+        if ds.is_empty()
+            || ds.ends_with(b"/")
+            || snap.is_empty()
+            || snap.iter().any(|&b| b == b'@' || b == b'/')
+        {
+            return Err(IoctlError::InvalidName);
+        }
     }
     Ok(())
 }

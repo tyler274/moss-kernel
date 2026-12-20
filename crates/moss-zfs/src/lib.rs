@@ -140,9 +140,9 @@ pub use spacemap::{
     decode_spacemap_stream, decode_spacemap_word_pair, encode_sm_debug, encode_sm1, encode_sm2,
 };
 pub use txg::{
-    AtomicTxgCrashModel, CloneCommitSummary, KeyChangeSummary, RollbackCommitSummary,
-    SnapshotCommitSummary, TxgCommitSummary, TxgCrashStage, ZfsDatasetWriter, ZilReplaySummary,
-    should_free_replaced_bp,
+    AtomicTxgCrashModel, CloneCommitSummary, DatasetCreateSummary, DestroySummary,
+    KeyChangeSummary, RollbackCommitSummary, SnapshotCommitSummary, TxgCommitSummary,
+    TxgCrashStage, ZfsDatasetWriter, ZilReplaySummary, should_free_replaced_bp,
 };
 pub use uberblock::{
     ElectedUberblock, MMP_MAGIC, SPA_VERSION_FEATURES, UBERBLOCK_MAGIC, Uberblock,

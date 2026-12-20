@@ -90,3 +90,51 @@ fn kani_p0_ioctl_cmd_constants_and_prop_validation() {
         }
     }
 }
+
+#[kani::proof]
+fn kani_create_destroy_header_and_discriminants() {
+    // OpenZFS 2.4.5 include/sys/fs/zfs.h numeric constants ('Z' << 8 = 0x5A00).
+    assert_eq!(ZfsIoctlCmd::Create.to_raw(), 0x5A17);
+    assert_eq!(ZfsIoctlCmd::Destroy.to_raw(), 0x5A18);
+    assert_eq!(ZfsIoctlCmd::from_raw(0x5A17), Ok(ZfsIoctlCmd::Create));
+    assert_eq!(ZfsIoctlCmd::from_raw(0x5A18), Ok(ZfsIoctlCmd::Destroy));
+
+    let is_create: bool = kani::any();
+    let cmd = if is_create {
+        ZfsIoctlCmd::Create
+    } else {
+        ZfsIoctlCmd::Destroy
+    };
+    let payload_len: u32 = kani::any();
+    let hdr = ZfsIoctlHeader {
+        magic: ZFS_IOCTL_MAGIC,
+        version: ZFS_IOCTL_ABI_VERSION,
+        cmd,
+        flags: kani::any(),
+        payload_len,
+        seq: kani::any(),
+    };
+    let mut wire = [0u8; crate::ZFS_IOCTL_HEADER_SIZE];
+    wire[0..4].copy_from_slice(&hdr.magic.to_le_bytes());
+    wire[4..8].copy_from_slice(&hdr.version.to_le_bytes());
+    wire[8..12].copy_from_slice(&hdr.cmd.to_raw().to_le_bytes());
+    wire[12..16].copy_from_slice(&hdr.flags.to_le_bytes());
+    wire[16..20].copy_from_slice(&hdr.payload_len.to_le_bytes());
+    wire[20..24].copy_from_slice(&hdr.seq.to_le_bytes());
+
+    if payload_len as usize <= crate::ZFS_IOCTL_MAX_PAYLOAD {
+        let dec = ZfsIoctlHeader::decode(&wire).expect("valid header decodes");
+        assert_eq!(dec, hdr);
+        assert_eq!(
+            ZfsIoctlHeader::decode(&wire[..wire.len() - 1]),
+            Err(IoctlError::Truncated)
+        );
+        wire[0] ^= 1;
+        assert!(ZfsIoctlHeader::decode(&wire).is_err());
+    } else {
+        assert_eq!(
+            ZfsIoctlHeader::decode(&wire),
+            Err(IoctlError::PayloadLengthMismatch)
+        );
+    }
+}

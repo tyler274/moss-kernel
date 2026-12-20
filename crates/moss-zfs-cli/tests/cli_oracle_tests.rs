@@ -1748,3 +1748,114 @@ fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zfs_create_destroy_roundtrip_and_openzfs_zdb_oracle() {
+    let dir = std::env::temp_dir().join(format!(
+        "moss_zfs_create_destroy_oracle_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("disk.img");
+    let img_str = img.to_str().unwrap();
+
+    let assert_zdb_clean = |stage: &str| {
+        if let Ok(zdb_out) = std::process::Command::new("zdb")
+            .args([
+                "-e",
+                "-p",
+                dir.to_str().unwrap(),
+                "-bbcc",
+                "-U",
+                "/dev/null",
+                "tank",
+            ])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_out.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_out.stderr);
+            assert!(
+                zdb_out.status.success(),
+                "[{stage}] OpenZFS zdb -e -bbcc tank failed: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.contains("No leaks (block sum matches space maps exactly)"),
+                "[{stage}] OpenZFS leak check failed: stdout={stdout} stderr={stderr}"
+            );
+        }
+    };
+
+    run_cli(&["zpool", "create", "tank", img_str]).unwrap();
+
+    // Fail-closed create validation
+    for bad in ["", "tank", "tank/@s", "tank//a", "tank/a@b", "tank/a "] {
+        assert!(
+            run_cli(&["zfs", "create", img_str, bad]).is_err(),
+            "expected create `{bad}` to fail"
+        );
+    }
+
+    // Create child and nested child
+    run_cli(&["zfs", "create", img_str, "tank/child"]).unwrap();
+    assert!(run_cli(&["zfs", "create", img_str, "tank/child"]).is_err());
+    run_cli(&["zfs", "create", img_str, "tank/child/nested"]).unwrap();
+
+    let listed = run_cli(&[
+        "zfs", "list", "-H", "-p", "-r", "-s", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        vec!["tank", "tank/child", "tank/child/nested"]
+    );
+    assert_zdb_clean("after create child + nested");
+
+    // Snapshot & fail-closed destroy checks
+    run_cli(&["zfs", "snapshot", img_str, "tank/child@s1"]).unwrap();
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank"]).is_err());
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank/nope"]).is_err());
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank/child@nope"]).is_err());
+    assert!(run_cli(&["zfs", "destroy", "-r", img_str, "tank/child"]).is_err());
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank/child"]).is_err());
+
+    // Write file into tank/child, take s2, remove file, then destroy s1 and s2 to verify
+    // zero leaked blocks across snapshot chain relinking.
+    {
+        let dev = moss_zfs::FileDeviceMut::open(img_str).unwrap();
+        let mut w = moss_zfs::ZfsDatasetWriter::open(dev, "tank/child").unwrap();
+        let root_ino = w.root_ino();
+        let _ = w
+            .create_file(root_ino, "alpha.txt", 0o644, 0, 0, b"first version")
+            .unwrap();
+        w.commit_txg().unwrap();
+    }
+    run_cli(&["zfs", "snapshot", img_str, "tank/child@s2"]).unwrap();
+    {
+        let dev = moss_zfs::FileDeviceMut::open(img_str).unwrap();
+        let mut w = moss_zfs::ZfsDatasetWriter::open(dev, "tank/child").unwrap();
+        let root_ino = w.root_ino();
+        let _ = w.unlink(root_ino, "alpha.txt").unwrap();
+        w.commit_txg().unwrap();
+    }
+    assert_zdb_clean("after file write + s2 + unlink");
+
+    // Destroy nested child, older snapshot s1, latest snapshot s2, and parent child
+    run_cli(&["zfs", "destroy", img_str, "tank/child/nested"]).unwrap();
+    run_cli(&["zfs", "destroy", img_str, "tank/child@s1"]).unwrap();
+    assert_zdb_clean("after destroy nested + s1");
+
+    run_cli(&["zfs", "destroy", img_str, "tank/child@s2"]).unwrap();
+    assert_zdb_clean("after destroy s2");
+
+    run_cli(&["zfs", "destroy", img_str, "tank/child"]).unwrap();
+    assert_zdb_clean("after destroy child");
+
+    let listed_after = run_cli(&[
+        "zfs", "list", "-H", "-p", "-t", "all", "-s", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(listed_after.lines().collect::<Vec<_>>(), vec!["tank"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
