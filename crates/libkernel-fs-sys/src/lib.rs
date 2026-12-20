@@ -130,6 +130,15 @@ impl Inode for SysfsAttrInode {
         Ok(buf.len())
     }
 
+    async fn truncate(&self, _size: u64) -> Result<()> {
+        if (self.ops.mode() & 0o222) == 0 {
+            return Err(KernelError::Fs(FsError::ReadOnlyFilesystem));
+        }
+        // In Linux, kernfs/sysfs attributes ignore O_TRUNC/truncate so callers
+        // such as `std::fs::write` and shell `>` redirection can write values.
+        Ok(())
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
@@ -638,22 +647,27 @@ mod tests {
             disksize.write_at(0, b"bad").await,
             Err(KernelError::InvalidValue)
         );
+        assert_eq!(disksize.truncate(0).await, Ok(()));
         assert_eq!(disksize.write_at(0, b"65536\n").await, Ok(6));
         let n2 = disksize.read_at(0, &mut buf).await.expect("read updated");
         assert_eq!(&buf[..n2], b"65536\n");
 
-        // Read-only attribute refuses writes.
+        // Read-only attribute refuses writes and truncate.
         let mm_stat = zram0.lookup("mm_stat").await.expect("mm_stat");
         assert_eq!(
             mm_stat.getattr().await.expect("attr").permissions.bits(),
             0o444
         );
         assert_eq!(
+            mm_stat.truncate(0).await,
+            Err(KernelError::Fs(FsError::ReadOnlyFilesystem))
+        );
+        assert_eq!(
             mm_stat.write_at(0, b"0").await,
             Err(KernelError::Fs(FsError::ReadOnlyFilesystem))
         );
 
-        // Write-only attribute refuses reads.
+        // Write-only attribute refuses reads but ignores truncate (O_TRUNC).
         let reset = zram0.lookup("reset").await.expect("reset");
         assert_eq!(
             reset.getattr().await.expect("attr").permissions.bits(),
@@ -663,6 +677,7 @@ mod tests {
             reset.read_at(0, &mut buf).await,
             Err(KernelError::Fs(FsError::PermissionDenied))
         );
+        assert_eq!(reset.truncate(0).await, Ok(()));
         assert_eq!(reset.write_at(0, b"1\n").await, Ok(2));
     }
 }
