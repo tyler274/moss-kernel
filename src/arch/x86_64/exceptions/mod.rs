@@ -111,6 +111,7 @@ impl crate::arch::UserContextOps for X86_64ExceptionState {
     }
 
     fn set_tls(&mut self, tls: usize) {
+        debug_assert!(super::tls::is_valid_tls_base(tls));
         self.fs_base = tls as u64;
     }
 

@@ -57,6 +57,18 @@ bitflags! {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn is_valid_clone_tls(tls: usize) -> bool {
+    crate::arch::x86_64::tls::is_valid_tls_base(tls)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+const fn is_valid_clone_tls(_tls: usize) -> bool {
+    true
+}
+
 pub async fn sys_clone(
     ctx: &ProcessCtx,
     flags: u32,
@@ -68,6 +80,10 @@ pub async fn sys_clone(
     let flags = CloneFlags::from_bits_truncate(flags);
 
     if flags.contains(CloneFlags::CLONE_PIDFD) && flags.contains(CloneFlags::CLONE_PARENT_SETTID) {
+        return Err(KernelError::InvalidValue);
+    }
+
+    if flags.contains(CloneFlags::CLONE_SETTLS) && !is_valid_clone_tls(tls) {
         return Err(KernelError::InvalidValue);
     }
 

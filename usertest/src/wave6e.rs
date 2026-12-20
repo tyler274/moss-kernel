@@ -367,7 +367,158 @@ fn test_zfs_chardev_transport() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn test_clone_settls_rejects_non_canonical() {
+    let bad_tls_values = [
+        0x0000_8000_0000_0000usize,
+        0xffff_7fff_ffff_ffffusize,
+        0x4141_4141_4141_4141usize,
+    ];
+    let flags = (libc::CLONE_SETTLS | libc::SIGCHLD) as libc::c_long;
+
+    for tls in bad_tls_values {
+        let ret = unsafe { libc::syscall(libc::SYS_clone, flags, 0usize, 0usize, 0usize, tls) };
+        if ret == 0 {
+            unsafe { libc::_exit(2) };
+        }
+        if ret > 0 {
+            let mut status = 0;
+            unsafe { libc::waitpid(ret as libc::pid_t, &mut status, 0) };
+            panic!("clone(CLONE_SETTLS, {tls:#x}) unexpectedly succeeded with pid {ret}");
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL),
+            "clone(CLONE_SETTLS, {tls:#x}) did not return EINVAL"
+        );
+    }
+}
+
+fn test_copy_user_partial_fault_rep_movsb() {
+    unsafe {
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        assert!(page_size >= 4096);
+
+        let zero_p = CString::new("/dev/zero").unwrap();
+        let zfd = libc::open(zero_p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        assert!(zfd >= 0);
+
+        // Exercise buffers >= 64B so x86_64 ERMS and FSRM `rep movsb` paths are hit.
+        for len in [64usize, 128, 256] {
+            let half = len / 2;
+            let pattern: Vec<u8> = (0..len).map(|i| ((i * 37 + 0x5A) & 0xFF) as u8).collect();
+
+            let mfd = libc::memfd_create(c"uaccess-partial".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(mfd >= 0);
+            assert_eq!(
+                libc::pwrite(mfd, pattern.as_ptr().cast(), len, 0),
+                len as isize
+            );
+
+            // 1. Mapped page straddling an unmapped page (AbortDenied -> EFAULT).
+            let map = libc::mmap(
+                std::ptr::null_mut(),
+                2 * page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED);
+            let base = map as *mut u8;
+            assert_eq!(libc::munmap(base.add(page_size).cast(), page_size), 0);
+
+            let straddle = base.add(page_size - half);
+            for i in 0..half {
+                std::ptr::write_volatile(straddle.add(i), 0xEE);
+            }
+
+            // Read-from-user (`copy_from_user`) fault mid-copy leaves file intact.
+            assert_eq!(libc::pwrite(mfd, straddle.cast(), len, 0), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EFAULT)
+            );
+            let mut check = vec![0u8; len];
+            assert_eq!(
+                libc::pread(mfd, check.as_mut_ptr().cast(), len, 0),
+                len as isize
+            );
+            assert_eq!(check, pattern);
+
+            // Write-to-user (`copy_to_user`) fault mid-copy returns EFAULT.
+            assert_eq!(libc::pread(mfd, straddle.cast(), len, 0), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EFAULT)
+            );
+            assert_eq!(libc::read(zfd, straddle.cast(), len), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EFAULT)
+            );
+
+            assert_eq!(libc::munmap(base.cast(), page_size), 0);
+
+            // 2. Write-to-user demand-paged boundary fault & resume (AbortDeferred).
+            let lazy_dst_map = libc::mmap(
+                std::ptr::null_mut(),
+                2 * page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(lazy_dst_map, libc::MAP_FAILED);
+            let lazy_dst_base = lazy_dst_map as *mut u8;
+            let lazy_dst = lazy_dst_base.add(page_size - half);
+            for i in 0..half {
+                std::ptr::write_volatile(lazy_dst.add(i), 0xCC);
+            }
+            assert_eq!(libc::pread(mfd, lazy_dst.cast(), len, 0), len as isize);
+            let got = std::slice::from_raw_parts(lazy_dst, len);
+            assert_eq!(got, pattern.as_slice());
+            assert_eq!(libc::munmap(lazy_dst_base.cast(), 2 * page_size), 0);
+
+            // 3. Read-from-user demand-paged boundary fault & resume (AbortDeferred).
+            let lazy_src_map = libc::mmap(
+                std::ptr::null_mut(),
+                2 * page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(lazy_src_map, libc::MAP_FAILED);
+            let lazy_src_base = lazy_src_map as *mut u8;
+            let lazy_src = lazy_src_base.add(page_size - half);
+            for (i, &byte) in pattern.iter().enumerate().take(half) {
+                std::ptr::write_volatile(lazy_src.add(i), byte);
+            }
+            let mfd2 = libc::memfd_create(c"uaccess-lazy-src".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(mfd2 >= 0);
+            assert_eq!(libc::pwrite(mfd2, lazy_src.cast(), len, 0), len as isize);
+            let mut got2 = vec![0xFFu8; len];
+            assert_eq!(
+                libc::pread(mfd2, got2.as_mut_ptr().cast(), len, 0),
+                len as isize
+            );
+            assert_eq!(&got2[..half], &pattern[..half]);
+            assert!(got2[half..].iter().all(|&b| b == 0));
+            assert_eq!(libc::munmap(lazy_src_base.cast(), 2 * page_size), 0);
+
+            libc::close(mfd2);
+            libc::close(mfd);
+        }
+
+        libc::close(zfd);
+    }
+}
+
 register_test!(test_uaccess_and_dumpable_hardening);
+#[cfg(target_arch = "x86_64")]
+register_test!(test_clone_settls_rejects_non_canonical);
+register_test!(test_copy_user_partial_fault_rep_movsb);
 register_test!(test_userns_maps_and_overlayfs);
 register_test!(test_perf_event_open_and_moss_trace);
 register_test!(test_zfs_chardev_transport);

@@ -41,6 +41,7 @@ pub mod proc;
 pub mod ptrace;
 pub mod serial;
 pub mod svm;
+pub mod tls;
 
 use exceptions::X86_64ExceptionState;
 use memory::{
