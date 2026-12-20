@@ -488,7 +488,11 @@ fn admit_clos(
         .collect();
     masks
         .admit(cat_capabilities(f), cat_enforcement(f), req, &others)
-        .map_err(map_rt_err)
+        .map_err(|e| match e {
+            // Out of free CLOS: the hardware is busy, not the request invalid.
+            RtError::CapacityExceeded => KernelError::InUse,
+            e => map_rt_err(e),
+        })
 }
 
 pub fn configure_cache_exclusive(task: &Task, exclusive: bool) -> Result<usize> {

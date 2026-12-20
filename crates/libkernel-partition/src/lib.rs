@@ -71,7 +71,7 @@ pub enum CbsChargeResult {
 pub enum PartitionRtErrorKind {
     /// `EPERM`: cross-partition denial or quarantined partition.
     NotPermitted,
-    /// `EBUSY`: bandwidth exceeded, cache conflict, or exhausted CLOS capacity.
+    /// `EBUSY`: bandwidth exceeded or cache conflict.
     InUse,
     /// `EOPNOTSUPP`: hardware enforcement unavailable.
     OpNotSupported,
@@ -86,8 +86,7 @@ pub const fn classify_rt_error(err: RtError) -> PartitionRtErrorKind {
         RtError::CrossPartitionDenied | RtError::Quarantined => PartitionRtErrorKind::NotPermitted,
         RtError::BandwidthExceeded
         | RtError::CacheIsolationViolated
-        | RtError::ClosMaskConflict
-        | RtError::CapacityExceeded => PartitionRtErrorKind::InUse,
+        | RtError::ClosMaskConflict => PartitionRtErrorKind::InUse,
         RtError::CacheIsolationUnenforceable | RtError::MemGuardUnavailable => {
             PartitionRtErrorKind::OpNotSupported
         }
@@ -512,6 +511,27 @@ mod tests {
         assert_eq!(quota.stats().peak_bytes, 16);
         assert_eq!(quota.stats().live_bytes, 8);
         assert!(Charge::reserve(&quota, 8).is_ok());
+    }
+
+    #[test]
+    fn rt_error_classification_rejects_aliased_partition_ids_as_einval() {
+        assert_eq!(
+            classify_rt_error(RtError::CapacityExceeded),
+            PartitionRtErrorKind::InvalidValue
+        );
+        assert_eq!(
+            classify_rt_error(RtError::BandwidthExceeded),
+            PartitionRtErrorKind::InUse
+        );
+        assert_eq!(
+            classify_rt_error(RtError::CrossPartitionDenied),
+            PartitionRtErrorKind::NotPermitted
+        );
+        assert_eq!(
+            to_rt_partition_id(33),
+            Err(PartitionRtErrorKind::InvalidValue)
+        );
+        assert!(to_rt_partition_id(1).is_ok());
     }
 
     #[test]
