@@ -2,7 +2,7 @@
 
 use crate::conntrack::{CtState, CtStateMask};
 use crate::nat::NatAction;
-use crate::packet::{IfName, IpAddr, IpPrefix, L4Proto, ParsedPacket, TcpFlags};
+use crate::packet::{IfName, IpAddr, IpPrefix, L4Proto, ParsedPacket};
 
 /// Maximum call-stack depth for nested `Jump` actions before failing closed.
 pub const MAX_JUMP_DEPTH: usize = 8;
@@ -251,6 +251,8 @@ pub enum Match {
     InIf(IfPattern),
     /// Egress interface name or trailing-`*` prefix match.
     OutIf(IfPattern),
+    /// Negated egress interface name or trailing-`*` prefix match.
+    OutIfNot(IfPattern),
     /// Source IP CIDR prefix match.
     SrcCidr(IpPrefix),
     /// Destination IP CIDR prefix match.
@@ -405,6 +407,15 @@ impl<const MAX_RULES: usize, const MAX_MATCHES: usize> Chain<MAX_RULES, MAX_MATC
         self.rule_count += 1;
         Some(idx)
     }
+
+    /// Removes the rule at `idx`, leaving a tombstone skipped during evaluation.
+    pub fn remove_rule(&mut self, idx: usize) -> bool {
+        if idx >= self.rule_count || self.rules[idx].is_none() {
+            return false;
+        }
+        self.rules[idx] = None;
+        true
+    }
 }
 
 const fn copy_chain_name(s: &str) -> ([u8; MAX_CHAIN_NAME], usize) {
@@ -496,6 +507,49 @@ impl<
     #[inline]
     pub const fn chain_count(&self) -> usize {
         self.chain_count
+    }
+
+    /// Finds an active chain index by exact name bytes.
+    pub fn find_chain_by_name(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.chain_count {
+            if let Some(ch) = &self.chains[i]
+                && ch.name_bytes() == name
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Returns `true` if any active rule in any chain targets `chain_idx` via `Jump` or `Goto`.
+    pub fn is_chain_referenced(&self, chain_idx: usize) -> bool {
+        let mut ci = 0;
+        while ci < self.chain_count {
+            if let Some(ch) = &self.chains[ci] {
+                let mut ri = 0;
+                while ri < ch.rule_count {
+                    if let Some(rule) = &ch.rules[ri]
+                        && matches!(rule.action, Verdict::Jump(t) | Verdict::Goto(t) if t == chain_idx)
+                    {
+                        return true;
+                    }
+                    ri += 1;
+                }
+            }
+            ci += 1;
+        }
+        false
+    }
+
+    /// Removes the chain at `idx` unless referenced by a `Jump`/`Goto` rule.
+    pub fn remove_chain(&mut self, idx: usize) -> bool {
+        if idx >= self.chain_count || self.chains[idx].is_none() || self.is_chain_referenced(idx) {
+            return false;
+        }
+        self.chains[idx] = None;
+        true
     }
 
     /// Adds an IP prefix set and returns its index, or `None` if full.
@@ -886,6 +940,7 @@ impl<
                 Match::Proto(p) => pkt.proto == p,
                 Match::InIf(pat) => pat.matches(in_if),
                 Match::OutIf(pat) => pat.matches(out_if),
+                Match::OutIfNot(pat) => !pat.matches(out_if),
                 Match::SrcCidr(prefix) => prefix.contains(pkt.src_ip),
                 Match::DstCidr(prefix) => prefix.contains(pkt.dst_ip),
                 Match::SrcPort(range) => {
@@ -974,12 +1029,10 @@ pub fn build_cyrene_table() -> Table<8, 16, 4, 4, 8> {
     let mut postrouting = Chain::new_base("postrouting", Hook::Postrouting, 100, Policy::Accept);
     postrouting.add_rule(
         Rule::new(Verdict::Continue)
-            .with_matches(&[Match::InIf(pat_veth)])
+            .with_matches(&[Match::InIf(pat_veth), Match::OutIfNot(pat_ts0)])
             .with_nat(NatAction::Masquerade),
     );
     table.add_chain(postrouting);
 
-    // Reference TcpFlags helper usage cleanly via an unused helper? Not needed.
-    let _ = TcpFlags::NONE;
     table
 }

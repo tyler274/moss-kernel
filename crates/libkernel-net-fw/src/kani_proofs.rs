@@ -262,6 +262,50 @@ fn kani_nlattr_iter_terminates() {
         }
         steps += 1;
     }
+    assert!(iter.next().is_none());
+}
+
+#[kani::proof]
+fn kani_control_batch_framing_and_nlmsg_error_roundtrip() {
+    use crate::control::{
+        ControlError, NLMSG_ERROR, NLMSG_ERROR_LEN, encode_batch_msg, encode_nlmsg_error,
+    };
+    use crate::netlink::{NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NONE, NlMsgHdr};
+
+    let cmd = if kani::any::<bool>() {
+        NFNL_MSG_BATCH_BEGIN
+    } else {
+        NFNL_MSG_BATCH_END
+    };
+    let seq: u32 = kani::any();
+    let pid: u32 = kani::any();
+    let mut batch_buf = [0u8; 20];
+    let n = encode_batch_msg(cmd, seq, pid, &mut batch_buf).unwrap();
+    assert!(n == 20);
+    let hdr = NlMsgHdr::parse(&batch_buf[..n]).unwrap();
+    assert!(hdr.subsystem() == NFNL_SUBSYS_NONE);
+    assert!(u16::from(hdr.cmd()) == cmd);
+    assert!(hdr.seq == seq);
+    assert!(hdr.pid == pid);
+
+    let err = match kani::any::<u8>() & 0x07 {
+        0 => ControlError::NotFound,
+        1 => ControlError::AlreadyExists,
+        2 => ControlError::Busy,
+        3 => ControlError::NoSpace,
+        4 => ControlError::InvalidArg,
+        _ => ControlError::UnsupportedExpression,
+    };
+    assert!(err.to_errno() > 0);
+    let mut reply = [0u8; NLMSG_ERROR_LEN];
+    let rn = encode_nlmsg_error(hdr, -err.to_errno(), &mut reply);
+    assert!(rn == NLMSG_ERROR_LEN);
+    let rhdr = NlMsgHdr::parse(&reply).unwrap();
+    assert!(rhdr.msg_type == NLMSG_ERROR);
+    assert!(rhdr.seq == seq);
+    assert!(rhdr.pid == pid);
+    let code = i32::from_ne_bytes([reply[16], reply[17], reply[18], reply[19]]);
+    assert!(code == -err.to_errno() && code < 0);
 }
 
 #[kani::proof]

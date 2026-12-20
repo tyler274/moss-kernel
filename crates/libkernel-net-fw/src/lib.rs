@@ -20,6 +20,7 @@
 #![warn(missing_docs)]
 
 pub mod conntrack;
+pub mod control;
 pub mod firewall;
 pub mod nat;
 pub mod netlink;
@@ -36,6 +37,11 @@ mod tests;
 pub use conntrack::{
     ConntrackTable, CtEntry, CtError, CtLookup, CtQuota, CtState, CtStateMask, CtStats, IcmpState,
     ProtoState, TcpState, UdpState, transition_tcp,
+};
+pub use control::{
+    ControlError, ControlStats, CyreneEngine, CyreneTable, MAX_OBJ_NAME, MAX_RULE_HANDLES,
+    MAX_SETS_REGISTRY, MAX_TABLES, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NLMSG_ERROR,
+    NLMSG_ERROR_LEN, NftControlPlane, encode_batch_msg, encode_nlmsg_error, errno,
 };
 pub use firewall::{FirewallDecision, FirewallEngine};
 pub use nat::{

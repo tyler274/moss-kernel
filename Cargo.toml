@@ -179,6 +179,7 @@ libkernel-fs-overlay = { workspace = true }
 libkernel-fs-sys = { workspace = true }
 libkernel-inotify = { workspace = true }
 libkernel-media = { path = "crates/libkernel-media" }
+libkernel-net-fw = { path = "crates/libkernel-net-fw" }
 libkernel-net-unix = { workspace = true }
 libkernel-partition = { workspace = true }
 libkernel-proc-fmt = { workspace = true }

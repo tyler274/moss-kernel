@@ -1313,6 +1313,7 @@ dependencies = [
  "libkernel-itimer",
  "libkernel-media",
  "libkernel-nested-svm",
+ "libkernel-net-fw",
  "libkernel-net-msg",
  "libkernel-net-unix",
  "libkernel-ntsync",

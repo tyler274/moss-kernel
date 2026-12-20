@@ -769,3 +769,149 @@ fn firewall_engine_enforces_rpfilter_and_ipv6_nat() {
     );
     assert_eq!(after.dst_port, 8443);
 }
+
+#[test]
+fn cyrene_postrouting_excludes_tailscale0_masquerade() {
+    let table = build_cyrene_table();
+    let mut engine: FirewallEngine<8, 16, 4, 4, 8, 16, 8, 4> =
+        FirewallEngine::new(table, CtQuota::default(), RpFilterMode::Disabled);
+    let veth0 = IfName::from_name("veth0").unwrap();
+    let ts0 = IfName::from_name("tailscale0").unwrap();
+    let eth0 = IfName::from_name("eth0").unwrap();
+
+    engine.masq.set(ts0, IpAddr::v4(100, 64, 0, 1));
+    engine.masq.set(eth0, IpAddr::v4(203, 0, 113, 10));
+
+    let mut p_ts = build_ipv4_udp_packet([172, 18, 0, 2], [100, 64, 0, 9], 51001, 6768);
+    let d_ts = engine.process_and_rewrite(Hook::Postrouting, veth0, ts0, &mut p_ts, 100);
+    assert_eq!(d_ts.verdict, EvalVerdict::Accept);
+    assert!(d_ts.nat.is_none());
+    assert_eq!(
+        parse_ip_packet(&p_ts).unwrap().src_ip,
+        IpAddr::v4(172, 18, 0, 2)
+    );
+
+    let mut p_eth = build_ipv4_udp_packet([172, 18, 0, 2], [8, 8, 8, 8], 51002, 53);
+    let d_eth = engine.process_and_rewrite(Hook::Postrouting, veth0, eth0, &mut p_eth, 110);
+    assert_eq!(d_eth.verdict, EvalVerdict::Accept);
+    assert_eq!(d_eth.nat.unwrap().kind, NatKind::Masquerade);
+    assert_eq!(
+        parse_ip_packet(&p_eth).unwrap().src_ip,
+        IpAddr::v4(203, 0, 113, 10)
+    );
+}
+
+#[test]
+fn nft_control_plane_batch_commit_abort_and_fail_closed() {
+    use crate::control::{
+        ControlError, NLMSG_ERROR, NLMSG_ERROR_LEN, NftControlPlane, encode_batch_msg, errno,
+    };
+    use crate::netlink::{NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFTA_RULE_EXPRESSIONS};
+
+    let mut ctrl = NftControlPlane::new_cyrene();
+    assert_eq!(ctrl.table_count(), 1);
+
+    let mut buf = [0u8; 128];
+    let mut reply = [0u8; NLMSG_ERROR_LEN];
+
+    // Atomic batch commit: add table, chain, empty-expr counter rule, then commit.
+    let n = encode_batch_msg(NFNL_MSG_BATCH_BEGIN, 1, 99, &mut buf).unwrap();
+    assert_eq!(
+        ctrl.handle_netlink_msg(&buf[..n], &mut reply),
+        Ok(NLMSG_ERROR_LEN)
+    );
+    assert!(ctrl.is_batch_active());
+
+    let mut b =
+        NftMsgBuilder::start(&mut buf, NftMsgType::NewTable, NFPROTO_INET, 0, 2, 99).unwrap();
+    b.put_cstr(NFTA_TABLE_NAME, "custom").unwrap();
+    let n = b.finish();
+    assert!(ctrl.handle_netlink_msg(&buf[..n], &mut reply).is_ok());
+
+    let mut b =
+        NftMsgBuilder::start(&mut buf, NftMsgType::NewChain, NFPROTO_INET, 0, 3, 99).unwrap();
+    b.put_cstr(NFTA_CHAIN_TABLE, "custom").unwrap();
+    b.put_cstr(NFTA_CHAIN_NAME, "audit").unwrap();
+    let n = b.finish();
+    assert!(ctrl.handle_netlink_msg(&buf[..n], &mut reply).is_ok());
+
+    // Live table does not see uncommitted chain yet.
+    assert_eq!(ctrl.engine.table.find_chain_by_name(b"audit"), None);
+
+    // Non-empty raw expression payload fails closed with EOPNOTSUPP.
+    let mut b =
+        NftMsgBuilder::start(&mut buf, NftMsgType::NewRule, NFPROTO_INET, 0, 4, 99).unwrap();
+    b.put_cstr(NFTA_RULE_TABLE, "custom").unwrap();
+    b.put_cstr(NFTA_RULE_CHAIN, "audit").unwrap();
+    b.put_attr(NFTA_RULE_EXPRESSIONS, &[1, 2, 3, 4]).unwrap();
+    let n = b.finish();
+    assert_eq!(
+        ctrl.handle_netlink_msg(&buf[..n], &mut reply),
+        Err(ControlError::UnsupportedExpression)
+    );
+    let rhdr = NlMsgHdr::parse(&reply).unwrap();
+    assert_eq!(rhdr.msg_type, NLMSG_ERROR);
+    let rc = i32::from_ne_bytes([reply[16], reply[17], reply[18], reply[19]]);
+    assert_eq!(rc, -errno::EOPNOTSUPP);
+
+    // Empty-expr rule reservation succeeds and records handle 42.
+    let mut b =
+        NftMsgBuilder::start(&mut buf, NftMsgType::NewRule, NFPROTO_INET, 0, 5, 99).unwrap();
+    b.put_cstr(NFTA_RULE_TABLE, "custom").unwrap();
+    b.put_cstr(NFTA_RULE_CHAIN, "audit").unwrap();
+    b.put_be_u64(NFTA_RULE_HANDLE, 42).unwrap();
+    let n = b.finish();
+    assert!(ctrl.handle_netlink_msg(&buf[..n], &mut reply).is_ok());
+
+    let n = encode_batch_msg(NFNL_MSG_BATCH_END, 6, 99, &mut buf).unwrap();
+    assert!(ctrl.handle_netlink_msg(&buf[..n], &mut reply).is_ok());
+    assert!(!ctrl.is_batch_active());
+    assert_eq!(ctrl.table_count(), 2);
+    assert!(ctrl.engine.table.find_chain_by_name(b"audit").is_some());
+    assert_eq!(ctrl.stats().batches_committed, 1);
+
+    // Batch abort rolls back DELTABLE without touching live policy.
+    let n = encode_batch_msg(NFNL_MSG_BATCH_BEGIN, 7, 99, &mut buf).unwrap();
+    assert!(ctrl.handle_netlink_msg(&buf[..n], &mut reply).is_ok());
+    let mut b =
+        NftMsgBuilder::start(&mut buf, NftMsgType::DelTable, NFPROTO_INET, 0, 8, 99).unwrap();
+    b.put_cstr(NFTA_TABLE_NAME, "cyrene").unwrap();
+    let n = b.finish();
+    assert!(ctrl.handle_netlink_msg(&buf[..n], &mut reply).is_ok());
+    ctrl.abort_batch();
+    assert_eq!(ctrl.table_count(), 2);
+    assert!(ctrl.engine.table.find_chain_by_name(b"input").is_some());
+    assert_eq!(ctrl.stats().batches_aborted, 1);
+
+    // DELRULE by handle succeeds once and returns NotFound on repeat.
+    let mut b =
+        NftMsgBuilder::start(&mut buf, NftMsgType::DelRule, NFPROTO_INET, 0, 9, 99).unwrap();
+    b.put_cstr(NFTA_RULE_TABLE, "custom").unwrap();
+    b.put_be_u64(NFTA_RULE_HANDLE, 42).unwrap();
+    let n = b.finish();
+    assert!(ctrl.handle_netlink_msg(&buf[..n], &mut reply).is_ok());
+    assert_eq!(
+        ctrl.handle_netlink_msg(&buf[..n], &mut reply),
+        Err(ControlError::NotFound)
+    );
+
+    // DELCHAIN refuses deleting a referenced Jump target with Busy.
+    ctrl.insert_typed_rule(
+        b"custom",
+        b"input",
+        Some(77),
+        Rule::new(Verdict::Jump(
+            ctrl.engine.table.find_chain_by_name(b"audit").unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut b =
+        NftMsgBuilder::start(&mut buf, NftMsgType::DelChain, NFPROTO_INET, 0, 10, 99).unwrap();
+    b.put_cstr(NFTA_CHAIN_TABLE, "custom").unwrap();
+    b.put_cstr(NFTA_CHAIN_NAME, "audit").unwrap();
+    let n = b.finish();
+    assert_eq!(
+        ctrl.handle_netlink_msg(&buf[..n], &mut reply),
+        Err(ControlError::Busy)
+    );
+}

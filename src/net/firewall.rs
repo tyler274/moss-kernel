@@ -1,0 +1,293 @@
+#![forbid(unsafe_code)]
+// Netlink socket and smoltcp hook call sites wire in as AF_NETLINK lands.
+#![allow(dead_code)]
+
+//! Live stateful firewall adapter wiring [`libkernel_net_fw`] into Moss.
+//!
+//! Exposes `NETLINK_NETFILTER` (`NFNL_SUBSYS_NFTABLES`) atomic batch control
+//! (`NFNL_MSG_BATCH_BEGIN` / `NFNL_MSG_BATCH_END`, `table`/`chain`/`rule`/`set`
+//! management) and stateful `rpfilter` + conntrack + Cyrene per-interface
+//! packet-filtering hooks (`tailscale0` TCP `6768`, sandbox `veth*` isolation,
+//! egress masquerade excluding `tailscale0`).
+
+pub use libkernel_net_fw::*;
+
+use alloc::vec::Vec;
+use libkernel::error::{FsError, KernelError, Result};
+use log::info;
+
+use crate::sync::{OnceLock, SpinLock};
+
+/// Address family for netlink sockets (`AF_NETLINK = 16`).
+pub const AF_NETLINK: i32 = 16;
+/// Netfilter netlink protocol (`NETLINK_NETFILTER = 12`).
+pub const NETLINK_NETFILTER: i32 = 12;
+
+/// Live packet-filtering counters accumulated by the kernel firewall hooks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FirewallStats {
+    /// Accepted ingress packets.
+    pub rx_accepted: u64,
+    /// Dropped ingress packets (policy, `rpfilter`, conntrack quota, or malformed).
+    pub rx_dropped: u64,
+    /// Ingress packets dropped because header parsing failed.
+    pub rx_malformed: u64,
+    /// Accepted forwarded packets.
+    pub fwd_accepted: u64,
+    /// Dropped forwarded packets.
+    pub fwd_dropped: u64,
+    /// Accepted egress/postrouting packets.
+    pub tx_accepted: u64,
+    /// Dropped egress/postrouting packets.
+    pub tx_dropped: u64,
+    /// Control-plane `NETLINK_NETFILTER` statistics.
+    pub control: ControlStats,
+    /// Connection tracking statistics.
+    pub conntrack: CtStats,
+}
+
+struct LiveFirewall {
+    ctrl: NftControlPlane,
+    rx_accepted: u64,
+    rx_dropped: u64,
+    rx_malformed: u64,
+    fwd_accepted: u64,
+    fwd_dropped: u64,
+    tx_accepted: u64,
+    tx_dropped: u64,
+}
+
+impl LiveFirewall {
+    fn new() -> Self {
+        Self {
+            ctrl: NftControlPlane::new_cyrene(),
+            rx_accepted: 0,
+            rx_dropped: 0,
+            rx_malformed: 0,
+            fwd_accepted: 0,
+            fwd_dropped: 0,
+            tx_accepted: 0,
+            tx_dropped: 0,
+        }
+    }
+}
+
+static FIREWALL: OnceLock<SpinLock<LiveFirewall>> = OnceLock::new();
+
+fn firewall() -> &'static SpinLock<LiveFirewall> {
+    FIREWALL.get_or_init(|| SpinLock::new(LiveFirewall::new()))
+}
+
+const fn map_control_err(err: ControlError) -> KernelError {
+    match err {
+        ControlError::Netlink(_) | ControlError::InvalidArg => KernelError::InvalidValue,
+        ControlError::NotFound => KernelError::Fs(FsError::NotFound),
+        ControlError::AlreadyExists => KernelError::Fs(FsError::AlreadyExists),
+        ControlError::Busy => KernelError::InUse,
+        ControlError::NoSpace => KernelError::NoSpace,
+        ControlError::UnsupportedExpression => KernelError::OpNotSupported,
+    }
+}
+
+const fn fail_closed_drop(parse_error: Option<PacketError>) -> FirewallDecision {
+    FirewallDecision {
+        verdict: EvalVerdict::Drop,
+        ct_state: CtState::Invalid,
+        nat: None,
+        dir: CtDir::Original,
+        malformed: parse_error.is_some(),
+        parse_error,
+        rpfilter: RpFilterResult::Pass,
+        ct_error: None,
+        nat_error: None,
+        loop_or_depth_exceeded: false,
+    }
+}
+
+/// Initializes the global stateful firewall with the default Cyrene policy.
+pub fn init_firewall() {
+    let fw = firewall().lock_save_irq();
+    let active_tables = fw.ctrl.table_count();
+    drop(fw);
+    info!(
+        "net-fw: stateful nftables firewall ready (tables={active_tables}, tailscale0_tcp={CYRENE_TAILSCALE_TCP_PORT}, rpfilter=strict)"
+    );
+}
+
+/// Processes a single `NETLINK_NETFILTER` (`NFNL_SUBSYS_NFTABLES` or batch framing)
+/// message and returns the encoded `NLMSG_ERROR` reply bytes.
+pub fn handle_netlink_msg(msg: &[u8]) -> Result<Vec<u8>> {
+    let mut reply = [0u8; NLMSG_ERROR_LEN];
+    let res = firewall()
+        .lock_save_irq()
+        .ctrl
+        .handle_netlink_msg(msg, &mut reply);
+    match res {
+        Ok(n) => Ok(reply[..n].to_vec()),
+        Err(err) => Err(map_control_err(err)),
+    }
+}
+
+/// Processes a `NETLINK_NETFILTER` message and always returns the `NLMSG_ERROR`
+/// wire frame (errno `0` on success, negative POSIX errno on failure) for socket replies.
+pub fn handle_netlink_msg_with_reply(msg: &[u8]) -> Vec<u8> {
+    let mut reply = [0u8; NLMSG_ERROR_LEN];
+    let _ = firewall()
+        .lock_save_irq()
+        .ctrl
+        .handle_netlink_msg(msg, &mut reply);
+    reply.to_vec()
+}
+
+/// Rolls back any uncommitted `NFNL_MSG_BATCH_BEGIN` transaction (e.g. on socket close).
+pub fn abort_netlink_batch() {
+    firewall().lock_save_irq().ctrl.abort_batch();
+}
+
+/// Evaluates an ingress IP packet on `in_if` against `Hook::Input` (`rpfilter`,
+/// conntrack, and active `nftables` chains). Fails closed to `Drop`.
+pub fn filter_ingress(in_if: &str, pkt: &[u8], now_ms: u64) -> FirewallDecision {
+    let Some(if_name) = IfName::from_name(in_if) else {
+        let mut fw = firewall().lock_save_irq();
+        fw.rx_dropped = fw.rx_dropped.saturating_add(1);
+        fw.rx_malformed = fw.rx_malformed.saturating_add(1);
+        return fail_closed_drop(Some(PacketError::Truncated));
+    };
+    let mut fw = firewall().lock_save_irq();
+    let decision =
+        fw.ctrl
+            .engine
+            .process_packet_bytes(Hook::Input, if_name, IfName::EMPTY, pkt, now_ms);
+    if decision.malformed {
+        fw.rx_malformed = fw.rx_malformed.saturating_add(1);
+    }
+    if decision.verdict == EvalVerdict::Accept {
+        fw.rx_accepted = fw.rx_accepted.saturating_add(1);
+    } else {
+        fw.rx_dropped = fw.rx_dropped.saturating_add(1);
+    }
+    decision
+}
+
+/// Evaluates a forwarded IP packet from `in_if` to `out_if` against `Hook::Forward`.
+pub fn filter_forward(in_if: &str, out_if: &str, pkt: &[u8], now_ms: u64) -> FirewallDecision {
+    let (Some(in_name), Some(out_name)) = (IfName::from_name(in_if), IfName::from_name(out_if))
+    else {
+        let mut fw = firewall().lock_save_irq();
+        fw.fwd_dropped = fw.fwd_dropped.saturating_add(1);
+        return fail_closed_drop(Some(PacketError::Truncated));
+    };
+    let mut fw = firewall().lock_save_irq();
+    let decision =
+        fw.ctrl
+            .engine
+            .process_packet_bytes(Hook::Forward, in_name, out_name, pkt, now_ms);
+    if decision.verdict == EvalVerdict::Accept {
+        fw.fwd_accepted = fw.fwd_accepted.saturating_add(1);
+    } else {
+        fw.fwd_dropped = fw.fwd_dropped.saturating_add(1);
+    }
+    decision
+}
+
+/// Evaluates an outbound IP packet on `out_if` against `Hook::Output`.
+pub fn filter_egress(out_if: &str, pkt: &[u8], now_ms: u64) -> FirewallDecision {
+    let Some(out_name) = IfName::from_name(out_if) else {
+        let mut fw = firewall().lock_save_irq();
+        fw.tx_dropped = fw.tx_dropped.saturating_add(1);
+        return fail_closed_drop(Some(PacketError::Truncated));
+    };
+    let mut fw = firewall().lock_save_irq();
+    let decision =
+        fw.ctrl
+            .engine
+            .process_packet_bytes(Hook::Output, IfName::EMPTY, out_name, pkt, now_ms);
+    if decision.verdict == EvalVerdict::Accept {
+        fw.tx_accepted = fw.tx_accepted.saturating_add(1);
+    } else {
+        fw.tx_dropped = fw.tx_dropped.saturating_add(1);
+    }
+    decision
+}
+
+/// Evaluates a packet at `Hook::Postrouting` and applies SNAT/masquerade rewriting in place.
+pub fn filter_and_rewrite_postrouting(
+    in_if: &str,
+    out_if: &str,
+    pkt: &mut [u8],
+    now_ms: u64,
+) -> FirewallDecision {
+    let (Some(in_name), Some(out_name)) = (IfName::from_name(in_if), IfName::from_name(out_if))
+    else {
+        let mut fw = firewall().lock_save_irq();
+        fw.tx_dropped = fw.tx_dropped.saturating_add(1);
+        return fail_closed_drop(Some(PacketError::Truncated));
+    };
+    let mut fw = firewall().lock_save_irq();
+    let decision =
+        fw.ctrl
+            .engine
+            .process_and_rewrite(Hook::Postrouting, in_name, out_name, pkt, now_ms);
+    if decision.verdict == EvalVerdict::Accept {
+        fw.tx_accepted = fw.tx_accepted.saturating_add(1);
+    } else {
+        fw.tx_dropped = fw.tx_dropped.saturating_add(1);
+    }
+    decision
+}
+
+/// Installs a route entry into the firewall reverse-path filter table.
+pub fn configure_route(prefix: IpPrefix, out_if: &str, metric: u32) -> bool {
+    let Some(if_name) = IfName::from_name(out_if) else {
+        return false;
+    };
+    firewall()
+        .lock_save_irq()
+        .ctrl
+        .engine
+        .routes
+        .add_route(RouteEntry {
+            prefix,
+            out_if: if_name,
+            metric,
+        })
+}
+
+/// Configures the egress masquerade IP address for `out_if`.
+pub fn configure_masquerade(out_if: &str, ip: IpAddr) -> bool {
+    let Some(if_name) = IfName::from_name(out_if) else {
+        return false;
+    };
+    firewall().lock_save_irq().ctrl.engine.masq.set(if_name, ip)
+}
+
+/// Updates the active reverse-path filter mode (`Strict`, `Loose`, or `Disabled`).
+pub fn set_rpfilter_mode(mode: RpFilterMode) {
+    firewall().lock_save_irq().ctrl.engine.rpfilter_mode = mode;
+}
+
+/// Reclaims expired connection tracking entries as of `now_ms`.
+pub fn gc_conntrack(now_ms: u64) -> usize {
+    firewall().lock_save_irq().ctrl.engine.conntrack.gc(now_ms)
+}
+
+/// Clears all entries from the connection tracking table.
+pub fn flush_conntrack() {
+    firewall().lock_save_irq().ctrl.engine.conntrack.flush();
+}
+
+/// Returns a consistent snapshot of firewall packet, control-plane, and conntrack statistics.
+pub fn stats() -> FirewallStats {
+    let fw = firewall().lock_save_irq();
+    FirewallStats {
+        rx_accepted: fw.rx_accepted,
+        rx_dropped: fw.rx_dropped,
+        rx_malformed: fw.rx_malformed,
+        fwd_accepted: fw.fwd_accepted,
+        fwd_dropped: fw.fwd_dropped,
+        tx_accepted: fw.tx_accepted,
+        tx_dropped: fw.tx_dropped,
+        control: fw.ctrl.stats(),
+        conntrack: fw.ctrl.engine.conntrack.stats(),
+    }
+}
