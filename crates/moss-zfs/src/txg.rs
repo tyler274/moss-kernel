@@ -662,6 +662,19 @@ pub struct RenameSummary {
     pub obj: u64,
 }
 
+/// Summary returned by [`ZfsDatasetWriter::promote_clone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromoteSummary {
+    /// Committed TXG summary of the promotion.
+    pub txg_summary: TxgCommitSummary,
+    /// MOS object ID of the origin snapshot moved onto the clone.
+    pub origin_snap_obj: u64,
+    /// MOS object ID of the former origin `dsl_dir` (now dependent on `origin_snap_obj`).
+    pub origin_dir_obj: u64,
+    /// MOS object ID of the promoted clone `dsl_dir`.
+    pub clone_dir_obj: u64,
+}
+
 /// Internal commit hook passed through [`ZfsDatasetWriter::commit_txg_with_action`].
 enum CommitAction {
     Normal,
@@ -690,6 +703,7 @@ enum CommitAction {
         snap_name: String,
         clone_name: String,
     },
+    PromoteClone,
     ChangeKey {
         new_wkey: WrappingKey,
         new_keyformat: u64,
@@ -2230,11 +2244,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
     /// updates the `snapnames_zapobj` and `prev_snap` chain, allocates a fresh deadlist for head,
     /// and commits atomically across MOS and all 4 vdev labels.
     pub fn create_snapshot(&mut self, snap_name: &str) -> Result<SnapshotCommitSummary, ZfsError> {
-        if snap_name.is_empty()
-            || snap_name.contains('/')
-            || snap_name.contains('@')
-            || snap_name.len() >= 50
-        {
+        if !is_valid_zfs_leaf_name(snap_name) {
             return Err(ZfsError::InvalidDmuObject("invalid snapshot name"));
         }
         let (txg_summary, snap_info, _, _) =
@@ -2258,11 +2268,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         snap_name: &str,
         clone_name: &str,
     ) -> Result<CloneCommitSummary, ZfsError> {
-        if clone_name.is_empty()
-            || clone_name.contains('/')
-            || clone_name.contains('@')
-            || clone_name.len() >= 50
-        {
+        if !is_valid_zfs_leaf_name(clone_name) {
             return Err(ZfsError::InvalidDmuObject("invalid clone dataset name"));
         }
         let (txg_summary, _, clone_info, _) =
@@ -2277,6 +2283,25 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             origin_snap_obj,
             clone_dir_obj,
             clone_head_obj,
+        })
+    }
+
+    /// Atomically promote this clone dataset so it owns its single origin snapshot
+    /// and the former origin dataset becomes a clone of this dataset.
+    ///
+    /// Fails closed if the dataset is not a clone, is encrypted, its origin is itself a clone,
+    /// the origin snapshot has multiple clones or additional origin snapshots, or the clone
+    /// already has a snapshot with the same name.
+    pub fn promote_clone(&mut self) -> Result<PromoteSummary, ZfsError> {
+        let (txg_summary, _, promote_info, _) =
+            self.commit_txg_with_action(CommitAction::PromoteClone)?;
+        let (origin_snap_obj, origin_dir_obj, clone_dir_obj) =
+            promote_info.expect("PromoteClone always produces promote metadata");
+        Ok(PromoteSummary {
+            txg_summary,
+            origin_snap_obj,
+            origin_dir_obj,
+            clone_dir_obj,
         })
     }
 
@@ -2528,6 +2553,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let mut destroy_ds_plan: Option<DestroyDatasetPreflight> = None;
         let mut destroy_snap_plan: Option<DestroySnapshotPreflight> = None;
         let mut rename_plan: Option<RenameZapPreflight> = None;
+        let mut promote_plan: Option<PromoteClonePreflight> = None;
 
         // Preflight validate snapshot/clone/rollback preconditions before mutating dataset
         // state or writing Phase 1 blocks so failures remain 100% atomic.
@@ -3144,6 +3170,163 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     return Err(ZfsError::AlreadyExists);
                 }
             }
+            CommitAction::PromoteClone => {
+                if self.crypt_key.is_some() {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "promoting encrypted clones is not yet supported",
+                    ));
+                }
+                let clone_dir_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dsl_dir_obj, &mos_ctx)?;
+                if is_dir_encrypted(&self.dev, &clone_dir_dn, &mos_ctx) {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "promoting encrypted clones is not yet supported",
+                    ));
+                }
+                let clone_dir_phys = DslDirPhys::parse(&clone_dir_dn.bonus, clone_dir_dn.endian)?;
+                let snap_obj = clone_dir_phys.origin_obj;
+                if snap_obj == 0 {
+                    return Err(ZfsError::InvalidDmuObject("dataset is not a clone"));
+                }
+                let snap_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_obj, &mos_ctx)?;
+                let snap_phys = DslDatasetPhys::parse(&snap_dn.bonus, snap_dn.endian)?;
+                if snap_phys.num_children != 2
+                    || snap_phys.next_snap_obj == 0
+                    || snap_phys.next_clones_obj == 0
+                {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "promote requires a single clone on the origin snapshot",
+                    ));
+                }
+                let origin_dir_obj = snap_phys.dir_obj;
+                let origin_dir_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, origin_dir_obj, &mos_ctx)?;
+                if is_dir_encrypted(&self.dev, &origin_dir_dn, &mos_ctx) {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "promoting encrypted origin datasets is not yet supported",
+                    ));
+                }
+                let origin_dir_phys =
+                    DslDirPhys::parse(&origin_dir_dn.bonus, origin_dir_dn.endian)?;
+                if origin_dir_phys.origin_obj != 0 {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "promoting a clone whose origin is also a clone is not yet supported",
+                    ));
+                }
+                let origin_head_obj = origin_dir_phys.head_dataset_obj;
+                if snap_phys.next_snap_obj != origin_head_obj {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "promoting across multiple origin snapshots is not yet supported",
+                    ));
+                }
+                let origin_head_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, origin_head_obj, &mos_ctx)?;
+                let origin_head_phys =
+                    DslDatasetPhys::parse(&origin_head_dn.bonus, origin_head_dn.endian)?;
+                let MicroZapState {
+                    dn: orig_snap_zap_dn,
+                    salt: orig_snap_salt,
+                    entries: orig_snap_entries,
+                } = read_micro_zap_state(
+                    &self.dev,
+                    &self.mos,
+                    origin_head_phys.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                if orig_snap_entries.len() != 1 {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "promoting across multiple origin snapshots is not yet supported",
+                    ));
+                }
+                let (snap_name, snap_val) = &orig_snap_entries[0];
+                if *snap_val != snap_obj {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "origin snapshot ZAP does not match dd_origin_obj",
+                    ));
+                }
+                if self.dsl_dataset.snapnames_zapobj == 0 {
+                    return Err(ZfsError::InvalidDmuObject("clone missing snapnames_zapobj"));
+                }
+                let MicroZapState {
+                    dn: clone_snap_zap_dn,
+                    salt: clone_snap_salt,
+                    entries: clone_snap_entries,
+                } = read_micro_zap_state(
+                    &self.dev,
+                    &self.mos,
+                    self.dsl_dataset.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                if clone_snap_entries.iter().any(|(k, _)| k == snap_name) {
+                    return Err(ZfsError::AlreadyExists);
+                }
+                let MicroZapState {
+                    dn: nc_dn,
+                    salt: nc_salt,
+                    entries: nc_entries,
+                } = read_micro_zap_state(
+                    &self.dev,
+                    &self.mos,
+                    snap_phys.next_clones_obj,
+                    &mos_ctx,
+                )?;
+                if nc_entries.len() != 1 || !nc_entries.iter().any(|(_, v)| *v == self.dataset_obj)
+                {
+                    return Err(ZfsError::InvalidDmuObject(
+                        "origin snapshot next_clones_obj does not match single clone head",
+                    ));
+                }
+                let orig_dd_clones_obj = if origin_dir_dn.bonus.len() >= 152 {
+                    origin_dir_dn
+                        .endian
+                        .read_u64(origin_dir_dn.bonus[144..152].try_into().unwrap())
+                } else {
+                    0
+                };
+                let orig_dd_clones = if orig_dd_clones_obj != 0 {
+                    let state =
+                        read_micro_zap_state(&self.dev, &self.mos, orig_dd_clones_obj, &mos_ctx)?;
+                    Some((orig_dd_clones_obj, state))
+                } else {
+                    None
+                };
+                let clone_dd_clones_obj = if clone_dir_dn.bonus.len() >= 152 {
+                    clone_dir_dn
+                        .endian
+                        .read_u64(clone_dir_dn.bonus[144..152].try_into().unwrap())
+                } else {
+                    0
+                };
+                let clone_dd_clones = if clone_dd_clones_obj != 0 {
+                    let state =
+                        read_micro_zap_state(&self.dev, &self.mos, clone_dd_clones_obj, &mos_ctx)?;
+                    Some((clone_dd_clones_obj, state))
+                } else {
+                    None
+                };
+                promote_plan = Some(PromoteClonePreflight {
+                    snap_obj,
+                    snap_dn,
+                    snap_phys,
+                    snap_name: snap_name.clone(),
+                    origin_dir_obj,
+                    origin_dir_dn,
+                    origin_dir_phys,
+                    origin_head_obj,
+                    origin_head_phys,
+                    clone_dir_dn,
+                    orig_snap_zap_dn,
+                    orig_snap_salt,
+                    clone_snap_zap_dn,
+                    clone_snap_salt,
+                    clone_snap_entries,
+                    nc_dn,
+                    nc_salt,
+                    nc_entries,
+                    orig_dd_clones,
+                    clone_dd_clones,
+                });
+            }
         }
 
         // -------------------------------------------------------------------
@@ -3151,6 +3334,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         // -------------------------------------------------------------------
         let is_rollback = rollback_plan.is_some();
         let is_destroy_snap = destroy_snap_plan.is_some();
+        let is_promote = promote_plan.is_some();
         let active_zil = ZilHeader::parse(
             &self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE],
             self.ds_endian,
@@ -3159,6 +3343,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         .unwrap_or(false);
         let need_ds_sync = !is_rollback
             && !is_destroy_snap
+            && !is_promote
             && (!self.dirty_blocks.is_empty()
                 || !self.dirty_dnodes.is_empty()
                 || !self.freed_dnodes.is_empty()
@@ -4248,6 +4433,214 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                 mos_dirty_blocks.insert((plan.zap_obj, 0), zap_encoded);
                 mos_dirty_dnodes.insert(plan.zap_obj, zap_dn);
                 rollback_out = Some((plan.target_obj, is_snap, 0));
+            }
+            CommitAction::PromoteClone => {
+                let mut plan = promote_plan
+                    .take()
+                    .expect("PromoteClone preflight must succeed before Phase 2");
+                let clone_head_obj = self.dataset_obj;
+                let clone_dir_obj = self.dsl_dir_obj;
+                let origin_head_obj = plan.origin_head_obj;
+                let origin_dir_obj = plan.origin_dir_obj;
+                let snap_obj = plan.snap_obj;
+
+                // 1. Move origin snapshot ownership from origin_dir -> clone_dir and swap next_snap.
+                let se = plan.snap_dn.endian;
+                plan.snap_dn.bonus[0..8].copy_from_slice(&se.write_u64(clone_dir_obj));
+                plan.snap_dn.bonus[24..32].copy_from_slice(&se.write_u64(clone_head_obj));
+                mos_dirty_dnodes.insert(snap_obj, plan.snap_dn);
+
+                // 2. Replace clone_head -> origin_head in origin snapshot's next_clones_obj.
+                let clone_hex = format!("{clone_head_obj:x}");
+                let origin_hex = format!("{origin_head_obj:x}");
+                let mut new_nc: Vec<(String, u64)> = plan
+                    .nc_entries
+                    .into_iter()
+                    .filter(|(_, v)| *v != clone_head_obj)
+                    .collect();
+                new_nc.push((origin_hex.clone(), origin_head_obj));
+                write_micro_zap_single_block(
+                    &mut self.allocator,
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                    plan.snap_phys.next_clones_obj,
+                    plan.nc_dn,
+                    plan.nc_salt,
+                    &new_nc,
+                )?;
+
+                // 3. Swap dd_origin_obj on clone_dir and origin_dir.
+                let ce = plan.clone_dir_dn.endian;
+                if plan.clone_dir_dn.bonus.len() < 152 {
+                    plan.clone_dir_dn.bonus.resize(256, 0);
+                }
+                plan.clone_dir_dn.bonus[24..32]
+                    .copy_from_slice(&ce.write_u64(plan.origin_dir_phys.origin_obj));
+                let oe = plan.origin_dir_dn.endian;
+                if plan.origin_dir_dn.bonus.len() < 152 {
+                    plan.origin_dir_dn.bonus.resize(256, 0);
+                }
+                plan.origin_dir_dn.bonus[24..32].copy_from_slice(&oe.write_u64(snap_obj));
+
+                // 4. Update dd_clones on origin_dir (remove clone_head) and clone_dir (add origin_head).
+                if let Some((orig_cl_obj, orig_cl)) = plan.orig_dd_clones {
+                    let updated: Vec<(String, u64)> = orig_cl
+                        .entries
+                        .into_iter()
+                        .filter(|(k, v)| *k != clone_hex && *v != clone_head_obj)
+                        .collect();
+                    write_micro_zap_single_block(
+                        &mut self.allocator,
+                        &mut mos_dirty_dnodes,
+                        &mut mos_dirty_blocks,
+                        orig_cl_obj,
+                        orig_cl.dn,
+                        orig_cl.salt,
+                        &updated,
+                    )?;
+                }
+                if let Some((cl_cl_obj, mut cl_cl)) = plan.clone_dd_clones {
+                    if !cl_cl.entries.iter().any(|(_, v)| *v == origin_head_obj) {
+                        cl_cl.entries.push((origin_hex.clone(), origin_head_obj));
+                    }
+                    write_micro_zap_single_block(
+                        &mut self.allocator,
+                        &mut mos_dirty_dnodes,
+                        &mut mos_dirty_blocks,
+                        cl_cl_obj,
+                        cl_cl.dn,
+                        cl_cl.salt,
+                        &cl_cl.entries,
+                    )?;
+                } else {
+                    let obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                    let dc_blk = encode_micro_zap(
+                        &[(origin_hex.as_str(), origin_head_obj)],
+                        0x5a46_5336_0001 ^ obj,
+                        512,
+                        self.mos_endian,
+                    )?;
+                    mos_dirty_blocks.insert((obj, 0), dc_blk);
+                    mos_dirty_dnodes.insert(
+                        obj,
+                        DnodePhys {
+                            dn_type: DMU_OT_DSL_CLONES,
+                            dn_indblkshift: 17,
+                            dn_nlevels: 1,
+                            dn_nblkptr: 1,
+                            dn_bonustype: 0,
+                            dn_checksum: 0,
+                            dn_compress: 0,
+                            dn_flags: DNODE_FLAG_USED_BYTES,
+                            dn_datablkszsec: 1,
+                            dn_bonuslen: 0,
+                            dn_extra_slots: 0,
+                            dn_maxblkid: 0,
+                            dn_used: 0,
+                            blkptrs: vec![Blkptr::zero(); 1],
+                            bonus: Vec::new(),
+                            spill_bp: None,
+                            endian: self.mos_endian,
+                        },
+                    );
+                    plan.clone_dir_dn.bonus[144..152].copy_from_slice(&ce.write_u64(obj));
+                }
+
+                // 5. Move snapshot name entry from origin_head.snapnames_zapobj -> clone_head.snapnames_zapobj.
+                write_micro_zap_single_block(
+                    &mut self.allocator,
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                    plan.origin_head_phys.snapnames_zapobj,
+                    plan.orig_snap_zap_dn,
+                    plan.orig_snap_salt,
+                    &[],
+                )?;
+                let mut new_clone_snaps = plan.clone_snap_entries;
+                new_clone_snaps.push((plan.snap_name, snap_obj));
+                write_micro_zap_single_block(
+                    &mut self.allocator,
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                    self.dsl_dataset.snapnames_zapobj,
+                    plan.clone_snap_zap_dn,
+                    plan.clone_snap_salt,
+                    &new_clone_snaps,
+                )?;
+
+                // 6. Transfer DD_USED_SNAP breakdown and net ancestor deltas without overwriting
+                //    `origin_dir_dn` / `clone_dir_dn` when one is an ancestor of the other.
+                let used_snap = oe.read_u64(plan.origin_dir_dn.bonus[112..120].try_into().unwrap());
+                mos_dirty_dnodes.insert(origin_dir_obj, plan.origin_dir_dn);
+                mos_dirty_dnodes.insert(clone_dir_obj, plan.clone_dir_dn);
+                if used_snap > 0 {
+                    let s = i128::from(used_snap);
+                    let mut deltas: BTreeMap<u64, (i128, i128, i128)> = BTreeMap::new();
+                    let add_d = |m: &mut BTreeMap<u64, (i128, i128, i128)>,
+                                 obj: u64,
+                                 b: i128,
+                                 sn: i128,
+                                 ch: i128| {
+                        let e = m.entry(obj).or_insert((0, 0, 0));
+                        e.0 += b;
+                        e.1 += sn;
+                        e.2 += ch;
+                    };
+                    add_d(&mut deltas, origin_dir_obj, -s, -s, 0);
+                    add_d(&mut deltas, clone_dir_obj, s, s, 0);
+                    let mut anc = plan.origin_dir_phys.parent_obj;
+                    while anc != 0 {
+                        add_d(&mut deltas, anc, -s, 0, -s);
+                        let adn = if let Some(d) = mos_dirty_dnodes.get(&anc) {
+                            d.clone()
+                        } else {
+                            read_dnode(&self.dev, &self.mos.meta_dnode, anc, &mos_ctx)?
+                        };
+                        anc = DslDirPhys::parse(&adn.bonus, adn.endian)?.parent_obj;
+                    }
+                    let mut anc = DslDirPhys::parse(
+                        &mos_dirty_dnodes[&clone_dir_obj].bonus,
+                        mos_dirty_dnodes[&clone_dir_obj].endian,
+                    )?
+                    .parent_obj;
+                    while anc != 0 {
+                        add_d(&mut deltas, anc, s, 0, s);
+                        let adn = if let Some(d) = mos_dirty_dnodes.get(&anc) {
+                            d.clone()
+                        } else {
+                            read_dnode(&self.dev, &self.mos.meta_dnode, anc, &mos_ctx)?
+                        };
+                        anc = DslDirPhys::parse(&adn.bonus, adn.endian)?.parent_obj;
+                    }
+                    for (obj, (db, dsn, dch)) in deltas {
+                        if db == 0 && dsn == 0 && dch == 0 {
+                            continue;
+                        }
+                        let mut dn = if let Some(d) = mos_dirty_dnodes.remove(&obj) {
+                            d
+                        } else {
+                            read_dnode(&self.dev, &self.mos.meta_dnode, obj, &mos_ctx)?
+                        };
+                        let de = dn.endian;
+                        let apply = |old: u64, delta: i128| -> u64 {
+                            if delta >= 0 {
+                                old.saturating_add(delta as u64)
+                            } else {
+                                old.saturating_sub((-delta) as u64)
+                            }
+                        };
+                        let old_b = de.read_u64(dn.bonus[40..48].try_into().unwrap());
+                        dn.bonus[40..48].copy_from_slice(&de.write_u64(apply(old_b, db)));
+                        if dn.bonus.len() >= 128 {
+                            let old_sn = de.read_u64(dn.bonus[112..120].try_into().unwrap());
+                            dn.bonus[112..120].copy_from_slice(&de.write_u64(apply(old_sn, dsn)));
+                            let old_ch = de.read_u64(dn.bonus[120..128].try_into().unwrap());
+                            dn.bonus[120..128].copy_from_slice(&de.write_u64(apply(old_ch, dch)));
+                        }
+                        mos_dirty_dnodes.insert(obj, dn);
+                    }
+                }
+                clone_out = Some((snap_obj, origin_dir_obj, clone_dir_obj));
             }
             CommitAction::Rollback { .. } => {
                 let mut rb = rollback_plan
@@ -5970,6 +6363,95 @@ struct RenameZapPreflight {
     zap_salt: u64,
     target_obj: u64,
     renamed_entries: Vec<(String, u64)>,
+}
+
+struct PromoteClonePreflight {
+    snap_obj: u64,
+    snap_dn: DnodePhys,
+    snap_phys: DslDatasetPhys,
+    snap_name: String,
+    origin_dir_obj: u64,
+    origin_dir_dn: DnodePhys,
+    origin_dir_phys: DslDirPhys,
+    origin_head_obj: u64,
+    origin_head_phys: DslDatasetPhys,
+    clone_dir_dn: DnodePhys,
+    orig_snap_zap_dn: DnodePhys,
+    orig_snap_salt: u64,
+    clone_snap_zap_dn: DnodePhys,
+    clone_snap_salt: u64,
+    clone_snap_entries: Vec<(String, u64)>,
+    nc_dn: DnodePhys,
+    nc_salt: u64,
+    nc_entries: Vec<(String, u64)>,
+    orig_dd_clones: Option<(u64, MicroZapState)>,
+    clone_dd_clones: Option<(u64, MicroZapState)>,
+}
+
+struct MicroZapState {
+    dn: DnodePhys,
+    salt: u64,
+    entries: Vec<(String, u64)>,
+}
+
+fn is_dir_encrypted<D: BlockDevice>(
+    dev: &D,
+    dir_dn: &DnodePhys,
+    mos_ctx: &ZioReadContext<'_>,
+) -> bool {
+    dir_dn.blkptrs.first().is_some_and(|bp0| !bp0.is_hole())
+        && zap_lookup(dev, dir_dn, "com.datto:crypto_key_obj", mos_ctx).is_ok()
+}
+
+fn read_micro_zap_state<D: BlockDevice>(
+    dev: &D,
+    mos: &ObjsetPhys,
+    zap_obj: u64,
+    mos_ctx: &ZioReadContext<'_>,
+) -> Result<MicroZapState, ZfsError> {
+    let dn = read_dnode(dev, &mos.meta_dnode, zap_obj, mos_ctx)?;
+    let blk = read_dnode_block(dev, &dn, 0, mos_ctx)?;
+    let zbt = dn.endian.read_u64(blk[0..8].try_into().unwrap());
+    if zbt != ZBT_MICRO {
+        return Err(ZfsError::InvalidDmuObject("operation requires microZAP"));
+    }
+    let salt = dn.endian.read_u64(blk[8..16].try_into().unwrap());
+    let entries = parse_micro_zap(&blk, dn.endian)?
+        .into_iter()
+        .map(|ent| {
+            let v = ent.as_u64()?;
+            Ok((ent.name, v))
+        })
+        .collect::<Result<Vec<_>, ZfsError>>()?;
+    Ok(MicroZapState { dn, salt, entries })
+}
+
+fn write_micro_zap_single_block(
+    allocator: &mut MetaslabAllocator,
+    mos_dirty_dnodes: &mut BTreeMap<u64, DnodePhys>,
+    mos_dirty_blocks: &mut BTreeMap<(u64, u64), Vec<u8>>,
+    zap_obj: u64,
+    mut zap_dn: DnodePhys,
+    salt: u64,
+    entries: &[(String, u64)],
+) -> Result<(), ZfsError> {
+    let mut blk_sz = zap_dn.data_block_size().max(512);
+    while (blk_sz - 64) / 64 < entries.len() {
+        blk_sz = blk_sz.checked_mul(2).ok_or(ZfsError::NoSpace)?;
+    }
+    let borrowed: Vec<(&str, u64)> = entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let encoded = encode_micro_zap(&borrowed, salt, blk_sz, zap_dn.endian)?;
+    for bp in zap_dn.blkptrs.iter().skip(1) {
+        queue_free_bp_dvas(allocator, bp)?;
+    }
+    zap_dn.dn_nlevels = 1;
+    zap_dn.dn_nblkptr = 1;
+    zap_dn.dn_maxblkid = 0;
+    zap_dn.blkptrs.truncate(1);
+    zap_dn.dn_datablkszsec = (blk_sz / SPA_MINBLOCKSIZE as usize) as u16;
+    mos_dirty_blocks.insert((zap_obj, 0), encoded);
+    mos_dirty_dnodes.insert(zap_obj, zap_dn);
+    Ok(())
 }
 
 fn is_valid_zfs_leaf_name(name: &str) -> bool {

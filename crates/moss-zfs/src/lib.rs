@@ -141,7 +141,7 @@ pub use spacemap::{
 };
 pub use txg::{
     AtomicTxgCrashModel, CloneCommitSummary, DatasetCreateSummary, DestroySummary,
-    KeyChangeSummary, RenameSummary, RollbackCommitSummary, SnapshotCommitSummary,
+    KeyChangeSummary, PromoteSummary, RenameSummary, RollbackCommitSummary, SnapshotCommitSummary,
     TxgCommitSummary, TxgCrashStage, ZfsDatasetWriter, ZilReplaySummary, should_free_replaced_bp,
 };
 pub use uberblock::{

@@ -6,8 +6,8 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use moss_zfs::{DatasetKey, FileDevice, FileDeviceMut, ZfsDatasetWriter, ZfsPool, ZplFilesystem};
 use moss_zfs_ioctl::drr::{DrrStreamEncoder, validate_drr_stream, validate_recursive_drr_stream};
 use moss_zfs_ioctl::{
-    DatasetCreateReq, DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, RenameReq,
-    ZfsIoctlRequest,
+    CloneReq, DatasetCreateReq, DevZfsTransportCodec, KeyFormat, LoadKeyReq, MountReq, PromoteReq,
+    RenameReq, SnapshotReq, ZfsIoctlRequest,
 };
 
 use crate::key::SecretKeyMaterial;
@@ -42,8 +42,9 @@ enum ZfsCmd {
     Ls(KeyPosArgs),
     Cat(KeyPosArgs),
     Create(KeyPosArgs),
-    Snapshot(KeyPosArgs),
+    Snapshot(SnapshotArgs),
     Clone(KeyPosArgs),
+    Promote(KeyPosArgs),
     Destroy(DestroyArgs),
     Set(KeyPosArgs),
     Inherit(InheritArgs),
@@ -102,6 +103,15 @@ struct ZfsGetArgs {
     sources: Option<String>,
     #[arg(short = 'o')]
     fields: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct SnapshotArgs {
+    #[arg(short = 'r')]
+    recursive: bool,
+    #[command(flatten)]
+    key: KeyArgs,
     pos: Vec<String>,
 }
 
@@ -236,7 +246,7 @@ struct MountArgs {
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     if args.is_empty() {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|create|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
+            "usage: zfs <list|get|ls|cat|create|snapshot|clone|promote|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
         ));
     }
     // Preserve exact interleaved `-s`/`-S` order on `zfs list` via `ArgMatches::indices_of`.
@@ -260,6 +270,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         ZfsCmd::Create(a) => cmd_create(a, out),
         ZfsCmd::Snapshot(a) => cmd_snapshot(a, out),
         ZfsCmd::Clone(a) => cmd_clone(a, out),
+        ZfsCmd::Promote(a) => cmd_promote(a, out),
         ZfsCmd::Destroy(a) => cmd_destroy(a, out),
         ZfsCmd::Set(a) => cmd_set(a, out),
         ZfsCmd::Inherit(a) => cmd_inherit(a, out),
@@ -1143,10 +1154,15 @@ fn validate_snapshot_spec(spec: &str) -> Result<(&str, &str), String> {
     Ok((ds_name, snap_name))
 }
 
-fn cmd_snapshot(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
+fn cmd_snapshot(parsed: SnapshotArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.recursive {
+        return Err(String::from(
+            "zfs snapshot `-r` (recursive snapshot) is not yet supported",
+        ));
+    }
     let key_mat = parsed.key.material()?;
     let pos = parsed.pos;
-    if pos.len() < 2 {
+    if pos.len() != 2 {
         return Err(String::from(
             "usage: zfs snapshot [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap>",
         ));
@@ -1154,6 +1170,15 @@ fn cmd_snapshot(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
     let img = &pos[0];
     let spec = &pos[1];
     let (ds_name, snap_name) = validate_snapshot_spec(spec)?;
+    let req = ZfsIoctlRequest::Snapshot(SnapshotReq {
+        dataset_name: String::from(ds_name),
+        snap_name: String::from(snap_name),
+        recursive: parsed.recursive,
+    });
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("invalid ZFS_IOC_SNAPSHOT request `{spec}`: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_SNAPSHOT: {e:?}"))?;
 
     let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let mut writer = match key_mat.as_dataset_key() {
@@ -1176,7 +1201,7 @@ fn cmd_snapshot(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
 fn cmd_clone(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
     let key_mat = parsed.key.material()?;
     let pos = parsed.pos;
-    if pos.len() < 3 {
+    if pos.len() != 3 {
         return Err(String::from(
             "usage: zfs clone [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap> <clone_name>",
         ));
@@ -1184,9 +1209,28 @@ fn cmd_clone(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
     let img = &pos[0];
     let spec = &pos[1];
     let clone_name = &pos[2];
-    let (ds_name, snap_name) = spec
-        .split_once('@')
-        .ok_or_else(|| format!("snapshot spec `{spec}` must be `<dataset>@<snap>`"))?;
+    let (ds_name, snap_name) = validate_snapshot_spec(spec)?;
+    if clone_name.contains('@') {
+        return Err(format!("invalid clone dataset name `{clone_name}`"));
+    }
+    let clone_leaf = if let Some((parent, leaf)) = clone_name.rsplit_once('/') {
+        if parent != ds_name {
+            return Err(format!(
+                "cannot clone `{spec}` to `{clone_name}`: cross-parent clone is not yet supported"
+            ));
+        }
+        leaf
+    } else {
+        clone_name.as_str()
+    };
+    let req = ZfsIoctlRequest::Clone(CloneReq {
+        origin_snap: spec.clone(),
+        clone_name: clone_name.clone(),
+    });
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("invalid ZFS_IOC_CLONE request `{spec}` -> `{clone_name}`: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_CLONE: {e:?}"))?;
 
     let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let mut writer = match key_mat.as_dataset_key() {
@@ -1196,12 +1240,47 @@ fn cmd_clone(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
     .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
 
     let summary = writer
-        .create_clone(snap_name, clone_name)
+        .create_clone(snap_name, clone_leaf)
         .map_err(|e| format!("create_clone `{spec}` -> `{clone_name}`: {e}"))?;
     let _ = writeln!(
         out,
         "created clone {clone_name} from {spec} (txg={}, clone_dir={})",
         summary.txg_summary.committed_txg, summary.clone_dir_obj
+    );
+    Ok(())
+}
+
+fn cmd_promote(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
+    let key_mat = parsed.key.material()?;
+    let pos = parsed.pos;
+    if pos.len() != 2 {
+        return Err(String::from(
+            "usage: zfs promote [--key <file>|--passphrase <pw>] <pool.img> <pool/clone>",
+        ));
+    }
+    let img = &pos[0];
+    let clone_name = &pos[1];
+    let req = ZfsIoctlRequest::Promote(PromoteReq {
+        clone_name: clone_name.clone(),
+    });
+    let wire = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("invalid ZFS_IOC_PROMOTE request `{clone_name}`: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&wire)
+        .map_err(|e| format!("decode ZFS_IOC_PROMOTE: {e:?}"))?;
+
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let mut writer = match key_mat.as_dataset_key() {
+        DatasetKey::None => ZfsDatasetWriter::open(dev, clone_name),
+        key => ZfsDatasetWriter::open_with_key(dev, clone_name, key),
+    }
+    .map_err(|e| format!("open writer `{clone_name}`: {e}"))?;
+    let summary = writer
+        .promote_clone()
+        .map_err(|e| format!("cannot promote '{clone_name}': {e}"))?;
+    let _ = writeln!(
+        out,
+        "promoted clone {clone_name} (txg={}, snap_obj={}, origin_dir={})",
+        summary.txg_summary.committed_txg, summary.origin_snap_obj, summary.origin_dir_obj
     );
     Ok(())
 }

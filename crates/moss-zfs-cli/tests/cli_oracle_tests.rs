@@ -2012,3 +2012,125 @@ fn zfs_rename_and_altroot_openzfs_zdb_oracle() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zfs_snapshot_clone_promote_openzfs_zdb_oracle() {
+    let dir = std::env::temp_dir().join(format!(
+        "moss_zfs_snap_clone_promote_oracle_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("disk.img");
+    let img_str = img.to_str().unwrap();
+
+    let assert_zdb_clean = |stage: &str| {
+        if let Ok(zdb_out) = std::process::Command::new("zdb")
+            .args([
+                "-e",
+                "-p",
+                dir.to_str().unwrap(),
+                "-bbcc",
+                "-U",
+                "/dev/null",
+                "tank",
+            ])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&zdb_out.stdout);
+            let stderr = String::from_utf8_lossy(&zdb_out.stderr);
+            assert!(
+                zdb_out.status.success(),
+                "[{stage}] OpenZFS zdb -e -bbcc tank failed: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.contains("No leaks (block sum matches space maps exactly)"),
+                "[{stage}] OpenZFS leak check failed: stdout={stdout} stderr={stderr}"
+            );
+        }
+    };
+
+    run_cli(&["zpool", "create", "tank", img_str]).unwrap();
+    run_cli(&["zfs", "create", img_str, "tank/origin"]).unwrap();
+    {
+        let dev = moss_zfs::FileDeviceMut::open(img_str).unwrap();
+        let mut w = moss_zfs::ZfsDatasetWriter::open(dev, "tank/origin").unwrap();
+        let root_ino = w.root_ino();
+        let _ = w
+            .create_file(root_ino, "hello.txt", 0o644, 0, 0, b"before snapshot")
+            .unwrap();
+        w.commit_txg().unwrap();
+    }
+
+    run_cli(&["zfs", "snapshot", img_str, "tank/origin@s1"]).unwrap();
+    let snaps_before = run_cli(&[
+        "zfs", "list", "-H", "-r", "-t", "snapshot", "-s", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(snaps_before, "tank/origin@s1\n");
+    assert_zdb_clean("after snapshot tank/origin@s1");
+
+    // Clone using full `<dataset>/<leaf>` syntax (matches OpenZFS CLI).
+    run_cli(&["zfs", "clone", img_str, "tank/origin@s1", "tank/origin/cl"]).unwrap();
+    {
+        let dev = moss_zfs::FileDeviceMut::open(img_str).unwrap();
+        let mut w = moss_zfs::ZfsDatasetWriter::open(dev, "tank/origin/cl").unwrap();
+        let root_ino = w.root_ino();
+        let _ = w
+            .create_file(root_ino, "clone.txt", 0o644, 0, 0, b"after clone")
+            .unwrap();
+        w.commit_txg().unwrap();
+    }
+    assert_zdb_clean("after clone tank/origin/cl + write");
+
+    // Fail-closed validation checks
+    assert!(run_cli(&["zfs", "snapshot", "-r", img_str, "tank/origin@s2"]).is_err());
+    assert!(run_cli(&["zfs", "snapshot", img_str, "tank/origin@bad^snap"]).is_err());
+    assert!(run_cli(&["zfs", "snapshot", img_str, "tank/origin@."]).is_err());
+    assert!(run_cli(&["zfs", "clone", img_str, "tank/origin@s1", "tank/other/cl"]).is_err());
+    assert!(
+        run_cli(&[
+            "zfs",
+            "clone",
+            img_str,
+            "tank/origin@s1",
+            "tank/origin/bad*cl"
+        ])
+        .is_err()
+    );
+    assert!(run_cli(&["zfs", "promote", img_str, "tank"]).is_err());
+    assert!(run_cli(&["zfs", "promote", img_str, "tank/origin"]).is_err());
+    assert!(run_cli(&["zfs", "promote", img_str, "tank/missing"]).is_err());
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank/origin@s1"]).is_err());
+
+    // Promote clone: ownership of s1 transfers from tank/origin -> tank/origin/cl.
+    run_cli(&["zfs", "promote", img_str, "tank/origin/cl"]).unwrap();
+    let snaps_after = run_cli(&[
+        "zfs", "list", "-H", "-r", "-t", "snapshot", "-s", "name", "-o", "name", img_str,
+    ])
+    .unwrap();
+    assert_eq!(snaps_after, "tank/origin/cl@s1\n");
+    assert!(run_cli(&["zfs", "destroy", img_str, "tank/origin/cl@s1"]).is_err());
+    {
+        let dev = moss_zfs::FileDevice::open(img_str).unwrap();
+        let pool = moss_zfs::ZfsPool::open(&dev).unwrap();
+        let cl_ds = pool
+            .open_dataset("tank/origin/cl", moss_zfs::DatasetKey::None)
+            .unwrap();
+        let cl_zpl = moss_zfs::ZplFilesystem::open(&dev, &cl_ds).unwrap();
+        let h = cl_zpl.lookup(cl_zpl.root_ino(), "hello.txt").unwrap();
+        assert_eq!(cl_zpl.read_file_all(h.ino).unwrap(), b"before snapshot");
+        let c = cl_zpl.lookup(cl_zpl.root_ino(), "clone.txt").unwrap();
+        assert_eq!(cl_zpl.read_file_all(c.ino).unwrap(), b"after clone");
+
+        let orig_ds = pool
+            .open_dataset("tank/origin", moss_zfs::DatasetKey::None)
+            .unwrap();
+        let orig_zpl = moss_zfs::ZplFilesystem::open(&dev, &orig_ds).unwrap();
+        let oh = orig_zpl.lookup(orig_zpl.root_ino(), "hello.txt").unwrap();
+        assert_eq!(orig_zpl.read_file_all(oh.ino).unwrap(), b"before snapshot");
+    }
+    assert_zdb_clean("after promote tank/origin/cl");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
