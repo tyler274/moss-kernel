@@ -338,6 +338,8 @@ pub enum KmsError {
     Disconnected,
     /// Connector is already driven by a different active CRTC.
     ConnectorBusy,
+    /// CRTC is not enabled and cannot accept a page flip.
+    CrtcDisabled,
 }
 
 /// State of one display output connector (DP / HDMI).
@@ -512,6 +514,26 @@ impl ModesetState {
             mode: Some(mode),
             fb: Some(fb),
         };
+        self.commits = self.commits.saturating_add(1);
+        Ok(())
+    }
+
+    /// Replaces the scanout framebuffer on an already-enabled CRTC without
+    /// changing its active timing mode or connector binding.
+    pub const fn page_flip(&mut self, crtc_idx: usize, fb: ScanoutFb) -> Result<(), KmsError> {
+        if crtc_idx >= MAX_CRTCS {
+            return Err(KmsError::BadCrtc);
+        }
+        if !self.crtcs[crtc_idx].enabled {
+            return Err(KmsError::CrtcDisabled);
+        }
+        let Some(mode) = self.crtcs[crtc_idx].mode else {
+            return Err(KmsError::CrtcDisabled);
+        };
+        if let Err(e) = fb.validate_for_mode(&mode) {
+            return Err(e);
+        }
+        self.crtcs[crtc_idx].fb = Some(fb);
         self.commits = self.commits.saturating_add(1);
         Ok(())
     }
@@ -793,6 +815,53 @@ mod kani_proofs {
             } else {
                 assert_eq!(encq.crtc_id, 0);
             }
+        }
+    }
+
+    #[kani::proof]
+    fn kms_page_flip_preserves_mode_and_validates_fb() {
+        let mut kms = ModesetState::new();
+        let mode = DisplayMode {
+            clock_khz: 148_500,
+            h_active: 1920,
+            h_sync_start: 2008,
+            h_sync_end: 2052,
+            h_total: 2200,
+            v_active: 1080,
+            v_sync_start: 1084,
+            v_sync_end: 1089,
+            v_total: 1125,
+        };
+        let initial_fb = ScanoutFb {
+            width: 1920,
+            height: 1080,
+            pitch: 1920 * 4,
+            size_bytes: 0x0080_0000,
+            fourcc: 0x3432_5258,
+        };
+        let enabled: bool = kani::any();
+        if enabled {
+            assert!(kms.set_connected(0, None).is_ok());
+            assert!(kms.commit_modeset(0, 0, mode, initial_fb).is_ok());
+        }
+        let next_fb = ScanoutFb {
+            width: kani::any(),
+            height: kani::any(),
+            pitch: kani::any(),
+            size_bytes: kani::any(),
+            fourcc: kani::any(),
+        };
+        let before = kms;
+        if kms.page_flip(0, next_fb).is_ok() {
+            assert!(enabled);
+            assert!(kms.crtcs[0].enabled);
+            assert_eq!(kms.crtcs[0].mode, Some(mode));
+            assert_eq!(kms.crtcs[0].connector_idx, Some(0));
+            assert!(next_fb.validate_for_mode(&mode).is_ok());
+            assert_eq!(kms.commits, before.commits + 1);
+        } else {
+            assert_eq!(kms.crtcs[0], before.crtcs[0]);
+            assert_eq!(kms.commits, before.commits);
         }
     }
 }

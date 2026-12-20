@@ -35,11 +35,16 @@ const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C_642D;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: usize = 0xC00C_642E;
 const DRM_IOCTL_MODE_GETRESOURCES: usize = 0xC040_64A0;
 const DRM_IOCTL_MODE_GETCRTC: usize = 0xC068_64A1;
+const DRM_IOCTL_MODE_SETCRTC: usize = 0xC068_64A2;
 const DRM_IOCTL_MODE_GETENCODER: usize = 0xC014_64A6;
 const DRM_IOCTL_MODE_GETCONNECTOR: usize = 0xC050_64A7;
+const DRM_IOCTL_MODE_ADDFB: usize = 0xC01C_64AE;
+const DRM_IOCTL_MODE_RMFB: usize = 0xC004_64AF;
+const DRM_IOCTL_MODE_PAGE_FLIP: usize = 0xC018_64B0;
 const DRM_IOCTL_MODE_CREATE_DUMB: usize = 0xC020_64B2;
 const DRM_IOCTL_MODE_MAP_DUMB: usize = 0xC010_64B3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: usize = 0xC004_64B4;
+const DRM_IOCTL_MODE_ADDFB2: usize = 0xC068_64B8;
 
 const DRM_CAP_DUMB_BUFFER: u64 = 1;
 const DRM_CAP_PRIME: u64 = 5;
@@ -57,6 +62,10 @@ const DRM_MODE_TYPE_PREFERRED_DRIVER: u32 = (1 << 3) | (1 << 6);
 /// Bound per-fd dumb buffer allocations and single buffer size to prevent OOM.
 const MAX_DUMB_BUFFERS_PER_FD: usize = 256;
 const MAX_DUMB_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
+/// Bound per-fd registered KMS framebuffers.
+const MAX_FRAMEBUFFERS_PER_FD: usize = 64;
+/// `DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC`.
+const DRM_MODE_PAGE_FLIP_FLAGS_MASK: u32 = 0x03;
 
 /// `DRM_CLOEXEC` and `DRM_RDWR`, the only flags `PRIME_HANDLE_TO_FD` accepts.
 const DRM_CLOEXEC: u32 = OpenFlags::O_CLOEXEC.bits();
@@ -180,6 +189,20 @@ impl DrmModeModeInfo {
             v_total,
         };
         Some(Self::from_display_mode(&mode))
+    }
+
+    const fn to_display_mode(self) -> libkernel::pci::gsp_r620::kms::DisplayMode {
+        libkernel::pci::gsp_r620::kms::DisplayMode {
+            clock_khz: self.clock,
+            h_active: self.hdisplay,
+            h_sync_start: self.hsync_start,
+            h_sync_end: self.hsync_end,
+            h_total: self.htotal,
+            v_active: self.vdisplay,
+            v_sync_start: self.vsync_start,
+            v_sync_end: self.vsync_end,
+            v_total: self.vtotal,
+        }
     }
 
     const fn zero() -> Self {
@@ -335,6 +358,46 @@ struct DrmPrimeHandle {
     fd: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+struct DrmModeFbCmd {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u32,
+    depth: u32,
+    handle: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+struct DrmModeFbCmd2 {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+    _pad: u32,
+    modifier: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+struct DrmModeCrtcPageFlip {
+    crtc_id: u32,
+    fb_id: u32,
+    flags: u32,
+    reserved: u32,
+    user_data: u64,
+}
+
 const _: () = {
     assert!(size_of::<DrmVersion>() == 64);
     assert!(align_of::<DrmVersion>() == 8);
@@ -348,6 +411,12 @@ const _: () = {
     assert!(align_of::<DrmModeGetEncoder>() == 4);
     assert!(size_of::<DrmModeGetConnector>() == 80);
     assert!(align_of::<DrmModeGetConnector>() == 8);
+    assert!(size_of::<DrmModeFbCmd>() == 28);
+    assert!(align_of::<DrmModeFbCmd>() == 4);
+    assert!(size_of::<DrmModeFbCmd2>() == 104);
+    assert!(align_of::<DrmModeFbCmd2>() == 8);
+    assert!(size_of::<DrmModeCrtcPageFlip>() == 24);
+    assert!(align_of::<DrmModeCrtcPageFlip>() == 8);
     assert!(size_of::<DrmModeCreateDumb>() == 32);
     assert!(size_of::<DrmModeMapDumb>() == 16);
     assert!(size_of::<DrmModeDestroyDumb>() == 4);
@@ -365,6 +434,9 @@ crate::impl_user_copyable_pod!(
     DrmModeCrtc,
     DrmModeGetEncoder,
     DrmModeGetConnector,
+    DrmModeFbCmd,
+    DrmModeFbCmd2,
+    DrmModeCrtcPageFlip,
     DrmModeCreateDumb,
     DrmModeMapDumb,
     DrmModeDestroyDumb,
@@ -373,6 +445,18 @@ crate::impl_user_copyable_pod!(
     DrmGemOpen,
     DrmPrimeHandle,
 );
+
+fn map_kms_err(err: libkernel::pci::gsp_r620::kms::KmsError) -> KernelError {
+    use libkernel::pci::gsp_r620::kms::KmsError;
+    match err {
+        KmsError::InvalidMode
+        | KmsError::InvalidFramebuffer
+        | KmsError::Disconnected
+        | KmsError::CrtcDisabled => KernelError::InvalidValue,
+        KmsError::BadCrtc | KmsError::BadConnector => FsError::NotFound.into(),
+        KmsError::ConnectorBusy => FsError::Busy.into(),
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct DumbGeom {
@@ -389,17 +473,93 @@ struct DumbBuffer {
     backing: Arc<SharedAnon>,
 }
 
+struct DrmFramebuffer {
+    fb: libkernel::pci::gsp_r620::kms::ScanoutFb,
+    _backing: Arc<SharedAnon>,
+}
+
 struct DrmFileOps {
     next_handle: u32,
+    next_fb_id: u32,
     dumb_buffers: SpinLock<BTreeMap<u32, DumbBuffer>>,
+    framebuffers: SpinLock<BTreeMap<u32, DrmFramebuffer>>,
+    crtc_fbs: SpinLock<[u32; libkernel::pci::gsp_r620::kms::MAX_CRTCS]>,
+    fallback_kms: SpinLock<libkernel::pci::gsp_r620::kms::ModesetState>,
 }
 
 impl DrmFileOps {
     fn new() -> Self {
+        let mut fallback = libkernel::pci::gsp_r620::kms::ModesetState::new();
+        if system_display().is_some() {
+            let _ = fallback.set_connected(0, None);
+        }
         Self {
             next_handle: 1,
+            next_fb_id: 1,
             dumb_buffers: SpinLock::new(BTreeMap::new()),
+            framebuffers: SpinLock::new(BTreeMap::new()),
+            crtc_fbs: SpinLock::new([0; libkernel::pci::gsp_r620::kms::MAX_CRTCS]),
+            fallback_kms: SpinLock::new(fallback),
         }
+    }
+
+    /// Registers a KMS framebuffer backed by `handle` after validating pitch,
+    /// page alignment, and backing buffer bounds.
+    fn insert_framebuffer(
+        &mut self,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        fourcc: u32,
+    ) -> Result<u32> {
+        use libkernel::pci::gsp_r620::kms::{FB_PAGE_SIZE, FB_PITCH_ALIGN};
+        if handle == 0
+            || width == 0
+            || height == 0
+            || pitch == 0
+            || (pitch & (FB_PITCH_ALIGN - 1)) != 0
+        {
+            return Err(KernelError::InvalidValue);
+        }
+        let needed = (pitch as u64)
+            .checked_mul(height as u64)
+            .ok_or(KernelError::InvalidValue)?;
+        let (size, backing) = self
+            .dumb_buffers
+            .lock_save_irq()
+            .get(&handle)
+            .map(|b| (b.size, b.backing.clone()))
+            .ok_or(FsError::NotFound)?;
+        if size == 0 || (size & (FB_PAGE_SIZE - 1)) != 0 || needed > size {
+            return Err(KernelError::InvalidValue);
+        }
+        let fb = libkernel::pci::gsp_r620::kms::ScanoutFb {
+            width,
+            height,
+            pitch,
+            size_bytes: size,
+            fourcc,
+        };
+        let mut fbs = self.framebuffers.lock_save_irq();
+        if fbs.len() >= MAX_FRAMEBUFFERS_PER_FD {
+            return Err(KernelError::NoMemory);
+        }
+        for _ in 0..=MAX_FRAMEBUFFERS_PER_FD {
+            let cand = self.next_fb_id;
+            self.next_fb_id = self.next_fb_id.wrapping_add(1).max(1);
+            if cand != 0 && !fbs.contains_key(&cand) {
+                fbs.insert(
+                    cand,
+                    DrmFramebuffer {
+                        fb,
+                        _backing: backing,
+                    },
+                );
+                return Ok(cand);
+            }
+        }
+        Err(KernelError::NoMemory)
     }
 
     /// Adds `backing` under a fresh handle with its own fake `mmap` offset.
@@ -763,7 +923,23 @@ impl FileOps for DrmFileOps {
                         copy_to_user(TUA::<u32>::from_value(off), DEFAULT_ENCODER_ID + i).await?;
                     }
                 }
-                res.count_fbs = 0;
+                let fb_ids: alloc::vec::Vec<u32> =
+                    self.framebuffers.lock_save_irq().keys().copied().collect();
+                let n_fbs = fb_ids.len() as u32;
+                let copy_fbs = (res.count_fbs.min(n_fbs)) as usize;
+                if res.fb_id_ptr != 0 && copy_fbs > 0 {
+                    validate_user_buf(
+                        UA::from_value(res.fb_id_ptr as usize),
+                        copy_fbs * size_of::<u32>(),
+                    )?;
+                    for (i, &fb_id) in fb_ids[..copy_fbs].iter().enumerate() {
+                        let off = (res.fb_id_ptr as usize)
+                            .checked_add(i * size_of::<u32>())
+                            .ok_or(KernelError::Fault)?;
+                        copy_to_user(TUA::<u32>::from_value(off), fb_id).await?;
+                    }
+                }
+                res.count_fbs = n_fbs;
                 res.count_crtcs = n_crtcs;
                 res.count_connectors = n_conns;
                 res.count_encoders = n_encs;
@@ -785,7 +961,9 @@ impl FileOps for DrmFileOps {
                 if !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty() {
                     let kms = crate::drivers::gpu::nvidia::modeset_snapshot();
                     let cq = kms.query_crtc(req.crtc_id).ok_or(FsError::NotFound)?;
-                    req.fb_id = 0;
+                    let idx = libkernel::pci::gsp_r620::kms::ModesetState::crtc_index(req.crtc_id)
+                        .ok_or(FsError::NotFound)?;
+                    req.fb_id = self.crtc_fbs.lock_save_irq()[idx];
                     req.x = 0;
                     req.y = 0;
                     req.gamma_size = 0;
@@ -802,11 +980,20 @@ impl FileOps for DrmFileOps {
                     if req.crtc_id != DEFAULT_CRTC_ID {
                         return Err(FsError::NotFound.into());
                     }
-                    req.fb_id = 0;
+                    let fb_id = self.crtc_fbs.lock_save_irq()[0];
+                    let active_mode = self
+                        .fallback_kms
+                        .lock_save_irq()
+                        .query_crtc(DEFAULT_CRTC_ID)
+                        .and_then(|q| if q.enabled { q.mode } else { None });
+                    req.fb_id = fb_id;
                     req.x = 0;
                     req.y = 0;
                     req.gamma_size = 0;
-                    if let Some(disp) = system_display()
+                    if let Some(m) = active_mode {
+                        req.mode_valid = 1;
+                        req.mode = DrmModeModeInfo::from_display_mode(&m);
+                    } else if let Some(disp) = system_display()
                         && let Some(m) = {
                             let (w, h) = disp.resolution();
                             DrmModeModeInfo::from_resolution(w, h)
@@ -820,6 +1007,198 @@ impl FileOps for DrmFileOps {
                     }
                 }
                 copy_to_user(TUA::<DrmModeCrtc>::from_value(argp), req).await?;
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_SETCRTC => {
+                use libkernel::pci::gsp_r620::kms::ModesetState;
+                let req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeCrtc>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let has_nvidia = !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty();
+                let crtc_idx = if has_nvidia {
+                    ModesetState::crtc_index(req.crtc_id).ok_or(FsError::NotFound)?
+                } else {
+                    if req.crtc_id != DEFAULT_CRTC_ID {
+                        return Err(FsError::NotFound.into());
+                    }
+                    0
+                };
+                if req.fb_id == 0 {
+                    if has_nvidia {
+                        crate::drivers::gpu::nvidia::kms_disable_crtc(crtc_idx)
+                            .map_err(map_kms_err)?;
+                    } else {
+                        self.fallback_kms
+                            .lock_save_irq()
+                            .disable_crtc(crtc_idx)
+                            .map_err(map_kms_err)?;
+                    }
+                    self.crtc_fbs.lock_save_irq()[crtc_idx] = 0;
+                    return Ok(0);
+                }
+                if req.mode_valid == 0 || req.count_connectors == 0 || req.set_connectors_ptr == 0 {
+                    return Err(KernelError::InvalidValue);
+                }
+                validate_user_buf(
+                    UA::from_value(req.set_connectors_ptr as usize),
+                    size_of::<u32>(),
+                )?;
+                let conn_id =
+                    copy_from_user(TUA::<u32>::from_value(req.set_connectors_ptr as usize)).await?;
+                let conn_idx = if has_nvidia {
+                    ModesetState::connector_index(conn_id).ok_or(FsError::NotFound)?
+                } else {
+                    if conn_id != DEFAULT_CONNECTOR_ID {
+                        return Err(FsError::NotFound.into());
+                    }
+                    0
+                };
+                let fb = self
+                    .framebuffers
+                    .lock_save_irq()
+                    .get(&req.fb_id)
+                    .map(|entry| entry.fb)
+                    .ok_or(FsError::NotFound)?;
+                let mode = req.mode.to_display_mode();
+                if has_nvidia {
+                    crate::drivers::gpu::nvidia::kms_commit_modeset(crtc_idx, conn_idx, mode, fb)
+                        .map_err(map_kms_err)?;
+                } else {
+                    self.fallback_kms
+                        .lock_save_irq()
+                        .commit_modeset(crtc_idx, conn_idx, mode, fb)
+                        .map_err(map_kms_err)?;
+                }
+                self.crtc_fbs.lock_save_irq()[crtc_idx] = req.fb_id;
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_ADDFB => {
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeFbCmd>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.bpp == 0 || r.depth == 0 || r.depth > r.bpp {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let fourcc = if req.bpp == 32 {
+                    DRM_FORMAT_XRGB8888
+                } else {
+                    0
+                };
+                req.fb_id =
+                    self.insert_framebuffer(req.handle, req.width, req.height, req.pitch, fourcc)?;
+                if let Err(e) = copy_to_user(TUA::<DrmModeFbCmd>::from_value(argp), req).await {
+                    self.framebuffers.lock_save_irq().remove(&req.fb_id);
+                    return Err(e);
+                }
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_ADDFB2 => {
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeFbCmd2>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.handles[0] == 0 || r.offsets[0] != 0 || r.flags & !0x03 != 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                req.fb_id = self.insert_framebuffer(
+                    req.handles[0],
+                    req.width,
+                    req.height,
+                    req.pitches[0],
+                    req.pixel_format,
+                )?;
+                if let Err(e) = copy_to_user(TUA::<DrmModeFbCmd2>::from_value(argp), req).await {
+                    self.framebuffers.lock_save_irq().remove(&req.fb_id);
+                    return Err(e);
+                }
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_RMFB => {
+                let fb_id = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<u32>::from_value(argp)).await?,
+                )
+                .validate(|&id| {
+                    if id == 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                if self.framebuffers.lock_save_irq().remove(&fb_id).is_none() {
+                    return Err(FsError::NotFound.into());
+                }
+                let has_nvidia = !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty();
+                let mut crtc_fbs = self.crtc_fbs.lock_save_irq();
+                for (idx, active_fb) in crtc_fbs.iter_mut().enumerate() {
+                    if *active_fb == fb_id {
+                        *active_fb = 0;
+                        if has_nvidia {
+                            let _ = crate::drivers::gpu::nvidia::kms_disable_crtc(idx);
+                        } else {
+                            let _ = self.fallback_kms.lock_save_irq().disable_crtc(idx);
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_PAGE_FLIP => {
+                use libkernel::pci::gsp_r620::kms::ModesetState;
+                let req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeCrtcPageFlip>::from_value(argp)).await?,
+                )
+                .validate(|r| {
+                    if r.fb_id == 0
+                        || r.reserved != 0
+                        || r.flags & !DRM_MODE_PAGE_FLIP_FLAGS_MASK != 0
+                    {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let has_nvidia = !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty();
+                let crtc_idx = if has_nvidia {
+                    ModesetState::crtc_index(req.crtc_id).ok_or(FsError::NotFound)?
+                } else {
+                    if req.crtc_id != DEFAULT_CRTC_ID {
+                        return Err(FsError::NotFound.into());
+                    }
+                    0
+                };
+                let fb = self
+                    .framebuffers
+                    .lock_save_irq()
+                    .get(&req.fb_id)
+                    .map(|entry| entry.fb)
+                    .ok_or(FsError::NotFound)?;
+                if has_nvidia {
+                    crate::drivers::gpu::nvidia::kms_page_flip(crtc_idx, fb)
+                        .map_err(map_kms_err)?;
+                } else {
+                    self.fallback_kms
+                        .lock_save_irq()
+                        .page_flip(crtc_idx, fb)
+                        .map_err(map_kms_err)?;
+                }
+                self.crtc_fbs.lock_save_irq()[crtc_idx] = req.fb_id;
                 Ok(0)
             }
             DRM_IOCTL_MODE_GETENCODER => {

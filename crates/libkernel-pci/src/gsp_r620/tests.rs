@@ -1600,3 +1600,57 @@ fn mock_mmio_init_done_rm_alloc_ctrl_prime_free_e2e() {
     assert_eq!(freed, 4);
     assert!(objs.is_empty());
 }
+
+#[test]
+fn kms_page_flip_validation_and_disable_flow() {
+    use kms::{KmsError, ModesetState, ScanoutFb, parse_edid};
+
+    let edid = parse_edid(&edid_1080p60_fixture()).unwrap();
+    let mode = edid.preferred_mode;
+    let fb_a = ScanoutFb {
+        width: 1920,
+        height: 1080,
+        pitch: 1920 * 4,
+        size_bytes: 0x0080_0000,
+        fourcc: u32::from_le_bytes(*b"XR24"),
+    };
+    let fb_b = ScanoutFb {
+        width: 1920,
+        height: 1080,
+        pitch: 1920 * 4,
+        size_bytes: 0x0090_0000,
+        fourcc: u32::from_le_bytes(*b"XR24"),
+    };
+    let bad_fb = ScanoutFb {
+        width: 1280,
+        height: 720,
+        pitch: 1280 * 4,
+        size_bytes: 0x0040_0000,
+        fourcc: u32::from_le_bytes(*b"XR24"),
+    };
+
+    let mut kms = ModesetState::new();
+    // Flip on disabled CRTC or out-of-range CRTC fails closed.
+    assert_eq!(kms.page_flip(0, fb_a), Err(KmsError::CrtcDisabled));
+    assert_eq!(kms.page_flip(99, fb_a), Err(KmsError::BadCrtc));
+
+    kms.set_connected(0, Some(edid)).unwrap();
+    kms.commit_modeset(0, 0, mode, fb_a).unwrap();
+    assert_eq!(kms.commits, 1);
+
+    // Undersized FB rejected without mutating active CRTC or commit counter.
+    assert_eq!(kms.page_flip(0, bad_fb), Err(KmsError::InvalidFramebuffer));
+    assert_eq!(kms.crtcs[0].fb, Some(fb_a));
+    assert_eq!(kms.commits, 1);
+
+    // Valid flip updates FB while keeping mode & connector binding intact.
+    kms.page_flip(0, fb_b).unwrap();
+    assert_eq!(kms.crtcs[0].fb, Some(fb_b));
+    assert_eq!(kms.crtcs[0].mode, Some(mode));
+    assert_eq!(kms.crtcs[0].connector_idx, Some(0));
+    assert_eq!(kms.commits, 2);
+
+    // Disabling CRTC blocks subsequent page flips.
+    kms.disable_crtc(0).unwrap();
+    assert_eq!(kms.page_flip(0, fb_a), Err(KmsError::CrtcDisabled));
+}
