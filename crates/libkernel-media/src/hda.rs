@@ -1203,4 +1203,106 @@ mod tests {
         assert!(fch.quirks.contains(HdaQuirks::POSFIX_LPIB));
         assert!(lookup_cyrene_hda(0x1234, 0x5678).is_none());
     }
+
+    #[test]
+    fn bdl_and_stream_format_reject_boundary_violations() {
+        let valid = [
+            BdlEntry {
+                addr: 0x1000,
+                len: 2048,
+                ioc: false,
+            },
+            BdlEntry {
+                addr: 0x1800,
+                len: 2048,
+                ioc: true,
+            },
+        ];
+        // Unaligned BDL base.
+        assert_eq!(
+            validate_bdl(0x1004, &valid, 4096),
+            Err(HdaError::InvalidBdlAddress)
+        );
+        // Single-entry BDL is invalid.
+        assert_eq!(
+            validate_bdl(0x1000, &valid[..1], 2048),
+            Err(HdaError::InvalidBdlCount)
+        );
+        // Zero-length entry is rejected.
+        let zero_len = [
+            valid[0],
+            BdlEntry {
+                addr: 0x1800,
+                len: 0,
+                ioc: true,
+            },
+        ];
+        assert_eq!(
+            validate_bdl(0x1000, &zero_len, 2048),
+            Err(HdaError::ZeroBdlLength)
+        );
+        // Address arithmetic wraparound is rejected.
+        let wrap = [
+            valid[0],
+            BdlEntry {
+                addr: u64::MAX - 10,
+                len: 64,
+                ioc: true,
+            },
+        ];
+        assert_eq!(
+            validate_bdl(0x1000, &wrap, 2112),
+            Err(HdaError::InvalidBdlAddress)
+        );
+        // CBL mismatch is rejected.
+        assert_eq!(
+            validate_bdl(0x1000, &valid, 8192),
+            Err(HdaError::BdlLengthMismatch)
+        );
+        assert_eq!(validate_bdl(0x1000, &valid, 4096), Ok((1, 4096)));
+
+        // Round-trip all supported rates, bit depths, and boundary channel counts.
+        let rates = [
+            8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+        ];
+        for rate in rates {
+            for bits in [8u8, 16, 20, 24, 32] {
+                for ch in [1u8, 2, 8, 16] {
+                    let fmt = StreamFormat {
+                        sample_rate_hz: rate,
+                        bits,
+                        channels: ch,
+                    };
+                    let raw = fmt.encode().unwrap();
+                    assert_eq!(StreamFormat::decode(raw), Ok(fmt));
+                }
+            }
+        }
+        assert_eq!(
+            StreamFormat::decode(0x3000),
+            Err(HdaError::InvalidStreamFormat)
+        ); // mult=7
+        assert_eq!(
+            StreamFormat::decode(0x0050),
+            Err(HdaError::InvalidStreamFormat)
+        ); // bits=5
+        assert_eq!(
+            StreamFormat {
+                sample_rate_hz: 48_000,
+                bits: 16,
+                channels: 0,
+            }
+            .encode(),
+            Err(HdaError::InvalidStreamFormat)
+        );
+        assert_eq!(
+            StreamFormat {
+                sample_rate_hz: 48_000,
+                bits: 16,
+                channels: 17,
+            }
+            .encode(),
+            Err(HdaError::InvalidStreamFormat)
+        );
+    }
 }

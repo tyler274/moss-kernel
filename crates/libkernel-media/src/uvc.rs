@@ -915,4 +915,59 @@ mod tests {
         assert!(cam.supports_mjpeg);
         assert!(cam.quirks.contains(UvcQuirks::PROBE_DEF));
     }
+
+    #[test]
+    fn frame_assembler_handles_overflow_and_fid_toggle_boundaries() {
+        let mut asm = UvcFrameAssembler::new(64);
+        let base = UvcPayloadHeader {
+            header_len: 2,
+            flags: UVC_STREAM_EOH,
+            fid: false,
+            eof: false,
+            err: false,
+            sti: false,
+            pts: Some(100),
+            scr: None,
+        };
+        assert_eq!(
+            asm.ingest_header(&base, 32),
+            AssemblyEvent::InProgress { bytes: 32 }
+        );
+        // Overflow on usize::MAX must drop cleanly without panicking.
+        assert_eq!(
+            asm.ingest_header(&base, usize::MAX),
+            AssemblyEvent::FrameDropped { total_drops: 1 }
+        );
+        // Start a frame then close it via FID toggle without EOF.
+        assert_eq!(
+            asm.ingest_header(&base, 20),
+            AssemblyEvent::InProgress { bytes: 20 }
+        );
+        let mut toggled = base;
+        toggled.fid = true;
+        toggled.pts = Some(200);
+        assert_eq!(
+            asm.ingest_header(&toggled, 10),
+            AssemblyEvent::FrameComplete {
+                sequence: 0,
+                bytes: 20,
+                pts: Some(100),
+            }
+        );
+        // Empty EOF frame must be dropped.
+        let mut empty_eof = toggled;
+        empty_eof.fid = false;
+        empty_eof.eof = true;
+        assert_eq!(
+            asm.ingest_header(&empty_eof, 0),
+            AssemblyEvent::FrameDropped { total_drops: 2 }
+        );
+        assert_eq!(asm.completed_frames(), 2);
+        assert_eq!(asm.dropped_frames(), 2);
+        asm.reset();
+        assert_eq!(
+            asm.ingest_header(&base, 64),
+            AssemblyEvent::InProgress { bytes: 64 }
+        );
+    }
 }

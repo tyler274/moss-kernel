@@ -1139,6 +1139,7 @@ dependencies = [
  "libkernel-fs-overlay",
  "libkernel-fs-sys",
  "libkernel-iommu",
+ "libkernel-media",
  "libkernel-ntsync",
  "libkernel-nvme",
  "libkernel-nvme-core",

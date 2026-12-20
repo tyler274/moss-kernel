@@ -122,6 +122,7 @@ libkernel-fs-cgroup = { workspace = true }
 libkernel-fs-dev = { workspace = true }
 libkernel-fs-overlay = { workspace = true }
 libkernel-fs-sys = { workspace = true }
+libkernel-media = { path = "crates/libkernel-media" }
 libkernel-perf = { path = "crates/libkernel-perf" }
 libkernel-ntsync = { path = "crates/libkernel-ntsync" }
 libkernel-nvme-core = { workspace = true }

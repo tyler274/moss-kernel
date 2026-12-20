@@ -14,7 +14,9 @@ use crate::uac::{
     UacParseContext, VolumeRange, decode_uac1_cur_rate, encode_uac1_cur_rate,
     parse_next_descriptor, parse_uac2_sample_rate_ranges, step_feedback_frames,
 };
-use crate::uvc::parse_payload_header;
+use crate::uvc::{
+    AssemblyEvent, UVC_STREAM_EOH, UvcFrameAssembler, UvcPayloadHeader, parse_payload_header,
+};
 
 #[kani::proof]
 fn uac_descriptor_parser_never_panics_and_advances() {
@@ -260,6 +262,51 @@ fn loopback_slot_conservation() {
         }
         let st = q.stats();
         assert!(st.free_count + st.producer_count + st.ready_count + st.consumer_count == 3);
+        i += 1;
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn uvc_frame_assembler_never_panics_and_bounds() {
+    let max_bytes = kani::any::<u16>() as usize;
+    let mut asm = UvcFrameAssembler::new(max_bytes);
+    let mut expected_done: u64 = 0;
+    let mut expected_drop: u64 = 0;
+    let steps = (kani::any::<u8>() as usize) % 3;
+    let mut i = 0;
+    while i < steps {
+        let hdr = UvcPayloadHeader {
+            header_len: 2,
+            flags: UVC_STREAM_EOH,
+            fid: kani::any::<bool>(),
+            eof: kani::any::<bool>(),
+            err: kani::any::<bool>(),
+            sti: kani::any::<bool>(),
+            pts: if kani::any::<bool>() {
+                Some(kani::any::<u32>())
+            } else {
+                None
+            },
+            scr: None,
+        };
+        let payload_len = kani::any::<usize>();
+        let ev = asm.ingest_header(&hdr, payload_len);
+        match ev {
+            AssemblyEvent::InProgress { bytes } => {
+                assert!(bytes <= max_bytes);
+            }
+            AssemblyEvent::FrameComplete { bytes, .. } => {
+                assert!(bytes > 0 && bytes <= max_bytes);
+                expected_done += 1;
+            }
+            AssemblyEvent::FrameDropped { total_drops } => {
+                expected_drop += 1;
+                assert!(total_drops == asm.dropped_frames());
+            }
+        }
+        assert!(asm.completed_frames() >= expected_done);
+        assert!(asm.dropped_frames() >= expected_drop);
         i += 1;
     }
 }

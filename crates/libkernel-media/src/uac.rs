@@ -1609,4 +1609,69 @@ mod tests {
         assert!(profile_supports_rate(mic, 16_000));
         assert!(lookup_cyrene_usb_audio(0xdead, 0xbeef).is_none());
     }
+
+    #[test]
+    fn volume_ranges_feedback_and_mute_boundaries() {
+        let mut out = [VolumeRange {
+            min_q8_8: 0,
+            max_q8_8: 0,
+            res_q8_8: 0,
+        }; 1];
+        // Truncated count header.
+        assert_eq!(
+            parse_uac2_volume_ranges(&[0x01], &mut out),
+            Err(UacError::Truncated)
+        );
+        // Count exceeds buffer length.
+        assert_eq!(
+            parse_uac2_volume_ranges(&[0xFF, 0xFF, 0, 0, 0, 0, 0, 0], &mut out),
+            Err(UacError::Truncated)
+        );
+        // Output slice too small for 2 valid subranges.
+        let mut two = [0u8; 14];
+        two[..2].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            parse_uac2_volume_ranges(&two, &mut out),
+            Err(UacError::OutputTooSmall)
+        );
+        // Inverted min > max rejected.
+        let mut inv = [0u8; 8];
+        inv[..2].copy_from_slice(&1u16.to_le_bytes());
+        inv[2..4].copy_from_slice(&10i16.to_le_bytes());
+        inv[4..6].copy_from_slice(&(-10i16).to_le_bytes());
+        inv[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            parse_uac2_volume_ranges(&inv, &mut out),
+            Err(UacError::InvalidRangeBounds)
+        );
+        // Zero resolution with min < max rejected.
+        let mut zero_res = [0u8; 8];
+        zero_res[..2].copy_from_slice(&1u16.to_le_bytes());
+        zero_res[2..4].copy_from_slice(&(-10i16).to_le_bytes());
+        zero_res[4..6].copy_from_slice(&10i16.to_le_bytes());
+        assert_eq!(
+            parse_uac2_volume_ranges(&zero_res, &mut out),
+            Err(UacError::InvalidRangeBounds)
+        );
+
+        assert_eq!(decode_uac2_mute(&[]), Err(UacError::Truncated));
+        assert_eq!(decode_uac2_mute(&[0]), Ok(false));
+        assert_eq!(decode_uac2_mute(&[5]), Ok(true));
+
+        assert_eq!(decode_feedback_10_14(&[0xFF, 0xFF, 0xFF]), Ok(0x003F_FFFF));
+        assert_eq!(
+            nominal_feedback_q16_16(0, 8_000),
+            Err(UacError::DivideByZero)
+        );
+        assert_eq!(
+            nominal_feedback_q16_16(48_000, 0),
+            Err(UacError::DivideByZero)
+        );
+        assert_eq!(
+            nominal_feedback_q16_16(u32::MAX, 1),
+            Err(UacError::UnsupportedSampleRate)
+        );
+        assert_eq!(encode_uac1_cur_rate(0), None);
+        assert_eq!(encode_uac1_cur_rate(0x0100_0000), None);
+    }
 }
