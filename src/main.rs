@@ -874,6 +874,7 @@ pub fn kmain(args: String, ctx_frame: *mut UserCtx) {
         net::rtl8126::probe_pci_rtl8126();
         drivers::gpu::nvidia::probe_pci_nvidia();
         drivers::platform::probe_platform_sensors();
+        drivers::media::probe_all_media();
 
         // Transition all CPUs into Moss's EEVDF scheduler and launch init from the
         // attached VirtIO block rootfs (or fall back to the embedded Ring-3 smoke

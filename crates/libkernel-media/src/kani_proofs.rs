@@ -17,8 +17,9 @@ use crate::uac::{
 use crate::uapi::{
     AlsaPcmCaps, AlsaPcmHwParams, AlsaPcmState, AlsaPcmStateMachine, AlsaPcmStatus,
     AlsaPcmSwParams, SND_PCM_HW_PARAMS_SIZE, SND_PCM_STATUS_SIZE, SND_PCM_SW_PARAMS_SIZE,
-    SNDRV_PCM_FORMAT_S32_LE, V4L2_CAPABILITY_SIZE, V4L2_FORMAT_SIZE, V4l2Capability, V4l2Format,
-    validate_v4l2_format_config,
+    SNDRV_PCM_FORMAT_S32_LE, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUFFER_SIZE, V4L2_CAPABILITY_SIZE,
+    V4L2_FIELD_NONE, V4L2_FORMAT_SIZE, V4L2_MEMORY_MMAP, V4L2_REQUESTBUFFERS_SIZE, V4l2Buffer,
+    V4l2BufferRing, V4l2Capability, V4l2Format, V4l2RequestBuffers, validate_v4l2_format_config,
 };
 use crate::uvc::{
     AssemblyEvent, UVC_STREAM_EOH, UvcFrameAssembler, UvcPayloadHeader, parse_payload_header,
@@ -469,4 +470,83 @@ fn uapi_alsa_sw_params_and_status_roundtrip() {
     let st_wire = st.encode();
     assert!(st_wire.len() == SND_PCM_STATUS_SIZE);
     assert!(AlsaPcmStatus::decode(&st_wire) == Ok(st));
+}
+
+#[kani::proof]
+fn uapi_v4l2_reqbufs_and_buffer_codec_roundtrip() {
+    let rb = V4l2RequestBuffers {
+        count: kani::any(),
+        buf_type: kani::any(),
+        memory: V4L2_MEMORY_MMAP,
+        capabilities: kani::any(),
+        flags: kani::any(),
+    };
+    let rb_wire = rb.encode();
+    assert!(rb_wire.len() == V4L2_REQUESTBUFFERS_SIZE);
+    assert!(V4l2RequestBuffers::decode(&rb_wire) == Ok(rb));
+
+    let buf = V4l2Buffer {
+        index: kani::any(),
+        buf_type: kani::any(),
+        bytes_used: kani::any(),
+        flags: kani::any(),
+        field: kani::any(),
+        timestamp_sec: kani::any(),
+        timestamp_usec: kani::any(),
+        sequence: kani::any(),
+        memory: V4L2_MEMORY_MMAP,
+        offset_or_userptr: kani::any(),
+        length: kani::any(),
+    };
+    let buf_wire = buf.encode();
+    assert!(buf_wire.len() == V4L2_BUFFER_SIZE);
+    assert!(V4l2Buffer::decode(&buf_wire) == Ok(buf));
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn uapi_v4l2_buffer_ring_conservation() {
+    let max_bytes: u32 = 4096;
+    let mut ring: V4l2BufferRing<4> = V4l2BufferRing::new(max_bytes);
+    let req: u32 = kani::any();
+    let granted = ring.reqbufs(req, V4L2_MEMORY_MMAP).unwrap();
+    assert!(granted as usize == ring.requested_count());
+    assert!(granted <= 4);
+
+    let mut i = 0;
+    while i < 4 {
+        match kani::any::<u8>() % 3 {
+            0 => {
+                let b = V4l2Buffer {
+                    index: kani::any::<u32>() % 6,
+                    buf_type: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+                    bytes_used: kani::any(),
+                    flags: kani::any(),
+                    field: V4L2_FIELD_NONE,
+                    timestamp_sec: kani::any(),
+                    timestamp_usec: kani::any(),
+                    sequence: 0,
+                    memory: V4L2_MEMORY_MMAP,
+                    offset_or_userptr: 0,
+                    length: max_bytes,
+                };
+                if let Ok(q) = ring.qbuf(&b) {
+                    assert!(q.bytes_used <= max_bytes);
+                    assert!((q.index as usize) < ring.requested_count());
+                }
+            }
+            1 => {
+                if let Ok(dq) = ring.dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+                    assert!(dq.bytes_used <= max_bytes);
+                    assert!((dq.index as usize) < ring.requested_count());
+                }
+            }
+            _ => {
+                let _ = ring.stream_off();
+                assert!(ring.queued_count() == 0);
+            }
+        }
+        assert!(ring.queued_count() <= ring.requested_count());
+        i += 1;
+    }
 }

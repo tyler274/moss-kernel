@@ -67,6 +67,10 @@ pub const SNDRV_PCM_FORMAT_S32_LE: u32 = 10;
 pub const V4L2_CAPABILITY_SIZE: usize = 104;
 /// Exact byte size of `struct v4l2_format` on 64-bit Linux.
 pub const V4L2_FORMAT_SIZE: usize = 208;
+/// Exact byte size of `struct v4l2_requestbuffers` on 64-bit Linux.
+pub const V4L2_REQUESTBUFFERS_SIZE: usize = 20;
+/// Exact byte size of `struct v4l2_buffer` on 64-bit Linux.
+pub const V4L2_BUFFER_SIZE: usize = 88;
 
 /// `VIDIOC_QUERYCAP` (`_IOR('V', 0, struct v4l2_capability)`).
 pub const VIDIOC_QUERYCAP: u32 = 0x8068_5600;
@@ -74,10 +78,30 @@ pub const VIDIOC_QUERYCAP: u32 = 0x8068_5600;
 pub const VIDIOC_G_FMT: u32 = 0xc0d0_5604;
 /// `VIDIOC_S_FMT` (`_IOWR('V', 5, struct v4l2_format)`).
 pub const VIDIOC_S_FMT: u32 = 0xc0d0_5605;
+/// `VIDIOC_REQBUFS` (`_IOWR('V', 8, struct v4l2_requestbuffers)`).
+pub const VIDIOC_REQBUFS: u32 = 0xc014_5608;
+/// `VIDIOC_QBUF` (`_IOWR('V', 15, struct v4l2_buffer)`).
+pub const VIDIOC_QBUF: u32 = 0xc058_560f;
+/// `VIDIOC_DQBUF` (`_IOWR('V', 17, struct v4l2_buffer)`).
+pub const VIDIOC_DQBUF: u32 = 0xc058_5611;
 /// `VIDIOC_STREAMON` (`_IOW('V', 18, int)`).
 pub const VIDIOC_STREAMON: u32 = 0x4004_5612;
 /// `VIDIOC_STREAMOFF` (`_IOW('V', 19, int)`).
 pub const VIDIOC_STREAMOFF: u32 = 0x4004_5613;
+
+/// `V4L2_MEMORY_MMAP`.
+pub const V4L2_MEMORY_MMAP: u32 = 1;
+/// `V4L2_MEMORY_USERPTR`.
+pub const V4L2_MEMORY_USERPTR: u32 = 2;
+
+/// `V4L2_BUF_FLAG_MAPPED`.
+pub const V4L2_BUF_FLAG_MAPPED: u32 = 0x0000_0001;
+/// `V4L2_BUF_FLAG_QUEUED`.
+pub const V4L2_BUF_FLAG_QUEUED: u32 = 0x0000_0002;
+/// `V4L2_BUF_FLAG_DONE`.
+pub const V4L2_BUF_FLAG_DONE: u32 = 0x0000_0004;
+/// `V4L2_BUF_FLAG_KEYFRAME`.
+pub const V4L2_BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
 
 /// `V4L2_BUF_TYPE_VIDEO_CAPTURE`.
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
@@ -948,6 +972,345 @@ pub const fn validate_v4l2_format_config(cfg: V4l2FormatConfig) -> bool {
     canonical.bytes_per_line == cfg.bytes_per_line && canonical.size_image == cfg.size_image
 }
 
+/// Decoded Linux `struct v4l2_requestbuffers` (20 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V4l2RequestBuffers {
+    /// Number of requested/allocated buffers (`0` frees buffers).
+    pub count: u32,
+    /// Buffer type (`V4L2_BUF_TYPE_VIDEO_CAPTURE` or `VIDEO_OUTPUT`).
+    pub buf_type: u32,
+    /// Memory model (`V4L2_MEMORY_MMAP` or `V4L2_MEMORY_USERPTR`).
+    pub memory: u32,
+    /// Capability bitmask reported back to userspace.
+    pub capabilities: u32,
+    /// Flags bitmask.
+    pub flags: u8,
+}
+
+impl V4l2RequestBuffers {
+    /// Encodes into the 20-byte Linux `struct v4l2_requestbuffers` wire layout.
+    pub fn encode(&self) -> [u8; V4L2_REQUESTBUFFERS_SIZE] {
+        let mut out = [0u8; V4L2_REQUESTBUFFERS_SIZE];
+        write_u32_le(&mut out, 0, self.count);
+        write_u32_le(&mut out, 4, self.buf_type);
+        write_u32_le(&mut out, 8, self.memory);
+        write_u32_le(&mut out, 12, self.capabilities);
+        out[16] = self.flags;
+        out
+    }
+
+    /// Decodes from a 20-byte Linux `struct v4l2_requestbuffers` image.
+    pub fn decode(buf: &[u8]) -> Result<Self, MediaUapiError> {
+        if buf.len() < V4L2_REQUESTBUFFERS_SIZE {
+            return Err(MediaUapiError::Truncated);
+        }
+        let memory = read_u32_le(buf, 8);
+        if memory != V4L2_MEMORY_MMAP && memory != V4L2_MEMORY_USERPTR {
+            return Err(MediaUapiError::InvalidArgument);
+        }
+        Ok(Self {
+            count: read_u32_le(buf, 0),
+            buf_type: read_u32_le(buf, 4),
+            memory,
+            capabilities: read_u32_le(buf, 12),
+            flags: buf[16],
+        })
+    }
+}
+
+/// Decoded subset of Linux `struct v4l2_buffer` (88 bytes on 64-bit Linux).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V4l2Buffer {
+    /// Buffer slot index (`0..requested_count`).
+    pub index: u32,
+    /// Buffer type (`V4L2_BUF_TYPE_VIDEO_CAPTURE` or `VIDEO_OUTPUT`).
+    pub buf_type: u32,
+    /// Valid bytes in the buffer (`<= length`).
+    pub bytes_used: u32,
+    /// `V4L2_BUF_FLAG_*` bitmask.
+    pub flags: u32,
+    /// Scan order (`V4L2_FIELD_NONE`).
+    pub field: u32,
+    /// Timestamp seconds (`timeval.tv_sec`).
+    pub timestamp_sec: i64,
+    /// Timestamp microseconds (`timeval.tv_usec`, `0..1_000_000`).
+    pub timestamp_usec: i64,
+    /// Monotonic frame sequence number.
+    pub sequence: u32,
+    /// Memory model (`V4L2_MEMORY_MMAP` or `V4L2_MEMORY_USERPTR`).
+    pub memory: u32,
+    /// `m.offset` (for MMAP) or `m.userptr` (for USERPTR).
+    pub offset_or_userptr: u64,
+    /// Total buffer byte length.
+    pub length: u32,
+}
+
+impl V4l2Buffer {
+    /// Encodes into the 88-byte Linux `struct v4l2_buffer` wire layout.
+    pub fn encode(&self) -> [u8; V4L2_BUFFER_SIZE] {
+        let mut out = [0u8; V4L2_BUFFER_SIZE];
+        write_u32_le(&mut out, 0, self.index);
+        write_u32_le(&mut out, 4, self.buf_type);
+        write_u32_le(&mut out, 8, self.bytes_used);
+        write_u32_le(&mut out, 12, self.flags);
+        write_u32_le(&mut out, 16, self.field);
+        write_u64_le(&mut out, 24, self.timestamp_sec as u64);
+        write_u64_le(&mut out, 32, self.timestamp_usec as u64);
+        write_u32_le(&mut out, 56, self.sequence);
+        write_u32_le(&mut out, 60, self.memory);
+        write_u64_le(&mut out, 64, self.offset_or_userptr);
+        write_u32_le(&mut out, 72, self.length);
+        out
+    }
+
+    /// Decodes from an 88-byte Linux `struct v4l2_buffer` wire image.
+    pub fn decode(buf: &[u8]) -> Result<Self, MediaUapiError> {
+        if buf.len() < V4L2_BUFFER_SIZE {
+            return Err(MediaUapiError::Truncated);
+        }
+        let memory = read_u32_le(buf, 60);
+        if memory != V4L2_MEMORY_MMAP && memory != V4L2_MEMORY_USERPTR {
+            return Err(MediaUapiError::InvalidArgument);
+        }
+        Ok(Self {
+            index: read_u32_le(buf, 0),
+            buf_type: read_u32_le(buf, 4),
+            bytes_used: read_u32_le(buf, 8),
+            flags: read_u32_le(buf, 12),
+            field: read_u32_le(buf, 16),
+            timestamp_sec: read_u64_le(buf, 24) as i64,
+            timestamp_usec: read_u64_le(buf, 32) as i64,
+            sequence: read_u32_le(buf, 56),
+            memory,
+            offset_or_userptr: read_u64_le(buf, 64),
+            length: read_u32_le(buf, 72),
+        })
+    }
+}
+
+/// Slot metadata retained inside [`V4l2BufferRing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingSlotMeta {
+    queued: bool,
+    bytes_used: u32,
+    timestamp_sec: i64,
+    timestamp_usec: i64,
+    sequence: u32,
+    keyframe: bool,
+}
+
+impl RingSlotMeta {
+    const EMPTY: Self = Self {
+        queued: false,
+        bytes_used: 0,
+        timestamp_sec: 0,
+        timestamp_usec: 0,
+        sequence: 0,
+        keyframe: false,
+    };
+}
+
+/// Pure-safe `VIDIOC_{REQBUFS,QBUF,DQBUF}` buffer-queue state machine.
+///
+/// Tracks `requested_count <= SLOTS` buffers, strict FIFO ordering, double-queue
+/// rejection, payload length bounds (`<= max_buffer_bytes`), and zero-leak
+/// reclamation on `stream_off()` or `REQBUFS(count = 0)`.
+#[derive(Clone, Debug)]
+pub struct V4l2BufferRing<const SLOTS: usize> {
+    requested_count: usize,
+    memory: u32,
+    max_buffer_bytes: u32,
+    slots: [RingSlotMeta; SLOTS],
+    fifo: [usize; SLOTS],
+    head: usize,
+    tail: usize,
+    queued_count: usize,
+    next_sequence: u32,
+}
+
+impl<const SLOTS: usize> V4l2BufferRing<SLOTS> {
+    /// Creates an unallocated `V4l2BufferRing` with `SLOTS >= 1`.
+    pub const fn new(max_buffer_bytes: u32) -> Self {
+        const {
+            assert!(SLOTS >= 1, "V4l2BufferRing requires at least 1 slot");
+        }
+        Self {
+            requested_count: 0,
+            memory: V4L2_MEMORY_MMAP,
+            max_buffer_bytes,
+            slots: [RingSlotMeta::EMPTY; SLOTS],
+            fifo: [0; SLOTS],
+            head: 0,
+            tail: 0,
+            queued_count: 0,
+            next_sequence: 0,
+        }
+    }
+
+    /// Number of buffers allocated via the most recent `REQBUFS`.
+    pub const fn requested_count(&self) -> usize {
+        self.requested_count
+    }
+
+    /// Number of buffers currently queued in the FIFO.
+    pub const fn queued_count(&self) -> usize {
+        self.queued_count
+    }
+
+    /// Configured maximum buffer byte length (`sizeimage`).
+    pub const fn max_buffer_bytes(&self) -> u32 {
+        self.max_buffer_bytes
+    }
+
+    /// Updates `max_buffer_bytes` (only when no buffers are queued).
+    pub fn set_max_buffer_bytes(&mut self, bytes: u32) -> Result<(), MediaUapiError> {
+        if self.queued_count > 0 {
+            return Err(MediaUapiError::Busy);
+        }
+        self.max_buffer_bytes = bytes;
+        Ok(())
+    }
+
+    /// Handles `VIDIOC_REQBUFS`.
+    ///
+    /// Rejects reallocation while buffers are queued (`Busy`), validates `memory`,
+    /// clamps positive `count` into `1..=SLOTS`, and clears all state when
+    /// `count == 0`.
+    pub fn reqbufs(&mut self, count: u32, memory: u32) -> Result<u32, MediaUapiError> {
+        if memory != V4L2_MEMORY_MMAP && memory != V4L2_MEMORY_USERPTR {
+            return Err(MediaUapiError::InvalidArgument);
+        }
+        if self.queued_count > 0 {
+            return Err(MediaUapiError::Busy);
+        }
+        self.slots = [RingSlotMeta::EMPTY; SLOTS];
+        self.head = 0;
+        self.tail = 0;
+        self.queued_count = 0;
+        self.next_sequence = 0;
+        self.memory = memory;
+        if count == 0 {
+            self.requested_count = 0;
+            return Ok(0);
+        }
+        let granted = (count as usize).min(SLOTS);
+        self.requested_count = granted;
+        Ok(granted as u32)
+    }
+
+    /// Handles `VIDIOC_QBUF`: validates `buf`, marks slot `index` queued, and
+    /// appends it to the FIFO.
+    pub fn qbuf(&mut self, buf: &V4l2Buffer) -> Result<V4l2Buffer, MediaUapiError> {
+        if self.requested_count == 0 {
+            return Err(MediaUapiError::BadState);
+        }
+        if buf.memory != self.memory {
+            return Err(MediaUapiError::InvalidArgument);
+        }
+        let idx = buf.index as usize;
+        if idx >= self.requested_count {
+            return Err(MediaUapiError::InvalidArgument);
+        }
+        if self.slots[idx].queued {
+            return Err(MediaUapiError::InvalidArgument);
+        }
+        if buf.bytes_used > self.max_buffer_bytes {
+            return Err(MediaUapiError::InvalidArgument);
+        }
+        if self.queued_count >= self.requested_count {
+            return Err(MediaUapiError::Busy);
+        }
+        let seq = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let keyframe = (buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0;
+        self.slots[idx] = RingSlotMeta {
+            queued: true,
+            bytes_used: buf.bytes_used,
+            timestamp_sec: buf.timestamp_sec,
+            timestamp_usec: buf.timestamp_usec,
+            sequence: seq,
+            keyframe,
+        };
+        self.fifo[self.head] = idx;
+        self.head = (self.head + 1) % SLOTS;
+        self.queued_count += 1;
+
+        Ok(V4l2Buffer {
+            index: buf.index,
+            buf_type: buf.buf_type,
+            bytes_used: buf.bytes_used,
+            flags: V4L2_BUF_FLAG_MAPPED
+                | V4L2_BUF_FLAG_QUEUED
+                | if keyframe { V4L2_BUF_FLAG_KEYFRAME } else { 0 },
+            field: V4L2_FIELD_NONE,
+            timestamp_sec: buf.timestamp_sec,
+            timestamp_usec: buf.timestamp_usec,
+            sequence: seq,
+            memory: self.memory,
+            offset_or_userptr: if self.memory == V4L2_MEMORY_MMAP {
+                (idx as u64).saturating_mul(self.max_buffer_bytes as u64)
+            } else {
+                buf.offset_or_userptr
+            },
+            length: self.max_buffer_bytes,
+        })
+    }
+
+    /// Handles `VIDIOC_DQBUF`: pops the oldest queued buffer or returns
+    /// [`MediaUapiError::Busy`] when the queue is empty (`EAGAIN`).
+    pub fn dqbuf(&mut self, buf_type: u32) -> Result<V4l2Buffer, MediaUapiError> {
+        if self.requested_count == 0 {
+            return Err(MediaUapiError::BadState);
+        }
+        if self.queued_count == 0 {
+            return Err(MediaUapiError::Busy);
+        }
+        let idx = self.fifo[self.tail];
+        self.tail = (self.tail + 1) % SLOTS;
+        self.queued_count -= 1;
+        let meta = self.slots[idx];
+        self.slots[idx] = RingSlotMeta::EMPTY;
+
+        Ok(V4l2Buffer {
+            index: idx as u32,
+            buf_type,
+            bytes_used: meta.bytes_used,
+            flags: V4L2_BUF_FLAG_MAPPED
+                | V4L2_BUF_FLAG_DONE
+                | if meta.keyframe {
+                    V4L2_BUF_FLAG_KEYFRAME
+                } else {
+                    0
+                },
+            field: V4L2_FIELD_NONE,
+            timestamp_sec: meta.timestamp_sec,
+            timestamp_usec: meta.timestamp_usec,
+            sequence: meta.sequence,
+            memory: self.memory,
+            offset_or_userptr: if self.memory == V4L2_MEMORY_MMAP {
+                (idx as u64).saturating_mul(self.max_buffer_bytes as u64)
+            } else {
+                0
+            },
+            length: self.max_buffer_bytes,
+        })
+    }
+
+    /// Reclaims all queued buffers (`VIDIOC_STREAMOFF`). Returns count reclaimed.
+    pub fn stream_off(&mut self) -> usize {
+        let reclaimed = self.queued_count;
+        let mut i = 0;
+        while i < SLOTS {
+            self.slots[i] = RingSlotMeta::EMPTY;
+            i += 1;
+        }
+        self.head = 0;
+        self.tail = 0;
+        self.queued_count = 0;
+        reclaimed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1108,5 +1471,85 @@ mod tests {
             validate_v4l2_stream_type(V4L2_BUF_TYPE_VIDEO_CAPTURE, true, false),
             Ok(())
         );
+    }
+
+    #[test]
+    fn v4l2_reqbufs_qbuf_dqbuf_codec_and_ring() {
+        let rb = V4l2RequestBuffers {
+            count: 3,
+            buf_type: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            memory: V4L2_MEMORY_MMAP,
+            capabilities: 0,
+            flags: 0,
+        };
+        let rb_wire = rb.encode();
+        assert_eq!(rb_wire.len(), V4L2_REQUESTBUFFERS_SIZE);
+        assert_eq!(V4l2RequestBuffers::decode(&rb_wire), Ok(rb));
+        assert_eq!(
+            V4l2RequestBuffers::decode(&rb_wire[..8]),
+            Err(MediaUapiError::Truncated)
+        );
+        let mut bad_mem = rb_wire;
+        write_u32_le(&mut bad_mem, 8, 99);
+        assert_eq!(
+            V4l2RequestBuffers::decode(&bad_mem),
+            Err(MediaUapiError::InvalidArgument)
+        );
+
+        let mut ring: V4l2BufferRing<4> = V4l2BufferRing::new(4096);
+        assert_eq!(
+            ring.dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE),
+            Err(MediaUapiError::BadState)
+        );
+        assert_eq!(ring.reqbufs(8, V4L2_MEMORY_MMAP), Ok(4)); // clamped to SLOTS
+        assert_eq!(ring.requested_count(), 4);
+
+        let q0 = V4l2Buffer {
+            index: 0,
+            buf_type: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            bytes_used: 1024,
+            flags: V4L2_BUF_FLAG_KEYFRAME,
+            field: V4L2_FIELD_NONE,
+            timestamp_sec: 12,
+            timestamp_usec: 345_678,
+            sequence: 0,
+            memory: V4L2_MEMORY_MMAP,
+            offset_or_userptr: 0,
+            length: 4096,
+        };
+        let q0_wire = q0.encode();
+        assert_eq!(q0_wire.len(), V4L2_BUFFER_SIZE);
+        assert_eq!(V4l2Buffer::decode(&q0_wire), Ok(q0));
+
+        let queued = ring.qbuf(&q0).unwrap();
+        assert_eq!(queued.flags & V4L2_BUF_FLAG_QUEUED, V4L2_BUF_FLAG_QUEUED);
+        assert_eq!(queued.flags & V4L2_BUF_FLAG_MAPPED, V4L2_BUF_FLAG_MAPPED);
+        assert_eq!(queued.sequence, 0);
+        // Double-queue same slot rejected.
+        assert_eq!(ring.qbuf(&q0), Err(MediaUapiError::InvalidArgument));
+        // Oversized payload rejected.
+        let mut big = q0;
+        big.index = 1;
+        big.bytes_used = 4097;
+        assert_eq!(ring.qbuf(&big), Err(MediaUapiError::InvalidArgument));
+        // Realloc while queued rejected.
+        assert_eq!(ring.reqbufs(0, V4L2_MEMORY_MMAP), Err(MediaUapiError::Busy));
+
+        let dq = ring.dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE).unwrap();
+        assert_eq!(dq.index, 0);
+        assert_eq!(dq.bytes_used, 1024);
+        assert_eq!(dq.timestamp_sec, 12);
+        assert_eq!(dq.timestamp_usec, 345_678);
+        assert_eq!(dq.flags & V4L2_BUF_FLAG_DONE, V4L2_BUF_FLAG_DONE);
+        assert_eq!(dq.flags & V4L2_BUF_FLAG_KEYFRAME, V4L2_BUF_FLAG_KEYFRAME);
+        assert_eq!(
+            ring.dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE),
+            Err(MediaUapiError::Busy)
+        );
+
+        let _ = ring.qbuf(&q0).unwrap();
+        assert_eq!(ring.stream_off(), 1);
+        assert_eq!(ring.queued_count(), 0);
+        assert_eq!(ring.reqbufs(0, V4L2_MEMORY_MMAP), Ok(0));
     }
 }

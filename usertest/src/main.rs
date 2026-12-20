@@ -22,6 +22,7 @@ mod futex2;
 mod inotify;
 mod kvm;
 mod landlock;
+mod media;
 mod memfd_secret;
 mod memguard;
 mod mseal;

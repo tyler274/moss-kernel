@@ -211,7 +211,20 @@ impl SerializedPcmRing {
         self.ring.stats()
     }
 
-    fn reset_pointers(&self) {
+    fn drain_and_reset(&self) {
+        // Consistent lock ordering (`producer_lock` before `consumer_lock`)
+        // prevents concurrent writers from refilling the ring while draining.
+        let _prod = self.producer_lock.lock_save_irq();
+        let _cons = self.consumer_lock.lock_save_irq();
+        let mut scratch = [0u32; 256];
+        let mut drained = 0usize;
+        while drained < PCM_RING_FRAMES && !self.ring.is_empty() {
+            let (taken, _silence) = self.ring.read_frames(&mut scratch);
+            if taken == 0 {
+                break;
+            }
+            drained = drained.saturating_add(taken);
+        }
         self.appl_ptr.store(0, Ordering::Release);
         self.hw_ptr.store(0, Ordering::Release);
         self.avail_max.store(0, Ordering::Release);
@@ -582,7 +595,7 @@ impl FileOps for SndPcmFileOps {
                     .lock_save_irq()
                     .hw_free()
                     .map_err(map_uapi_err)?;
-                self.ring.reset_pointers();
+                self.ring.drain_and_reset();
                 Ok(0)
             }
             SNDRV_PCM_IOCTL_SW_PARAMS => {
@@ -623,7 +636,7 @@ impl FileOps for SndPcmFileOps {
                     .lock_save_irq()
                     .prepare()
                     .map_err(map_uapi_err)?;
-                self.ring.reset_pointers();
+                self.ring.drain_and_reset();
                 Ok(0)
             }
             SNDRV_PCM_IOCTL_RESET => {
@@ -632,7 +645,7 @@ impl FileOps for SndPcmFileOps {
                     .lock_save_irq()
                     .reset()
                     .map_err(map_uapi_err)?;
-                self.ring.reset_pointers();
+                self.ring.drain_and_reset();
                 Ok(0)
             }
             SNDRV_PCM_IOCTL_START => {
@@ -649,7 +662,7 @@ impl FileOps for SndPcmFileOps {
                     .lock_save_irq()
                     .drop_stream()
                     .map_err(map_uapi_err)?;
-                self.ring.reset_pointers();
+                self.ring.drain_and_reset();
                 Ok(0)
             }
             SNDRV_PCM_IOCTL_DRAIN => {

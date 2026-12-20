@@ -21,11 +21,13 @@ use libkernel::{
 use libkernel_media::{
     AssemblyEvent, LoopbackError, LoopbackStats, MediaUapiError, OverflowPolicy, UsbId,
     UvcCameraProfile, UvcFrameAssembler, UvcProbeCommit, UvcQuirks, UvcVsDescriptor,
-    V4L2_CAP_READWRITE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4L2_CAP_VIDEO_OUTPUT,
-    V4L2_FIELD_NONE, V4L2_FORMAT_SIZE, V4l2Capability, V4l2Format, V4l2FormatConfig, V4l2FrameMeta,
-    V4l2LoopbackQueue, V4l2PixelFormat, VIDIOC_G_FMT, VIDIOC_QUERYCAP, VIDIOC_S_FMT,
-    VIDIOC_STREAMOFF, VIDIOC_STREAMON, lookup_cyrene_uvc, parse_payload_header,
-    parse_vs_descriptor, validate_v4l2_format_config, validate_v4l2_stream_type,
+    V4L2_BUFFER_SIZE, V4L2_CAP_READWRITE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
+    V4L2_CAP_VIDEO_OUTPUT, V4L2_FIELD_NONE, V4L2_FORMAT_SIZE, V4L2_REQUESTBUFFERS_SIZE, V4l2Buffer,
+    V4l2BufferRing, V4l2Capability, V4l2Format, V4l2FormatConfig, V4l2FrameMeta, V4l2LoopbackQueue,
+    V4l2PixelFormat, V4l2RequestBuffers, VIDIOC_DQBUF, VIDIOC_G_FMT, VIDIOC_QBUF, VIDIOC_QUERYCAP,
+    VIDIOC_REQBUFS, VIDIOC_S_FMT, VIDIOC_STREAMOFF, VIDIOC_STREAMON, lookup_cyrene_uvc,
+    parse_payload_header, parse_vs_descriptor, validate_v4l2_format_config,
+    validate_v4l2_stream_type,
 };
 use log::info;
 
@@ -104,6 +106,7 @@ pub struct LoopbackAttachment {
 
 struct UvcStreamState {
     format: V4l2FormatConfig,
+    ring: V4l2BufferRing<LOOPBACK_SLOTS>,
     streaming: bool,
 }
 
@@ -116,6 +119,7 @@ struct UvcCameraDevice {
 
 struct LoopbackStreamState {
     queue: V4l2LoopbackQueue<LOOPBACK_SLOTS>,
+    ring: V4l2BufferRing<LOOPBACK_SLOTS>,
     policy: OverflowPolicy,
     streaming: bool,
 }
@@ -358,9 +362,65 @@ impl FileOps for UvcVideoFileOps {
                     if stream.streaming {
                         return Err(KernelError::InUse);
                     }
+                    stream
+                        .ring
+                        .set_max_buffer_bytes(fmt.config.size_image)
+                        .map_err(map_uapi_err)?;
                     stream.format = fmt.config;
                 }
                 let encoded = fmt.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_REQBUFS => {
+                validate_user_buf(dst, V4L2_REQUESTBUFFERS_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_REQUESTBUFFERS_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let mut req = V4l2RequestBuffers::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(req.buf_type, true, false).map_err(map_uapi_err)?;
+                {
+                    let mut stream = self.dev.stream.lock_save_irq();
+                    if stream.streaming {
+                        return Err(KernelError::InUse);
+                    }
+                    req.count = stream
+                        .ring
+                        .reqbufs(req.count, req.memory)
+                        .map_err(map_uapi_err)?;
+                }
+                let encoded = req.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_QBUF => {
+                validate_user_buf(dst, V4L2_BUFFER_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_BUFFER_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let buf = V4l2Buffer::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(buf.buf_type, true, false).map_err(map_uapi_err)?;
+                let encoded = self
+                    .dev
+                    .stream
+                    .lock_save_irq()
+                    .ring
+                    .qbuf(&buf)
+                    .map_err(map_uapi_err)?
+                    .encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_DQBUF => {
+                validate_user_buf(dst, V4L2_BUFFER_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_BUFFER_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let buf = V4l2Buffer::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(buf.buf_type, true, false).map_err(map_uapi_err)?;
+                let dq = match self.dev.stream.lock_save_irq().ring.dqbuf(buf.buf_type) {
+                    Ok(dq) => dq,
+                    Err(MediaUapiError::Busy) => return Err(KernelError::TryAgain),
+                    Err(err) => return Err(map_uapi_err(err)),
+                };
+                let encoded = dq.encode();
                 copy_to_user_slice(&encoded, dst).await?;
                 Ok(0)
             }
@@ -373,7 +433,11 @@ impl FileOps for UvcVideoFileOps {
             VIDIOC_STREAMOFF => {
                 let buf_type = read_u32_user(dst).await?;
                 validate_v4l2_stream_type(buf_type, true, false).map_err(map_uapi_err)?;
-                self.dev.stream.lock_save_irq().streaming = false;
+                {
+                    let mut stream = self.dev.stream.lock_save_irq();
+                    stream.streaming = false;
+                    let _ = stream.ring.stream_off();
+                }
                 self.dev.assembler.lock_save_irq().reset();
                 Ok(0)
             }
@@ -453,10 +517,65 @@ impl FileOps for LoopbackFileOps {
                     if st.streaming {
                         return Err(KernelError::InUse);
                     }
+                    st.ring
+                        .set_max_buffer_bytes(fmt.config.size_image)
+                        .map_err(map_uapi_err)?;
                     let policy = st.policy;
                     st.queue = V4l2LoopbackQueue::new(fmt.config, policy);
                 }
                 let encoded = fmt.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_REQBUFS => {
+                validate_user_buf(dst, V4L2_REQUESTBUFFERS_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_REQUESTBUFFERS_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let mut req = V4l2RequestBuffers::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(req.buf_type, true, true).map_err(map_uapi_err)?;
+                {
+                    let mut st = self.dev.state.lock_save_irq();
+                    if st.streaming {
+                        return Err(KernelError::InUse);
+                    }
+                    req.count = st
+                        .ring
+                        .reqbufs(req.count, req.memory)
+                        .map_err(map_uapi_err)?;
+                }
+                let encoded = req.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_QBUF => {
+                validate_user_buf(dst, V4L2_BUFFER_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_BUFFER_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let buf = V4l2Buffer::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(buf.buf_type, true, true).map_err(map_uapi_err)?;
+                let encoded = self
+                    .dev
+                    .state
+                    .lock_save_irq()
+                    .ring
+                    .qbuf(&buf)
+                    .map_err(map_uapi_err)?
+                    .encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_DQBUF => {
+                validate_user_buf(dst, V4L2_BUFFER_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_BUFFER_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let buf = V4l2Buffer::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(buf.buf_type, true, true).map_err(map_uapi_err)?;
+                let dq = match self.dev.state.lock_save_irq().ring.dqbuf(buf.buf_type) {
+                    Ok(dq) => dq,
+                    Err(MediaUapiError::Busy) => return Err(KernelError::TryAgain),
+                    Err(err) => return Err(map_uapi_err(err)),
+                };
+                let encoded = dq.encode();
                 copy_to_user_slice(&encoded, dst).await?;
                 Ok(0)
             }
@@ -471,6 +590,7 @@ impl FileOps for LoopbackFileOps {
                 validate_v4l2_stream_type(buf_type, true, true).map_err(map_uapi_err)?;
                 let mut st = self.dev.state.lock_save_irq();
                 st.streaming = false;
+                let _ = st.ring.stream_off();
                 let _ = st.queue.stream_off();
                 Ok(0)
             }
@@ -484,6 +604,7 @@ impl FileOps for LoopbackFileOps {
         if self.dev.open_count.fetch_sub(1, Ordering::AcqRel) == 1 {
             let mut st = self.dev.state.lock_save_irq();
             st.streaming = false;
+            let _ = st.ring.stream_off();
             let _ = st.queue.stream_off();
         }
         Ok(())
@@ -620,11 +741,13 @@ pub fn attach_uvc_camera(
         },
     };
 
+    let init_fmt = default_uvc_format(supports_mjpeg, max_width, max_height);
     let dev = Arc::new(UvcCameraDevice {
         summary: summary.clone(),
         assembler: SpinLock::new(UvcFrameAssembler::new(DEFAULT_MAX_UVC_FRAME_BYTES)),
         stream: SpinLock::new(UvcStreamState {
-            format: default_uvc_format(supports_mjpeg, max_width, max_height),
+            format: init_fmt,
+            ring: V4l2BufferRing::new(init_fmt.size_image),
             streaming: false,
         }),
         _probe: None,
@@ -707,6 +830,7 @@ pub fn create_loopback_device(
         summary: summary.clone(),
         state: SpinLock::new(LoopbackStreamState {
             queue: V4l2LoopbackQueue::new(format, policy),
+            ring: V4l2BufferRing::new(format.size_image),
             policy,
             streaming: false,
         }),
