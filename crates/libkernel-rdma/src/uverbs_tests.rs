@@ -119,6 +119,8 @@ fn query_device_and_port_report_the_soft_device() {
         panic!("QUERY_PORT must reply");
     };
     assert_eq!(reply.bytes, soft.port.encode());
+    assert_eq!(reply.bytes[26], 1, "state IB_PORT_DOWN");
+    assert_eq!(reply.bytes[37], 2, "link_layer Ethernet");
     assert_eq!(query_port(&mut file, 0).unwrap_err(), UverbsError::Inval);
     assert_eq!(query_port(&mut file, 2).unwrap_err(), UverbsError::Inval);
 }

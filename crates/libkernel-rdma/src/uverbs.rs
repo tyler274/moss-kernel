@@ -278,12 +278,13 @@ impl SoftDevice {
                 max_msg_sz: MAX_LOOPBACK_MSG_LEN,
                 gid_tbl_len: 1,
                 pkey_tbl_len: 1,
-                state: PORT_ACTIVE,
+                // Keep IB_PORT_DOWN until MODIFY_QP / link activation lands (usertest M6.6b.2).
+                state: PORT_DOWN,
                 max_mtu: MTU_1024,
                 active_mtu: MTU_1024,
                 active_width: 1,
                 active_speed: 1,
-                phys_state: PHYS_STATE_LINK_UP,
+                phys_state: PHYS_STATE_DISABLED,
                 link_layer: LINK_LAYER_ETHERNET,
                 ..QueryPortResp::default()
             },
