@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod amd;
 pub mod amd_vi;
 pub mod amd_vi_domain;
 pub mod gsp_msgq;
