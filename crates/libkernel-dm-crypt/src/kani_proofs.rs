@@ -335,3 +335,135 @@ fn kani_dm_ioctl_header_roundtrip_and_bounds() {
         assert!(hdr.encode(&mut out).is_ok());
     }
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_xfs_bmdr_root_and_bmbt_block_panic_free() {
+    let fork: [u8; 36] = kani::any();
+    let logical: u64 = kani::any();
+    let max_fsblocks: u64 = kani::any();
+    if let Ok(root) = crate::xfs::XfsBmdrRoot::parse_and_verify(&fork) {
+        assert!(root.level >= 1 && u32::from(root.level) <= crate::xfs::XFS_BTREE_MAXLEVELS);
+        assert!(root.numrecs >= 1 && usize::from(root.numrecs) <= root.maxrecs);
+        if let Ok(Some(child)) = root.select_child(&fork, logical, max_fsblocks) {
+            assert!(child > 0 && child < max_fsblocks);
+        }
+    }
+
+    let sb_v4 = XfsSuperblock {
+        version: 4,
+        version_num: 4,
+        block_size: 512,
+        sector_size: 512,
+        inode_size: 512,
+        inopblock: 1,
+        dblocks: 1000,
+        rblocks: 0,
+        rextents: 0,
+        uuid: [0u8; 16],
+        meta_uuid: [0u8; 16],
+        root_ino: 128,
+        ag_blocks: 256,
+        ag_count: 4,
+        in_progress: false,
+        imax_pct: 25,
+        icount: 64,
+        ifree: 32,
+        fdblocks: 900,
+        frextents: 0,
+        features_incompat: 0,
+        features_ro_compat: 0,
+    };
+    let mut blk = [0u8; 512];
+    blk[0..4].copy_from_slice(&crate::xfs::XFS_BMAP_MAGIC.to_be_bytes());
+    blk[4] = kani::any();
+    blk[5] = kani::any();
+    blk[6] = kani::any();
+    blk[7] = kani::any();
+    let expected_lvl: u16 = kani::any();
+    if let Ok(node) =
+        crate::xfs::XfsBmbtBlock::parse_and_verify_inner(&blk, &sb_v4, 0, 128, expected_lvl, false)
+    {
+        assert!(node.level == expected_lvl);
+        assert!(usize::from(node.numrecs) <= node.maxrecs);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_xfs_block_dir_iter_panic_free() {
+    let sb_v4 = XfsSuperblock {
+        version: 4,
+        version_num: 4,
+        block_size: 512,
+        sector_size: 512,
+        inode_size: 512,
+        inopblock: 1,
+        dblocks: 1000,
+        rblocks: 0,
+        rextents: 0,
+        uuid: [0u8; 16],
+        meta_uuid: [0u8; 16],
+        root_ino: 128,
+        ag_blocks: 256,
+        ag_count: 4,
+        in_progress: false,
+        imax_pct: 25,
+        icount: 64,
+        ifree: 32,
+        fdblocks: 900,
+        frextents: 0,
+        features_incompat: 0,
+        features_ro_compat: 0,
+    };
+    let mut blk = [0u8; 512];
+    blk[0..4].copy_from_slice(&crate::xfs::XFS_DIR2_BLOCK_MAGIC.to_be_bytes());
+    // Symbolic entry bytes in a 16-byte active window (leaf_count=59 -> data_end=32):
+    // single step_once exercises unused-slot skip, active entry decode, namelen
+    // (<= 5), ftype, NUL/slash rejection, and trailing tag check without nested unwinding.
+    let entry: [u8; 16] = kani::any();
+    blk[crate::xfs::XFS_DIR2_DATA_HDR_LEN..crate::xfs::XFS_DIR2_DATA_HDR_LEN + 16]
+        .copy_from_slice(&entry);
+    blk[504..508].copy_from_slice(&59u32.to_be_bytes());
+    blk[508..512].copy_from_slice(&0u32.to_be_bytes());
+    let has_ftype: bool = kani::any();
+    if let Ok(mut iter) =
+        crate::xfs::BlockDirIter::new_inner(&blk, &sb_v4, 0, 128, has_ftype, false)
+    {
+        let _ = iter.step_once();
+    }
+}
+
+#[kani::proof]
+fn kani_xfs_block_dir_tail_bounds_panic_free() {
+    let sb_v4 = XfsSuperblock {
+        version: 4,
+        version_num: 4,
+        block_size: 512,
+        sector_size: 512,
+        inode_size: 512,
+        inopblock: 1,
+        dblocks: 1000,
+        rblocks: 0,
+        rextents: 0,
+        uuid: [0u8; 16],
+        meta_uuid: [0u8; 16],
+        root_ino: 128,
+        ag_blocks: 256,
+        ag_count: 4,
+        in_progress: false,
+        imax_pct: 25,
+        icount: 64,
+        ifree: 32,
+        fdblocks: 900,
+        frextents: 0,
+        features_incompat: 0,
+        features_ro_compat: 0,
+    };
+    let mut tail_blk = [0u8; 512];
+    tail_blk[0..4].copy_from_slice(&crate::xfs::XFS_DIR2_BLOCK_MAGIC.to_be_bytes());
+    tail_blk[504..508].copy_from_slice(&u32::to_be_bytes(kani::any()));
+    tail_blk[508..512].copy_from_slice(&u32::to_be_bytes(kani::any()));
+    let has_ftype: bool = kani::any();
+    let _ = crate::xfs::BlockDirIter::new_inner(&tail_blk, &sb_v4, 0, 128, has_ftype, false);
+}

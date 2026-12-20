@@ -12,8 +12,6 @@
 //! - `DM_TABLE_CLEAR` (zeroizes both active and inactive key schedules)
 
 #![forbid(unsafe_code)]
-// Driver control node is registered on demand from boot init (outside Track 16L scope).
-#![allow(dead_code)]
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec};
 use async_trait::async_trait;
@@ -66,11 +64,13 @@ fn map_dm_err(err: DmIoctlError) -> KernelError {
 ///
 /// Fails closed when suspended, unkeyed, or read-only, and zeroizes transient
 /// plaintext/ciphertext bounce buffers before returning.
+#[allow(dead_code)] // Constructed when mounting encrypted backing block devices.
 pub struct CryptBlockDevice<B: BlockDevice> {
     inner: B,
     session: Arc<SpinLock<DmCryptSession>>,
 }
 
+#[allow(dead_code)]
 impl<B: BlockDevice> CryptBlockDevice<B> {
     /// Wraps `inner` with the shared [`DmCryptSession`].
     pub fn new(inner: B, session: Arc<SpinLock<DmCryptSession>>) -> Self {
@@ -368,18 +368,18 @@ impl CharDriver for DmControlDriver {
 /// Registers `/dev/mapper/control` using a dynamically allocated character
 /// major number. Safe to call multiple times (idempotent).
 pub fn init_dm_control(dm: &mut DriverManager) -> Result<()> {
-    let mut state = DM_STATE.lock_save_irq();
+    let state = DM_STATE.lock_save_irq();
     if state.registered {
         return Ok(());
     }
     let major = dm._allocate_major();
-    dm.register_char_driver(major, Arc::new(DmControlDriver))?;
-    state.registered = true;
-    drop(state);
-
     let desc = CharDevDescriptor { major, minor: 0 };
     let perms = FilePermissions::from_bits_retain(0o600);
-    let _ = devfs().mknod_in_dir("mapper", "control", desc, perms);
+    drop(state);
+
+    devfs().mknod_in_dir("mapper", "control", desc, perms)?;
+    dm.register_char_driver(major, Arc::new(DmControlDriver))?;
+    DM_STATE.lock_save_irq().registered = true;
     info!("dm-crypt: registered /dev/mapper/control (major={major})");
     Ok(())
 }

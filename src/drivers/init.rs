@@ -103,6 +103,10 @@ pub unsafe fn run_initcalls() {
 
             current = current.add(1);
         }
+
+        if let Err(e) = crate::drivers::dm::init_dm_control(&mut dm) {
+            error!("dm-crypt control device failed to initialize: {e}");
+        }
     }
 }
 

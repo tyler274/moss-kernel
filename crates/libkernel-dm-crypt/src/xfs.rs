@@ -1255,6 +1255,573 @@ impl<'a> Iterator for SfDirIter<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Read-only XFS BMBT B-tree (data fork) and block-format directory parsers
+// ---------------------------------------------------------------------------
+
+/// XFS v4 long-format BMAP B-tree node/leaf magic (`b"BMAP"`).
+pub const XFS_BMAP_MAGIC: u32 = 0x424D_4150;
+
+/// XFS v5 CRC-protected long-format BMAP B-tree node/leaf magic (`b"BMA3"`).
+pub const XFS_BMAP_CRC_MAGIC: u32 = 0x424D_4133;
+
+/// Size of an inode-embedded `xfs_bmdr_block_t` root header (bytes).
+pub const XFS_BMDR_HDR_LEN: usize = 4;
+
+/// Size of a v4 long-format `xfs_btree_lblock` header (bytes).
+pub const XFS_BMBT_LBLOCK_LEN: usize = 24;
+
+/// Size of a v5 CRC-protected long-format `xfs_btree_lblock` header (bytes).
+pub const XFS_BMBT_LBLOCK_CRC_LEN: usize = 72;
+
+/// Offset of `bb_crc` inside a v5 long-format BMBT block header.
+pub const XFS_BMBT_CRC_OFFSET: usize = 0x40;
+
+/// XFS v4 single-block directory magic (`b"XD2B"`).
+pub const XFS_DIR2_BLOCK_MAGIC: u32 = 0x5844_3242;
+
+/// XFS v5 CRC-protected single-block directory magic (`b"XD3B"`).
+pub const XFS_DIR3_BLOCK_MAGIC: u32 = 0x5844_3342;
+
+/// Size of a v4 `xfs_dir2_data_hdr_t` header (bytes).
+pub const XFS_DIR2_DATA_HDR_LEN: usize = 16;
+
+/// Size of a v5 `xfs_dir3_data_hdr_t` header (bytes).
+pub const XFS_DIR3_DATA_HDR_LEN: usize = 64;
+
+/// Offset of `crc` inside a v5 `xfs_dir3_data_hdr_t` header.
+pub const XFS_DIR3_DATA_CRC_OFFSET: usize = 0x04;
+
+/// Sentinel tag identifying an unused `xfs_dir2_data_unused_t` slot.
+pub const XFS_DIR2_DATA_UNUSED_TAG: u16 = 0xFFFF;
+
+/// Size of `xfs_dir2_block_tail_t` at the end of a block-format directory.
+pub const XFS_DIR2_BLOCK_TAIL_LEN: usize = 8;
+
+/// Size of one `xfs_dir2_leaf_entry_t` record before the block directory tail.
+pub const XFS_DIR2_LEAF_ENTRY_LEN: usize = 8;
+
+/// Validated `xfs_bmdr_block_t` root header inside an `XfsInoFormat::Btree`
+/// inode data fork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XfsBmdrRoot {
+    /// B-tree root height (`1..=XFS_BTREE_MAXLEVELS`).
+    pub level: u16,
+    /// Number of active `(key, ptr)` records in the root (`1..=maxrecs`).
+    pub numrecs: u16,
+    /// Maximum number of `(key, ptr)` records fitting in the data fork.
+    pub maxrecs: usize,
+}
+
+impl XfsBmdrRoot {
+    /// Parses and validates the inode-embedded BMBT root header and checks that
+    /// its keys are strictly ascending.
+    pub fn parse_and_verify(fork: &[u8]) -> Result<Self, XfsError> {
+        if fork.len() < XFS_BMDR_HDR_LEN {
+            return Err(XfsError::BufferTooShort);
+        }
+        let level = read_be_u16(fork, 0)?;
+        let numrecs = read_be_u16(fork, 2)?;
+        let maxrecs = (fork.len() - XFS_BMDR_HDR_LEN) / 16;
+        if level == 0 || u32::from(level) > XFS_BTREE_MAXLEVELS {
+            return Err(XfsError::InvalidBtree);
+        }
+        if numrecs == 0 || usize::from(numrecs) > maxrecs {
+            return Err(XfsError::InvalidBtree);
+        }
+        verify_strictly_ascending_keys(fork, XFS_BMDR_HDR_LEN, usize::from(numrecs))?;
+        Ok(Self {
+            level,
+            numrecs,
+            maxrecs,
+        })
+    }
+
+    /// Selects the child `fsblock` pointer covering `logical_block`.
+    ///
+    /// Returns `Ok(None)` if `logical_block` lies in a sparse hole before the
+    /// first mapped key in the root.
+    pub fn select_child(
+        &self,
+        fork: &[u8],
+        logical_block: u64,
+        max_fsblocks: u64,
+    ) -> Result<Option<u64>, XfsError> {
+        select_bmbt_child_ptr(
+            fork,
+            XFS_BMDR_HDR_LEN,
+            usize::from(self.numrecs),
+            self.maxrecs,
+            logical_block,
+            max_fsblocks,
+        )
+    }
+}
+
+/// Validated view of an on-disk long-format XFS BMBT node or leaf block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XfsBmbtBlock {
+    /// Whether this block uses the v5 CRC-protected format (`BMA3`).
+    pub is_v5: bool,
+    /// Height of this block (`0` for leaf extent blocks, `> 0` for internal nodes).
+    pub level: u16,
+    /// Number of active records (`0..=maxrecs`, `>= 1` for internal nodes).
+    pub numrecs: u16,
+    /// Maximum number of records fitting in one filesystem block.
+    pub maxrecs: usize,
+    /// Byte offset where keys/extents begin (`24` on v4, `72` on v5).
+    pub hdr_len: usize,
+}
+
+impl XfsBmbtBlock {
+    /// Parses and validates an on-disk BMBT block (`sb.block_size` bytes) for
+    /// `expected_owner_ino` at `expected_fsbno` with exact height
+    /// `expected_level`.
+    pub fn parse_and_verify(
+        buf: &[u8],
+        sb: &XfsSuperblock,
+        expected_fsbno: u64,
+        expected_owner_ino: u64,
+        expected_level: u16,
+    ) -> Result<Self, XfsError> {
+        let expected_daddr = fsblock_to_daddr(sb, expected_fsbno).ok_or(XfsError::InvalidBtree)?;
+        Self::parse_and_verify_inner(
+            buf,
+            sb,
+            expected_daddr,
+            expected_owner_ino,
+            expected_level,
+            true,
+        )
+    }
+
+    pub(crate) fn parse_and_verify_inner(
+        buf: &[u8],
+        sb: &XfsSuperblock,
+        expected_daddr: u64,
+        expected_owner_ino: u64,
+        expected_level: u16,
+        verify_crc: bool,
+    ) -> Result<Self, XfsError> {
+        let blk_len = usize::try_from(sb.block_size).map_err(|_| XfsError::BoundsOverflow)?;
+        if buf.len() < blk_len {
+            return Err(XfsError::BufferTooShort);
+        }
+        let block = &buf[..blk_len];
+        let hdr_len = if sb.is_v5() {
+            XFS_BMBT_LBLOCK_CRC_LEN
+        } else {
+            XFS_BMBT_LBLOCK_LEN
+        };
+        if blk_len < hdr_len {
+            return Err(XfsError::BufferTooShort);
+        }
+        let magic = read_be_u32(block, 0x00)?;
+        let expected_magic = if sb.is_v5() {
+            XFS_BMAP_CRC_MAGIC
+        } else {
+            XFS_BMAP_MAGIC
+        };
+        if magic != expected_magic {
+            return Err(XfsError::InvalidMagic);
+        }
+
+        if sb.is_v5() {
+            if verify_crc && !xfs_verify_cksum(block, XFS_BMBT_CRC_OFFSET) {
+                return Err(XfsError::ChecksumMismatch);
+            }
+            let bb_blkno = read_be_u64(block, 0x18)?;
+            if bb_blkno != expected_daddr {
+                return Err(XfsError::InvalidBtree);
+            }
+            if block[0x28..0x38] != sb.effective_meta_uuid() {
+                return Err(XfsError::UuidMismatch);
+            }
+            let bb_owner = read_be_u64(block, 0x38)?;
+            if bb_owner != expected_owner_ino {
+                return Err(XfsError::InvalidBtree);
+            }
+        }
+
+        let level = read_be_u16(block, 0x04)?;
+        let numrecs = read_be_u16(block, 0x06)?;
+        if level != expected_level || u32::from(level) >= XFS_BTREE_MAXLEVELS {
+            return Err(XfsError::InvalidBtree);
+        }
+        let maxrecs = (blk_len - hdr_len) / XFS_BMAP_EXTENT_BYTES;
+        if usize::from(numrecs) > maxrecs {
+            return Err(XfsError::InvalidBtree);
+        }
+        if level > 0 {
+            if numrecs == 0 {
+                return Err(XfsError::InvalidBtree);
+            }
+            verify_strictly_ascending_keys(block, hdr_len, usize::from(numrecs))?;
+        }
+
+        Ok(Self {
+            is_v5: sb.is_v5(),
+            level,
+            numrecs,
+            maxrecs,
+            hdr_len,
+        })
+    }
+
+    /// Selects the child `fsblock` pointer covering `logical_block` from an
+    /// internal BMBT node (`self.level > 0`).
+    pub fn select_child(
+        &self,
+        block: &[u8],
+        logical_block: u64,
+        max_fsblocks: u64,
+    ) -> Result<Option<u64>, XfsError> {
+        if self.level == 0 {
+            return Err(XfsError::InvalidBtree);
+        }
+        select_bmbt_child_ptr(
+            block,
+            self.hdr_len,
+            usize::from(self.numrecs),
+            self.maxrecs,
+            logical_block,
+            max_fsblocks,
+        )
+    }
+
+    /// Looks up `logical_block` inside a leaf BMBT block (`self.level == 0`).
+    pub fn lookup_extent(
+        &self,
+        block: &[u8],
+        max_fsblocks: u64,
+        logical_block: u64,
+    ) -> Result<Option<(u64, bool)>, XfsError> {
+        if self.level != 0 {
+            return Err(XfsError::InvalidBtree);
+        }
+        let rec_bytes = usize::from(self.numrecs)
+            .checked_mul(XFS_BMAP_EXTENT_BYTES)
+            .ok_or(XfsError::BoundsOverflow)?;
+        let end = self
+            .hdr_len
+            .checked_add(rec_bytes)
+            .ok_or(XfsError::BoundsOverflow)?;
+        if end > block.len() {
+            return Err(XfsError::BufferTooShort);
+        }
+        lookup_extent_in_fork(
+            &block[self.hdr_len..end],
+            u32::from(self.numrecs),
+            max_fsblocks,
+            logical_block,
+        )
+    }
+}
+
+fn verify_strictly_ascending_keys(
+    buf: &[u8],
+    keys_off: usize,
+    numrecs: usize,
+) -> Result<(), XfsError> {
+    let key_bytes = numrecs.checked_mul(8).ok_or(XfsError::BoundsOverflow)?;
+    let keys_end = keys_off
+        .checked_add(key_bytes)
+        .ok_or(XfsError::BoundsOverflow)?;
+    if keys_end > buf.len() {
+        return Err(XfsError::BufferTooShort);
+    }
+    let mut prev = 0u64;
+    let mut i = 0usize;
+    while i < numrecs {
+        let key = read_be_u64(buf, keys_off + i * 8)?;
+        if i > 0 && key <= prev {
+            return Err(XfsError::InvalidBtree);
+        }
+        prev = key;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn select_bmbt_child_ptr(
+    buf: &[u8],
+    keys_off: usize,
+    numrecs: usize,
+    maxrecs: usize,
+    logical_block: u64,
+    max_fsblocks: u64,
+) -> Result<Option<u64>, XfsError> {
+    if numrecs == 0 || numrecs > maxrecs {
+        return Err(XfsError::InvalidBtree);
+    }
+    let ptrs_off = maxrecs
+        .checked_mul(8)
+        .and_then(|v| keys_off.checked_add(v))
+        .ok_or(XfsError::BoundsOverflow)?;
+    let ptrs_end = numrecs
+        .checked_mul(8)
+        .and_then(|v| ptrs_off.checked_add(v))
+        .ok_or(XfsError::BoundsOverflow)?;
+    if ptrs_end > buf.len() {
+        return Err(XfsError::BufferTooShort);
+    }
+
+    let first_key = read_be_u64(buf, keys_off)?;
+    if logical_block < first_key {
+        return Ok(None);
+    }
+    let mut chosen = 0usize;
+    let mut i = 1usize;
+    while i < numrecs {
+        let key = read_be_u64(buf, keys_off + i * 8)?;
+        if key <= logical_block {
+            chosen = i;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let child_fsbno = read_be_u64(buf, ptrs_off + chosen * 8)?;
+    if child_fsbno == 0 || child_fsbno >= max_fsblocks {
+        return Err(XfsError::InvalidBtree);
+    }
+    Ok(Some(child_fsbno))
+}
+
+/// Converts a physical XFS `fsblock` number into its 512-byte sector disk
+/// address (`daddr`) stored in v5 `bb_blkno` / `blkno` fields.
+pub fn fsblock_to_daddr(sb: &XfsSuperblock, fsbno: u64) -> Option<u64> {
+    let byte_off = fsblock_to_byte_offset(sb, fsbno)?;
+    Some(byte_off / 512)
+}
+
+/// Zero-alloc iterator over an XFS block-format directory (`XD2B` / `XD3B`).
+///
+/// Skips `0xFFFF`-tagged unused slots, checks entry record alignment and
+/// trailing block-offset tags, and rejects empty names or names containing `/`
+/// or `\0`.
+pub struct BlockDirIter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    data_end: usize,
+    leaf_count: u32,
+    leaf_stale: u32,
+    has_ftype: bool,
+    failed: bool,
+}
+
+impl<'a> BlockDirIter<'a> {
+    /// Validates the block-format directory header, optional v5 CRC32C/UUID/
+    /// owner/blkno fields, and trailing leaf count/stale footer.
+    pub fn new(
+        buf: &'a [u8],
+        sb: &XfsSuperblock,
+        expected_fsbno: u64,
+        expected_owner_ino: u64,
+        has_ftype: bool,
+    ) -> Result<Self, XfsError> {
+        let expected_daddr = fsblock_to_daddr(sb, expected_fsbno).ok_or(XfsError::InvalidBtree)?;
+        Self::new_inner(buf, sb, expected_daddr, expected_owner_ino, has_ftype, true)
+    }
+
+    pub(crate) fn new_inner(
+        buf: &'a [u8],
+        sb: &XfsSuperblock,
+        expected_daddr: u64,
+        expected_owner_ino: u64,
+        has_ftype: bool,
+        verify_crc: bool,
+    ) -> Result<Self, XfsError> {
+        let blk_len = usize::try_from(sb.block_size).map_err(|_| XfsError::BoundsOverflow)?;
+        if buf.len() < blk_len {
+            return Err(XfsError::BufferTooShort);
+        }
+        let block = &buf[..blk_len];
+        let hdr_len = if sb.is_v5() {
+            XFS_DIR3_DATA_HDR_LEN
+        } else {
+            XFS_DIR2_DATA_HDR_LEN
+        };
+        if blk_len < hdr_len + XFS_DIR2_BLOCK_TAIL_LEN {
+            return Err(XfsError::BufferTooShort);
+        }
+        let magic = read_be_u32(block, 0x00)?;
+        let expected_magic = if sb.is_v5() {
+            XFS_DIR3_BLOCK_MAGIC
+        } else {
+            XFS_DIR2_BLOCK_MAGIC
+        };
+        if magic != expected_magic {
+            return Err(XfsError::InvalidMagic);
+        }
+        if sb.is_v5() {
+            if verify_crc && !xfs_verify_cksum(block, XFS_DIR3_DATA_CRC_OFFSET) {
+                return Err(XfsError::ChecksumMismatch);
+            }
+            let blkno = read_be_u64(block, 0x08)?;
+            if blkno != expected_daddr {
+                return Err(XfsError::InvalidGeometry);
+            }
+            if block[0x18..0x28] != sb.effective_meta_uuid() {
+                return Err(XfsError::UuidMismatch);
+            }
+            let owner = read_be_u64(block, 0x28)?;
+            if owner != expected_owner_ino {
+                return Err(XfsError::InvalidGeometry);
+            }
+        }
+
+        let tail_off = blk_len - XFS_DIR2_BLOCK_TAIL_LEN;
+        let leaf_count = read_be_u32(block, tail_off)?;
+        let leaf_stale = read_be_u32(block, tail_off + 4)?;
+        if leaf_stale > leaf_count {
+            return Err(XfsError::InvalidGeometry);
+        }
+        let leaf_bytes = usize::try_from(leaf_count)
+            .ok()
+            .and_then(|c| c.checked_mul(XFS_DIR2_LEAF_ENTRY_LEN))
+            .ok_or(XfsError::BoundsOverflow)?;
+        let data_end = tail_off
+            .checked_sub(leaf_bytes)
+            .ok_or(XfsError::InvalidGeometry)?;
+        if data_end < hdr_len {
+            return Err(XfsError::InvalidGeometry);
+        }
+
+        Ok(Self {
+            bytes: block,
+            pos: hdr_len,
+            data_end,
+            leaf_count,
+            leaf_stale,
+            has_ftype,
+            failed: false,
+        })
+    }
+
+    /// Number of hash leaf entries recorded in the block tail.
+    #[must_use]
+    pub const fn leaf_count(&self) -> u32 {
+        self.leaf_count
+    }
+
+    /// Number of stale leaf entries recorded in the block tail.
+    #[must_use]
+    pub const fn leaf_stale(&self) -> u32 {
+        self.leaf_stale
+    }
+}
+
+impl<'a> BlockDirIter<'a> {
+    /// Decodes a single slot at `self.pos` without looping over consecutive
+    /// unused slots. Returns `Ok(Some(entry))` for an active entry, `Ok(None)`
+    /// after skipping an unused slot or reaching `data_end`, or `Err` on
+    /// malformed data (setting `self.failed`).
+    pub(crate) fn step_once(&mut self) -> Result<Option<XfsDirEntry<'a>>, XfsError> {
+        if self.failed || self.pos >= self.data_end {
+            return Ok(None);
+        }
+        let tag_or_hi = match read_be_u16(self.bytes, self.pos) {
+            Ok(v) => v,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        if tag_or_hi == XFS_DIR2_DATA_UNUSED_TAG {
+            let len = match read_be_u16(self.bytes, self.pos + 2) {
+                Ok(v) => usize::from(v),
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e);
+                }
+            };
+            if len < 8 || !len.is_multiple_of(8) {
+                self.failed = true;
+                return Err(XfsError::InvalidGeometry);
+            }
+            let next_pos = match self.pos.checked_add(len) {
+                Some(v) if v <= self.data_end => v,
+                _ => {
+                    self.failed = true;
+                    return Err(XfsError::InvalidGeometry);
+                }
+            };
+            self.pos = next_pos;
+            return Ok(None);
+        }
+
+        let ino = match read_be_u64(self.bytes, self.pos) {
+            Ok(v) => v,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        let namelen = match self.bytes.get(self.pos + 8) {
+            Some(&n) if n > 0 => usize::from(n),
+            _ => {
+                self.failed = true;
+                return Err(XfsError::InvalidGeometry);
+            }
+        };
+        let ftype_len = usize::from(self.has_ftype);
+        let unpadded = 8 + 1 + namelen + ftype_len + 2;
+        let rec_len = (unpadded + 7) & !7;
+        let next_pos = match self.pos.checked_add(rec_len) {
+            Some(v) if v <= self.data_end => v,
+            _ => {
+                self.failed = true;
+                return Err(XfsError::BufferTooShort);
+            }
+        };
+        let name_start = self.pos + 9;
+        let name_end = name_start + namelen;
+        let name = &self.bytes[name_start..name_end];
+        let mut i = 0usize;
+        while i < name.len() {
+            if name[i] == 0 || name[i] == b'/' {
+                self.failed = true;
+                return Err(XfsError::InvalidGeometry);
+            }
+            i += 1;
+        }
+        let ftype = if self.has_ftype {
+            self.bytes[name_end]
+        } else {
+            0
+        };
+        let trailer_tag = match read_be_u16(self.bytes, next_pos - 2) {
+            Ok(v) => v,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        if u64::from(trailer_tag) != self.pos as u64 {
+            self.failed = true;
+            return Err(XfsError::InvalidGeometry);
+        }
+        self.pos = next_pos;
+        Ok(Some(XfsDirEntry { ino, ftype, name }))
+    }
+}
+
+impl<'a> Iterator for BlockDirIter<'a> {
+    type Item = Result<XfsDirEntry<'a>, XfsError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.failed && self.pos < self.data_end {
+            match self.step_once() {
+                Ok(Some(entry)) => return Some(Ok(entry)),
+                Ok(None) => continue,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        None
+    }
+}
+
 fn read_be_u16(buf: &[u8], off: usize) -> Result<u16, XfsError> {
     let end = off.checked_add(2).ok_or(XfsError::BoundsOverflow)?;
     if end > buf.len() {
@@ -1517,5 +2084,182 @@ mod tests {
         assert_eq!(entry.ino, 131);
         assert_eq!(entry.ftype, 1);
         assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn parses_v5_bmbt_btree_root_node_and_leaf_and_rejects_corruption() {
+        let sb = XfsSuperblock::parse_and_verify(&make_v5_sb()).unwrap();
+        let owner_ino = 131u64;
+
+        // Build inode-embedded BMDR root: level=2, numrecs=2, maxrecs=2 (36-byte fork).
+        let mut fork = [0u8; XFS_BMDR_HDR_LEN + 2 * 16];
+        fork[0..2].copy_from_slice(&2u16.to_be_bytes());
+        fork[2..4].copy_from_slice(&2u16.to_be_bytes());
+        // keys: [0, 10]
+        fork[4..12].copy_from_slice(&0u64.to_be_bytes());
+        fork[12..20].copy_from_slice(&10u64.to_be_bytes());
+        // ptrs: [20, 21]
+        fork[20..28].copy_from_slice(&20u64.to_be_bytes());
+        fork[28..36].copy_from_slice(&21u64.to_be_bytes());
+
+        let root = XfsBmdrRoot::parse_and_verify(&fork).unwrap();
+        assert_eq!(root.level, 2);
+        assert_eq!(root.numrecs, 2);
+        assert_eq!(root.maxrecs, 2);
+        assert_eq!(root.select_child(&fork, 5, sb.dblocks).unwrap(), Some(20));
+        assert_eq!(root.select_child(&fork, 12, sb.dblocks).unwrap(), Some(21));
+
+        // Non-ascending keys must be rejected.
+        let mut bad_fork = fork;
+        bad_fork[12..20].copy_from_slice(&0u64.to_be_bytes());
+        assert_eq!(
+            XfsBmdrRoot::parse_and_verify(&bad_fork).unwrap_err(),
+            XfsError::InvalidBtree
+        );
+
+        // Internal node at fsbno 20 (level=1, numrecs=1 -> leaf at fsbno 22).
+        let mut node_buf = [0u8; 4096];
+        let maxrecs = (4096 - XFS_BMBT_LBLOCK_CRC_LEN) / 16;
+        node_buf[0x00..0x04].copy_from_slice(&XFS_BMAP_CRC_MAGIC.to_be_bytes());
+        node_buf[0x04..0x06].copy_from_slice(&1u16.to_be_bytes()); // level 1
+        node_buf[0x06..0x08].copy_from_slice(&1u16.to_be_bytes()); // numrecs 1
+        node_buf[0x18..0x20].copy_from_slice(&fsblock_to_daddr(&sb, 20).unwrap().to_be_bytes());
+        node_buf[0x28..0x38].copy_from_slice(&TEST_UUID);
+        node_buf[0x38..0x40].copy_from_slice(&owner_ino.to_be_bytes());
+        node_buf[XFS_BMBT_LBLOCK_CRC_LEN..XFS_BMBT_LBLOCK_CRC_LEN + 8]
+            .copy_from_slice(&0u64.to_be_bytes());
+        let ptr_off = XFS_BMBT_LBLOCK_CRC_LEN + maxrecs * 8;
+        node_buf[ptr_off..ptr_off + 8].copy_from_slice(&22u64.to_be_bytes());
+        let crc = xfs_compute_cksum(&node_buf, XFS_BMBT_CRC_OFFSET).unwrap();
+        node_buf[XFS_BMBT_CRC_OFFSET..XFS_BMBT_CRC_OFFSET + 4].copy_from_slice(&crc.to_be_bytes());
+
+        let node = XfsBmbtBlock::parse_and_verify(&node_buf, &sb, 20, owner_ino, 1).unwrap();
+        assert_eq!(
+            node.select_child(&node_buf, 3, sb.dblocks).unwrap(),
+            Some(22)
+        );
+
+        // Leaf block at fsbno 22 (level=0, numrecs=2).
+        let mut leaf_buf = [0u8; 4096];
+        leaf_buf[0x00..0x04].copy_from_slice(&XFS_BMAP_CRC_MAGIC.to_be_bytes());
+        leaf_buf[0x04..0x06].copy_from_slice(&0u16.to_be_bytes());
+        leaf_buf[0x06..0x08].copy_from_slice(&2u16.to_be_bytes());
+        leaf_buf[0x18..0x20].copy_from_slice(&fsblock_to_daddr(&sb, 22).unwrap().to_be_bytes());
+        leaf_buf[0x28..0x38].copy_from_slice(&TEST_UUID);
+        leaf_buf[0x38..0x40].copy_from_slice(&owner_ino.to_be_bytes());
+        let e0 = encode_bmx_extent(&XfsExtent {
+            start_off: 0,
+            start_block: 50,
+            block_count: 2,
+            unwritten: false,
+        });
+        let e1 = encode_bmx_extent(&XfsExtent {
+            start_off: 4,
+            start_block: 60,
+            block_count: 3,
+            unwritten: true,
+        });
+        leaf_buf[XFS_BMBT_LBLOCK_CRC_LEN..XFS_BMBT_LBLOCK_CRC_LEN + 16].copy_from_slice(&e0);
+        leaf_buf[XFS_BMBT_LBLOCK_CRC_LEN + 16..XFS_BMBT_LBLOCK_CRC_LEN + 32].copy_from_slice(&e1);
+        let lcrc = xfs_compute_cksum(&leaf_buf, XFS_BMBT_CRC_OFFSET).unwrap();
+        leaf_buf[XFS_BMBT_CRC_OFFSET..XFS_BMBT_CRC_OFFSET + 4].copy_from_slice(&lcrc.to_be_bytes());
+
+        let leaf = XfsBmbtBlock::parse_and_verify(&leaf_buf, &sb, 22, owner_ino, 0).unwrap();
+        assert_eq!(
+            leaf.lookup_extent(&leaf_buf, sb.dblocks, 1).unwrap(),
+            Some((51, false))
+        );
+        assert_eq!(leaf.lookup_extent(&leaf_buf, sb.dblocks, 2).unwrap(), None);
+        assert_eq!(
+            leaf.lookup_extent(&leaf_buf, sb.dblocks, 5).unwrap(),
+            Some((61, true))
+        );
+
+        // Wrong owner inode must fail closed.
+        assert_eq!(
+            XfsBmbtBlock::parse_and_verify(&leaf_buf, &sb, 22, 999, 0).unwrap_err(),
+            XfsError::InvalidBtree
+        );
+        // Corrupt CRC must fail closed.
+        let mut bad_leaf = leaf_buf;
+        bad_leaf[XFS_BMBT_LBLOCK_CRC_LEN + 15] ^= 0x01;
+        assert_eq!(
+            XfsBmbtBlock::parse_and_verify(&bad_leaf, &sb, 22, owner_ino, 0).unwrap_err(),
+            XfsError::ChecksumMismatch
+        );
+        // Mismatched level must fail closed.
+        assert_eq!(
+            XfsBmbtBlock::parse_and_verify(&leaf_buf, &sb, 22, owner_ino, 1).unwrap_err(),
+            XfsError::InvalidBtree
+        );
+    }
+
+    #[test]
+    fn parses_v5_block_format_directory_and_skips_unused_slots() {
+        let sb = XfsSuperblock::parse_and_verify(&make_v5_sb()).unwrap();
+        let dir_ino = 128u64;
+        let dir_fsbno = 30u64;
+        let mut blk = [0u8; 4096];
+
+        blk[0x00..0x04].copy_from_slice(&XFS_DIR3_BLOCK_MAGIC.to_be_bytes());
+        blk[0x08..0x10].copy_from_slice(&fsblock_to_daddr(&sb, dir_fsbno).unwrap().to_be_bytes());
+        blk[0x18..0x28].copy_from_slice(&TEST_UUID);
+        blk[0x28..0x30].copy_from_slice(&dir_ino.to_be_bytes());
+
+        let write_entry = |b: &mut [u8], pos: usize, ino: u64, name: &[u8], ftype: u8| -> usize {
+            let rec_len = (8 + 1 + name.len() + 1 + 2 + 7) & !7;
+            b[pos..pos + 8].copy_from_slice(&ino.to_be_bytes());
+            b[pos + 8] = name.len() as u8;
+            b[pos + 9..pos + 9 + name.len()].copy_from_slice(name);
+            b[pos + 9 + name.len()] = ftype;
+            b[pos + rec_len - 2..pos + rec_len].copy_from_slice(&(pos as u16).to_be_bytes());
+            pos + rec_len
+        };
+
+        let mut pos = XFS_DIR3_DATA_HDR_LEN;
+        pos = write_entry(&mut blk, pos, dir_ino, b".", 2);
+        pos = write_entry(&mut blk, pos, dir_ino, b"..", 2);
+        // Unused 16-byte slot.
+        blk[pos..pos + 2].copy_from_slice(&XFS_DIR2_DATA_UNUSED_TAG.to_be_bytes());
+        blk[pos + 2..pos + 4].copy_from_slice(&16u16.to_be_bytes());
+        pos += 16;
+        pos = write_entry(&mut blk, pos, 140, b"readme.txt", 1);
+
+        let tail_off = 4096 - XFS_DIR2_BLOCK_TAIL_LEN;
+        let leaf_count = 3u32;
+        let data_end = tail_off - (leaf_count as usize) * XFS_DIR2_LEAF_ENTRY_LEN;
+        let rem = data_end - pos;
+        blk[pos..pos + 2].copy_from_slice(&XFS_DIR2_DATA_UNUSED_TAG.to_be_bytes());
+        blk[pos + 2..pos + 4].copy_from_slice(&(rem as u16).to_be_bytes());
+        blk[tail_off..tail_off + 4].copy_from_slice(&leaf_count.to_be_bytes());
+        blk[tail_off + 4..tail_off + 8].copy_from_slice(&0u32.to_be_bytes());
+
+        let crc = xfs_compute_cksum(&blk, XFS_DIR3_DATA_CRC_OFFSET).unwrap();
+        blk[XFS_DIR3_DATA_CRC_OFFSET..XFS_DIR3_DATA_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_be_bytes());
+
+        let iter = BlockDirIter::new(&blk, &sb, dir_fsbno, dir_ino, true).unwrap();
+        assert_eq!(iter.leaf_count(), 3);
+        let mut entries = [("", 0u64, 0u8); 3];
+        let mut count = 0usize;
+        for item in iter {
+            let e = item.unwrap();
+            entries[count] = (core::str::from_utf8(e.name).unwrap(), e.ino, e.ftype);
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        assert_eq!(entries[0], (".", dir_ino, 2));
+        assert_eq!(entries[1], ("..", dir_ino, 2));
+        assert_eq!(entries[2], ("readme.txt", 140, 1));
+
+        // Corrupt trailing tag must fail closed.
+        let mut bad_tag = blk;
+        bad_tag[XFS_DIR3_DATA_HDR_LEN + 14..XFS_DIR3_DATA_HDR_LEN + 16]
+            .copy_from_slice(&0u16.to_be_bytes());
+        let bcrc = xfs_compute_cksum(&bad_tag, XFS_DIR3_DATA_CRC_OFFSET).unwrap();
+        bad_tag[XFS_DIR3_DATA_CRC_OFFSET..XFS_DIR3_DATA_CRC_OFFSET + 4]
+            .copy_from_slice(&bcrc.to_be_bytes());
+        let mut it = BlockDirIter::new(&bad_tag, &sb, dir_fsbno, dir_ino, true).unwrap();
+        assert_eq!(it.next().unwrap().unwrap_err(), XfsError::InvalidGeometry);
     }
 }

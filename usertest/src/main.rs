@@ -8,6 +8,7 @@ use std::{
 #[cfg(target_arch = "x86_64")]
 mod bhyve;
 mod capsicum;
+mod dm_crypt;
 mod drm_prime;
 mod epoll;
 mod fault_policy;

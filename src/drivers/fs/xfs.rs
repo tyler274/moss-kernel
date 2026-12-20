@@ -22,8 +22,9 @@ use libkernel::{
     proc::ids::{Gid, Uid},
 };
 use libkernel_dm_crypt::{
-    SfDirIter, XFS_SB_FEAT_INCOMPAT_FTYPE, XFS_SB_MAGIC, XfsError, XfsInoFormat, XfsInode,
-    XfsSuperblock, fsblock_to_byte_offset, inode_to_byte_offset, lookup_extent_in_fork,
+    BlockDirIter, SfDirIter, XFS_BTREE_MAXLEVELS, XFS_SB_FEAT_INCOMPAT_FTYPE, XFS_SB_MAGIC,
+    XfsBmbtBlock, XfsBmdrRoot, XfsError, XfsInoFormat, XfsInode, XfsSuperblock,
+    fsblock_to_byte_offset, inode_to_byte_offset, lookup_extent_in_fork,
 };
 use log::warn;
 
@@ -248,6 +249,107 @@ impl XfsVfsInode {
         }
     }
 
+    async fn lookup_data_extent(&self, logical_blk: u64) -> Result<Option<(u64, bool)>> {
+        let fork = self
+            .inode
+            .data_fork_slice(&self.raw)
+            .ok_or(KernelError::InvalidValue)?;
+        match self.inode.format {
+            XfsInoFormat::Extents => {
+                lookup_extent_in_fork(fork, self.inode.nextents, self.fs.sb.dblocks, logical_blk)
+                    .map_err(map_xfs_err)
+            }
+            XfsInoFormat::Btree => {
+                let root = XfsBmdrRoot::parse_and_verify(fork).map_err(map_xfs_err)?;
+                let Some(mut cur_fsbno) = root
+                    .select_child(fork, logical_blk, self.fs.sb.dblocks)
+                    .map_err(map_xfs_err)?
+                else {
+                    return Ok(None);
+                };
+                let blk_len = usize::try_from(self.fs.sb.block_size)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                let mut cur_level = root.level - 1;
+                let mut depth = 0u32;
+                let mut blk_buf = vec![0u8; blk_len];
+                loop {
+                    if depth >= XFS_BTREE_MAXLEVELS {
+                        return Err(KernelError::InvalidValue);
+                    }
+                    let phys_byte = fsblock_to_byte_offset(&self.fs.sb, cur_fsbno)
+                        .ok_or(KernelError::InvalidValue)?;
+                    self.fs.read_bytes(phys_byte, &mut blk_buf).await?;
+                    let node = XfsBmbtBlock::parse_and_verify(
+                        &blk_buf,
+                        &self.fs.sb,
+                        cur_fsbno,
+                        self.inode.ino,
+                        cur_level,
+                    )
+                    .map_err(map_xfs_err)?;
+                    if cur_level == 0 {
+                        return node
+                            .lookup_extent(&blk_buf, self.fs.sb.dblocks, logical_blk)
+                            .map_err(map_xfs_err);
+                    }
+                    let Some(next_fsbno) = node
+                        .select_child(&blk_buf, logical_blk, self.fs.sb.dblocks)
+                        .map_err(map_xfs_err)?
+                    else {
+                        return Ok(None);
+                    };
+                    cur_fsbno = next_fsbno;
+                    cur_level -= 1;
+                    depth += 1;
+                }
+            }
+            XfsInoFormat::Local => Err(KernelError::NotSupported),
+        }
+    }
+
+    async fn collect_dir_entries(&self) -> Result<Vec<Dirent>> {
+        if !self.inode.is_dir() {
+            return Err(FsError::NotADirectory.into());
+        }
+        match self.inode.format {
+            XfsInoFormat::Local => self.collect_sf_entries(),
+            XfsInoFormat::Extents | XfsInoFormat::Btree => {
+                let blk_sz = u64::from(self.fs.sb.block_size);
+                if self.inode.size != blk_sz {
+                    return Err(KernelError::NotSupported);
+                }
+                let Some((fsbno, false)) = self.lookup_data_extent(0).await? else {
+                    return Err(KernelError::InvalidValue);
+                };
+                let phys_byte =
+                    fsblock_to_byte_offset(&self.fs.sb, fsbno).ok_or(KernelError::InvalidValue)?;
+                let mut blk_buf = vec![0u8; blk_sz as usize];
+                self.fs.read_bytes(phys_byte, &mut blk_buf).await?;
+                let iter = BlockDirIter::new(
+                    &blk_buf,
+                    &self.fs.sb,
+                    fsbno,
+                    self.inode.ino,
+                    self.fs.has_ftype(),
+                )
+                .map_err(map_xfs_err)?;
+                let mut out = Vec::new();
+                for (offset, entry_res) in (0u64..).zip(iter) {
+                    let entry = entry_res.map_err(map_xfs_err)?;
+                    let name =
+                        core::str::from_utf8(entry.name).map_err(|_| KernelError::InvalidValue)?;
+                    out.push(Dirent::new(
+                        String::from(name),
+                        InodeId::from_fsid_and_inodeid(self.fs.fs_id, entry.ino),
+                        xfs_ftype_to_vfs(entry.ftype),
+                        offset,
+                    ));
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn collect_sf_entries(&self) -> Result<Vec<Dirent>> {
         if !self.inode.is_dir() {
             return Err(FsError::NotADirectory.into());
@@ -303,14 +405,6 @@ impl Inode for XfsVfsInode {
         let avail = self.inode.size - offset;
         let to_read = usize::try_from(core::cmp::min(avail, buf.len() as u64))
             .map_err(|_| KernelError::InvalidValue)?;
-        let fork = self
-            .inode
-            .data_fork_slice(&self.raw)
-            .ok_or(KernelError::InvalidValue)?;
-        if self.inode.format != XfsInoFormat::Extents {
-            return Err(KernelError::NotSupported);
-        }
-
         let blk_sz = u64::from(self.fs.sb.block_size);
         let mut done = 0usize;
         while done < to_read {
@@ -318,9 +412,7 @@ impl Inode for XfsVfsInode {
             let logical_blk = cur_off / blk_sz;
             let blk_inner = (cur_off % blk_sz) as usize;
             let chunk = core::cmp::min(to_read - done, (blk_sz as usize) - blk_inner);
-            match lookup_extent_in_fork(fork, self.inode.nextents, self.fs.sb.dblocks, logical_blk)
-                .map_err(map_xfs_err)?
-            {
+            match self.lookup_data_extent(logical_blk).await? {
                 None | Some((_, true)) => {
                     // Sparse hole or unwritten preallocated extent reads as zeros.
                     buf[done..done + chunk].fill(0);
@@ -368,7 +460,7 @@ impl Inode for XfsVfsInode {
     }
 
     async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
-        let entries = self.collect_sf_entries()?;
+        let entries = self.collect_dir_entries().await?;
         let found = entries
             .into_iter()
             .find(|e| e.name == name)
@@ -378,7 +470,7 @@ impl Inode for XfsVfsInode {
     }
 
     async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
-        let entries = self.collect_sf_entries()?;
+        let entries = self.collect_dir_entries().await?;
         let start = usize::try_from(start_offset).unwrap_or(entries.len());
         let slice = if start < entries.len() {
             entries[start..].to_vec()
