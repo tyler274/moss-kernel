@@ -1,0 +1,11 @@
+[package]
+name = "libkernel-platform"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Cyrene platform cores: fTPM 2.0 CRB, AMD PSP/CCP mailbox, FCH SMBus/sp5100_tco, k10temp, and spd5118 hwmon"
+license = "MIT"
+
+[dependencies]
+
+[lints]
+workspace = true

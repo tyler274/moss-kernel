@@ -32,6 +32,7 @@ members = [
     "crates/libkernel-vmm",
     "crates/libkernel-wireless",
     "crates/libkernel-perf",
+    "crates/libkernel-platform",
     "crates/libkernel-rdma",
     "crates/libkernel-zswap",
     "crates/moss-bhyve",

@@ -831,6 +831,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-platform"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-proc"
 version = "0.2.2"
 dependencies = [

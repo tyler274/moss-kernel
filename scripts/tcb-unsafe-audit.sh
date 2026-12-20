@@ -28,6 +28,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-vmm"
     "crates/libkernel-wireless"
     "crates/libkernel-perf"
+    "crates/libkernel-platform"
     "crates/libkernel-rdma"
     "crates/libkernel-zswap"
     "crates/moss-ttd"
