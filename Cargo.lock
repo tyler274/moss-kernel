@@ -717,6 +717,7 @@ dependencies = [
 name = "libkernel-core"
 version = "0.2.2"
 dependencies = [
+ "moss-macros",
  "thiserror",
 ]
 
@@ -924,6 +925,7 @@ dependencies = [
  "libkernel-core",
  "libkernel-memory",
  "libkernel-proc",
+ "libkernel-sync",
  "tokio",
 ]
 

@@ -1,6 +1,7 @@
 //! In-memory temporary filesystem (tmpfs).
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;
@@ -26,9 +27,7 @@ use libkernel_core::{
     error::{FsError, KernelError, Result},
 };
 use libkernel_memory::{
-    PAGE_SIZE,
-    address::{AddressTranslator, VA},
-    allocators::phys::PageAllocGetter,
+    PAGE_SIZE, address::AddressTranslator, allocators::phys::PageAllocGetter,
     claimed_page::ClaimedPage,
 };
 use libkernel_sync::spinlock::SpinLockIrq;
@@ -41,9 +40,9 @@ use libkernel_vfs::{
 
 const BLOCK_SZ: usize = PAGE_SIZE;
 
-// Calculate max size based on how many pointers fit in one page (the indirect
-// block)
-const MAX_SZ: usize = BLOCK_SZ * (PAGE_SIZE / size_of::<*mut u8>());
+// Calculate max size to match a single page's worth of block pointers.
+const MAX_BLOCKS: usize = PAGE_SIZE / size_of::<usize>();
+const MAX_SZ: usize = BLOCK_SZ * MAX_BLOCKS;
 
 struct TmpFsRegInner<C, G, T>
 where
@@ -51,9 +50,8 @@ where
     G: PageAllocGetter<C>,
     T: AddressTranslator<()>,
 {
-    indirect_block: ClaimedPage<C, G, T>,
+    blocks: Vec<ClaimedPage<C, G, T>>,
     size: usize,
-    allocated_blocks: usize,
 }
 
 impl<C, G, T> TmpFsRegInner<C, G, T>
@@ -62,59 +60,18 @@ where
     G: PageAllocGetter<C>,
     T: AddressTranslator<()>,
 {
-    fn block_slot_ptr(&mut self, block_idx: usize) -> *mut *mut u8 {
-        debug_assert!(block_idx < PAGE_SIZE / size_of::<*mut u8>());
-        unsafe {
-            self.indirect_block
-                .as_ptr_mut()
-                .cast::<*mut u8>()
-                .add(block_idx)
+    fn ensure_block(&mut self, block_idx: usize) -> Result<&mut ClaimedPage<C, G, T>> {
+        if block_idx >= MAX_BLOCKS {
+            return Err(FsError::OutOfBounds.into());
         }
-    }
-
-    fn block_ptr_mut(&mut self, block_idx: usize) -> *mut u8 {
-        unsafe { *self.block_slot_ptr(block_idx) }
-    }
-
-    fn try_alloc_block(&mut self, block_idx: usize) -> Result<*mut u8> {
         // Ensure no discontinuity. If we write to block 5, blocks 0-4 must exist.
-        // We iterate up to and including the target block_idx.
-        for i in self.allocated_blocks..=block_idx {
+        // We allocate and push up to and including the target block_idx.
+        while self.blocks.len() <= block_idx {
             let new_page = ClaimedPage::<C, G, T>::alloc_zeroed()?;
-
-            unsafe {
-                *self.block_slot_ptr(i) = new_page.as_ptr_mut();
-            }
-
-            new_page.leak();
-            self.allocated_blocks += 1;
+            self.blocks.push(new_page);
         }
 
-        Ok(self.block_ptr_mut(block_idx))
-    }
-}
-
-impl<C, G, T> Drop for TmpFsRegInner<C, G, T>
-where
-    C: CpuOps,
-    G: PageAllocGetter<C>,
-    T: AddressTranslator<()>,
-{
-    fn drop(&mut self) {
-        for i in 0..self.allocated_blocks {
-            let ptr = unsafe { *self.block_slot_ptr(i) };
-            if !ptr.is_null() {
-                // SAFETY: This pointer was obtained from ClaimedPage::leak() in
-                // the block allocation code.
-                unsafe {
-                    ClaimedPage::<C, G, T>::from_pfn(
-                        VA::from_ptr_mut(ptr.cast()).to_pa::<T>().to_pfn(),
-                    )
-                };
-
-                // Drop happens here, releasing memory.
-            }
-        }
+        Ok(&mut self.blocks[block_idx])
     }
 }
 
@@ -146,9 +103,8 @@ where
                 ..Default::default()
             }),
             inner: SpinLockIrq::new(TmpFsRegInner {
-                indirect_block: ClaimedPage::<C, G, T>::alloc_zeroed()?,
+                blocks: Vec::new(),
                 size: 0,
-                allocated_blocks: 0,
             }),
         })
     }
@@ -169,36 +125,34 @@ where
         self.id
     }
 
-    async fn read_at(&self, mut offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mut inner = self.inner.lock_save_irq();
+    async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let Ok(mut cur_offset) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        let inner = self.inner.lock_save_irq();
 
-        if offset as usize >= inner.size {
+        if cur_offset >= inner.size {
             return Ok(0);
         }
 
-        let mut bytes_to_read = min(inner.size - offset as usize, buf.len());
-        let mut buf_ptr = buf.as_mut_ptr();
+        let mut bytes_to_read = min(inner.size - cur_offset, buf.len());
         let mut total_read = 0;
 
         while bytes_to_read > 0 {
-            let (blk_idx, blk_offset) = Self::offset_to_block_locus(offset as _);
+            let (blk_idx, blk_offset) = Self::offset_to_block_locus(cur_offset);
 
-            // Check if this block is actually allocated (sparse file protection)
-            // though try_alloc_block enforces continuity, so this check is sanity.
-            if blk_idx >= inner.allocated_blocks {
+            // Check if this block is actually allocated (sparse file protection).
+            let Some(block) = inner.blocks.get(blk_idx) else {
                 break;
-            }
+            };
 
             let bytes_in_block = BLOCK_SZ - blk_offset;
             let chunk_len = min(bytes_to_read, bytes_in_block);
 
-            unsafe {
-                let src = inner.block_ptr_mut(blk_idx).add(blk_offset);
-                src.copy_to_nonoverlapping(buf_ptr, chunk_len);
-                buf_ptr = buf_ptr.add(chunk_len);
-            };
+            buf[total_read..total_read + chunk_len]
+                .copy_from_slice(&block.as_slice()[blk_offset..blk_offset + chunk_len]);
 
-            offset += chunk_len as u64;
+            cur_offset += chunk_len;
             total_read += chunk_len;
             bytes_to_read -= chunk_len;
         }
@@ -206,47 +160,46 @@ where
         Ok(total_read)
     }
 
-    async fn write_at(&self, mut offset: u64, buf: &[u8]) -> Result<usize> {
-        if offset as usize >= MAX_SZ {
+    async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        let Ok(mut cur_offset) = usize::try_from(offset) else {
+            return Err(FsError::OutOfBounds.into());
+        };
+        if cur_offset >= MAX_SZ {
             return Err(FsError::OutOfBounds.into());
         }
 
         let mut inner = self.inner.lock_save_irq();
 
         // Calculate how much we can write without exceeding MAX_SZ
-        let available_space = MAX_SZ.saturating_sub(offset as usize);
+        let available_space = MAX_SZ.saturating_sub(cur_offset);
         let mut bytes_to_write = min(buf.len(), available_space);
 
         if bytes_to_write == 0 {
             return Ok(0);
         }
 
-        let mut buf_ptr = buf.as_ptr();
         let mut total_written = 0;
 
         while bytes_to_write > 0 {
-            let (blk_idx, blk_offset) = Self::offset_to_block_locus(offset as _);
+            let (blk_idx, blk_offset) = Self::offset_to_block_locus(cur_offset);
 
             // Ensure the block exists
-            let block_ptr = inner.try_alloc_block(blk_idx)?;
+            let block = inner.ensure_block(blk_idx)?;
 
             let bytes_in_block = BLOCK_SZ - blk_offset;
             let chunk_len = min(bytes_to_write, bytes_in_block);
 
-            unsafe {
-                let dst = block_ptr.add(blk_offset);
-                dst.copy_from_nonoverlapping(buf_ptr, chunk_len);
-                buf_ptr = buf_ptr.add(chunk_len);
-            }
+            block.as_slice_mut()[blk_offset..blk_offset + chunk_len]
+                .copy_from_slice(&buf[total_written..total_written + chunk_len]);
 
-            offset += chunk_len as u64;
+            cur_offset += chunk_len;
             total_written += chunk_len;
             bytes_to_write -= chunk_len;
         }
 
         // Update file size if we extended it
-        if offset as usize > inner.size {
-            inner.size = offset as usize;
+        if cur_offset > inner.size {
+            inner.size = cur_offset;
         }
         self.attr.lock_save_irq().size = inner.size as _;
 
@@ -255,7 +208,7 @@ where
 
     async fn truncate(&self, size: u64) -> Result<()> {
         let mut inner = self.inner.lock_save_irq();
-        let new_size = size as usize;
+        let new_size = usize::try_from(size).map_err(|_| FsError::OutOfBounds)?;
 
         if new_size > MAX_SZ {
             return Err(FsError::OutOfBounds.into());
@@ -276,44 +229,16 @@ where
             // Calculate number of blocks required for the new size.
             let new_blk_count = new_size.div_ceil(BLOCK_SZ);
 
-            // Free the excess blocks from the end
-            while inner.allocated_blocks > new_blk_count {
-                let release_idx = inner.allocated_blocks - 1;
-
-                unsafe {
-                    let ptr_slot = inner.block_slot_ptr(release_idx);
-                    let ptr = *ptr_slot;
-
-                    if !ptr.is_null() {
-                        // Reconstruct the ClaimedPage to drop it (returning frame to allocator)
-                        let page = ClaimedPage::<C, G, T>::from_pfn(
-                            VA::from_ptr_mut(ptr.cast()).to_pa::<T>().to_pfn(),
-                        );
-
-                        drop(page);
-
-                        // Null the slot to prevent double-free in Drop
-                        *ptr_slot = core::ptr::null_mut();
-                    }
-                }
-
-                inner.allocated_blocks -= 1;
-            }
+            // Drop excess ClaimedPage entries to return frames to the allocator.
+            inner.blocks.truncate(new_blk_count);
 
             // Zero out trailing data in the last retained page. This is POSIX
             // behavior: bytes past the new EOF must appear as zero if we extend
             // the file later.
-            if new_blk_count > 0 {
-                let last_blk_idx = new_blk_count - 1;
+            if new_blk_count > 0 && inner.blocks.len() == new_blk_count {
                 let offset_in_block = new_size % BLOCK_SZ;
-
                 if offset_in_block > 0 {
-                    let ptr = inner.block_ptr_mut(last_blk_idx);
-                    unsafe {
-                        let tail_ptr = ptr.add(offset_in_block);
-                        let tail_len = BLOCK_SZ - offset_in_block;
-                        tail_ptr.write_bytes(0, tail_len);
-                    }
+                    inner.blocks[new_blk_count - 1].as_slice_mut()[offset_in_block..].fill(0);
                 }
             }
 
@@ -1244,5 +1169,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, KernelError::Fs(FsError::DirectoryNotEmpty)));
+    }
+
+    #[tokio::test]
+    async fn test_truncate_multiblock_and_sparse_shrink() {
+        let (_, reg) = setup_env();
+
+        // Allocate 3 blocks and write across all of them.
+        let data = vec![0x5Au8; BLOCK_SZ * 2 + 128];
+        assert_eq!(reg.write_at(0, &data).await.unwrap(), data.len());
+        assert_eq!(reg.inner.lock_save_irq().blocks.len(), 3);
+
+        // Shrink into the middle of block 1; block 2 is dropped and tail of block 1 is zeroed.
+        reg.truncate((BLOCK_SZ + 64) as u64).await.unwrap();
+        assert_eq!(reg.inner.lock_save_irq().blocks.len(), 2);
+        reg.truncate((BLOCK_SZ * 2) as u64).await.unwrap();
+        let mut tail = [0xFFu8; 64];
+        assert_eq!(
+            reg.read_at((BLOCK_SZ + 64) as u64, &mut tail)
+                .await
+                .unwrap(),
+            64
+        );
+        assert!(tail.iter().all(|&b| b == 0));
+
+        // Sparse expand beyond allocated blocks, then shrink back while still sparse.
+        reg.truncate((BLOCK_SZ * 5) as u64).await.unwrap();
+        assert_eq!(reg.inner.lock_save_irq().blocks.len(), 2);
+        reg.truncate((BLOCK_SZ * 4 + 10) as u64).await.unwrap();
+        assert_eq!(reg.inner.lock_save_irq().blocks.len(), 2);
+        assert_eq!(
+            reg.getattr().await.unwrap().size,
+            (BLOCK_SZ * 4 + 10) as u64
+        );
+
+        // Truncate to zero releases every block cleanly.
+        reg.truncate(0).await.unwrap();
+        assert!(reg.inner.lock_save_irq().blocks.is_empty());
+        assert_eq!(reg.read_at(0, &mut tail).await.unwrap(), 0);
     }
 }

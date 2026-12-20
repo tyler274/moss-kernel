@@ -7,16 +7,19 @@ license = "MIT"
 
 [features]
 default = []
-ramdisk = ["dep:libkernel-memory"]
+ramdisk = ["dep:libkernel-memory", "dep:libkernel-sync"]
 
 [dependencies]
 async-trait = { workspace = true }
 bitflags = { workspace = true }
-libkernel-core = { workspace = true }
+libkernel-core = { workspace = true, features = ["alloc"] }
 libkernel-memory = { workspace = true, features = ["address_space"], optional = true }
 libkernel-proc = { workspace = true }
+libkernel-sync = { workspace = true, optional = true }
 
 [dev-dependencies]
+libkernel-core = { workspace = true, features = ["alloc", "test-utils"] }
+libkernel-memory = { workspace = true, features = ["address_space", "test-utils"] }
 tokio = { workspace = true }
 
 [lints]

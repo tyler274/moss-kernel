@@ -37,8 +37,9 @@ use libkernel::{
     fs::blk::ramdisk::RamdiskBlkDev,
     memory::{
         address::{PA, VA},
-        address_space::VirtualMemory,
-        region::PhysMemoryRegion,
+        address_space::{KernAddressSpace, MappedRegion, VirtualMemory},
+        paging::permissions::PtePermissions,
+        region::{PhysMemoryRegion, VirtMemoryRegion},
     },
 };
 use log::{error, warn};
@@ -138,15 +139,22 @@ async fn launch_init(mut ctx: ProcessCtx, mut opts: KOptions) {
             PA::from_value(start_addr as _),
             PA::from_value(end_addr as _),
         );
+        let base = VA::from_value(0xffff_9800_0000_0000);
+        let mut kas = ArchImpl::kern_address_space().lock_save_irq();
+        kas.map_normal(
+            region,
+            VirtMemoryRegion::new(base, region.size()),
+            PtePermissions::rw(false),
+        )
+        .unwrap();
+        drop(kas);
+        // SAFETY: `region` is the bootloader-provided initrd physical range,
+        // freshly mapped RW at `base` above, and exclusively owned by this
+        // `RamdiskBlkDev`.
+        let mapped = unsafe { MappedRegion::from_mapped(base, region.size()) }
+            .expect("ramdisk base VA must be non-null");
 
-        Some(Box::new(
-            RamdiskBlkDev::new(
-                region,
-                VA::from_value(0xffff_9800_0000_0000),
-                &mut *ArchImpl::kern_address_space().lock_save_irq(),
-            )
-            .unwrap(),
-        ))
+        Some(Box::new(RamdiskBlkDev::<ArchImpl>::new(mapped).unwrap()))
     } else {
         None
     };
