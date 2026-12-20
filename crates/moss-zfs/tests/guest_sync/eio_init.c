@@ -1,8 +1,11 @@
 // Static freestanding x86_64 guest init verifying /dev/zfs errno semantics.
 // argv[1] = "healthy" | "corrupt" | "corrupt-mount"
+//         | "enc-wrongkey-raw:<pool>:<child>"
+//         | "enc-wrongkey-pass:<pool>:<child>"
 
 typedef unsigned long u64;
 typedef unsigned int u32;
+typedef unsigned short u16;
 typedef unsigned char u8;
 
 static long sys(long n, long a, long b, long c, long d, long e) {
@@ -139,22 +142,154 @@ static long do_pool_scan(long zfd, const char *pool, u32 mode, u32 *status_out, 
     return ret;
 }
 
-static long do_load_key(long zfd, const char *dataset, u32 *status_out) {
-    static u8 frame[128];
+static int starts(const char *s, const char *prefix) {
+    while (*prefix)
+        if (*s++ != *prefix++)
+            return 0;
+    return 1;
+}
+
+static void zero(volatile u8 *p, u64 n) {
+    while (n--)
+        *p++ = 0;
+}
+
+static long do_load_key_bytes(long zfd, const char *dataset, u8 fmt, const u8 *key, u16 klen,
+                              u32 seq, u32 *status_out) {
+    static u8 frame[24 + 2 + 256 + 1 + 2 + 512];
     u32 plen = push_str(frame + 24, dataset);
-    frame[24 + plen++] = 1; // raw key format
-    frame[24 + plen++] = 32;
-    frame[24 + plen++] = 0;
-    for (int i = 0; i < 32; i++)
-        frame[24 + plen++] = (u8)(0xA5 ^ i);
-    write_hdr(frame, ZFS_IOC_LOAD_KEY, plen, 3);
+    frame[24 + plen++] = fmt;
+    frame[24 + plen++] = (u8)klen;
+    frame[24 + plen++] = (u8)(klen >> 8);
+    for (u16 i = 0; i < klen; i++)
+        frame[24 + plen++] = key[i];
+    write_hdr(frame, ZFS_IOC_LOAD_KEY, plen, seq);
     long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_LOAD_KEY, (long)frame, 0, 0);
     *status_out = get32(frame + 24);
+    zero(frame, sizeof(frame));
     return ret;
 }
 
+static long load_key_from_file(long zfd, const char *dataset, int passphrase) {
+    static u8 key[512];
+    long fd = sys(SYS_OPEN, (long)"/key", 0, 0, 0, 0);
+    if (fd < 0)
+        return fd;
+    long klen = sys(SYS_READ, fd, (long)key, sizeof(key), 0, 0);
+    sys(SYS_CLOSE, fd, 0, 0, 0, 0);
+    if (klen <= 0) {
+        zero(key, sizeof(key));
+        return -1;
+    }
+    if (passphrase) {
+        while (klen > 0 && (key[klen - 1] == '\n' || key[klen - 1] == '\r'))
+            klen--;
+    }
+    u32 status = 0;
+    long ret = do_load_key_bytes(zfd, dataset, passphrase ? 2 : 1, key, (u16)klen, 1, &status);
+    zero(key, sizeof(key));
+    return (ret == 0 && status == REPLY_OK) ? 0 : -1;
+}
+
+static long do_load_key(long zfd, const char *dataset, u32 *status_out) {
+    u8 wrong[32];
+    for (int i = 0; i < 32; i++)
+        wrong[i] = (u8)(0xA5 ^ i);
+    return do_load_key_bytes(zfd, dataset, 1, wrong, 32, 3, status_out);
+}
+
+static __attribute__((noreturn)) void run_enc_wrongkey(char *spec, int passphrase) {
+    // spec = "<pool>:<child_dataset>"
+    char *child = spec;
+    while (*child && *child != ':')
+        child++;
+    if (*child != ':')
+        done(0, "ZFS_EIO_BAD_ENC_SPEC");
+    *child++ = 0;
+    const char *pool = spec;
+
+    long zfd = sys(SYS_OPEN, (long)"/dev/zfs", 2, 0, 0, 0);
+    if (zfd < 0)
+        done(0, "ZFS_EIO_OPEN_DEV_ZFS_FAILED");
+
+    // Load the valid key ONLY for the child dataset so `pool` itself is NOT in
+    // LOADED_KEYS, forcing the subsequent ZFS_IOC_LOAD_KEY(pool, wrong_key)
+    // call to unwrap `pool`'s on-disk DSL crypto key via AES-256-GCM and hit
+    // ZfsError::MacVerificationFailed.
+    if (load_key_from_file(zfd, child, passphrase) != 0)
+        done(0, "ZFS_EIO_ENC_CHILD_LOAD_KEY_FAILED");
+
+    static char opts[300] = "dataset=";
+    u64 clen = slen(child);
+    if (clen + 9 > sizeof(opts))
+        done(0, "ZFS_EIO_ENC_DATASET_TOO_LONG");
+    for (u64 i = 0; i <= clen; i++)
+        opts[8 + i] = child[i];
+    long mounted = sys(SYS_MOUNT, (long)"/dev/vdb", (long)"/pool", (long)"zfs",
+                       MS_RDONLY, (long)opts);
+    if (mounted != 0) {
+        puts1("ZFS_EIO_ENC_MOUNT_RC=");
+        put_i64(mounted);
+        puts1("\n");
+        done(0, "ZFS_EIO_ENC_MOUNT_FAILED");
+    }
+    puts1("ZFS_EIO_ENC_MOUNT=0\n");
+
+    u32 lk_status = 0;
+    long lk_rc;
+    if (passphrase) {
+        static const u8 wrong_pass[] = "wrong-passphrase-for-eio-test";
+        lk_rc = do_load_key_bytes(zfd, pool, 2, wrong_pass, sizeof(wrong_pass) - 1, 2, &lk_status);
+    } else {
+        lk_rc = do_load_key(zfd, pool, &lk_status);
+    }
+    puts1("ZFS_EIO_WRONGKEY_RC=");
+    put_i64(lk_rc);
+    puts1(" STATUS=");
+    put_i64((long)lk_status);
+    puts1("\n");
+    if (lk_rc != -EINVAL || lk_status != REPLY_INVALID_ARG)
+        done(0, "ZFS_EIO_WRONGKEY_UNEXPECTED");
+
+    // Verify write/read transport framing also carries ReplyStatus::InvalidArg (22).
+    static u8 frame[128];
+    u32 plen = push_str(frame + 24, pool);
+    if (passphrase) {
+        static const u8 wrong_pass[] = "wrong-passphrase-for-eio-test";
+        u16 wlen_k = (u16)(sizeof(wrong_pass) - 1);
+        frame[24 + plen++] = 2;
+        frame[24 + plen++] = (u8)wlen_k;
+        frame[24 + plen++] = (u8)(wlen_k >> 8);
+        for (u16 i = 0; i < wlen_k; i++)
+            frame[24 + plen++] = wrong_pass[i];
+    } else {
+        frame[24 + plen++] = 1;
+        frame[24 + plen++] = 32;
+        frame[24 + plen++] = 0;
+        for (int i = 0; i < 32; i++)
+            frame[24 + plen++] = (u8)(0x5A ^ i);
+    }
+    write_hdr(frame, ZFS_IOC_LOAD_KEY, plen, 3);
+    long wlen = (long)(24 + plen);
+    if (sys(SYS_WRITE, zfd, (long)frame, wlen, 0, 0) != wlen)
+        done(0, "ZFS_EIO_WRONGKEY_WRITE_FAILED");
+    static u8 reply[52];
+    if (sys(SYS_READ, zfd, (long)reply, sizeof(reply), 0, 0) != 52)
+        done(0, "ZFS_EIO_WRONGKEY_READ_FAILED");
+    if (get32(reply + 24) != REPLY_INVALID_ARG)
+        done(0, "ZFS_EIO_WRONGKEY_TRANSPORT_UNEXPECTED");
+    sys(SYS_CLOSE, zfd, 0, 0, 0, 0);
+    puts1("ZFS_EIO_WRONGKEY_TRANSPORT_STATUS=22\n");
+    done(1, "ZFS_EIO_WRONGKEY=-22");
+}
+
 __attribute__((noreturn)) void cstart(long *sp) {
-    const char *phase = (const char *)sp[2];
+    char *phase = (char *)sp[2];
+    if (starts(phase, "enc-wrongkey-raw:"))
+        run_enc_wrongkey(phase + slen("enc-wrongkey-raw:"), 0);
+    if (starts(phase, "enc-wrongkey-pass:"))
+        run_enc_wrongkey(phase + slen("enc-wrongkey-pass:"), 1);
+
     const char *pool = "m5b_raidz1";
 
     long mounted = sys(SYS_MOUNT, (long)"raidz:vdb:vdc:vdd", (long)"/pool", (long)"zfs",

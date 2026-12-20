@@ -1,11 +1,16 @@
-"""Live Firecracker check for /dev/zfs EIO (corrupted pool) and EINVAL (load-key).
+"""Live Firecracker check for /dev/zfs EIO (corrupted pool) and EINVAL (wrong/unencrypted load-key).
 
 Uses the committed OpenZFS 2.4.5 RAIDZ1 fixture in `usertest/fixtures/m5b-raidz1/`
 (decompressed into a temp directory; repo fixture files are never modified).
+When OpenZFS encrypted fixtures (`encraw`/`encpass`) are present via
+`--enc-fixtures` or `MOSS_ZFS_ORACLE_DIR` (default `/tmp/curie-zfs-oracle-fixtures-v2`),
+also boots live wrong-key `ZFS_IOC_LOAD_KEY` tests verifying AES-256-GCM
+`MacVerificationFailed` returns exact `-EINVAL` (`-22`) / `ReplyStatus::InvalidArg` (`22`).
 
-Usage: eio_run.py [kernel_elf]
+Usage: eio_run.py [kernel_elf] [--enc-fixtures DIR]
 """
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -32,8 +37,7 @@ def firecracker_cmd():
     return ["nix", "shell", "nixpkgs#firecracker", "-c", "firecracker"]
 
 
-def boot(tmp, phase, rootfs, disks, expect):
-    kernel = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_KERNEL
+def boot(tmp, phase, rootfs, disks, expect, kernel=DEFAULT_KERNEL):
     print(f"Booting {phase}", flush=True)
     drives = [
         {
@@ -44,7 +48,8 @@ def boot(tmp, phase, rootfs, disks, expect):
             "cache_type": "Writeback",
         }
     ]
-    for name, path in zip(("vdb", "vdc", "vdd"), disks):
+    drive_names = ("vdb", "vdc", "vdd")
+    for name, path in zip(drive_names, disks):
         drives.append(
             {
                 "drive_id": name,
@@ -63,7 +68,8 @@ def boot(tmp, phase, rootfs, disks, expect):
         "drives": drives,
         "machine-config": {"vcpu_count": 1, "mem_size_mib": 512},
     }
-    cfg = tmp / f"config-{phase}.json"
+    safe_name = phase.replace(":", "_").replace("/", "_")
+    cfg = tmp / f"config-{safe_name}.json"
     cfg.write_text(json.dumps(config))
     cmd = firecracker_cmd() + ["--no-api", "--config-file", str(cfg)]
     with (
@@ -118,10 +124,26 @@ def corrupt_labels(path):
     path.write_bytes(data)
 
 
-def run(tmp):
+def make_enc_rootfs(tmp, name, init_bin, key_file):
+    root = tmp / f"root-{name}"
+    for sub in ("dev", "pool"):
+        (root / sub).mkdir(parents=True)
+    shutil.copy(init_bin, root / "init")
+    key_bytes = Path(key_file).read_bytes()
+    (root / "key").write_bytes(key_bytes)
+    image = tmp / f"rootfs-{name}"
+    try:
+        subprocess.run(["mkfs.ext4", "-q", "-d", root, image, "64M"], check=True)
+    finally:
+        (root / "key").write_bytes(b"\0" * len(key_bytes))
+    return image
+
+
+def run(tmp, kernel, enc_fixtures=None, require_enc=False):
     root = tmp / "root"
     for sub in ("dev", "pool"):
         (root / sub).mkdir(parents=True)
+    init_bin = root / "init"
     subprocess.run(
         [
             "gcc",
@@ -133,7 +155,7 @@ def run(tmp):
             "-no-pie",
             "-O2",
             "-o",
-            root / "init",
+            init_bin,
             HERE / "eio_init.c",
         ],
         check=True,
@@ -162,6 +184,7 @@ def run(tmp):
         rootfs,
         healthy,
         ("ZFS_EIO_POOL_STATS=0", "ZFS_EIO_HEALTHY_SCAN=0", "ZFS_EIO_LOAD_KEY=-22"),
+        kernel=kernel,
     )
 
     corrupt_dir = tmp / "corrupt"
@@ -174,6 +197,7 @@ def run(tmp):
         rootfs,
         corrupt,
         ("ZFS_EIO_POOL_STATS=0", "ZFS_EIO_CORRUPT_SCAN=-5", "ZFS_EIO_TRANSPORT_STATUS=5"),
+        kernel=kernel,
     )
 
     bad_mount_dir = tmp / "bad-mount"
@@ -188,11 +212,63 @@ def run(tmp):
         rootfs,
         bad_mount,
         ("ZFS_EIO_MOUNT=-5",),
+        kernel=kernel,
     )
+
+    if enc_fixtures is not None:
+        enc_dir = Path(enc_fixtures)
+        if not enc_dir.is_dir():
+            if require_enc:
+                raise FileNotFoundError(f"encrypted fixture directory not found: {enc_dir}")
+            print(f"Skipping encrypted wrong-key checks ({enc_dir} not present)", flush=True)
+            return
+        for pool, mode, key_name in (
+            ("encraw", "raw", "encrypted-raw.key"),
+            ("encpass", "pass", "encrypted-passphrase.txt"),
+        ):
+            img_src = enc_dir / f"{pool}.img"
+            key_src = enc_dir / key_name
+            if not img_src.is_file() or not key_src.is_file():
+                if require_enc:
+                    raise FileNotFoundError(f"missing {img_src} or {key_src}")
+                print(f"Skipping {pool} wrong-key check (fixture files missing)", flush=True)
+                continue
+            img_copy = tmp / f"{pool}.img"
+            shutil.copyfile(img_src, img_copy)
+            enc_rootfs = make_enc_rootfs(tmp, f"enc-{pool}", init_bin, key_src)
+            boot(
+                tmp,
+                f"enc-wrongkey-{mode}:{pool}:{pool}/child",
+                enc_rootfs,
+                [img_copy],
+                (
+                    "ZFS_EIO_ENC_MOUNT=0",
+                    "ZFS_EIO_WRONGKEY_TRANSPORT_STATUS=22",
+                    "ZFS_EIO_WRONGKEY=-22",
+                ),
+                kernel=kernel,
+            )
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("kernel", nargs="?", type=Path, default=DEFAULT_KERNEL)
+    ap.add_argument(
+        "--enc-fixtures",
+        type=Path,
+        default=None,
+        help="Directory with OpenZFS encraw/encpass fixtures (defaults to MOSS_ZFS_ORACLE_DIR or /tmp/curie-zfs-oracle-fixtures-v2 when present)",
+    )
+    return ap.parse_args(argv)
 
 
 if __name__ == "__main__":
     if not os.path.exists("/dev/kvm"):
         sys.exit("error: /dev/kvm not available")
+    args = parse_args(sys.argv[1:])
+    require_enc = args.enc_fixtures is not None
+    enc_dir = args.enc_fixtures or Path(
+        os.environ.get("MOSS_ZFS_ORACLE_DIR", "/tmp/curie-zfs-oracle-fixtures-v2")
+    )
     with tempfile.TemporaryDirectory(prefix="moss-zfs-eio-") as d:
-        run(Path(d))
+        run(Path(d), args.kernel, enc_fixtures=enc_dir, require_enc=require_enc)
