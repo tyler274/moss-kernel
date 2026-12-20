@@ -18,10 +18,12 @@ use crate::stream::{
 use crate::uapi::{
     BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_F_NO_PREALLOC, BPF_F_RDONLY_PROG,
     BPF_F_WRONLY_PROG, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST,
-    BPF_OBJ_NAME_LEN, BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd,
-    BpfCommonAttr, BpfError, BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType,
-    BpfProgLoadAttr, BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, MAX_BPF_PROG_INSNS,
-    validate_extensible_attr,
+    BPF_OBJ_ATTR_SIZE_V1, BPF_OBJ_NAME_LEN, BPF_PROG_LOAD_ATTR_SIZE_V1,
+    BPF_PROG_TEST_RUN_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd, BpfCommonAttr, BpfError,
+    BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType, BpfObjAttr, BpfProgLoadAttr,
+    BpfProgTestRunAttr, BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE,
+    MAX_BPF_PROG_INSNS, MAX_BPF_TEST_RUN_CTX_SIZE, MAX_BPF_TEST_RUN_DATA_SIZE,
+    MAX_BPF_TEST_RUN_REPEAT, validate_extensible_attr,
 };
 
 fn mk_attr(
@@ -777,4 +779,95 @@ fn uapi_elem_prog_token_link_attr_roundtrip_and_validation() {
     assert_eq!(BpfLinkCreateAttr::decode(&ext_link), Ok(link));
     ext_link[BPF_LINK_CREATE_ATTR_SIZE_V1] = 7;
     assert_eq!(BpfLinkCreateAttr::decode(&ext_link), Err(BpfError::TooBig));
+}
+
+#[test]
+fn uapi_obj_and_prog_test_run_attrs_and_arena_stats() {
+    // BpfObjAttr roundtrips and per-op validation.
+    let pin = BpfObjAttr {
+        pathname: 0x3000,
+        bpf_fd: 9,
+        file_flags: 0,
+        path_fd: 0,
+    };
+    let pin_raw = pin.encode_le();
+    assert_eq!(pin_raw.len(), BPF_OBJ_ATTR_SIZE_V1);
+    assert_eq!(BpfObjAttr::decode_pin(&pin_raw), Ok(pin));
+    assert_eq!(BpfObjAttr::decode_get(&pin_raw), Err(BpfError::InvalidArg));
+    let get = BpfObjAttr { bpf_fd: 0, ..pin };
+    assert_eq!(BpfObjAttr::decode_get(&get.encode_le()), Ok(get));
+    let mut bad_obj = pin_raw;
+    bad_obj[12] = 1;
+    assert_eq!(BpfObjAttr::decode_pin(&bad_obj), Err(BpfError::InvalidArg));
+    let mut ext_obj = vec![0u8; BPF_OBJ_ATTR_SIZE_V1 + 4];
+    ext_obj[..BPF_OBJ_ATTR_SIZE_V1].copy_from_slice(&pin_raw);
+    assert_eq!(BpfObjAttr::decode_pin(&ext_obj), Ok(pin));
+    ext_obj[BPF_OBJ_ATTR_SIZE_V1 + 1] = 0x5A;
+    assert_eq!(BpfObjAttr::decode_pin(&ext_obj), Err(BpfError::TooBig));
+
+    // BpfProgTestRunAttr roundtrip, pairing, and repeat bounds.
+    let tr = BpfProgTestRunAttr {
+        prog_fd: 4,
+        retval: 0,
+        data_size_in: 64,
+        data_size_out: 64,
+        data_in: 0x1000,
+        data_out: 0x2000,
+        repeat: 0,
+        duration: 0,
+        ctx_size_in: 32,
+        ctx_size_out: 32,
+        ctx_in: 0x3000,
+        ctx_out: 0x4000,
+    };
+    let tr_raw = tr.encode_le();
+    assert_eq!(tr_raw.len(), BPF_PROG_TEST_RUN_ATTR_SIZE_V1);
+    assert_eq!(BpfProgTestRunAttr::decode(&tr_raw), Ok(tr));
+    assert_eq!(tr.effective_repeat(), 1);
+    let mut bad_tr = tr;
+    bad_tr.data_size_in = MAX_BPF_TEST_RUN_DATA_SIZE + 1;
+    assert_eq!(
+        BpfProgTestRunAttr::decode(&bad_tr.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_tr = tr;
+    bad_tr.ctx_size_out = MAX_BPF_TEST_RUN_CTX_SIZE + 1;
+    assert_eq!(
+        BpfProgTestRunAttr::decode(&bad_tr.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_tr = tr;
+    bad_tr.repeat = MAX_BPF_TEST_RUN_REPEAT + 1;
+    assert_eq!(
+        BpfProgTestRunAttr::decode(&bad_tr.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    bad_tr = tr;
+    bad_tr.ctx_in = 0;
+    assert_eq!(
+        BpfProgTestRunAttr::decode(&bad_tr.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+    let mut ext_tr = vec![0u8; BPF_PROG_TEST_RUN_ATTR_SIZE_V1 + 8];
+    ext_tr[..BPF_PROG_TEST_RUN_ATTR_SIZE_V1].copy_from_slice(&tr_raw);
+    assert_eq!(BpfProgTestRunAttr::decode(&ext_tr), Ok(tr));
+    ext_tr[BPF_PROG_TEST_RUN_ATTR_SIZE_V1] = 1;
+    assert_eq!(BpfProgTestRunAttr::decode(&ext_tr), Err(BpfError::TooBig));
+
+    // ArenaMap::stats snapshot tracks sparse demand-paging and hole punch.
+    let quota = Arc::new(BpfQuota::new(8192));
+    let mut arena = ArenaMap::new(16 * 4096, 4, Arc::clone(&quota)).unwrap();
+    let s0 = arena.stats();
+    assert_eq!(s0.virtual_size, 16 * 4096);
+    assert_eq!(s0.max_physical_pages, 4);
+    assert_eq!(s0.faulted_pages, 0);
+    assert_eq!(s0.backed_bytes, 0);
+    arena.write(8192, &[0xAB; 16]).unwrap();
+    let s1 = arena.stats();
+    assert_eq!(s1.faulted_pages, 1);
+    assert_eq!(s1.backed_bytes, ARENA_PAGE_SIZE);
+    arena.punch_hole(8192, 4096).unwrap();
+    let s2 = arena.stats();
+    assert_eq!(s2.faulted_pages, 0);
+    assert_eq!(s2.backed_bytes, 0);
 }

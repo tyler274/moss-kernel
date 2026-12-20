@@ -12,17 +12,19 @@ use libkernel_bpf::isa::{
 };
 use libkernel_bpf::{
     ArenaMap, BPF_ANY, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1,
-    BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError,
-    BpfHookProfile, BpfLinkCreateAttr, BpfMap, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType,
-    BpfProgLoadAttr, BpfQuota, BpfStream, BpfStreamId, BpfTokenCreateAttr, HidFixupRule,
-    HidRewriteTarget, HookError, MAX_BPF_PROG_INSNS, MAX_HID_REPORT_LEN, MAX_XATTR_NAME_LEN,
-    PCC_MAGIC, PCC_VERSION, PccCertificate, PccConfig, PccError, PccInsnAnnotation, PccLoopWitness,
-    PccRegFact, PccRegKind, QuotaAccount, RcuEpoch, RcuRetiredList, RegBounds, SchBpfQueue,
-    SkbToken, SockLsmHook, SockPolicyDecision, SockXattrCtx, SockXattrStore, SystemdSockPolicy,
-    TraceHookKind, VerifierConfig, VerifyErrorKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup,
-    apply_hid_fixups, bpf_sock_read_xattr, check_pcc_certificate,
-    check_pcc_certificate_with_config, emit_pcc_certificate_for_linear_prog,
-    evaluate_systemd_sock_policy, sha256_program, verify,
+    BPF_OBJ_ATTR_SIZE_V1, BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_PROG_TEST_RUN_ATTR_SIZE_V1,
+    BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError, BpfHookProfile, BpfLinkCreateAttr,
+    BpfMap, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType, BpfObjAttr, BpfProgLoadAttr,
+    BpfProgTestRunAttr, BpfQuota, BpfStream, BpfStreamId, BpfTokenCreateAttr, BpffsObject,
+    BpffsTable, HidFixupRule, HidRewriteTarget, HookError, MAX_BPF_PROG_INSNS,
+    MAX_BPF_TEST_RUN_CTX_SIZE, MAX_BPF_TEST_RUN_DATA_SIZE, MAX_BPF_TEST_RUN_REPEAT,
+    MAX_HID_REPORT_LEN, MAX_XATTR_NAME_LEN, PCC_MAGIC, PCC_VERSION, PccCertificate, PccConfig,
+    PccError, PccInsnAnnotation, PccLoopWitness, PccRegFact, PccRegKind, QuotaAccount, RcuEpoch,
+    RcuRetiredList, RegBounds, SchBpfQueue, SkbToken, SockLsmHook, SockPolicyDecision,
+    SockXattrCtx, SockXattrStore, SystemdSockPolicy, TraceHookKind, VerifierConfig,
+    VerifyErrorKind, XdpRingDesc, XdpUmemRegion, apply_hid_fixup, apply_hid_fixups,
+    bpf_sock_read_xattr, check_pcc_certificate, check_pcc_certificate_with_config,
+    emit_pcc_certificate_for_linear_prog, evaluate_systemd_sock_policy, sha256_program, verify,
 };
 
 // ---------------------------------------------------------------------------
@@ -933,4 +935,126 @@ fn redteam_sys_bpf_uapi_extensible_tail_and_boundary_probes() {
         BpfCommonAttr::decode(&bad_common.encode_le()),
         Err(BpfError::InvalidArg)
     );
+}
+
+// ---------------------------------------------------------------------------
+// 10. bpffs Pin/Get Path Traversal, BPF_PROG_TEST_RUN & ARENA Quota Probes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redteam_bpffs_pin_get_and_prog_test_run_bounds_probes() {
+    // Reject traversal, absolute, duplicate slash, control byte, and NUL pin paths.
+    let mut table = BpffsTable::new();
+    for bad in [
+        "",
+        "/abs",
+        "maps/",
+        "maps//dup",
+        "maps/../escape",
+        "../root",
+        "maps/.",
+        "maps\\win",
+        "maps/nul\0byte",
+    ] {
+        assert_eq!(
+            table.pin(bad, BpffsObject::Map(1)),
+            Err(BpfError::InvalidArg)
+        );
+    }
+    table
+        .pin(
+            "arenas/big",
+            BpffsObject::Arena {
+                id: 7,
+                size: 8 * 4096,
+            },
+        )
+        .unwrap();
+    assert_eq!(table.stat_size("arenas/big"), Ok(8 * 4096));
+    assert_eq!(
+        table.pin("arenas/big", BpffsObject::Map(9)),
+        Err(BpfError::Exist)
+    );
+
+    // BPF_OBJ_PIN/GET reject non-zero flags, path_fd, padding, and tail bytes.
+    let mut obj_ext = vec![0u8; BPF_OBJ_ATTR_SIZE_V1 + 4];
+    obj_ext[..BPF_OBJ_ATTR_SIZE_V1].copy_from_slice(
+        &BpfObjAttr {
+            pathname: 0x2000,
+            bpf_fd: 0,
+            file_flags: 0,
+            path_fd: 0,
+        }
+        .encode_le(),
+    );
+    obj_ext[BPF_OBJ_ATTR_SIZE_V1 + 3] = 0x01;
+    assert_eq!(BpfObjAttr::decode_get(&obj_ext), Err(BpfError::TooBig));
+    assert_eq!(BpfObjAttr::decode_pin(&obj_ext), Err(BpfError::TooBig));
+
+    let mut bad_obj_pad = BpfObjAttr {
+        pathname: 0x2000,
+        bpf_fd: 0,
+        file_flags: 0,
+        path_fd: 0,
+    }
+    .encode_le();
+    bad_obj_pad[20] = 1;
+    assert_eq!(
+        BpfObjAttr::decode_get(&bad_obj_pad),
+        Err(BpfError::InvalidArg)
+    );
+
+    // BPF_PROG_TEST_RUN rejects oversized buffers, repeat overflow, and non-zero tails.
+    let base_tr = BpfProgTestRunAttr {
+        prog_fd: 3,
+        retval: 0,
+        data_size_in: 16,
+        data_size_out: 16,
+        data_in: 0x1000,
+        data_out: 0x2000,
+        repeat: MAX_BPF_TEST_RUN_REPEAT,
+        duration: 0,
+        ctx_size_in: MAX_BPF_TEST_RUN_CTX_SIZE,
+        ctx_size_out: MAX_BPF_TEST_RUN_CTX_SIZE,
+        ctx_in: 0x3000,
+        ctx_out: 0x4000,
+    };
+    let mut tr_ext = vec![0u8; BPF_PROG_TEST_RUN_ATTR_SIZE_V1 + 4];
+    tr_ext[..BPF_PROG_TEST_RUN_ATTR_SIZE_V1].copy_from_slice(&base_tr.encode_le());
+    assert_eq!(BpfProgTestRunAttr::decode(&tr_ext), Ok(base_tr));
+    tr_ext[BPF_PROG_TEST_RUN_ATTR_SIZE_V1] = 0xFF;
+    assert_eq!(BpfProgTestRunAttr::decode(&tr_ext), Err(BpfError::TooBig));
+    assert_eq!(
+        BpfProgTestRunAttr::decode(
+            &BpfProgTestRunAttr {
+                data_size_in: MAX_BPF_TEST_RUN_DATA_SIZE + 1,
+                ..base_tr
+            }
+            .encode_le()
+        ),
+        Err(BpfError::InvalidArg)
+    );
+    assert_eq!(
+        BpfProgTestRunAttr::decode(
+            &BpfProgTestRunAttr {
+                repeat: MAX_BPF_TEST_RUN_REPEAT + 1,
+                ..base_tr
+            }
+            .encode_le()
+        ),
+        Err(BpfError::InvalidArg)
+    );
+
+    // Arena sparse quota exhaustion leaves sibling partition untouched and stats exact.
+    let qa = Arc::new(BpfQuota::new(4096));
+    let qb = Arc::new(BpfQuota::new(4096));
+    let mut aa = ArenaMap::new(16 * 4096, 4, Arc::clone(&qa)).unwrap();
+    let mut ab = ArenaMap::new(16 * 4096, 4, Arc::clone(&qb)).unwrap();
+    aa.write(0, &[1u8; 32]).unwrap();
+    assert_eq!(aa.write(4096, &[2u8; 32]), Err(BpfError::NoMem));
+    assert_eq!(aa.stats().faulted_pages, 1);
+    assert_eq!(aa.stats().backed_bytes, 4096);
+    ab.write(8192, &[3u8; 32]).unwrap();
+    assert_eq!(ab.stats().faulted_pages, 1);
+    assert_eq!(ab.stats().backed_bytes, 4096);
 }

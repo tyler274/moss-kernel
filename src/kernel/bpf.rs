@@ -17,16 +17,17 @@ use libkernel::{
     proc::caps::CapabilitiesFlags,
 };
 use libkernel_bpf::{
-    arena::ArenaMap,
-    bpffs::BpffsTable,
+    arena::{ARENA_PAGE_SIZE, ArenaMap, ArenaStats},
+    bpffs::{BPFFS_MAX_PATH_LEN, BpffsObject, BpffsTable},
     hooks::{BpfHookProfile, TraceHookKind},
-    isa::decode_program,
+    interp::{ExecContext, ExecResult, NoopDispatcher, execute},
+    isa::{BpfInsn, decode_program},
     maps::{BpfMap, DEFAULT_MAX_CPUS, QuotaAccount},
     stream::BpfStreamSet,
     uapi::{
         BPF_OBJ_NAME_LEN, BpfCmd, BpfCommonAttr, BpfError, BpfLinkCreateAttr, BpfMapCreateAttr,
-        BpfMapElemAttr, BpfMapType, BpfProgLoadAttr, BpfSyscallRequest, BpfTokenCreateAttr,
-        MAX_BPF_ATTR_SIZE, validate_extensible_attr,
+        BpfMapElemAttr, BpfMapType, BpfObjAttr, BpfProgLoadAttr, BpfProgTestRunAttr,
+        BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, validate_extensible_attr,
     },
     verifier::{VerifiedProgram, VerifierConfig, verify},
 };
@@ -85,7 +86,7 @@ impl QuotaAccount for KernelBpfQuota {
 }
 
 /// Typed handle identifying the BPF kernel object bound to an anonymous FD.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum BpfObjectRef {
     Map(u64),
     Arena(u64),
@@ -104,7 +105,30 @@ impl BpfObjectRef {
             Self::Link(_) => "bpf-link",
         }
     }
+
+    const fn from_bpffs(obj: BpffsObject) -> Option<Self> {
+        match obj {
+            BpffsObject::Map(id) => Some(Self::Map(id)),
+            BpffsObject::Arena { id, .. } => Some(Self::Arena(id)),
+            BpffsObject::Prog(id) => Some(Self::Prog(id)),
+            BpffsObject::Link(id) => Some(Self::Link(id)),
+            BpffsObject::TokenMount(id) => Some(Self::Token(id)),
+        }
+    }
 }
+
+/// Bitmask of `bpf(2)` commands permitted to non-admin `CAP_BPF` tokens
+/// (excludes `BPF_TOKEN_CREATE` delegation escalation).
+const NON_ADMIN_TOKEN_CMD_MASK: u64 = (1u64 << (BpfCmd::MapCreate as u32))
+    | (1u64 << (BpfCmd::MapLookupElem as u32))
+    | (1u64 << (BpfCmd::MapUpdateElem as u32))
+    | (1u64 << (BpfCmd::MapDeleteElem as u32))
+    | (1u64 << (BpfCmd::MapGetNextKey as u32))
+    | (1u64 << (BpfCmd::ProgLoad as u32))
+    | (1u64 << (BpfCmd::ObjPin as u32))
+    | (1u64 << (BpfCmd::ObjGet as u32))
+    | (1u64 << (BpfCmd::ProgRun as u32))
+    | (1u64 << (BpfCmd::LinkCreate as u32));
 
 /// Verified program record held in [`BpfState`].
 #[allow(dead_code)]
@@ -140,6 +164,10 @@ struct BpfState {
     bpffs: BpffsTable,
     /// Maps `OpenFile::id()` to the owning [`BpfObjectRef`].
     fd_map: BTreeMap<u64, BpfObjectRef>,
+    /// Active open-FD reference count per BPF object.
+    fd_refs: BTreeMap<BpfObjectRef, u64>,
+    /// Active `/sys/fs/bpf` pin reference count per BPF object.
+    pin_refs: BTreeMap<BpfObjectRef, u64>,
     quota: Option<Arc<KernelBpfQuota>>,
 }
 
@@ -154,6 +182,8 @@ impl BpfState {
             streams: BTreeMap::new(),
             bpffs: BpffsTable::new(),
             fd_map: BTreeMap::new(),
+            fd_refs: BTreeMap::new(),
+            pin_refs: BTreeMap::new(),
             quota: None,
         }
     }
@@ -164,9 +194,34 @@ impl BpfState {
             .clone()
     }
 
+    fn object_exists(&self, obj: BpfObjectRef) -> bool {
+        match obj {
+            BpfObjectRef::Map(id) => self.maps.contains_key(&id),
+            BpfObjectRef::Arena(id) => self.arenas.contains_key(&id),
+            BpfObjectRef::Prog(id) => self.progs.contains_key(&id),
+            BpfObjectRef::Token(id) => self.tokens.contains_key(&id),
+            BpfObjectRef::Link(id) => self.links.contains_key(&id),
+        }
+    }
+
     fn remove_object(&mut self, obj: BpfObjectRef, open_file_id: u64) {
         if open_file_id != 0 {
             self.fd_map.remove(&open_file_id);
+        }
+        let fds_left = match self.fd_refs.get_mut(&obj) {
+            Some(cnt) if *cnt > 1 => {
+                *cnt -= 1;
+                *cnt
+            }
+            Some(_) => {
+                self.fd_refs.remove(&obj);
+                0
+            }
+            None => 0,
+        };
+        let pins_left = self.pin_refs.get(&obj).copied().unwrap_or(0);
+        if fds_left > 0 || pins_left > 0 {
+            return;
         }
         match obj {
             BpfObjectRef::Map(id) => {
@@ -265,7 +320,12 @@ fn install_bpf_fd(ctx: &ProcessCtx, obj: BpfObjectRef) -> Result<usize> {
     ));
     let fid = file.id();
     open_file_id.store(fid, Ordering::Release);
-    BPF_STATE.lock_save_irq().fd_map.insert(fid, obj);
+    {
+        let mut state = BPF_STATE.lock_save_irq();
+        state.fd_map.insert(fid, obj);
+        let cnt = state.fd_refs.entry(obj).or_insert(0);
+        *cnt = cnt.saturating_add(1);
+    }
 
     let file_keepalive = Arc::clone(&file);
     let insert_res = ctx
@@ -384,6 +444,16 @@ fn validate_single_fetch<T: Copy>(
     Ok(validated.consume())
 }
 
+/// Query sparse backing and quota stats for a live `BPF_MAP_TYPE_ARENA` object.
+#[allow(dead_code)]
+pub fn arena_stats(id: u64) -> Option<ArenaStats> {
+    BPF_STATE
+        .lock_save_irq()
+        .arenas
+        .get(&id)
+        .map(ArenaMap::stats)
+}
+
 /// Linux `sys_bpf(int cmd, union bpf_attr *attr, unsigned int size)`.
 ///
 /// Validates `cmd` and the extensible attribute envelope using pure-safe
@@ -393,7 +463,7 @@ fn validate_single_fetch<T: Copy>(
 pub async fn sys_bpf(ctx: &ProcessCtx, cmd: u32, attr: UA, size: usize) -> Result<usize> {
     let req = BpfSyscallRequest::decode(cmd, size, &[]).map_err(bpf_err_to_kernel)?;
     let raw = copy_attr_once(attr, req.attr_size).await?;
-    dispatch_bpf(ctx, req.cmd, &raw, req.common).await
+    dispatch_bpf(ctx, req.cmd, attr, &raw, req.common).await
 }
 
 /// Linux 7.2 `common_attrs`-aware `sys_bpf` dispatch entry point.
@@ -414,12 +484,13 @@ pub async fn sys_bpf_with_common(
     let req = BpfSyscallRequest::decode(cmd, size, &common_raw).map_err(bpf_err_to_kernel)?;
     let common = validate_single_fetch(req.common, BpfCommonAttr::validate)?;
     let raw = copy_attr_once(attr, req.attr_size).await?;
-    dispatch_bpf(ctx, req.cmd, &raw, common).await
+    dispatch_bpf(ctx, req.cmd, attr, &raw, common).await
 }
 
 async fn dispatch_bpf(
     ctx: &ProcessCtx,
     cmd: BpfCmd,
+    attr_ua: UA,
     raw: &[u8],
     common: BpfCommonAttr,
 ) -> Result<usize> {
@@ -430,9 +501,12 @@ async fn dispatch_bpf(
         BpfCmd::MapDeleteElem => handle_map_delete(ctx, raw).await,
         BpfCmd::MapGetNextKey => handle_map_get_next_key(ctx, raw).await,
         BpfCmd::ProgLoad => handle_prog_load(ctx, raw, common).await,
+        BpfCmd::ObjPin => handle_obj_pin(ctx, raw).await,
+        BpfCmd::ObjGet => handle_obj_get(ctx, raw).await,
+        BpfCmd::ProgRun => handle_prog_run(ctx, attr_ua, raw).await,
         BpfCmd::TokenCreate => handle_token_create(ctx, raw),
         BpfCmd::LinkCreate => handle_link_create(ctx, raw),
-        BpfCmd::ObjPin | BpfCmd::ObjGet | BpfCmd::ProgRun | BpfCmd::ProgStreamReadByFd => {
+        BpfCmd::ProgStreamReadByFd => {
             let _ = validate_extensible_attr(raw, raw.len()).map_err(bpf_err_to_kernel)?;
             Err(KernelError::NotSupported)
         }
@@ -440,6 +514,13 @@ async fn dispatch_bpf(
 }
 
 async fn handle_map_create(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
+    capsicum::check_bpf_rights(
+        &ctx.shared().process,
+        BpfCapRights::ALL,
+        BpfCapRights::ALL,
+        BpfCapRights::CAP_MODE_DEFAULT_CEILING,
+        BpfCapRights::CAP_BPF_MAP_CREATE,
+    )?;
     let decoded = BpfMapCreateAttr::decode(raw).map_err(bpf_err_to_kernel)?;
     let map_attr = validate_single_fetch(decoded, |_| Ok(()))?;
     let id = NEXT_BPF_ID.fetch_add(1, Ordering::Relaxed);
@@ -451,10 +532,12 @@ async fn handle_map_create(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
             let vsize = if map_attr.map_extra > 0 {
                 map_attr.map_extra
             } else {
-                (map_attr.max_entries as u64).saturating_mul(4096)
+                (map_attr.max_entries as u64).saturating_mul(ARENA_PAGE_SIZE as u64)
             };
-            let arena =
-                ArenaMap::new(vsize, DEFAULT_ARENA_MAX_PAGES, quota).map_err(bpf_err_to_kernel)?;
+            let max_pages = (vsize / (ARENA_PAGE_SIZE as u64))
+                .min(DEFAULT_ARENA_MAX_PAGES as u64)
+                .max(1) as usize;
+            let arena = ArenaMap::new(vsize, max_pages, quota).map_err(bpf_err_to_kernel)?;
             state.arenas.insert(id, arena);
             BpfObjectRef::Arena(id)
         } else {
@@ -683,6 +766,134 @@ async fn handle_prog_load(ctx: &ProcessCtx, raw: &[u8], common: BpfCommonAttr) -
     install_bpf_fd(ctx, BpfObjectRef::Prog(id))
 }
 
+/// Copy a bounded NUL-terminated `bpffs` path once from userspace and normalize
+/// an optional `/sys/fs/bpf/` mount prefix.
+async fn copy_bpffs_path(user_ptr: u64) -> Result<alloc::string::String> {
+    let max_copy = BPFFS_MAX_PATH_LEN + 16;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(max_copy)
+        .map_err(|_| KernelError::NoMemory)?;
+    buf.resize(max_copy, 0);
+    copy_from_user_slice(UA::from_value(user_ptr as usize), &mut buf).await?;
+    let len = buf
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(KernelError::NameTooLong)?;
+    let raw = core::str::from_utf8(&buf[..len]).map_err(|_| KernelError::InvalidValue)?;
+    let rel = raw.strip_prefix("/sys/fs/bpf/").unwrap_or(raw);
+    Ok(alloc::string::String::from(rel))
+}
+
+async fn handle_obj_pin(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
+    let decoded = BpfObjAttr::decode_pin(raw).map_err(bpf_err_to_kernel)?;
+    let attr = validate_single_fetch(decoded, |_| Ok(()))?;
+    let path = copy_bpffs_path(attr.pathname).await?;
+    let obj = resolve_bpf_fd(ctx, attr.bpf_fd)?;
+
+    let mut state = BPF_STATE.lock_save_irq();
+    let bpffs_obj = match obj {
+        BpfObjectRef::Map(id) => BpffsObject::Map(id),
+        BpfObjectRef::Arena(id) => {
+            let size = state.arenas.get(&id).ok_or(KernelError::BadFd)?.file_size();
+            BpffsObject::Arena { id, size }
+        }
+        BpfObjectRef::Prog(id) => BpffsObject::Prog(id),
+        BpfObjectRef::Link(id) => BpffsObject::Link(id),
+        BpfObjectRef::Token(id) => BpffsObject::TokenMount(id),
+    };
+    state
+        .bpffs
+        .pin(&path, bpffs_obj)
+        .map_err(bpf_err_to_kernel)?;
+    let pins = state.pin_refs.entry(obj).or_insert(0);
+    *pins = pins.saturating_add(1);
+    Ok(0)
+}
+
+async fn handle_obj_get(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
+    let decoded = BpfObjAttr::decode_get(raw).map_err(bpf_err_to_kernel)?;
+    let attr = validate_single_fetch(decoded, |_| Ok(()))?;
+    let path = copy_bpffs_path(attr.pathname).await?;
+
+    let obj = {
+        let state = BPF_STATE.lock_save_irq();
+        let bpffs_obj = state.bpffs.lookup(&path).map_err(bpf_err_to_kernel)?;
+        let obj = BpfObjectRef::from_bpffs(bpffs_obj).ok_or(KernelError::Fs(FsError::NotFound))?;
+        if !state.object_exists(obj) {
+            return Err(KernelError::Fs(FsError::NotFound));
+        }
+        obj
+    };
+    install_bpf_fd(ctx, obj)
+}
+
+async fn handle_prog_run(ctx: &ProcessCtx, attr_ua: UA, raw: &[u8]) -> Result<usize> {
+    require_bpf_privilege(ctx, BpfCapRights::CAP_BPF_LOAD)?;
+    let decoded = BpfProgTestRunAttr::decode(raw).map_err(bpf_err_to_kernel)?;
+    let attr = validate_single_fetch(decoded, BpfProgTestRunAttr::validate)?;
+    let prog_id = match resolve_bpf_fd(ctx, attr.prog_fd)? {
+        BpfObjectRef::Prog(id) => id,
+        _ => return Err(KernelError::InvalidValue),
+    };
+
+    let insns: Vec<BpfInsn> = {
+        let state = BPF_STATE.lock_save_irq();
+        let entry = state.progs.get(&prog_id).ok_or(KernelError::BadFd)?;
+        entry.verified.insns().to_vec()
+    };
+
+    // Prefer `ctx_in` when supplied; otherwise use `data_in` as the program context.
+    let (in_ptr, in_len, out_ptr, out_len) = if attr.ctx_in != 0 {
+        (
+            attr.ctx_in,
+            attr.ctx_size_in as usize,
+            attr.ctx_out,
+            attr.ctx_size_out as usize,
+        )
+    } else {
+        (
+            attr.data_in,
+            attr.data_size_in as usize,
+            attr.data_out,
+            attr.data_size_out as usize,
+        )
+    };
+    let mut ctx_buf = Vec::new();
+    let buf_cap = in_len.max(out_len).max(64);
+    ctx_buf
+        .try_reserve_exact(buf_cap)
+        .map_err(|_| KernelError::NoMemory)?;
+    ctx_buf.resize(buf_cap, 0);
+    if in_ptr != 0 && in_len > 0 {
+        copy_from_user_slice(UA::from_value(in_ptr as usize), &mut ctx_buf[..in_len]).await?;
+    }
+
+    let mut arena_buf = [0u8; 0];
+    let repeat = attr.effective_repeat();
+    let mut last_retval = 0u32;
+    for _ in 0..repeat {
+        let mut env = ExecContext::new(&mut ctx_buf, &mut arena_buf);
+        match execute(&insns, &mut env, &mut NoopDispatcher)
+            .map_err(|_| KernelError::InvalidValue)?
+        {
+            ExecResult::Returned(v) | ExecResult::Threw(v) => last_retval = v as u32,
+        }
+    }
+
+    if out_ptr != 0 && out_len > 0 {
+        copy_to_user_slice(&ctx_buf[..out_len], UA::from_value(out_ptr as usize)).await?;
+    }
+    if raw.len() >= 8 {
+        let rv_addr = attr_ua.value().checked_add(4).ok_or(KernelError::Fault)?;
+        copy_to_user_slice(&last_retval.to_le_bytes(), UA::from_value(rv_addr)).await?;
+    }
+    if raw.len() >= 40 {
+        let dur_addr = attr_ua.value().checked_add(36).ok_or(KernelError::Fault)?;
+        copy_to_user_slice(&0u32.to_le_bytes(), UA::from_value(dur_addr)).await?;
+    }
+    Ok(0)
+}
+
 fn handle_token_create(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
     require_bpf_privilege(ctx, BpfCapRights::CAP_BPF_TOKEN_DELEGATE)?;
     let decoded = BpfTokenCreateAttr::decode(raw).map_err(bpf_err_to_kernel)?;
@@ -698,8 +909,20 @@ fn handle_token_create(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
     let fid = file.id();
     drop(file);
 
+    let is_sys_admin = {
+        let caller = current_work();
+        let creds = caller.creds.lock_save_irq();
+        let euid: u32 = creds.euid().into();
+        euid == 0 || creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN)
+    };
+    let root_policy = if is_sys_admin {
+        BpfTokenPolicy::ALL
+    } else {
+        BpfTokenPolicy::new(NON_ADMIN_TOKEN_CMD_MASK, u64::MAX, u64::MAX, u128::MAX)
+    };
+
     // Derive monotonically from a parent token FD when provided; otherwise issue
-    // a root-scoped policy.
+    // a policy scoped to the caller's privilege level.
     let policy = {
         let state = BPF_STATE.lock_save_irq();
         match state.fd_map.get(&fid).copied() {
@@ -708,8 +931,8 @@ fn handle_token_create(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
                 .get(&parent_id)
                 .ok_or(KernelError::BadFd)?
                 .policy
-                .delegate_child(&BpfTokenPolicy::ALL),
-            None => BpfTokenPolicy::ALL,
+                .delegate_child(&root_policy),
+            None => root_policy,
             Some(_) => return Err(KernelError::InvalidValue),
         }
     };

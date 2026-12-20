@@ -49,6 +49,9 @@ pub const CAP_BPF_ATTACH_SCHED: u64 = BpfCapRights::CAP_BPF_ATTACH_SCHED.bits();
 /// Capsicum BPF right bit: delegate a narrowed `BPF_TOKEN`.
 #[allow(dead_code)]
 pub const CAP_BPF_TOKEN_DELEGATE: u64 = BpfCapRights::CAP_BPF_TOKEN_DELEGATE.bits();
+/// Capsicum BPF right bit: create new BPF maps or sparse arenas.
+#[allow(dead_code)]
+pub const CAP_BPF_MAP_CREATE: u64 = BpfCapRights::CAP_BPF_MAP_CREATE.bits();
 /// Mask of all defined Capsicum BPF rights bits.
 #[allow(dead_code)]
 pub const CAP_BPF_ALL: u64 = BpfCapRights::ALL.bits();
@@ -77,6 +80,7 @@ pub fn bpf_rights_to_fd_rights(bpf: BpfCapRights) -> Rights {
         || bpf.contains(BpfCapRights::CAP_BPF_ATTACH_NET)
         || bpf.contains(BpfCapRights::CAP_BPF_ATTACH_SCHED)
         || bpf.contains(BpfCapRights::CAP_BPF_TOKEN_DELEGATE)
+        || bpf.contains(BpfCapRights::CAP_BPF_MAP_CREATE)
     {
         rights = rights.union(Rights::IOCTL);
     }

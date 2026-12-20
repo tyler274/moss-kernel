@@ -61,6 +61,19 @@ pub const fn arena_page_range(
     Ok((first, last_inclusive + 1))
 }
 
+/// Snapshot of sparse `BPF_MAP_TYPE_ARENA` backing and quota usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaStats {
+    /// Virtual address span in bytes (`<= 4 GiB`).
+    pub virtual_size: u64,
+    /// Hard ceiling on faulted 4 KiB physical pages.
+    pub max_physical_pages: usize,
+    /// Currently faulted-in 4 KiB physical pages.
+    pub faulted_pages: usize,
+    /// Total physical bytes currently charged against the partition quota.
+    pub backed_bytes: usize,
+}
+
 /// Sparse file-backed `BPF_MAP_TYPE_ARENA` instance.
 ///
 /// Supports virtual address spans up to 4 GiB while allocating 4 KiB physical pages lazily
@@ -130,6 +143,17 @@ impl<Q: QuotaAccount> ArenaMap<Q> {
     #[inline]
     pub const fn backed_bytes(&self) -> usize {
         self.charged_bytes
+    }
+
+    /// Returns a snapshot of this arena's virtual span, page ceiling, and backed quota usage.
+    #[inline]
+    pub fn stats(&self) -> ArenaStats {
+        ArenaStats {
+            virtual_size: self.virtual_size,
+            max_physical_pages: self.max_physical_pages,
+            faulted_pages: self.pages.len(),
+            backed_bytes: self.charged_bytes,
+        }
     }
 
     /// True if `page_idx` is currently backed by a physical page.

@@ -767,15 +767,17 @@ impl BpfCapRights {
     pub const CAP_BPF_ATTACH_SCHED: Self = Self(1 << 5);
     /// Delegate a narrowed `BPF_TOKEN` policy to child mounts or descriptors.
     pub const CAP_BPF_TOKEN_DELEGATE: Self = Self(1 << 6);
+    /// Create new BPF maps or sparse arenas via `BPF_MAP_CREATE`.
+    pub const CAP_BPF_MAP_CREATE: Self = Self(1 << 7);
 
     /// Empty BPF rights set.
     pub const NONE: Self = Self(0);
     /// All defined BPF rights bits.
-    pub const ALL: Self = Self((1 << 7) - 1);
+    pub const ALL: Self = Self((1 << 8) - 1);
 
     /// Conservative default ceiling for processes inside Capsicum capability mode:
     /// allows map I/O and scoped attachment on pre-opened descriptors, while
-    /// withholding `CAP_BPF_LOAD` and `CAP_BPF_TOKEN_DELEGATE`.
+    /// withholding `CAP_BPF_LOAD`, `CAP_BPF_TOKEN_DELEGATE`, and `CAP_BPF_MAP_CREATE`.
     pub const CAP_MODE_DEFAULT_CEILING: Self = Self(
         Self::CAP_BPF_MAP_READ.0
             | Self::CAP_BPF_MAP_WRITE.0
@@ -1288,7 +1290,7 @@ mod tests {
         );
         assert_eq!(derived, BpfCapRights::CAP_BPF_MAP_READ);
         assert!(parent.contains(derived));
-        assert_eq!(BpfCapRights::from_bits(1 << 7), None);
+        assert_eq!(BpfCapRights::from_bits(1 << 8), None);
 
         let token_rights = BpfCapRights::CAP_BPF_LOAD
             .union(BpfCapRights::CAP_BPF_MAP_READ)

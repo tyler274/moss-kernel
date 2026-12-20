@@ -18,10 +18,11 @@ use crate::pcc::{
 use crate::tnum::{RegBounds, Tnum};
 use crate::uapi::{
     BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_LINK_CREATE_ATTR_SIZE_V1, BPF_LOG_LEVEL_MASK,
-    BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST, BPF_PROG_LOAD_ATTR_SIZE_V1,
-    BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError, BpfLinkCreateAttr, BpfMapElemAttr,
-    BpfProgLoadAttr, BpfTokenCreateAttr, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS,
-    validate_extensible_attr,
+    BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST, BPF_OBJ_ATTR_SIZE_V1, BPF_PROG_LOAD_ATTR_SIZE_V1,
+    BPF_PROG_TEST_RUN_ATTR_SIZE_V1, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCommonAttr, BpfError,
+    BpfLinkCreateAttr, BpfMapElemAttr, BpfObjAttr, BpfProgLoadAttr, BpfProgTestRunAttr,
+    BpfTokenCreateAttr, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS, MAX_BPF_TEST_RUN_CTX_SIZE,
+    MAX_BPF_TEST_RUN_DATA_SIZE, MAX_BPF_TEST_RUN_REPEAT, validate_extensible_attr,
 };
 use crate::verifier::consume_timed_may_goto_budget;
 
@@ -775,4 +776,95 @@ fn kani_link_create_attr_flags_and_tail_rejection() {
         assert_eq!(decoded.attach_type, attach_type);
         assert_eq!(decoded.target_btf_id, target_btf_id);
     }
+}
+
+#[kani::proof]
+fn kani_obj_attr_flags_pad_and_tail_rejection() {
+    let mut buf = [0u8; BPF_OBJ_ATTR_SIZE_V1 + 4];
+    let pathname: u64 = kani::any();
+    let bpf_fd: u32 = kani::any();
+    let file_flags: u32 = kani::any();
+    let path_fd: i32 = kani::any();
+    let pad: u32 = kani::any();
+    let tail_idx: usize = kani::any();
+    let tail_byte: u8 = kani::any();
+    if tail_idx >= 4 {
+        return;
+    }
+    buf[0..8].copy_from_slice(&pathname.to_le_bytes());
+    buf[8..12].copy_from_slice(&bpf_fd.to_le_bytes());
+    buf[12..16].copy_from_slice(&file_flags.to_le_bytes());
+    buf[16..20].copy_from_slice(&(path_fd as u32).to_le_bytes());
+    buf[20..24].copy_from_slice(&pad.to_le_bytes());
+    buf[BPF_OBJ_ATTR_SIZE_V1 + tail_idx] = tail_byte;
+
+    let res = BpfObjAttr::decode_get(&buf);
+    if tail_byte != 0 {
+        assert_eq!(res, Err(BpfError::TooBig));
+    } else if pathname == 0 || file_flags != 0 || path_fd != 0 || pad != 0 || bpf_fd != 0 {
+        assert_eq!(res, Err(BpfError::InvalidArg));
+    } else {
+        let decoded = res.unwrap();
+        assert_eq!(decoded.pathname, pathname);
+        assert_eq!(decoded.bpf_fd, 0);
+    }
+}
+
+#[kani::proof]
+fn kani_prog_test_run_attr_bounds_and_tail_rejection() {
+    let data_size_in: u32 = kani::any();
+    let data_size_out: u32 = kani::any();
+    let data_in: u64 = kani::any();
+    let data_out: u64 = kani::any();
+    let repeat: u32 = kani::any();
+    let ctx_size_in: u32 = kani::any();
+    let ctx_size_out: u32 = kani::any();
+    let ctx_in: u64 = kani::any();
+    let ctx_out: u64 = kani::any();
+
+    let attr = BpfProgTestRunAttr {
+        prog_fd: 1,
+        retval: 0,
+        data_size_in,
+        data_size_out,
+        data_in,
+        data_out,
+        repeat,
+        duration: 0,
+        ctx_size_in,
+        ctx_size_out,
+        ctx_in,
+        ctx_out,
+    };
+    match attr.validate() {
+        Ok(()) => {
+            assert!(data_size_in <= MAX_BPF_TEST_RUN_DATA_SIZE);
+            assert!(data_size_out <= MAX_BPF_TEST_RUN_DATA_SIZE);
+            assert!(ctx_size_in <= MAX_BPF_TEST_RUN_CTX_SIZE);
+            assert!(ctx_size_out <= MAX_BPF_TEST_RUN_CTX_SIZE);
+            assert!(repeat <= MAX_BPF_TEST_RUN_REPEAT);
+            assert_eq!(data_in == 0, data_size_in == 0);
+            assert_eq!(data_out == 0, data_size_out == 0);
+            assert_eq!(ctx_in == 0, ctx_size_in == 0);
+            assert_eq!(ctx_out == 0, ctx_size_out == 0);
+            assert!(
+                attr.effective_repeat() >= 1 && attr.effective_repeat() <= MAX_BPF_TEST_RUN_REPEAT
+            );
+        }
+        Err(BpfError::InvalidArg) => {
+            assert!(
+                data_size_in > MAX_BPF_TEST_RUN_DATA_SIZE
+                    || data_size_out > MAX_BPF_TEST_RUN_DATA_SIZE
+                    || ctx_size_in > MAX_BPF_TEST_RUN_CTX_SIZE
+                    || ctx_size_out > MAX_BPF_TEST_RUN_CTX_SIZE
+                    || repeat > MAX_BPF_TEST_RUN_REPEAT
+                    || (data_in == 0) != (data_size_in == 0)
+                    || (data_out == 0) != (data_size_out == 0)
+                    || (ctx_in == 0) != (ctx_size_in == 0)
+                    || (ctx_out == 0) != (ctx_size_out == 0)
+            );
+        }
+        Err(_) => panic!("unexpected error from BpfProgTestRunAttr::validate"),
+    }
+    let _ = BPF_PROG_TEST_RUN_ATTR_SIZE_V1;
 }

@@ -27,6 +27,16 @@ pub const BPF_PROG_LOAD_ATTR_SIZE_V1: usize = 80;
 pub const BPF_TOKEN_CREATE_ATTR_SIZE_V1: usize = 8;
 /// Base v1 byte size of `BPF_LINK_CREATE` attributes (`prog_fd`..=`target_btf_id`).
 pub const BPF_LINK_CREATE_ATTR_SIZE_V1: usize = 24;
+/// Base v1 byte size of `BPF_OBJ_PIN` / `BPF_OBJ_GET` attributes.
+pub const BPF_OBJ_ATTR_SIZE_V1: usize = 24;
+/// Base v1 byte size of `BPF_PROG_RUN` (`BPF_PROG_TEST_RUN`) attributes.
+pub const BPF_PROG_TEST_RUN_ATTR_SIZE_V1: usize = 64;
+/// Maximum input/output data buffer size accepted by `BPF_PROG_TEST_RUN` (64 KiB).
+pub const MAX_BPF_TEST_RUN_DATA_SIZE: u32 = 64 * 1024;
+/// Maximum input/output context buffer size accepted by `BPF_PROG_TEST_RUN` (4 KiB).
+pub const MAX_BPF_TEST_RUN_CTX_SIZE: u32 = 4096;
+/// Maximum iteration count accepted by `BPF_PROG_TEST_RUN`.
+pub const MAX_BPF_TEST_RUN_REPEAT: u32 = 1024;
 /// Maximum number of 8-byte eBPF instructions accepted in a single `BPF_PROG_LOAD`.
 pub const MAX_BPF_PROG_INSNS: u32 = 16_384;
 /// Fixed object name length (`BPF_OBJ_NAME_LEN`).
@@ -886,6 +896,212 @@ impl BpfLinkCreateAttr {
             out[8 + i] = at[i];
             out[12 + i] = fl[i];
             out[16 + i] = btf[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Decoded `BPF_OBJ_PIN` / `BPF_OBJ_GET` attribute prefix (`24` bytes).
+///
+/// Matches Linux `uapi/linux/bpf.h`:
+/// - `0..8`: `pathname` (`u64` user pointer to NUL-terminated path)
+/// - `8..12`: `bpf_fd` (`u32`, target object FD for `PIN`; must be `0` for `GET`)
+/// - `12..16`: `file_flags` (`u32`, must be `0` in v1)
+/// - `16..20`: `path_fd` (`i32`, must be `0` in v1)
+/// - `20..24`: padding (`u32`, must be `0`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfObjAttr {
+    /// Userspace pointer to NUL-terminated `bpffs` path string.
+    pub pathname: u64,
+    /// Object FD to pin (`0` required for `BPF_OBJ_GET`).
+    pub bpf_fd: u32,
+    /// Open/pin flags (must be `0` in v1).
+    pub file_flags: u32,
+    /// Directory FD hint (must be `0` in v1).
+    pub path_fd: i32,
+}
+
+impl BpfObjAttr {
+    fn decode_raw(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_OBJ_ATTR_SIZE_V1)?;
+        let pathname = read_u64_le_zero_ext(prefix, 0);
+        let bpf_fd = read_u32_le_zero_ext(prefix, 8);
+        let file_flags = read_u32_le_zero_ext(prefix, 12);
+        let path_fd = read_u32_le_zero_ext(prefix, 16) as i32;
+        let pad = read_u32_le_zero_ext(prefix, 20);
+        if pathname == 0 || file_flags != 0 || path_fd != 0 || pad != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(Self {
+            pathname,
+            bpf_fd,
+            file_flags,
+            path_fd,
+        })
+    }
+
+    /// Decode and validate attributes for `BPF_OBJ_PIN`.
+    pub fn decode_pin(raw: &[u8]) -> Result<Self, BpfError> {
+        Self::decode_raw(raw)
+    }
+
+    /// Decode and validate attributes for `BPF_OBJ_GET`.
+    pub fn decode_get(raw: &[u8]) -> Result<Self, BpfError> {
+        let attr = Self::decode_raw(raw)?;
+        if attr.bpf_fd != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(attr)
+    }
+
+    /// Encode this attribute into its 24-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_OBJ_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_OBJ_ATTR_SIZE_V1];
+        let pn = self.pathname.to_le_bytes();
+        let fd = self.bpf_fd.to_le_bytes();
+        let ff = self.file_flags.to_le_bytes();
+        let pfd = self.path_fd.to_le_bytes();
+        let mut i = 0;
+        while i < 8 {
+            out[i] = pn[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 4 {
+            out[8 + i] = fd[i];
+            out[12 + i] = ff[i];
+            out[16 + i] = pfd[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Decoded `BPF_PROG_RUN` (`BPF_PROG_TEST_RUN`) attribute prefix (`64` bytes).
+///
+/// Wire offsets match Linux `uapi/linux/bpf.h`:
+/// - `0..4`: `prog_fd` (`u32`)
+/// - `4..8`: `retval` (`u32`, out)
+/// - `8..12`: `data_size_in` (`u32`)
+/// - `12..16`: `data_size_out` (`u32`)
+/// - `16..24`: `data_in` (`u64`)
+/// - `24..32`: `data_out` (`u64`)
+/// - `32..36`: `repeat` (`u32`)
+/// - `36..40`: `duration` (`u32`, out)
+/// - `40..44`: `ctx_size_in` (`u32`)
+/// - `44..48`: `ctx_size_out` (`u32`)
+/// - `48..56`: `ctx_in` (`u64`)
+/// - `56..64`: `ctx_out` (`u64`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfProgTestRunAttr {
+    /// Verified BPF program FD to execute.
+    pub prog_fd: u32,
+    /// Output return value (`R0` low 32 bits).
+    pub retval: u32,
+    /// Byte length of input packet/data buffer.
+    pub data_size_in: u32,
+    /// Byte length of output packet/data buffer.
+    pub data_size_out: u32,
+    /// Userspace pointer to input packet/data buffer.
+    pub data_in: u64,
+    /// Userspace pointer to output packet/data buffer.
+    pub data_out: u64,
+    /// Execution repeat count (`0` means `1`; capped at [`MAX_BPF_TEST_RUN_REPEAT`]).
+    pub repeat: u32,
+    /// Output execution duration in nanoseconds.
+    pub duration: u32,
+    /// Byte length of input context buffer.
+    pub ctx_size_in: u32,
+    /// Byte length of output context buffer.
+    pub ctx_size_out: u32,
+    /// Userspace pointer to input context buffer.
+    pub ctx_in: u64,
+    /// Userspace pointer to output context buffer.
+    pub ctx_out: u64,
+}
+
+impl BpfProgTestRunAttr {
+    /// Decode and validate a `BPF_PROG_RUN` (`BPF_PROG_TEST_RUN`) attribute buffer.
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_PROG_TEST_RUN_ATTR_SIZE_V1)?;
+        let attr = Self {
+            prog_fd: read_u32_le_zero_ext(prefix, 0),
+            retval: read_u32_le_zero_ext(prefix, 4),
+            data_size_in: read_u32_le_zero_ext(prefix, 8),
+            data_size_out: read_u32_le_zero_ext(prefix, 12),
+            data_in: read_u64_le_zero_ext(prefix, 16),
+            data_out: read_u64_le_zero_ext(prefix, 24),
+            repeat: read_u32_le_zero_ext(prefix, 32),
+            duration: read_u32_le_zero_ext(prefix, 36),
+            ctx_size_in: read_u32_le_zero_ext(prefix, 40),
+            ctx_size_out: read_u32_le_zero_ext(prefix, 44),
+            ctx_in: read_u64_le_zero_ext(prefix, 48),
+            ctx_out: read_u64_le_zero_ext(prefix, 56),
+        };
+        attr.validate()?;
+        Ok(attr)
+    }
+
+    /// Validate v1 `BPF_PROG_TEST_RUN` buffer pairing and size/repeat bounds.
+    pub const fn validate(&self) -> Result<(), BpfError> {
+        if self.data_size_in > MAX_BPF_TEST_RUN_DATA_SIZE
+            || self.data_size_out > MAX_BPF_TEST_RUN_DATA_SIZE
+            || self.ctx_size_in > MAX_BPF_TEST_RUN_CTX_SIZE
+            || self.ctx_size_out > MAX_BPF_TEST_RUN_CTX_SIZE
+            || self.repeat > MAX_BPF_TEST_RUN_REPEAT
+        {
+            return Err(BpfError::InvalidArg);
+        }
+        if (self.data_in == 0) != (self.data_size_in == 0)
+            || (self.data_out == 0) != (self.data_size_out == 0)
+            || (self.ctx_in == 0) != (self.ctx_size_in == 0)
+            || (self.ctx_out == 0) != (self.ctx_size_out == 0)
+        {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(())
+    }
+
+    /// Effective iteration count (`1` when `repeat == 0`).
+    #[inline]
+    pub const fn effective_repeat(&self) -> u32 {
+        if self.repeat == 0 { 1 } else { self.repeat }
+    }
+
+    /// Encode this attribute into its 64-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_PROG_TEST_RUN_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_PROG_TEST_RUN_ATTR_SIZE_V1];
+        let pfd = self.prog_fd.to_le_bytes();
+        let rv = self.retval.to_le_bytes();
+        let dsi = self.data_size_in.to_le_bytes();
+        let dso = self.data_size_out.to_le_bytes();
+        let di = self.data_in.to_le_bytes();
+        let dout = self.data_out.to_le_bytes();
+        let rep = self.repeat.to_le_bytes();
+        let dur = self.duration.to_le_bytes();
+        let csi = self.ctx_size_in.to_le_bytes();
+        let cso = self.ctx_size_out.to_le_bytes();
+        let ci = self.ctx_in.to_le_bytes();
+        let cout = self.ctx_out.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = pfd[i];
+            out[4 + i] = rv[i];
+            out[8 + i] = dsi[i];
+            out[12 + i] = dso[i];
+            out[32 + i] = rep[i];
+            out[36 + i] = dur[i];
+            out[40 + i] = csi[i];
+            out[44 + i] = cso[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 8 {
+            out[16 + i] = di[i];
+            out[24 + i] = dout[i];
+            out[48 + i] = ci[i];
+            out[56 + i] = cout[i];
             i += 1;
         }
         out
