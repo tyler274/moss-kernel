@@ -11,6 +11,7 @@
 //! binary in `main.rs` drives `/dev/kvm` with them.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 
 pub mod guest;

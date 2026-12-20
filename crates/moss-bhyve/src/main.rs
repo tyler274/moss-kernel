@@ -8,6 +8,9 @@
 //!
 //! Exit status: 0 on success, 77 if `/dev/kvm` is unavailable, 1 otherwise.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use libkernel_security::capsicum::Rights;
 use libkernel_vmm::kvm_abi::{
     KVM_API_VERSION, KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT,
@@ -107,10 +110,34 @@ fn ioctl(fd: i32, req: u32, arg: usize) -> i64 {
     i64::from(unsafe { libc::ioctl(fd, req as libc::Ioctl, arg) })
 }
 
+/// Validates that the kernel-reported `kvm_run` mmap size covers `KvmRun`.
+fn validate_run_size(run_size: usize) -> Result<usize, String> {
+    if run_size < size_of::<KvmRun>() {
+        return Err(format!(
+            "kvm_run mmap size {run_size} smaller than KvmRun ({})",
+            size_of::<KvmRun>()
+        ));
+    }
+    Ok(run_size)
+}
+
+/// Validates that a 1-byte `KVM_EXIT_IO` data offset lies inside `run_size`.
+fn validate_io_data_offset(data_offset: u64, run_size: usize) -> Result<usize, String> {
+    let offset = usize::try_from(data_offset)
+        .map_err(|_| format!("KVM_EXIT_IO data_offset {data_offset:#x} overflows usize"))?;
+    if offset >= run_size {
+        return Err(format!(
+            "KVM_EXIT_IO data_offset {offset:#x} out of bounds for kvm_run size {run_size}"
+        ));
+    }
+    Ok(offset)
+}
+
 /// A VM ready to run, before the sandbox is entered.
 struct Vm {
     vcpu: i32,
     run: *mut u8,
+    run_size: usize,
 }
 
 /// Creates the VM and vCPU and loads the guest. Closes `/dev/kvm` and the
@@ -129,13 +156,13 @@ fn setup() -> Result<Option<Vm>, String> {
         return Err(format!("KVM API version {api}"));
     }
     let vm = check("KVM_CREATE_VM", ioctl(kvm, KVM_CREATE_VM, 0))? as i32;
-    let run_size = check(
+    let run_size = validate_run_size(check(
         "KVM_GET_VCPU_MMAP_SIZE",
         ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0),
-    )? as usize;
+    )? as usize)?;
 
-    // SAFETY: a fresh anonymous mapping, owned by the VM for the life of
-    // the process.
+    // SAFETY: Anonymous private RW mapping of `guest::RAM_SIZE` bytes; owned
+    // for the lifetime of the process.
     let ram = unsafe {
         libc::mmap(
             core::ptr::null_mut(),
@@ -150,7 +177,15 @@ fn setup() -> Result<Option<Vm>, String> {
         return Err(format!("mmap guest RAM: errno {}", errno()));
     }
     let image = guest::image();
-    // SAFETY: `ram` is `RAM_SIZE` writable bytes and the image fits.
+    if image.len() > guest::RAM_SIZE {
+        return Err(format!(
+            "guest image size {} exceeds RAM_SIZE {}",
+            image.len(),
+            guest::RAM_SIZE
+        ));
+    }
+    // SAFETY: `ram` is a valid non-overlapping mapping of `guest::RAM_SIZE`
+    // writable bytes and `image.len() <= guest::RAM_SIZE` was checked above.
     unsafe { core::ptr::copy_nonoverlapping(image.as_ptr(), ram.cast::<u8>(), image.len()) };
     let region = KvmUserspaceMemoryRegion {
         slot: 0,
@@ -211,6 +246,7 @@ fn setup() -> Result<Option<Vm>, String> {
     Ok(Some(Vm {
         vcpu,
         run: run.cast(),
+        run_size,
     }))
 }
 
@@ -244,13 +280,15 @@ fn run(vm: &Vm) -> Result<Vec<u8>, String> {
     let mut serial = Serial::default();
     for _ in 0..MAX_EXITS {
         check("KVM_RUN", ioctl(vm.vcpu, KVM_RUN, 0))?;
-        // SAFETY: `run` is the mapped `kvm_run` page, at least as large as
-        // `KvmRun`, and the vCPU is not running.
+        // SAFETY: `run` is a page-aligned `MAP_SHARED` `kvm_run` mapping of
+        // `vm.run_size >= size_of::<KvmRun>()` bytes (validated in `setup`),
+        // and the vCPU is stopped after `KVM_RUN` returns.
         let state = unsafe { vm.run.cast::<KvmRun>().read_volatile() };
         match state.exit_reason {
             exit_reason::HLT => return Ok(serial.out),
             exit_reason::IO => {
-                // SAFETY: `KVM_EXIT_IO` fills the `io` member.
+                // SAFETY: `exit_reason == KVM_EXIT_IO` initializes the `io`
+                // union variant.
                 let io = unsafe { state.exit_data.io };
                 if !Serial::claims(io.port) || io.size != 1 || io.count != 1 {
                     return Err(format!(
@@ -258,12 +296,15 @@ fn run(vm: &Vm) -> Result<Vec<u8>, String> {
                         io.port, io.size
                     ));
                 }
-                // SAFETY: the kernel bounds `data_offset` inside the run page.
-                let data = unsafe { vm.run.add(io.data_offset as usize) };
+                let offset = validate_io_data_offset(io.data_offset, vm.run_size)?;
+                // SAFETY: `offset < vm.run_size` was validated above and
+                // `io.size == 1 && io.count == 1`, so `data` points to 1 valid
+                // byte inside the mapped `kvm_run` page.
+                let data = unsafe { vm.run.add(offset) };
                 match io.direction {
-                    // SAFETY: as above.
+                    // SAFETY: `data` points to 1 valid byte within `vm.run`.
                     KVM_EXIT_IO_OUT => serial.write(io.port, unsafe { data.read_volatile() }),
-                    // SAFETY: as above.
+                    // SAFETY: `data` points to 1 valid writable byte within `vm.run`.
                     KVM_EXIT_IO_IN => unsafe { data.write_volatile(serial.read(io.port)) },
                     d => return Err(format!("bad I/O direction {d}")),
                 }
@@ -376,5 +417,26 @@ fn main() -> ExitCode {
             eprintln!("moss-bhyve: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_kvm_run_size_and_io_offset() {
+        let min = size_of::<KvmRun>();
+        assert!(validate_run_size(0).is_err());
+        assert!(validate_run_size(min - 1).is_err());
+        assert_eq!(validate_run_size(min).unwrap(), min);
+
+        assert_eq!(validate_io_data_offset(0, min).unwrap(), 0);
+        assert_eq!(
+            validate_io_data_offset((min - 1) as u64, min).unwrap(),
+            min - 1
+        );
+        assert!(validate_io_data_offset(min as u64, min).is_err());
+        assert!(validate_io_data_offset(u64::MAX, min).is_err());
     }
 }

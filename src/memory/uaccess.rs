@@ -7,8 +7,11 @@ use libkernel::error::{KernelError, Result};
 use libkernel::memory::address::{TUA, UA};
 use libkernel_security::{
     SecurityError,
-    uaccess::{UserIovec, validate_user_iovecs, validate_user_slice},
+    uaccess::{USER_VA_MAX, UserIovec, validate_user_iovecs},
 };
+use moss_ostd::uaccess::{USER_MAX_X86_64, UserRange};
+
+const _: () = assert!(USER_MAX_X86_64 == USER_VA_MAX);
 
 pub mod cstr;
 
@@ -21,15 +24,13 @@ pub(crate) fn map_sec_err(err: SecurityError) -> KernelError {
 }
 
 /// Validates a userspace buffer range `[addr, addr + len)` via
-/// `libkernel_security::uaccess::validate_user_slice` before reading or writing.
+/// [`moss_ostd::uaccess::UserRange::new`] before reading or writing.
 #[inline]
 pub fn validate_user_buf(addr: UA, len: usize) -> Result<()> {
     if addr.is_null() && len == 0 {
         return Ok(());
     }
-    validate_user_slice(addr.value() as u64, len)
-        .map(|_| ())
-        .map_err(map_sec_err)
+    UserRange::new(addr.value() as u64, len).map(|_| ())
 }
 
 /// Validates a userspace `iovec` scatter-gather array via
@@ -68,6 +69,13 @@ pub fn validate_user_iovs(iovs: &[IoVec]) -> Result<()> {
 pub unsafe trait UserCopyable: Copy {}
 
 pub async fn copy_to_user<T: UserCopyable>(dst: TUA<T>, obj: T) -> Result<()> {
+    validate_user_buf(dst.to_untyped(), core::mem::size_of::<T>())?;
+    if core::mem::size_of::<T>() == 0 {
+        return Ok(());
+    }
+    // SAFETY: `dst` has been validated as a canonical non-overflowing user
+    // range of `size_of::<T>()` bytes, and `obj` is a live `UserCopyable` value
+    // of the same size.
     unsafe {
         ArchImpl::copy_to_user(
             (&raw const obj).cast(),
@@ -79,8 +87,12 @@ pub async fn copy_to_user<T: UserCopyable>(dst: TUA<T>, obj: T) -> Result<()> {
 }
 
 pub async fn copy_from_user<T: UserCopyable>(src: TUA<T>) -> Result<T> {
+    validate_user_buf(src.to_untyped(), core::mem::size_of::<T>())?;
     let mut uninit: MaybeUninit<T> = MaybeUninit::uninit();
 
+    // SAFETY: `src` has been validated as a canonical non-overflowing user
+    // range of `size_of::<T>()` bytes, and `uninit` provides writable storage
+    // of the same size.
     unsafe {
         ArchImpl::copy_from_user(
             src.to_untyped(),
@@ -91,13 +103,17 @@ pub async fn copy_from_user<T: UserCopyable>(src: TUA<T>) -> Result<T> {
     };
 
     // SAFETY: If the future completed successfully, then the copy from
-    // userspace completed.
+    // userspace completed and fully initialized `uninit`.
     Ok(unsafe { uninit.assume_init() })
 }
 
 pub fn try_copy_from_user<T: UserCopyable>(src: TUA<T>) -> Result<T> {
+    validate_user_buf(src.to_untyped(), core::mem::size_of::<T>())?;
     let mut uninit: MaybeUninit<T> = MaybeUninit::uninit();
 
+    // SAFETY: `src` has been validated as a canonical non-overflowing user
+    // range of `size_of::<T>()` bytes, and `uninit` provides writable storage
+    // of the same size.
     unsafe {
         ArchImpl::try_copy_from_user(
             src.to_untyped(),
@@ -107,7 +123,7 @@ pub fn try_copy_from_user<T: UserCopyable>(src: TUA<T>) -> Result<T> {
     }?;
 
     // SAFETY: If the `try_copy_from_user` completed successfully, then the copy
-    // from userspace completed.
+    // from userspace completed and fully initialized `uninit`.
     Ok(unsafe { uninit.assume_init() })
 }
 
@@ -115,6 +131,11 @@ pub async fn copy_obj_array_from_user<T: UserCopyable>(
     mut src: TUA<T>,
     len: usize,
 ) -> Result<Vec<T>> {
+    let total = len
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or(KernelError::Fault)?;
+    validate_user_buf(src.to_untyped(), total)?;
+
     let mut ret = Vec::with_capacity(len);
 
     for _ in 0..len {
@@ -126,6 +147,12 @@ pub async fn copy_obj_array_from_user<T: UserCopyable>(
 }
 
 pub async fn copy_objs_to_user<T: UserCopyable>(src: &[T], mut dst: TUA<T>) -> Result<()> {
+    let total = src
+        .len()
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or(KernelError::Fault)?;
+    validate_user_buf(dst.to_untyped(), total)?;
+
     for obj in src {
         copy_to_user(dst, *obj).await?;
         dst = dst.add_objs(1);
@@ -135,26 +162,40 @@ pub async fn copy_objs_to_user<T: UserCopyable>(src: &[T], mut dst: TUA<T>) -> R
 }
 
 pub async fn copy_from_user_slice(src: UA, dst: &mut [u8]) -> Result<()> {
+    validate_user_buf(src, dst.len())?;
+    if dst.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `src..src + dst.len()` was validated as a canonical user range
+    // and `dst` is uniquely borrowed writable storage of `dst.len()` bytes.
     unsafe { ArchImpl::copy_from_user(src, dst.as_mut_ptr().cast(), dst.len()).await }
 }
 
 pub async fn copy_to_user_slice(src: &[u8], dst: UA) -> Result<()> {
+    validate_user_buf(dst, src.len())?;
+    if src.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `dst..dst + src.len()` was validated as a canonical user range
+    // and `src` is a live readable slice of `src.len()` bytes.
     unsafe { ArchImpl::copy_to_user(src.as_ptr().cast(), dst, src.len()).await }
 }
 
 macro_rules! impl_user_copyable_for_primitives {
     ($($t:ty),*) => {
         $(
-            // SAFETY: Primitive types are POD, have no padding bytes,
-            // and contain no sensitive information. They are safe to
-            // copy between userspace and kernel.
+            // SAFETY: Integer and floating-point primitives are POD, have no
+            // padding bytes, accept every bit pattern, and contain no sensitive
+            // kernel information.
             unsafe impl UserCopyable for $t {}
         )*
     };
 }
 
+// `bool` and `char` are intentionally excluded because arbitrary bytes from
+// userspace are not valid bit patterns for them.
 impl_user_copyable_for_primitives! {
-    u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, usize, isize, f32, f64, bool, char
+    u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, usize, isize, f32, f64
 }
 
 // SAFETY: An array [T; N] is a contiguous sequence of N elements of type T. If
@@ -162,8 +203,8 @@ impl_user_copyable_for_primitives! {
 // safe to copy.
 unsafe impl<T: UserCopyable, const N: usize> UserCopyable for [T; N] {}
 
-// Copying a pointer to another pointer which points to a `UserCopyable` type is
-// safe to copy.
+// SAFETY: `TUA<T>` is a `#[repr(transparent)]` userspace address wrapper with
+// no invalid bit patterns and no kernel pointer leakage.
 unsafe impl<T: UserCopyable> UserCopyable for TUA<T> {}
 
 // SAFETY: `IoVec` is a `#[repr(C)]` pair of `(UA, usize)` matching POSIX

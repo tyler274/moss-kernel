@@ -57,6 +57,7 @@ STRICT_SAFETY_CRATES=(
     "crates/libkernel-memory"
     "crates/moss-zfs-simd"
     "crates/moss-ostd"
+    "crates/moss-bhyve"
     "crates/moss-riscv64-virt"
 )
 
