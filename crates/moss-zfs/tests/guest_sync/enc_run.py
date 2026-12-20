@@ -115,7 +115,7 @@ def run(tmp, fixture_dir, pool, dataset, fmt, key_file, wrong_key_file=None):
         ("ro-nokey", good_root, ()),
         ("ro-wrongkey", wrong_root, ()),
         ("ro-read", good_root, (f"ZFS_RO_SHA256={child_sha}", "ZFS_RO_DIRENT=child_secret.bin",
-                                "ZFS_RO_WRITES_REJECTED")),
+                                "ZFS_RO_WRITES_EROFS")),
     ):
         boot(tmp, f"{phase}:{dataset}:{fmt}", rootfs, expect)
         if leaf.read_bytes() != image:

@@ -97,6 +97,18 @@ fn key_load_and_snapshot_validation_rules() {
     );
     let ok_key = KeyLoadReq::new("tank".into(), KeyFormat::Raw32, vec![0xAB; 32]).unwrap();
     assert_eq!(ok_key.key_bytes().len(), 32);
+    let dbg = format!("{ok_key:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("171"));
+    let pass_key = KeyLoadReq::new(
+        "tank/enc".into(),
+        KeyFormat::Passphrase,
+        b"super-secret-pass".to_vec(),
+    )
+    .unwrap();
+    let pass_dbg = format!("{pass_key:?}");
+    assert!(pass_dbg.contains("<redacted>"));
+    assert!(!pass_dbg.contains("super-secret-pass"));
 
     let snap = ZfsIoctlRequest::Snapshot(SnapshotReq {
         dataset_name: "tank/fs".into(),

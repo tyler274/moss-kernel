@@ -477,8 +477,8 @@ pub enum KeyFormat {
     Passphrase = 2,
 }
 
-/// Request payload for `ZFS_IOC_LOAD_KEY` (zeroizes key bytes on drop).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Request payload for `ZFS_IOC_LOAD_KEY` (zeroizes key bytes on drop and redacts `Debug`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyLoadReq {
     /// Dataset name whose key is loaded.
     pub dataset_name: String,
@@ -486,6 +486,16 @@ pub struct KeyLoadReq {
     pub format: KeyFormat,
     /// Secret key bytes (zeroized on drop).
     key_bytes: Vec<u8>,
+}
+
+impl core::fmt::Debug for KeyLoadReq {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyLoadReq")
+            .field("dataset_name", &self.dataset_name)
+            .field("format", &self.format)
+            .field("key_bytes", &"<redacted>")
+            .finish()
+    }
 }
 
 impl KeyLoadReq {

@@ -35,6 +35,7 @@ enum {
     SYS_GETDENTS64 = 217,
 };
 enum { ZFS_IOC_LOAD_KEY = 0x5A49, MS_RDONLY = 1, ST_RDONLY = 1 };
+enum { EACCES = -13, EROFS = -30 };
 enum { EXT4_MAGIC = 0xEF53, ZFS_MAGIC = 0x2FC12FC1 };
 
 static const char payload[] = "moss-encrypted-zfs-restart";
@@ -278,20 +279,24 @@ static int read_only_child(void) {
     if (sys(SYS_OPEN, (long)"/pool/child", 0, 0, 0, 0) >= 0)
         return 0;
     // O_WRONLY | O_CREAT
-    if (sys(SYS_OPEN, (long)"/pool/new", 1 | 0100, 0600, 0, 0) >= 0)
+    if (sys(SYS_OPEN, (long)"/pool/new", 1 | 0100, 0600, 0, 0) != EROFS)
         return 0;
     long fd = sys(SYS_OPEN, (long)"/pool/child_secret.bin", 2 /* O_RDWR */, 0, 0, 0);
-    if (fd >= 0 && sys(SYS_WRITE, fd, (long)"x", 1, 0, 0) >= 0)
+    if (fd < 0) {
+        if (fd != EROFS)
+            return 0;
+    } else if (sys(SYS_WRITE, fd, (long)"x", 1, 0, 0) != EROFS) {
         return 0;
-    if (sys(SYS_MKDIR, (long)"/pool/dir", 0700, 0, 0, 0) >= 0)
+    }
+    if (sys(SYS_MKDIR, (long)"/pool/dir", 0700, 0, 0, 0) != EROFS)
         return 0;
-    if (sys(SYS_TRUNCATE, (long)"/pool/child_secret.bin", 0, 0, 0, 0) >= 0)
+    if (sys(SYS_TRUNCATE, (long)"/pool/child_secret.bin", 0, 0, 0, 0) != EROFS)
         return 0;
-    if (sys(SYS_RENAME, (long)"/pool/child_secret.bin", (long)"/pool/moved", 0, 0, 0) >= 0)
+    if (sys(SYS_RENAME, (long)"/pool/child_secret.bin", (long)"/pool/moved", 0, 0, 0) != EROFS)
         return 0;
-    if (sys(SYS_UNLINK, (long)"/pool/child_secret.bin", 0, 0, 0, 0) >= 0)
+    if (sys(SYS_UNLINK, (long)"/pool/child_secret.bin", 0, 0, 0, 0) != EROFS)
         return 0;
-    puts1("ZFS_RO_WRITES_REJECTED\n");
+    puts1("ZFS_RO_WRITES_EROFS\n");
     sys(SYS_SYNC, 0, 0, 0, 0, 0);
     if (hash_file("/pool/child_secret.bin", after) <= 0 || !same(before, after))
         return 0;
@@ -325,7 +330,7 @@ __attribute__((noreturn)) void cstart(long *sp) {
     long mounted = sys(SYS_MOUNT, (long)"/dev/vdb", (long)"/pool", (long)"zfs",
                        ro ? MS_RDONLY : 0, (long)opts);
     if (nokey || starts(phase, "wrongkey"))
-        report(mounted < 0 && nothing_published());
+        report(mounted == EACCES && nothing_published());
     if (mounted != 0)
         report(0);
 
