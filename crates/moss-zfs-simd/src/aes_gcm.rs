@@ -128,24 +128,28 @@ mod hw {
             _mm_xor_si128(b, g)
         }
 
-        // SAFETY: `key` is 32 bytes (`2 * 16B`).
         let mut rk = [_mm_setzero_si128(); 15];
-        rk[0] = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
-        rk[1] = unsafe { _mm_loadu_si128(key.as_ptr().add(16).cast()) };
+        // SAFETY: `key` is 32 bytes (`2 * 16B`), `_mm_loadu_si128` allows
+        // unaligned reads, and `assist1`/`assist2` require `aes,sse4.1,ssse3`
+        // which this function enables via `#[target_feature]`.
+        unsafe {
+            rk[0] = _mm_loadu_si128(key.as_ptr().cast());
+            rk[1] = _mm_loadu_si128(key.as_ptr().add(16).cast());
 
-        rk[2] = unsafe { assist1(rk[0], _mm_aeskeygenassist_si128::<0x01>(rk[1])) };
-        rk[3] = unsafe { assist2(rk[2], rk[1]) };
-        rk[4] = unsafe { assist1(rk[2], _mm_aeskeygenassist_si128::<0x02>(rk[3])) };
-        rk[5] = unsafe { assist2(rk[4], rk[3]) };
-        rk[6] = unsafe { assist1(rk[4], _mm_aeskeygenassist_si128::<0x04>(rk[5])) };
-        rk[7] = unsafe { assist2(rk[6], rk[5]) };
-        rk[8] = unsafe { assist1(rk[6], _mm_aeskeygenassist_si128::<0x08>(rk[7])) };
-        rk[9] = unsafe { assist2(rk[8], rk[7]) };
-        rk[10] = unsafe { assist1(rk[8], _mm_aeskeygenassist_si128::<0x10>(rk[9])) };
-        rk[11] = unsafe { assist2(rk[10], rk[9]) };
-        rk[12] = unsafe { assist1(rk[10], _mm_aeskeygenassist_si128::<0x20>(rk[11])) };
-        rk[13] = unsafe { assist2(rk[12], rk[11]) };
-        rk[14] = unsafe { assist1(rk[12], _mm_aeskeygenassist_si128::<0x40>(rk[13])) };
+            rk[2] = assist1(rk[0], _mm_aeskeygenassist_si128::<0x01>(rk[1]));
+            rk[3] = assist2(rk[2], rk[1]);
+            rk[4] = assist1(rk[2], _mm_aeskeygenassist_si128::<0x02>(rk[3]));
+            rk[5] = assist2(rk[4], rk[3]);
+            rk[6] = assist1(rk[4], _mm_aeskeygenassist_si128::<0x04>(rk[5]));
+            rk[7] = assist2(rk[6], rk[5]);
+            rk[8] = assist1(rk[6], _mm_aeskeygenassist_si128::<0x08>(rk[7]));
+            rk[9] = assist2(rk[8], rk[7]);
+            rk[10] = assist1(rk[8], _mm_aeskeygenassist_si128::<0x10>(rk[9]));
+            rk[11] = assist2(rk[10], rk[9]);
+            rk[12] = assist1(rk[10], _mm_aeskeygenassist_si128::<0x20>(rk[11]));
+            rk[13] = assist2(rk[12], rk[11]);
+            rk[14] = assist1(rk[12], _mm_aeskeygenassist_si128::<0x40>(rk[13]));
+        }
         rk
     }
 
@@ -222,30 +226,34 @@ mod hw {
         // Feed AAD blocks
         let (aad_blocks, aad_tail) = aad.as_chunks::<16>();
         for blk in aad_blocks {
-            // SAFETY: 16-byte chunk.
+            // SAFETY: `blk` is a 16-byte chunk and `_mm_loadu_si128` supports unaligned reads.
             let x = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(blk.as_ptr().cast()) }, bswap);
+            // SAFETY: This function enables `pclmulqdq,sse4.1,ssse3` via `#[target_feature]`.
             y = unsafe { ghash_mul(_mm_xor_si128(y, x), h) };
         }
         if !aad_tail.is_empty() {
             let mut pad = [0u8; 16];
             pad[..aad_tail.len()].copy_from_slice(aad_tail);
-            // SAFETY: 16-byte buffer.
+            // SAFETY: `pad` is a 16-byte buffer; `_mm_loadu_si128` supports unaligned reads.
             let x = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(pad.as_ptr().cast()) }, bswap);
+            // SAFETY: This function enables `pclmulqdq,sse4.1,ssse3` via `#[target_feature]`.
             y = unsafe { ghash_mul(_mm_xor_si128(y, x), h) };
         }
 
         // Feed ciphertext blocks
         let (ct_blocks, ct_tail) = ct.as_chunks::<16>();
         for blk in ct_blocks {
-            // SAFETY: 16-byte chunk.
+            // SAFETY: `blk` is a 16-byte chunk and `_mm_loadu_si128` supports unaligned reads.
             let x = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(blk.as_ptr().cast()) }, bswap);
+            // SAFETY: This function enables `pclmulqdq,sse4.1,ssse3` via `#[target_feature]`.
             y = unsafe { ghash_mul(_mm_xor_si128(y, x), h) };
         }
         if !ct_tail.is_empty() {
             let mut pad = [0u8; 16];
             pad[..ct_tail.len()].copy_from_slice(ct_tail);
-            // SAFETY: 16-byte buffer.
+            // SAFETY: `pad` is a 16-byte buffer; `_mm_loadu_si128` supports unaligned reads.
             let x = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(pad.as_ptr().cast()) }, bswap);
+            // SAFETY: This function enables `pclmulqdq,sse4.1,ssse3` via `#[target_feature]`.
             y = unsafe { ghash_mul(_mm_xor_si128(y, x), h) };
         }
 
@@ -253,8 +261,9 @@ mod hw {
         let mut len_blk = [0u8; 16];
         len_blk[0..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
         len_blk[8..16].copy_from_slice(&((ct.len() as u64).wrapping_mul(8)).to_be_bytes());
-        // SAFETY: 16-byte buffer.
+        // SAFETY: `len_blk` is a 16-byte buffer; `_mm_loadu_si128` supports unaligned reads.
         let x = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(len_blk.as_ptr().cast()) }, bswap);
+        // SAFETY: This function enables `pclmulqdq,sse4.1,ssse3` via `#[target_feature]`.
         y = unsafe { ghash_mul(_mm_xor_si128(y, x), h) };
 
         let y_be = _mm_shuffle_epi8(y, bswap);
@@ -280,21 +289,27 @@ mod hw {
         while off + 16 <= src.len() {
             j[12..16].copy_from_slice(&ctr.to_be_bytes());
             ctr = ctr.wrapping_add(1);
-            // SAFETY: 16-byte buffers.
-            let cb = unsafe { _mm_loadu_si128(j.as_ptr().cast()) };
-            let ks = unsafe { aes256_encrypt_block(rk, cb) };
-            let inp = unsafe { _mm_loadu_si128(src.as_ptr().add(off).cast()) };
-            let out = _mm_xor_si128(inp, ks);
-            unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(off).cast(), out) };
+            // SAFETY: `j` is 16 bytes, `off + 16 <= src.len() == dst.len()`, and
+            // this function enables `aes,sse4.1,ssse3` via `#[target_feature]`.
+            unsafe {
+                let cb = _mm_loadu_si128(j.as_ptr().cast());
+                let ks = aes256_encrypt_block(rk, cb);
+                let inp = _mm_loadu_si128(src.as_ptr().add(off).cast());
+                let out = _mm_xor_si128(inp, ks);
+                _mm_storeu_si128(dst.as_mut_ptr().add(off).cast(), out);
+            }
             off += 16;
         }
         if off < src.len() {
             j[12..16].copy_from_slice(&ctr.to_be_bytes());
-            // SAFETY: 16-byte buffer.
-            let cb = unsafe { _mm_loadu_si128(j.as_ptr().cast()) };
-            let ks = unsafe { aes256_encrypt_block(rk, cb) };
             let mut ks_bytes = [0u8; 16];
-            unsafe { _mm_storeu_si128(ks_bytes.as_mut_ptr().cast(), ks) };
+            // SAFETY: `j` and `ks_bytes` are 16-byte buffers, and this function
+            // enables `aes,sse4.1,ssse3` via `#[target_feature]`.
+            unsafe {
+                let cb = _mm_loadu_si128(j.as_ptr().cast());
+                let ks = aes256_encrypt_block(rk, cb);
+                _mm_storeu_si128(ks_bytes.as_mut_ptr().cast(), ks);
+            }
             for i in 0..(src.len() - off) {
                 dst[off + i] = src[off + i] ^ ks_bytes[i];
             }
@@ -331,12 +346,18 @@ mod hw {
             }
             let ks = _mm512_aesenclast_epi128(s, rk512[14]);
             let off = q * 64;
-            let inp = unsafe { _mm512_loadu_si512(src.as_ptr().add(off).cast()) };
-            let out = _mm512_xor_si512(inp, ks);
-            unsafe { _mm512_storeu_si512(dst.as_mut_ptr().add(off).cast(), out) };
+            // SAFETY: `plan_vaes_quad_blocks` guarantees `off + 64 <= src.len() == dst.len()`,
+            // and unaligned 512-bit loads/stores are valid for any byte alignment.
+            unsafe {
+                let inp = _mm512_loadu_si512(src.as_ptr().add(off).cast());
+                let out = _mm512_xor_si512(inp, ks);
+                _mm512_storeu_si512(dst.as_mut_ptr().add(off).cast(), out);
+            }
         }
 
         if tail_off < src.len() {
+            // SAFETY: This function enables `aes,sse4.1,ssse3` via `#[target_feature]`
+            // and `src`/`dst` slices share the same tail bounds.
             unsafe { ctr_xor_aesni(rk, iv, ctr, &src[tail_off..], &mut dst[tail_off..]) };
         }
     }
@@ -349,22 +370,27 @@ mod hw {
         pt: &[u8],
         ct_out: &mut [u8],
     ) -> [u8; 16] {
-        let rk = unsafe { expand_aes256_keys(key) };
-        let h_be = unsafe { aes256_encrypt_block(&rk, _mm_setzero_si128()) };
-        unsafe { ctr_xor_aesni(&rk, iv, 2, pt, ct_out) };
+        // SAFETY: This function enables `aes,pclmulqdq,sse4.1,ssse3` via
+        // `#[target_feature]`; callers ensure `pt.len() == ct_out.len()` and
+        // `j0`/`mask` are 16-byte buffers.
+        let tag = unsafe {
+            let rk = expand_aes256_keys(key);
+            let h_be = aes256_encrypt_block(&rk, _mm_setzero_si128());
+            ctr_xor_aesni(&rk, iv, 2, pt, ct_out);
 
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(iv);
-        j0[15] = 1;
-        // SAFETY: 16-byte buffer.
-        let j0_enc = unsafe { aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast())) };
-        let mut mask = [0u8; 16];
-        unsafe { _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc) };
+            let mut j0 = [0u8; 16];
+            j0[..12].copy_from_slice(iv);
+            j0[15] = 1;
+            let j0_enc = aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast()));
+            let mut mask = [0u8; 16];
+            _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc);
 
-        let mut tag = unsafe { compute_ghash(h_be, aad, ct_out) };
-        for i in 0..16 {
-            tag[i] ^= mask[i];
-        }
+            let mut tag = compute_ghash(h_be, aad, ct_out);
+            for i in 0..16 {
+                tag[i] ^= mask[i];
+            }
+            tag
+        };
         let _ = _mm_set_epi32(0, 0, 0, 0);
         tag
     }
@@ -378,26 +404,30 @@ mod hw {
         tag: &[u8; 16],
         pt_out: &mut [u8],
     ) -> bool {
-        let rk = unsafe { expand_aes256_keys(key) };
-        let h_be = unsafe { aes256_encrypt_block(&rk, _mm_setzero_si128()) };
+        // SAFETY: This function enables `aes,pclmulqdq,sse4.1,ssse3` via
+        // `#[target_feature]`; callers ensure `ct.len() == pt_out.len()` and
+        // `j0`/`mask` are 16-byte buffers.
+        unsafe {
+            let rk = expand_aes256_keys(key);
+            let h_be = aes256_encrypt_block(&rk, _mm_setzero_si128());
 
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(iv);
-        j0[15] = 1;
-        // SAFETY: 16-byte buffer.
-        let j0_enc = unsafe { aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast())) };
-        let mut mask = [0u8; 16];
-        unsafe { _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc) };
+            let mut j0 = [0u8; 16];
+            j0[..12].copy_from_slice(iv);
+            j0[15] = 1;
+            let j0_enc = aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast()));
+            let mut mask = [0u8; 16];
+            _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc);
 
-        let mut expected = unsafe { compute_ghash(h_be, aad, ct) };
-        for i in 0..16 {
-            expected[i] ^= mask[i];
+            let mut expected = compute_ghash(h_be, aad, ct);
+            for i in 0..16 {
+                expected[i] ^= mask[i];
+            }
+            if !ct_eq_16(&expected, tag) {
+                return false;
+            }
+            ctr_xor_aesni(&rk, iv, 2, ct, pt_out);
+            true
         }
-        if !ct_eq_16(&expected, tag) {
-            return false;
-        }
-        unsafe { ctr_xor_aesni(&rk, iv, 2, ct, pt_out) };
-        true
     }
 
     #[target_feature(
@@ -410,23 +440,26 @@ mod hw {
         pt: &[u8],
         ct_out: &mut [u8],
     ) -> [u8; 16] {
-        let rk = unsafe { expand_aes256_keys(key) };
-        let h_be = unsafe { aes256_encrypt_block(&rk, _mm_setzero_si128()) };
-        unsafe { ctr_xor_vaes(&rk, iv, pt, ct_out) };
+        // SAFETY: This function enables the full VAES/AVX-512/AES-NI/PCLMULQDQ
+        // feature set via `#[target_feature]`; callers ensure `pt.len() == ct_out.len()`.
+        unsafe {
+            let rk = expand_aes256_keys(key);
+            let h_be = aes256_encrypt_block(&rk, _mm_setzero_si128());
+            ctr_xor_vaes(&rk, iv, pt, ct_out);
 
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(iv);
-        j0[15] = 1;
-        // SAFETY: 16-byte buffer.
-        let j0_enc = unsafe { aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast())) };
-        let mut mask = [0u8; 16];
-        unsafe { _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc) };
+            let mut j0 = [0u8; 16];
+            j0[..12].copy_from_slice(iv);
+            j0[15] = 1;
+            let j0_enc = aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast()));
+            let mut mask = [0u8; 16];
+            _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc);
 
-        let mut tag = unsafe { compute_ghash(h_be, aad, ct_out) };
-        for i in 0..16 {
-            tag[i] ^= mask[i];
+            let mut tag = compute_ghash(h_be, aad, ct_out);
+            for i in 0..16 {
+                tag[i] ^= mask[i];
+            }
+            tag
         }
-        tag
     }
 
     #[target_feature(
@@ -440,26 +473,29 @@ mod hw {
         tag: &[u8; 16],
         pt_out: &mut [u8],
     ) -> bool {
-        let rk = unsafe { expand_aes256_keys(key) };
-        let h_be = unsafe { aes256_encrypt_block(&rk, _mm_setzero_si128()) };
+        // SAFETY: This function enables the full VAES/AVX-512/AES-NI/PCLMULQDQ
+        // feature set via `#[target_feature]`; callers ensure `ct.len() == pt_out.len()`.
+        unsafe {
+            let rk = expand_aes256_keys(key);
+            let h_be = aes256_encrypt_block(&rk, _mm_setzero_si128());
 
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(iv);
-        j0[15] = 1;
-        // SAFETY: 16-byte buffer.
-        let j0_enc = unsafe { aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast())) };
-        let mut mask = [0u8; 16];
-        unsafe { _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc) };
+            let mut j0 = [0u8; 16];
+            j0[..12].copy_from_slice(iv);
+            j0[15] = 1;
+            let j0_enc = aes256_encrypt_block(&rk, _mm_loadu_si128(j0.as_ptr().cast()));
+            let mut mask = [0u8; 16];
+            _mm_storeu_si128(mask.as_mut_ptr().cast(), j0_enc);
 
-        let mut expected = unsafe { compute_ghash(h_be, aad, ct) };
-        for i in 0..16 {
-            expected[i] ^= mask[i];
+            let mut expected = compute_ghash(h_be, aad, ct);
+            for i in 0..16 {
+                expected[i] ^= mask[i];
+            }
+            if !ct_eq_16(&expected, tag) {
+                return false;
+            }
+            ctr_xor_vaes(&rk, iv, ct, pt_out);
+            true
         }
-        if !ct_eq_16(&expected, tag) {
-            return false;
-        }
-        unsafe { ctr_xor_vaes(&rk, iv, ct, pt_out) };
-        true
     }
 }
 

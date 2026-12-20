@@ -125,6 +125,8 @@ impl SlabCache {
     ) -> *mut Self {
         let ptr = page.va().cast::<SlabCache>().as_ptr_mut();
 
+        // SAFETY: `page` is freshly allocated, mapped, and exclusively owned
+        // here; `&raw mut` avoids forming an intermediate `&mut` to uninit data.
         let caches = unsafe {
             &mut *(&raw mut (*ptr).caches as *mut [MaybeUninit<PtrCache>; NUM_PTR_CACHES])
         };

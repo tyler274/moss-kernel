@@ -295,6 +295,7 @@ pub unsafe fn update_descriptor<D: PageTableEntry<RawDescriptor = u64>>(
     new_desc: D,
     invalidator: &impl TLBInvalidator,
 ) {
+    // SAFETY: Caller guarantees `slot` is valid, aligned, and exclusively accessible for a u64 descriptor read.
     let old = D::from_raw(unsafe { slot.read_volatile() });
     if old.as_raw() == new_desc.as_raw() {
         return;
@@ -308,9 +309,11 @@ pub unsafe fn update_descriptor<D: PageTableEntry<RawDescriptor = u64>>(
     };
     invalidator.prepare(&change);
     if old.is_valid() {
+        // SAFETY: Caller guarantees `slot` is valid, aligned, and writable; break-before-make clears it before invalidation.
         unsafe { slot.write_volatile(D::INVALID) };
         invalidator.invalidate(&change);
     }
+    // SAFETY: Caller guarantees `slot` is valid, aligned, and writable; `prepare` and any required `invalidate` have completed.
     unsafe { slot.write_volatile(new_desc.as_raw()) };
     invalidator.publish(&change);
 }

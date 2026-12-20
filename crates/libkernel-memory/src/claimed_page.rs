@@ -55,6 +55,8 @@ impl<A: CpuOps, G: PageAllocGetter<A>, T: AddressTranslator<()>> ClaimedPage<A, 
     /// the page may be freed when it's owned by another context.
     pub unsafe fn from_pfn(pfn: PageFrame) -> Self {
         Self(
+            // SAFETY: Forwarded preconditions from `ClaimedPage::from_pfn`:
+            // caller vouches for exclusive ownership of `pfn`.
             unsafe { G::global_page_alloc().alloc_from_region(pfn.as_phys_range()) },
             PhantomData,
             PhantomData,
@@ -88,20 +90,16 @@ impl<A: CpuOps, G: PageAllocGetter<A>, T: AddressTranslator<()>> ClaimedPage<A, 
     /// Returns a slice representing the page's content.
     #[inline(always)]
     pub fn as_slice(&self) -> &[u8] {
-        // This is safe because:
-        // 1. We have a reference `&self`, guaranteeing safe access.
-        // 2. The pointer is valid and aligned.
-        // 3. The lifetime of the slice is tied to `&self` by the compiler.
+        // SAFETY: `self.0` exclusively owns a mapped `PAGE_SIZE` frame for the
+        // lifetime of `self`; `&self` forbids concurrent mutation.
         unsafe { slice::from_raw_parts(self.as_ptr(), PAGE_SIZE) }
     }
 
     /// Returns a mutable slice representing the page's content.
     #[inline(always)]
     pub fn as_slice_mut(&mut self) -> &mut [u8] {
-        // This is safe because:
-        // 1. We have a mutable reference `&mut self`, guaranteeing exclusive access.
-        // 2. The pointer is valid and aligned.
-        // 3. The lifetime of the slice is tied to `&mut self` by the compiler.
+        // SAFETY: `self.0` exclusively owns a mapped `PAGE_SIZE` frame for the
+        // lifetime of `self`; `&mut self` guarantees exclusive access.
         unsafe { slice::from_raw_parts_mut(self.as_ptr_mut(), PAGE_SIZE) }
     }
 

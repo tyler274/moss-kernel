@@ -37,7 +37,8 @@ impl<G, CPU: CpuOps> IrqGuard<G, CPU> {
 
 impl<G, CPU: CpuOps> Drop for IrqGuard<G, CPU> {
     fn drop(&mut self) {
-        // Ensure we drop the refcell guard prior to restoring interrupts.
+        // SAFETY: `self.guard` is only dropped here in `Drop::drop` before
+        // restoring interrupts, so it is dropped exactly once.
         unsafe { ManuallyDrop::drop(&mut self.guard) };
 
         CPU::restore_interrupt_state(self.flags);
@@ -87,7 +88,8 @@ impl<'a, T, CPU: CpuOps> core::ops::DerefMut for IrqSafeRefMut<'a, T, CPU> {
 
 impl<'a, T, CPU: CpuOps> Drop for IrqSafeRefMut<'a, T, CPU> {
     fn drop(&mut self) {
-        // Ensure we release the refcell lock prior to enabling interrupts.
+        // SAFETY: `self.borrow` is only dropped here in `Drop::drop` before
+        // restoring interrupts, so it is dropped exactly once.
         unsafe {
             ManuallyDrop::drop(&mut self.borrow);
         }
@@ -143,6 +145,8 @@ impl<T: Send, CPU: CpuOps> PerCpu<T, CPU> {
     pub fn new(initializer: fn() -> T, num_cpus: usize) -> Self {
         let ret = Self::new_deferred(initializer);
 
+        // SAFETY: `ret` is freshly constructed and exclusively owned here, so
+        // this is the sole `init` call before any concurrent access.
         unsafe { ret.init(num_cpus) };
 
         ret
@@ -154,6 +158,10 @@ impl<T: Send, CPU: CpuOps> PerCpu<T, CPU> {
     /// Panics if the `PerCpu` variable has not been initialized.
     pub fn get(&self) -> &T {
         let cpu_id = CPU::id();
+        // SAFETY: Accesses only the calling CPU's own slot (`CPU::id()`).
+        // Callers using `!Sync` types (e.g. `RefCell`) must keep preemption or
+        // interrupts disabled for the lifetime of the returned reference (as
+        // `borrow`/`borrow_mut` do).
         unsafe { self.get_for_cpu(cpu_id) }
     }
 
@@ -248,6 +256,9 @@ impl<T: Send, CPU: CpuOps> PerCpu<RefCell<T>, CPU> {
 impl<T: Send + Sync, CPU: CpuOps> PerCpu<T, CPU> {
     /// Returns a reference to the data for the given CPU.
     pub fn get_by_cpu(&self, cpu_id: usize) -> &T {
+        // SAFETY: `T: Sync`, and `self.values` is initialized once before
+        // shared access and never mutated afterward, so reading another CPU's
+        // slot is race-free.
         unsafe { self.get_for_cpu(cpu_id) }
     }
 }
@@ -278,6 +289,9 @@ impl<T: Send, CPU: CpuOps> PerCpuInitializer for PerCpu<T, CPU> {
 /// underlying data `T` is partitioned. Each CPU can only access its own private
 /// slot. The `T` value is effectively "sent" to its destination CPU's slot
 /// during initialization. There is no cross-CPU data sharing at the `T` level.
+// SAFETY: `PerCpu<T, CPU>` partitions storage per core and only moves `T` into
+// its slot during exclusive initialization; callers access only their own core's
+// slot (or require `T: Sync` via `get_by_cpu`), so `T: Send` suffices for `Sync`.
 unsafe impl<T: Send, CPU: CpuOps> Sync for PerCpu<T, CPU> {}
 
 /// Initializes all `PerCpu` static variables defined with the `per_cpu!` macro.
@@ -304,11 +318,16 @@ pub unsafe fn setup_percpu(num_cpus: usize) {
     let mut objs_setup = 0;
 
     while current_ptr < end_ptr {
+        // SAFETY: The linker guarantees `__percpu_start..__percpu_end` is a
+        // contiguous array of valid `&'static (dyn PerCpuInitializer + Sync)`
+        // pointers; `current_ptr < end_ptr` keeps each dereference in bounds.
         let percpu_var = unsafe { &*current_ptr };
 
         // SAFETY: The caller upholds the safety contract.
         unsafe { percpu_var.init(num_cpus) };
 
+        // SAFETY: `current_ptr < end_ptr` guarantees `current_ptr.add(1)` stays
+        // within or one-past the linker-provided `.percpu` section array.
         current_ptr = unsafe { current_ptr.add(1) };
         objs_setup += 1;
     }
@@ -383,7 +402,9 @@ mod tests {
     #[should_panic(expected = "PerCpu::init called more than once")]
     fn test_panic_on_double_init() {
         let data: PerCpu<_, MockArch> = PerCpu::new_deferred(|| 0);
+        // SAFETY: `data` has not been initialized yet.
         unsafe { data.init(1) };
+        // SAFETY: Intentionally triggers the double-init panic guard under `#[should_panic]`.
         unsafe { data.init(1) }; // This second call should panic.
     }
 
@@ -497,6 +518,7 @@ mod tests {
         {
             let per_cpu: PerCpu<_, MockArch> = PerCpu::new_deferred(|| DropCounter);
 
+            // SAFETY: `per_cpu` was just created with `new_deferred` and has not been initialized yet.
             unsafe { per_cpu.init(2) };
         }
 

@@ -42,6 +42,9 @@ impl Slab {
         let base = va.cast::<u16>().as_ptr_mut();
 
         for i in 0..num_objs {
+            // SAFETY: `i * (1 << obj_shift)` is strictly within the mapped
+            // `SLAB_SIZE_BYTES` region owned by `alloc`, and each slot is at
+            // least `size_of::<u16>()` bytes and 2-byte aligned.
             unsafe {
                 base.byte_add(i * (1 << obj_shift))
                     .write(if i == num_objs - 1 {
@@ -72,6 +75,8 @@ impl Slab {
 
         let va = self.calc_obj_idx(self.next_free.unwrap());
 
+        // SAFETY: `va` is a free slot within this slab initialized with a `u16`
+        // next-free index, and `&mut self` guarantees exclusive access.
         let next_free = unsafe { va.cast::<u16>().as_ptr().read() };
 
         self.next_free = if next_free == u16::MAX {
@@ -92,6 +97,9 @@ impl Slab {
 
         let idx = (va.value() - self.base.value()) >> self.obj_shift;
 
+        // SAFETY: The assertion above proved `ptr` lies within this slab; the
+        // caller returns exclusive ownership of the object slot, which is at
+        // least `size_of::<u16>()` bytes and 2-byte aligned.
         unsafe { ptr.cast::<u16>().write(self.next_free.unwrap_or(u16::MAX)) };
 
         self.num_free += 1;
@@ -152,6 +160,7 @@ mod tests {
         // Verify the linked list construction.
         let base_ptr = alloc.region().start_address().value() as *const u16;
 
+        // SAFETY: `Slab::new` initialized the 512 32-byte object freelist links in `alloc`'s region starting at `base_ptr`.
         unsafe {
             // Index 0 should point to 1
             assert_eq!(*base_ptr, 1);
@@ -179,12 +188,14 @@ mod tests {
         assert_eq!(slab.num_free, (SLAB_SIZE_BYTES >> 6) - 2);
 
         // Verify pointers are distinct and spaced correctly
+        // SAFETY: `ptr1` and `ptr2` lie within the same slab backing allocation.
         assert_eq!(unsafe { ptr1.byte_add(64) }, ptr2);
 
         // Free the first object (Index 0).
         slab.put_object(ptr1);
         assert_eq!(slab.num_free, (SLAB_SIZE_BYTES >> 6) - 1);
         assert_eq!(slab.next_free, Some(0));
+        // SAFETY: `put_object` just wrote the `u16` freelist link at `ptr1`, which is aligned for `u16`.
         assert_eq!(unsafe { *(ptr1 as *const u16) }, 2);
 
         // Re-allocate. Should get Index 0 back.
@@ -284,6 +295,7 @@ mod tests {
         let mut ptrs = Vec::new();
         for i in 0..128 {
             let ptr = slab.alloc_object().unwrap();
+            // SAFETY: `ptr` is a freshly allocated, uniquely owned 128-byte object from `slab`.
             unsafe {
                 // Fill the object with a pattern
                 ptr::write_bytes(ptr, (i as u8) + 1, 128);
@@ -294,6 +306,7 @@ mod tests {
         // Verify patterns remain intact (no overlapping writes during
         // allocation tracking)
         for (i, ptr) in ptrs.iter() {
+            // SAFETY: Each `ptr` is live and initialized to 128 bytes above.
             unsafe {
                 let slice = core::slice::from_raw_parts(*ptr, 128);
                 for byte in slice {
@@ -313,6 +326,7 @@ mod tests {
         });
 
         for (i, ptr) in ptrs.iter() {
+            // SAFETY: Retained `ptr` entries have not been freed and remain initialized to 128 bytes.
             unsafe {
                 let slice = core::slice::from_raw_parts(*ptr, 128);
                 for byte in slice {

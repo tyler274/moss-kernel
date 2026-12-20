@@ -191,6 +191,7 @@ where
         let entry_va = table_base_va.add_bytes(idx * table_coverage);
         let entry_va_region = VirtMemoryRegion::new(entry_va, table_coverage);
 
+        // SAFETY: `table_pa` points to a valid, aligned page table of level `T` for the duration of the walk.
         let desc = unsafe {
             ctx.mapper
                 .with_page_table(table_pa, |pgtable| T::from_ptr(pgtable).get_desc(entry_va))?
@@ -206,6 +207,7 @@ where
 
             // See if we can simply punch the whole descriptor out here.
             if matches!(operation, WalkOperation::PunchHole) && region.contains(entry_va_region) {
+                // SAFETY: `table_pa` is a valid, aligned page table of level `T`; `set_desc` performs break-before-make invalidation via `ctx.invalidator`.
                 unsafe {
                     ctx.mapper.with_page_table(table_pa, |pgtable| {
                         T::from_ptr(pgtable).set_desc(
@@ -230,6 +232,7 @@ where
             let coverage = 1 << NextDescriptor::<T>::MAP_SHIFT;
             let entries = <T::Descriptor as TableMapper>::NextLevel::DESCRIPTORS_PER_PAGE;
             // Populate the whole replacement before making it reachable.
+            // SAFETY: `next_desc` was just returned by `allocator` as a valid, aligned table of `NextLevel`, and `table_pa` is the live parent table of level `T`.
             unsafe {
                 ctx.mapper.with_page_table(next_desc, |pgtable| {
                     let table = <T::Descriptor as TableMapper>::NextLevel::from_ptr(pgtable);
@@ -302,6 +305,7 @@ where
         ctx: &mut WalkContext<PM, I>,
     ) -> libkernel_core::error::Result<Option<(Address<M::TransTyp, ()>, usize, PtePermissions)>>
     {
+        // SAFETY: `table_pa` is a valid, aligned page table of level `T` for the duration of translation.
         let desc = unsafe {
             ctx.mapper.with_page_table(table_pa, |pgtable| {
                 // Re-tag to a normal VA here. This is safe since `get_desc()`

@@ -9,6 +9,7 @@
 //! feature flags.
 
 #![cfg_attr(not(any(test, loom)), no_std)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 
 #[cfg(any(feature = "alloc", feature = "kbuf", test))]

@@ -127,11 +127,17 @@ impl FrameAllocatorInner {
 
     #[inline]
     fn get_frame(&self, pfn: PageFrame) -> &Frame {
+        // SAFETY: `frame_list` owns the initialized metadata array for the
+        // lifetime of `self`; `get_frame(pfn)` returns a valid aligned pointer
+        // for managed PFNs and `&self` prevents concurrent mutation.
         unsafe { self.frame_list.get_frame(pfn).as_ref().unwrap() }
     }
 
     #[inline]
     fn get_frame_mut(&mut self, pfn: PageFrame) -> &mut Frame {
+        // SAFETY: `frame_list` owns the initialized metadata array for the
+        // lifetime of `self`; `&mut self` guarantees exclusive access to the
+        // returned `Frame` (free-list nodes are never read through aliasing refs).
         unsafe { self.frame_list.get_frame(pfn).as_mut().unwrap() }
     }
 
@@ -139,11 +145,16 @@ impl FrameAllocatorInner {
         #[cfg(test)]
         assert!(matches!(self.get_frame(pfn).state, FrameState::Free { .. }));
 
+        // SAFETY: The frame is in `FrameState::Free` (not linked in any list)
+        // and lives inside `self.frame_list` for the allocator's lifetime.
         self.free_lists[order]
             .push_front(unsafe { UnsafeRef::from_raw(self.get_frame(pfn) as *const _) });
     }
 
     fn remove_from_free_list(&mut self, pfn: PageFrame, order: usize) {
+        // SAFETY: Callers guarantee `pfn` is currently linked in
+        // `self.free_lists[order]`, so `cursor_mut_from_ptr` targets a live
+        // element of that list.
         let Some(_) = (unsafe {
             self.free_lists[order]
                 .cursor_mut_from_ptr(self.get_frame(pfn) as *const _)
@@ -260,6 +271,8 @@ impl<CPU: CpuOps> Drop for PageAllocation<'_, CPU> {
         self.inner.lock_save_irq().free_frames(self.region);
     }
 }
+// SAFETY: `FrameAllocatorInner` owns the buddy free lists and exclusively
+// manages `Frame` metadata under `FrameAllocator`'s `SpinLockIrq`.
 unsafe impl Send for FrameAllocatorInner {}
 
 impl<CPU: CpuOps> FrameAllocator<CPU> {
@@ -454,6 +467,9 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
             .expect("Failed to allocate memory for page metadata")
             .cast::<MaybeUninit<Frame>>();
 
+        // SAFETY: `smalloc.alloc` reserved `total_pages * size_of::<Frame>()`
+        // bytes aligned to `align_of::<Frame>()`, mapped via `T` and unaliased
+        // during single-threaded boot initialization.
         let pages_list_uninit: &mut [MaybeUninit<Frame>] = unsafe {
             core::slice::from_raw_parts_mut(
                 metadata_addr.to_untyped().to_va::<T>().cast().as_ptr_mut(),
@@ -468,7 +484,8 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
             )));
         }
 
-        // The transmute is safe because we just initialized all elements.
+        // SAFETY: Every element of `pages_list_uninit` was initialized by the
+        // loop immediately above, and `MaybeUninit<Frame>` is transparent.
         let pages: &mut [Frame] = unsafe { transmute(pages_list_uninit) };
 
         let base_page = lowest_addr.to_pfn();
@@ -552,7 +569,11 @@ pub mod tests {
         layout: Layout,
     }
 
+    // SAFETY: `base_ptr` points to a heap allocation exclusively owned by this
+    // fixture and freed in `Drop`; `allocator` is synchronized by `SpinLockIrq`.
     unsafe impl Send for TestFixture {}
+    // SAFETY: Shared references only access `allocator` (which is `Sync`) and
+    // read-only `frame_list`; `base_ptr` is only touched in `Drop`.
     unsafe impl Sync for TestFixture {}
 
     impl TestFixture {
@@ -570,6 +591,8 @@ pub mod tests {
                 .unwrap_or(16 * MIB);
             let layout =
                 Layout::from_size_align(total_size, 1 << (MAX_ORDER + PAGE_SHIFT)).unwrap();
+            // SAFETY: `total_size` is non-zero (checked by caller/MAX_ORDER test
+            // regions) and `layout` was validated by `Layout::from_size_align`.
             let base_ptr = unsafe { alloc::alloc::alloc(layout) };
             assert!(!base_ptr.is_null(), "Test memory allocation failed");
 
@@ -603,6 +626,8 @@ pub mod tests {
                     .unwrap();
             }
 
+            // SAFETY: `smalloc` manages the freshly allocated backing buffer
+            // owned by `self.base_ptr`, and this is the sole `init` call.
             let (allocator, frame_list) = unsafe { FrameAllocator::init(smalloc) };
 
             Self {
@@ -652,6 +677,8 @@ pub mod tests {
                 .unwrap_or(16 * MIB);
             let layout =
                 Layout::from_size_align(total_size, 1 << (MAX_ORDER + PAGE_SHIFT)).unwrap();
+            // SAFETY: `total_size` is non-zero (checked by caller/MAX_ORDER test
+            // regions) and `layout` was validated by `Layout::from_size_align`.
             let base_ptr = unsafe { alloc::alloc::alloc(layout) };
             assert!(!base_ptr.is_null(), "Test memory allocation failed");
 
@@ -686,8 +713,8 @@ pub mod tests {
 
             let managed_region =
                 PhysMemoryRegion::new(PA::from_value(base_addr + managed.0), managed.1);
-            // smalloc is dropped after this call; the frame metadata lives in the
-            // backing allocation (base_ptr) which we retain until Drop.
+            // SAFETY: `smalloc` is dropped after this call and the frame
+            // metadata lives in `base_ptr`, which `self` retains until `Drop`.
             let (allocator, frame_list) =
                 unsafe { FrameAllocator::init_from_region(&mut smalloc, managed_region) };
 
@@ -702,12 +729,18 @@ pub mod tests {
         pub fn leak_allocator(self) -> FrameAllocator<MockCpuOps> {
             let this = ManuallyDrop::new(self);
 
+            // SAFETY: `this` is wrapped in `ManuallyDrop`, so moving out
+            // `allocator` via `ptr::read` will not cause a double drop; the
+            // backing buffer is intentionally leaked for the test lifetime.
             unsafe { ptr::read(&this.allocator) }
         }
     }
 
     impl Drop for TestFixture {
         fn drop(&mut self) {
+            // SAFETY: Clears intrusive list links before freeing `base_ptr`
+            // (which holds the `Frame` metadata) using the exact `Layout`
+            // passed to `alloc::alloc::alloc`.
             unsafe {
                 self.allocator
                     .inner

@@ -36,6 +36,8 @@ impl<T, S: Storage<Item = T>, C: CpuOps> Clone for KBufCore<T, S, C> {
 impl<T, S: Storage<Item = T>, C: CpuOps> KBufCore<T, S, C> {
     /// Creates a new kernel buffer backed by the given storage.
     pub fn new(storage: S) -> Self {
+        // SAFETY: Initial read and write indices are both `0`, representing an
+        // empty ring buffer over `storage`.
         let rb = unsafe { SharedRb::from_raw_parts(storage, 0, 0) };
 
         Self {
@@ -245,7 +247,10 @@ impl<T: Copy, S: Storage<Item = T>, C: CpuOps> KBufCore<T, S, C> {
                 let copied =
                     Self::copy_slices((src_head, src_tail), (dst_head, dst_tail), bytes_to_move);
 
-                // Advance the read/write heads in the ring buffers.
+                // SAFETY: `copied <= bytes_to_move`, which is bounded by both
+                // `source_consumer`'s occupied length and `self_producer`'s
+                // vacant capacity, and `copy_slices` initialized those `copied`
+                // slots in `self_producer`.
                 unsafe {
                     source_consumer.advance_read_index(copied);
                     self_producer.advance_write_index(copied);

@@ -63,6 +63,9 @@ impl RegionList {
             return;
         }
 
+        // SAFETY: `index < self.count <= self.max`, so both `index` and
+        // `index + 1` lie inside the backing `PhysMemoryRegion` buffer of
+        // length `self.max`; `copy_from` allows overlapping ranges.
         unsafe {
             self.regions
                 .add(index)
@@ -102,6 +105,9 @@ impl RegionList {
             .unwrap_or(self.count);
 
         // Step 3: Shift elements to make room
+        // SAFETY: Caller checked `self.count < self.max` above and
+        // `insert_idx <= self.count`, so shifting `self.count - insert_idx`
+        // elements up by 1 stays within `self.max`; `copy_from` handles overlap.
         unsafe {
             self.regions
                 .add(insert_idx + 1)
@@ -145,6 +151,8 @@ impl Index<usize> for RegionList {
             );
         }
 
+        // SAFETY: Bounds check above guarantees `index < self.count <= self.max`
+        // and the element at `index` is initialized; `&self` prevents aliasing.
         unsafe { &(*self.regions.add(index)) }
     }
 }
@@ -158,6 +166,8 @@ impl IndexMut<usize> for RegionList {
             );
         }
 
+        // SAFETY: Bounds check above guarantees `index < self.count <= self.max`
+        // and the element at `index` is initialized; `&mut self` ensures exclusivity.
         unsafe { &mut (*self.regions.add(index)) }
     }
 }
@@ -177,6 +187,8 @@ enum RegionListType {
     Res,
 }
 
+// SAFETY: `Smalloc<T>` exclusively owns its region-list buffers (no shared
+// interior mutability); moving it across threads transfers full ownership.
 unsafe impl<T: AddressTranslator<()>> Send for Smalloc<T> {}
 
 impl<T: AddressTranslator<()>> Smalloc<T> {
@@ -280,6 +292,9 @@ impl<T: AddressTranslator<()>> Smalloc<T> {
             }
 
             // Shift tail down first (we’ll reinstate fragments after)
+            // SAFETY: `index < self.res.count <= self.res.max` (from `iter().position`
+            // above), so shifting the tail down by 1 stays in bounds; `copy_from`
+            // handles overlapping ranges.
             unsafe {
                 self.res
                     .regions
@@ -334,6 +349,9 @@ impl<T: AddressTranslator<()>> Smalloc<T> {
             let va = addr.to_va::<T>();
             let new_ptr: *mut PhysMemoryRegion = va.as_ptr_mut().cast();
 
+            // SAFETY: `find_allocation_location` returned a non-overlapping
+            // physical region of `new_size` bytes aligned for `PhysMemoryRegion`,
+            // mapped via `T`, so copying `list.count` initialized entries is sound.
             unsafe {
                 new_ptr.copy_from(list.regions, list.count);
             }
@@ -600,7 +618,9 @@ mod tests {
 
     fn get_smalloc() -> TestSmalloc {
         let layout = TestSmalloc::get_layout();
+        // SAFETY: `layout` has non-zero size (16 `PhysMemoryRegion` elements).
         let mem_ptr = unsafe { std::alloc::alloc(layout) } as *mut PhysMemoryRegion;
+        // SAFETY: `layout` has non-zero size (16 `PhysMemoryRegion` elements).
         let res_ptr = unsafe { std::alloc::alloc(layout) } as *mut PhysMemoryRegion;
 
         TestSmalloc {
@@ -632,7 +652,9 @@ mod tests {
     impl Drop for TestSmalloc {
         fn drop(&mut self) {
             let layout = Self::get_layout();
+            // SAFETY: `mem_ptr` and `res_ptr` were allocated with `Self::get_layout()` in `get_smalloc`.
             unsafe { std::alloc::dealloc(self.mem_ptr as _, layout) };
+            // SAFETY: `res_ptr` was allocated with `Self::get_layout()` in `get_smalloc`.
             unsafe { std::alloc::dealloc(self.res_ptr as _, layout) };
         }
     }
@@ -1132,6 +1154,7 @@ mod tests {
         let len = 128;
         let layout = std::alloc::Layout::array::<MaybeUninit<PhysMemoryRegion>>(len).unwrap();
         let big_buf_ptr =
+            // SAFETY: `layout` has non-zero size (128 `MaybeUninit<PhysMemoryRegion>` elements).
             unsafe { std::alloc::alloc(layout) } as *mut MaybeUninit<PhysMemoryRegion>;
 
         smalloc
@@ -1162,6 +1185,7 @@ mod tests {
                 .is_err()
         );
 
+        // SAFETY: `smalloc` has `big_buf_ptr` registered as free memory with `IdentityTranslator` active.
         unsafe { smalloc.permit_region_list_reallocs() };
 
         assert!(
@@ -1179,6 +1203,7 @@ mod tests {
         // We should have 1 reservation, the list itself.
         assert_eq!(smalloc.res.count, 1);
 
+        // SAFETY: `big_buf_ptr` was allocated with `layout` above and `smalloc` is dropped at function exit without further use.
         unsafe { std::alloc::dealloc(big_buf_ptr as _, layout) };
     }
 

@@ -36,14 +36,10 @@ impl<T, CPU: CpuOps> OnceLock<T, CPU> {
         let guard = self.inner.lock_save_irq();
 
         if let Some(value) = guard.as_ref() {
-            // SAFETY: This is the only `unsafe` part. We are "extending" the
-            // lifetime of the reference beyond the scope of the lock guard.
-            //
-            // This is sound because we guarantee that once the `Option<T>` is
-            // `Some(T)`, it will *never* be changed back to `None` or to a
-            // different `Some(T)`. The value is stable in memory for the
-            // lifetime of the `OnceLock` itself.
             let ptr: *const T = value;
+            // SAFETY: Once `self.inner` holds `Some(T)`, it is never cleared or
+            // replaced, so extending the lifetime to `&self` cannot dangle or
+            // alias a mutable reference.
             Some(unsafe { &*ptr })
         } else {
             None
@@ -56,14 +52,10 @@ impl<T, CPU: CpuOps> OnceLock<T, CPU> {
         let mut guard = self.inner.lock_save_irq();
 
         if let Some(value) = guard.as_mut() {
-            // SAFETY: This is the only `unsafe` part. We are "extending" the
-            // lifetime of the reference beyond the scope of the lock guard.
-            //
-            // This is sound because we guarantee that once the `Option<T>` is
-            // `Some(T)`, it will *never* be changed back to `None` or to a
-            // different `Some(T)`. The value is stable in memory for the
-            // lifetime of the `OnceLock` itself.
             let ptr: *mut T = value;
+            // SAFETY: Once `self.inner` holds `Some(T)`, it is never cleared or
+            // replaced, and `&mut self` guarantees exclusive access to the
+            // `OnceLock`, so returning `&mut T` tied to `&mut self` is sound.
             Some(unsafe { &mut *ptr })
         } else {
             None
@@ -104,8 +96,10 @@ impl<T, CPU: CpuOps> OnceLock<T, CPU> {
             }
         };
 
-        // As before, we can now safely extend the lifetime of the reference.
         let ptr: *const T = value;
+        // SAFETY: `self.inner` holds `Some(T)` permanently once initialized
+        // (no API ever removes or replaces it), so extending the lifetime to
+        // `&self` cannot dangle or alias a mutable reference.
         unsafe { &*ptr }
     }
 
@@ -140,5 +134,9 @@ impl<T: fmt::Debug, CPU: CpuOps> fmt::Debug for OnceLock<T, CPU> {
     }
 }
 
+// SAFETY: Shared references to `OnceLock` can initialize `T` on one thread and
+// expose `&T` on others, so `Sync` requires `T: Send + Sync`.
 unsafe impl<T: Sync + Send, CPU: CpuOps> Sync for OnceLock<T, CPU> {}
+// SAFETY: Moving a `OnceLock<T, CPU>` transfers ownership of any contained `T`,
+// which is sound whenever `T: Send`.
 unsafe impl<T: Send, CPU: CpuOps> Send for OnceLock<T, CPU> {}

@@ -61,8 +61,8 @@ impl<T: MemKind> MemoryRegion<T> {
     /// the caller must ensure that the same address is valid in the other
     /// address space, e.g. through identity mappings.
     pub const unsafe fn cast_mem_kind<O: MemKind>(self) -> MemoryRegion<O> {
-        // SAFETY: The caller ensures the safety invariant is true.
         MemoryRegion {
+            // SAFETY: The caller guarantees `self.address` is valid in address space `O`.
             address: unsafe { self.address.cast_mem_kind() },
             size: self.size,
         }

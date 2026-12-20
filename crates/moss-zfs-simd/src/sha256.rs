@@ -68,22 +68,23 @@ unsafe fn sha256_shani(data: &[u8]) -> [u8; 32] {
         let mut s1 = *state1;
 
         // SAFETY: `block` is 64 bytes (`4 * 16B`); `_mm_loadu_si128` supports unaligned reads.
-        let mut msg0 = _mm_shuffle_epi8(
-            unsafe { _mm_loadu_si128(block.as_ptr().cast::<__m128i>()) },
-            shuf_mask,
-        );
-        let mut msg1 = _mm_shuffle_epi8(
-            unsafe { _mm_loadu_si128(block.as_ptr().add(16).cast::<__m128i>()) },
-            shuf_mask,
-        );
-        let mut msg2 = _mm_shuffle_epi8(
-            unsafe { _mm_loadu_si128(block.as_ptr().add(32).cast::<__m128i>()) },
-            shuf_mask,
-        );
-        let mut msg3 = _mm_shuffle_epi8(
-            unsafe { _mm_loadu_si128(block.as_ptr().add(48).cast::<__m128i>()) },
-            shuf_mask,
-        );
+        let (mut msg0, mut msg1, mut msg2, mut msg3) = unsafe {
+            (
+                _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().cast::<__m128i>()), shuf_mask),
+                _mm_shuffle_epi8(
+                    _mm_loadu_si128(block.as_ptr().add(16).cast::<__m128i>()),
+                    shuf_mask,
+                ),
+                _mm_shuffle_epi8(
+                    _mm_loadu_si128(block.as_ptr().add(32).cast::<__m128i>()),
+                    shuf_mask,
+                ),
+                _mm_shuffle_epi8(
+                    _mm_loadu_si128(block.as_ptr().add(48).cast::<__m128i>()),
+                    shuf_mask,
+                ),
+            )
+        };
 
         macro_rules! rounds4 {
             ($m:expr, $k0:expr, $k1:expr, $k2:expr, $k3:expr) => {{

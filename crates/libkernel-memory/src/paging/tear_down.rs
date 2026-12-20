@@ -124,6 +124,7 @@ where
         let mut cursor = 0;
 
         loop {
+            // SAFETY: `table_pa` is a live, aligned page table of level `Self` held by the teardown walk; `deallocator` is not invoked while mapped.
             let next_item: Option<(
                 usize,
                 LocalEntryKind<<T::Descriptor as TableMapper>::NextLevel>,
@@ -168,6 +169,7 @@ where
                         // Clear the PTE in this table before releasing the child
                         // frame, ensuring no stale translations outlive the frame.
                         if matches!(action, TeardownAction::FreeAndClear) {
+                            // SAFETY: `table_pa` is still a valid, aligned page table of level `Self` and has not been freed yet.
                             unsafe {
                                 ctx.mapper.with_page_table(table_pa, |pgtable| {
                                     Self::from_ptr(pgtable).set_desc(
@@ -199,6 +201,7 @@ where
                     if !matches!(action, TeardownAction::Skip) {
                         // Clear the block PTE before releasing the frame.
                         if matches!(action, TeardownAction::FreeAndClear) {
+                            // SAFETY: `table_pa` is still a valid, aligned page table of level `Self` and the leaf frame is not freed until after this call returns.
                             unsafe {
                                 ctx.mapper.with_page_table(table_pa, |pgtable| {
                                     Self::from_ptr(pgtable).set_desc(

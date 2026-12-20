@@ -187,9 +187,8 @@ where
     type Output = R;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Unsafe is required to move fields out of a pinned struct.
-        // This is safe because we are not moving the fields that are
-        // required to be pinned (none of them are in this case).
+        // SAFETY: No field of `WaitUntil` is structurally pinned or moved out
+        // of `self` during `poll`.
         let this = unsafe { self.get_unchecked_mut() };
 
         let mut inner = this.lock.lock_save_irq();

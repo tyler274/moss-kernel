@@ -283,9 +283,14 @@ unsafe fn hash_16_chunks_avx512(
         cnt_lo_arr[lane] = c as u32;
         cnt_hi_arr[lane] = (c >> 32) as u32;
     }
-    // SAFETY: `[u32; 16]` is 64 bytes.
-    let v_cnt_lo = unsafe { _mm512_loadu_si512(cnt_lo_arr.as_ptr().cast()) };
-    let v_cnt_hi = unsafe { _mm512_loadu_si512(cnt_hi_arr.as_ptr().cast()) };
+    // SAFETY: `cnt_lo_arr` and `cnt_hi_arr` are each 64 bytes (`16 * 4B`);
+    // `_mm512_loadu_si512` supports unaligned reads.
+    let (v_cnt_lo, v_cnt_hi) = unsafe {
+        (
+            _mm512_loadu_si512(cnt_lo_arr.as_ptr().cast()),
+            _mm512_loadu_si512(cnt_hi_arr.as_ptr().cast()),
+        )
+    };
     let v_block_len = _mm512_set1_epi32(BLOCK_LEN as i32);
 
     let iv0 = _mm512_set1_epi32(IV[0] as i32);

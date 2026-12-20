@@ -96,8 +96,9 @@ impl<CPU: CpuOps, A: PageAllocGetter<CPU>, T: AddressTranslator<()>> SlabManager
             && let Some(ptr) = slab.alloc_object()
         {
             if slab.state() == SlabState::Partial {
-                // If the slab is still partial, re-insert back into the partial
-                // list for further allocations.
+                // SAFETY: `frame` is live in `self.frame_list`, was just popped
+                // from `self.partial` (so it is unlinked), and `&mut self`
+                // ensures exclusive access to this size class's lists.
                 self.partial
                     .push_front(unsafe { UnsafeRef::from_raw(frame as *const _) });
             }
@@ -184,6 +185,8 @@ impl<CPU: CpuOps, A: PageAllocGetter<CPU>, T: AddressTranslator<()>> SlabManager
                 frame_list: &FrameList,
                 obj_shift: usize,
             ) -> (*mut Frame, SlabState) {
+                // SAFETY: `&mut self` guarantees exclusive access to all slab
+                // frames belonging to this size class.
                 let state = unsafe { &mut (*frame).state };
                 match state {
                     FrameState::AllocatedTail(tail_info) => {
@@ -227,10 +230,14 @@ impl<CPU: CpuOps, A: PageAllocGetter<CPU>, T: AddressTranslator<()>> SlabManager
                 }
 
                 if is_linked {
-                    // The frame *must* be linked in the partial list if linked.
+                    // SAFETY: The frame is linked in `self.partial` (the only
+                    // list a full/partial slab can belong to) and `&mut self`
+                    // guarantees exclusive list access.
                     unsafe { self.partial.cursor_mut_from_ptr(frame as _) }.remove();
                 }
 
+                // SAFETY: The frame was just removed from `self.partial` (or
+                // was unlinked) and lives in `self.frame_list`.
                 self.free
                     .push_front(unsafe { UnsafeRef::from_raw(frame as _) });
 
@@ -242,6 +249,8 @@ impl<CPU: CpuOps, A: PageAllocGetter<CPU>, T: AddressTranslator<()>> SlabManager
                     // for it to have not been linked.
                     //
                     // Insert into the partial list.
+                    // SAFETY: The frame was unlinked (previously full) and
+                    // lives in `self.frame_list`; `&mut self` guards the list.
                     self.partial
                         .push_front(unsafe { UnsafeRef::from_raw(frame as _) });
                 }
@@ -257,10 +266,14 @@ pub struct SlabAllocator<CPU: CpuOps, A: PageAllocGetter<CPU>, T: AddressTransla
         [SpinLockIrq<SlabManager<CPU, A, T>, CPU>; SLAB_MAX_OBJ_SHIFT as usize + 1],
 }
 
+// SAFETY: Each `SlabManager` is guarded by its own `SpinLockIrq`, so moving
+// or sharing `SlabAllocator` across threads is synchronized.
 unsafe impl<CPU: CpuOps, A: PageAllocGetter<CPU>, T: AddressTranslator<()>> Send
     for SlabAllocator<CPU, A, T>
 {
 }
+// SAFETY: All interior state lives behind `SpinLockIrq` instances with
+// `Acquire`/`Release` ordering and IRQ masking.
 unsafe impl<CPU: CpuOps, A: PageAllocGetter<CPU>, T: AddressTranslator<()>> Sync
     for SlabAllocator<CPU, A, T>
 {
@@ -334,6 +347,7 @@ mod tests {
         // 64-byte allocation
         let layout = Layout::from_size_align(64, 64).unwrap();
 
+        // SAFETY: `alloc()` returns a live, 64-byte-aligned object from this allocator, and we free it with the same size class immediately after writing.
         unsafe {
             let alloc = allocator.allocator_for_layout(layout).unwrap();
             let ptr = alloc.lock_save_irq().alloc();
@@ -372,6 +386,7 @@ mod tests {
             assert!(inner.free.is_empty());
 
             assert!(matches!(
+                // SAFETY: `ptr` was just allocated from `inner.frame_list`, so its backing frame descriptor exists and is initialized.
                 unsafe {
                     &(*inner
                         .frame_list

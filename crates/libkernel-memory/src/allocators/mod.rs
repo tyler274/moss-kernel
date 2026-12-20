@@ -25,15 +25,18 @@ mod tests {
         assert_eq!(cache.alloc(), None);
 
         for i in 0..32 {
+            // SAFETY: `i * 16 < 32 * 16 < 34 * 16 == backing.len()`, staying within `backing`.
             let slot = unsafe { base.add(i * 16) };
             assert!(cache.free(slot).is_ok());
         }
         assert!(cache.is_full());
 
+        // SAFETY: `32 * 16 < 34 * 16 == backing.len()`, staying within `backing`.
         let extra = unsafe { base.add(32 * 16) };
         assert_eq!(cache.free(extra), Err(extra));
 
         for i in (0..32).rev() {
+            // SAFETY: `i * 16 < 32 * 16 < 34 * 16 == backing.len()`, staying within `backing`.
             let expected = unsafe { base.add(i * 16) };
             assert_eq!(cache.alloc(), Some(expected));
         }

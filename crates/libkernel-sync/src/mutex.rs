@@ -195,12 +195,18 @@ impl<T: ?Sized, CPU: CpuOps> Deref for AsyncMutexGuard<'_, T, CPU> {
 
 impl<T: ?Sized, CPU: CpuOps> DerefMut for AsyncMutexGuard<'_, T, CPU> {
     fn deref_mut(&mut self) -> &mut T {
-        // This is safe for the same reason.
+        // SAFETY: The existence of this guard guarantees exclusive access to
+        // `self.mutex.data`, and `&mut self` prevents aliasing borrows.
         self.mutex.data.with_mut(|ptr| unsafe { &mut *ptr })
     }
 }
 
+// SAFETY: `Mutex<T, CPU>` provides exclusive access to `T` via `Acquire`/`Release`
+// locking, so moving it across threads is sound whenever `T: Send`.
 unsafe impl<T: ?Sized + Send, CPU: CpuOps> Send for Mutex<T, CPU> {}
+// SAFETY: Shared references only access `T` while holding the mutex, so `T` is
+// never concurrently accessed or aliased; `T: Send` suffices for moving `T`
+// across threads through the lock.
 unsafe impl<T: ?Sized + Send, CPU: CpuOps> Sync for Mutex<T, CPU> {}
 
 impl<CPU: CpuOps> Mutex<(), CPU> {

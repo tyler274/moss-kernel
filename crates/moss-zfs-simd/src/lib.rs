@@ -15,6 +15,7 @@
 //! or pass [`CpuSimdCaps::scalar()`] when inside IRQ context.
 
 #![no_std]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod aes_gcm;
 pub mod blake3;

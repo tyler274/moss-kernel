@@ -43,6 +43,7 @@ impl PageAllocator for MockPageAllocator {
             // Allocate a page-aligned table on the host heap.
             let layout = alloc::alloc::Layout::new::<PgTableArray<T>>();
 
+            // SAFETY: `PgTableArray<T>` is non-zero-sized (one page, asserted in `PgTableArray::new`).
             let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
             if ptr.is_null() {
                 panic!("Host failed to allocate memory for test");
@@ -112,6 +113,7 @@ macro_rules! block_split_tests {
             va: VA,
         ) -> TPA<PgTableArray<T>> {
             use libkernel_memory::paging::TableMapper;
+            // SAFETY: `parent` was allocated by `MockPageAllocator` as a valid, page-aligned `PgTableArray<P>`.
             unsafe {
                 harness
                     .inner
@@ -142,6 +144,7 @@ macro_rules! block_split_tests {
                 let perms = PtePermissions::ro(true);
                 let original = if large {
                     let desc = <$big_desc>::new_map_pa(pa, $mem, perms);
+                    // SAFETY: `middle` was allocated by `map_at_level` as a valid `PgTableArray<$middle>`.
                     unsafe {
                         harness
                             .inner
@@ -159,6 +162,7 @@ macro_rules! block_split_tests {
                 } else {
                     let small = map_at_level(middle, va, &mut harness.create_map_ctx()).unwrap();
                     let desc = <$small_desc>::new_map_pa(pa, $mem, perms);
+                    // SAFETY: `small` was allocated by `map_at_level` as a valid `PgTableArray<$small>`.
                     unsafe {
                         harness
                             .inner
@@ -198,6 +202,7 @@ macro_rules! block_split_tests {
                 } else {
                     <$small_desc>::from_raw(original)
                 };
+                // SAFETY: `leaf` and `small` were allocated by `MockPageAllocator` as valid, aligned page tables.
                 unsafe {
                     harness
                         .inner
@@ -263,6 +268,7 @@ macro_rules! block_split_tests {
                 $mem,
                 PtePermissions::rw(false),
             );
+            // SAFETY: `small` was allocated by `map_at_level` as a valid `PgTableArray<$small>`.
             unsafe {
                 harness
                     .inner
@@ -282,6 +288,7 @@ macro_rules! block_split_tests {
                 result,
                 Err(libkernel_core::error::KernelError::NoMemory)
             ));
+            // SAFETY: `small` remains valid because the failed split did not free it.
             unsafe {
                 harness
                     .inner
@@ -311,6 +318,7 @@ macro_rules! block_split_tests {
             let pa = PA::from_value(0x8000_0000);
             let root = harness.inner.root_table;
             let middle = map_at_level(root, va, &mut harness.create_map_ctx()).unwrap();
+            // SAFETY: `middle` was allocated by `map_at_level` as a valid `PgTableArray<$middle>`.
             unsafe {
                 harness
                     .inner
@@ -378,6 +386,7 @@ macro_rules! block_split_tests {
                 let address = if idx == 0 { hole } else { hole.add_pages(1) };
                 let small = read_table::<$small, $middle>(&mut harness, middle, address);
                 let leaf = read_table::<$leaf, $small>(&mut harness, small, address);
+                // SAFETY: `leaf` was returned by `read_table` as a valid `PgTableArray<$leaf>`.
                 unsafe {
                     harness
                         .inner
@@ -425,6 +434,7 @@ macro_rules! block_split_tests {
                 } else {
                     Some(map_at_level(middle, va, &mut harness.create_map_ctx()).unwrap())
                 };
+                // SAFETY: `small` and `middle` were allocated by `map_at_level` as valid, aligned page tables.
                 unsafe {
                     if let Some(small) = small {
                         harness
@@ -492,6 +502,7 @@ macro_rules! block_split_tests {
                 };
                 assert_eq!(changes[0].old_descriptor, old);
                 assert_eq!(changes[0].new_descriptor, 0);
+                // SAFETY: `small` and `middle` remain valid page tables owned by `harness`.
                 unsafe {
                     if let Some(small) = small {
                         harness
@@ -552,6 +563,7 @@ macro_rules! block_split_tests {
             let pa = PA::from_value(0x8000_0000);
             let middle = map_at_level(root, va, &mut harness.create_map_ctx()).unwrap();
             let original = <$big_desc>::new_map_pa(pa, $mem, PtePermissions::ro(true));
+            // SAFETY: `middle` was allocated by `map_at_level` as a valid `PgTableArray<$middle>`.
             unsafe {
                 harness
                     .inner
@@ -567,6 +579,7 @@ macro_rules! block_split_tests {
             punch_hole(root, hole, &mut harness.create_map_ctx()).unwrap();
             assert_eq!(harness.inner.allocator.pages_allocated, 5);
             let small = read_table::<$small, $middle>(&mut harness, middle, va);
+            // SAFETY: `small` was created when splitting `original` and is a valid `PgTableArray<$small>`.
             unsafe {
                 harness
                     .inner
@@ -581,6 +594,7 @@ macro_rules! block_split_tests {
             for idx in [0, 511] {
                 let base = va.add_bytes(idx << 21);
                 let leaf = read_table::<$leaf, $small>(&mut harness, small, base);
+                // SAFETY: `leaf` was returned by `read_table` as a valid `PgTableArray<$leaf>`.
                 unsafe {
                     harness
                         .inner
@@ -617,6 +631,7 @@ macro_rules! block_split_tests {
             for idx in [0, 511] {
                 let leaf =
                     read_table::<$leaf, $small>(&mut harness, small, va.add_bytes(idx << 21));
+                // SAFETY: `leaf` was returned by `read_table` as a valid `PgTableArray<$leaf>`.
                 unsafe {
                     harness
                         .inner
@@ -639,6 +654,7 @@ macro_rules! block_split_tests {
             let pa = PA::from_value(0x8000_0000);
             let middle = map_at_level(root, va, &mut harness.create_map_ctx()).unwrap();
             let original = <$big_desc>::new_map_pa(pa, $mem, PtePermissions::ro(true));
+            // SAFETY: `middle` was allocated by `map_at_level` as a valid `PgTableArray<$middle>`.
             unsafe {
                 harness
                     .inner
@@ -656,6 +672,7 @@ macro_rules! block_split_tests {
             .unwrap();
             assert_eq!(harness.inner.allocator.pages_allocated, 3);
             let small = read_table::<$small, $middle>(&mut harness, middle, va);
+            // SAFETY: `small` was created when splitting `original` and is a valid `PgTableArray<$small>`.
             unsafe {
                 harness
                     .inner
@@ -686,6 +703,7 @@ macro_rules! block_split_tests {
                 result,
                 Err(libkernel_core::error::KernelError::NoMemory)
             ));
+            // SAFETY: `small` remains valid because the failed split did not free it.
             unsafe {
                 harness
                     .inner
@@ -720,6 +738,7 @@ macro_rules! block_split_tests {
                 let middle = map_at_level(root, va, &mut harness.create_map_ctx()).unwrap();
                 let attrs = if large {
                     let desc = <$big_desc>::new_map_pa(pa, $mem, perms);
+                    // SAFETY: `middle` was allocated by `map_at_level` as a valid `PgTableArray<$middle>`.
                     unsafe {
                         harness
                             .inner
@@ -737,6 +756,7 @@ macro_rules! block_split_tests {
                 } else {
                     let small = map_at_level(middle, va, &mut harness.create_map_ctx()).unwrap();
                     let desc = <$small_desc>::new_map_pa(pa, $mem, perms);
+                    // SAFETY: `small` was allocated by `map_at_level` as a valid `PgTableArray<$small>`.
                     unsafe {
                         harness
                             .inner
@@ -800,6 +820,7 @@ macro_rules! block_split_tests {
             let middle = map_at_level(root, va, &mut harness.create_map_ctx()).unwrap();
             let small = map_at_level(middle, va, &mut harness.create_map_ctx()).unwrap();
             let desc = <$small_desc>::new_map_pa(pa, $mem, perms);
+            // SAFETY: `small` was allocated by `map_at_level` as a valid `PgTableArray<$small>`.
             unsafe {
                 harness
                     .inner
@@ -821,6 +842,7 @@ macro_rules! block_split_tests {
             .unwrap();
 
             let leaf = read_table::<$leaf, $small>(&mut harness, small, va);
+            // SAFETY: `leaf` was returned by `read_table` as a valid `PgTableArray<$leaf>`.
             unsafe {
                 harness
                     .inner
@@ -858,6 +880,7 @@ macro_rules! block_split_tests {
             let root = harness.inner.root_table;
             let middle = map_at_level(root, va, &mut harness.create_map_ctx()).unwrap();
             let small = map_at_level(middle, va, &mut harness.create_map_ctx()).unwrap();
+            // SAFETY: `small` was allocated by `map_at_level` as a valid `PgTableArray<$small>`.
             unsafe {
                 harness
                     .inner
@@ -884,6 +907,7 @@ macro_rules! block_split_tests {
                 harness.inner.allocator.pages_allocated, before,
                 "a fully covered block must be zapped, not split"
             );
+            // SAFETY: `small` remains a valid page table owned by `harness`.
             unsafe {
                 harness
                     .inner

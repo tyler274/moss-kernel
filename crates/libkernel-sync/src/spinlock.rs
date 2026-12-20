@@ -19,7 +19,12 @@ pub struct SpinLockIrq<T: ?Sized, CPU: CpuOps> {
     data: UnsafeCell<T>,
 }
 
+// SAFETY: Moving `SpinLockIrq<T, CPU>` transfers exclusive ownership of `T`,
+// which is sound whenever `T: Send`.
 unsafe impl<T: ?Sized + Send, CPU: CpuOps> Send for SpinLockIrq<T, CPU> {}
+// SAFETY: The spinlock enforces mutual exclusion with `Acquire`/`Release`
+// ordering and IRQ masking on the owning core, so `&T`/`&mut T` are never
+// aliased or concurrently accessed; `T: Send` suffices.
 unsafe impl<T: ?Sized + Send, CPU: CpuOps> Sync for SpinLockIrq<T, CPU> {}
 
 impl<T, CPU: CpuOps> SpinLockIrq<T, CPU> {

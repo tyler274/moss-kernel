@@ -89,6 +89,8 @@ impl<T: ?Sized, CPU: CpuOps> Drop for AsyncRwlockReadGuard<'_, T, CPU> {
         let mut num_readers = self.rwlock.state.num_readers.lock_save_irq();
         *num_readers -= 1;
         if *num_readers == 0 {
+            // SAFETY: This guard is dropping the last active reader, which
+            // exclusively holds the reader-acquired `writer_lock` token.
             unsafe { self.rwlock.state.writer_lock.release() };
         }
     }
@@ -105,6 +107,8 @@ impl<T: ?Sized, CPU: CpuOps> Deref for AsyncRwlockReadGuard<'_, T, CPU> {
 
 impl<T: ?Sized, CPU: CpuOps> Drop for AsyncRwlockWriteGuard<'_, T, CPU> {
     fn drop(&mut self) {
+        // SAFETY: This write guard exclusively acquired `writer_lock` on
+        // entry in `write()`.
         unsafe { self.rwlock.state.writer_lock.release() };
     }
 }
@@ -126,5 +130,9 @@ impl<T: ?Sized, CPU: CpuOps> DerefMut for AsyncRwlockWriteGuard<'_, T, CPU> {
     }
 }
 
+// SAFETY: Moving `Rwlock<T, CPU>` transfers exclusive ownership of `T`, which
+// is sound whenever `T: Send`.
 unsafe impl<T: ?Sized + Send, CPU: CpuOps> Send for Rwlock<T, CPU> {}
-unsafe impl<T: ?Sized + Send, CPU: CpuOps> Sync for Rwlock<T, CPU> {}
+// SAFETY: Shared references allow concurrent `&T` across threads via `read()`
+// (requiring `T: Sync`) and replacing `T` via `write()` (requiring `T: Send`).
+unsafe impl<T: ?Sized + Send + Sync, CPU: CpuOps> Sync for Rwlock<T, CPU> {}

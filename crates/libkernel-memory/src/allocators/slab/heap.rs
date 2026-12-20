@@ -96,6 +96,8 @@ where
     }
 }
 
+// SAFETY: `KHeap` itself is stateless (zero-sized); thread/core safety is
+// enforced by `SlabCacheStorage` and the per-size-class `SpinLockIrq` locks.
 unsafe impl<CPU, S, PG, T, SG> GlobalAlloc for KHeap<CPU, S, PG, T, SG>
 where
     CPU: CpuOps,
@@ -151,6 +153,9 @@ where
                 PAGE_SIZE << Self::calculate_huge_order(layout),
             );
 
+            // SAFETY: Caller's `GlobalAlloc::dealloc` contract guarantees `ptr`
+            // came from `alloc_frames` for this exact `allocated_region` and is
+            // no longer aliased; reconstructing and dropping it frees the block.
             unsafe {
                 PG::global_page_alloc().alloc_from_region(allocated_region);
             }
@@ -233,12 +238,14 @@ mod tests {
     impl Deref for ThreadCacheGuard {
         type Target = SlabCache;
         fn deref(&self) -> &Self::Target {
+            // SAFETY: `self.ptr` is the thread's initialized `SlabCache` stored in `TLS_CACHE`.
             unsafe { &*self.ptr }
         }
     }
 
     impl DerefMut for ThreadCacheGuard {
         fn deref_mut(&mut self) -> &mut Self::Target {
+            // SAFETY: `self.ptr` is thread-local and uniquely accessed through this guard.
             unsafe { &mut *self.ptr }
         }
     }
@@ -315,6 +322,7 @@ mod tests {
                             let align = 1 << rng.random_range(1..=8_usize);
                             let layout = core::alloc::Layout::from_size_align(size, align).unwrap();
 
+                            // SAFETY: `layout` has non-zero size and power-of-two alignment; on non-null return, `ptr` is valid for `size` writable bytes.
                             unsafe {
                                 let ptr = heap.alloc(layout);
                                 assert!(!ptr.is_null(), "Allocation failed");
@@ -333,6 +341,7 @@ mod tests {
                             let idx = rng.random_range(0..allocations.len());
                             let (ptr, layout, pattern) = allocations.swap_remove(idx);
 
+                            // SAFETY: `ptr` was allocated with `layout` and initialized with `pattern` bytes above, and is deallocated once here.
                             unsafe {
                                 // Verify Pattern
                                 let slice = std::slice::from_raw_parts(ptr, layout.size());
@@ -350,6 +359,7 @@ mod tests {
 
                     // Free everything.
                     for (ptr, layout, pattern) in allocations {
+                        // SAFETY: Every remaining `(ptr, layout)` entry was allocated and initialized above and is freed exactly once here.
                         unsafe {
                             let slice = std::slice::from_raw_parts(ptr, layout.size());
                             for &byte in slice.iter() {
@@ -366,6 +376,7 @@ mod tests {
                     let addr = ThreadLocalCacheStorage::get().deref() as *const SlabCache;
 
                     // Return the slab cache page.
+                    // SAFETY: The per-CPU cache has been purged and its backing page belongs to `FIXTURE`'s frame allocator.
                     unsafe {
                         FIXTURE
                             .get()
