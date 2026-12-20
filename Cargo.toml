@@ -40,6 +40,7 @@ members = [
     "crates/libkernel-fs-tmpfs",
     "crates/libkernel-inotify",
     "crates/libkernel-media",
+    "crates/libkernel-net-fw",
     "crates/libkernel-net-unix",
     "crates/libkernel-net-wg",
     "crates/libkernel-iommu",

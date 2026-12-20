@@ -958,6 +958,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-net-fw"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-net-msg"
 version = "0.1.0"
 

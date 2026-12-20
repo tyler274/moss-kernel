@@ -28,6 +28,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-iommu"
     "crates/libkernel-itimer"
     "crates/libkernel-media"
+    "crates/libkernel-net-fw"
     "crates/libkernel-net-msg"
     "crates/libkernel-net-unix"
     "crates/libkernel-net-wg"

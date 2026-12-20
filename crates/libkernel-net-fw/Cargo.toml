@@ -1,0 +1,11 @@
+[package]
+name = "libkernel-net-fw"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std stateful nftables firewall, conntrack, NAT, rpfilter, and netlink codec for Moss"
+license = "MIT"
+
+[dependencies]
+
+[lints]
+workspace = true
