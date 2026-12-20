@@ -773,6 +773,16 @@ impl PmuCounterMsrs {
         }
         Some(preload & self.counter_mask())
     }
+
+    /// Returns `true` iff `global_status` reports an overflow for
+    /// `self.counter_index`. Fails closed (`false`) if `counter_index >= 64`.
+    #[inline]
+    pub const fn counter_overflowed(self, global_status: u64) -> bool {
+        match self.counter_bit() {
+            Some(bit) => (global_status & bit) != 0,
+            None => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1015,5 +1025,10 @@ mod tests {
         };
         assert_eq!(wide_bits.counter_mask(), 0);
         assert_eq!(wide_bits.validate_program_request(123), None);
+
+        assert!(desc.counter_overflowed(1 << 3));
+        assert!(!desc.counter_overflowed(1 << 2));
+        assert!(!desc.counter_overflowed(0));
+        assert!(!bad_idx.counter_overflowed(u64::MAX));
     }
 }

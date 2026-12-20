@@ -64,6 +64,7 @@ struct PerCoreMemGuard {
     period_ns: u64,
     regulated: bool,
     overflow_irqs: u64,
+    spurious_pmis: u64,
 }
 
 impl PerCoreMemGuard {
@@ -74,6 +75,7 @@ impl PerCoreMemGuard {
             period_ns: 0,
             regulated: false,
             overflow_irqs: 0,
+            spurious_pmis: 0,
         }
     }
 }
@@ -237,6 +239,28 @@ fn hw_read_counter(plan: MemGuardCounterPlan) -> u64 {
     {
         let _ = plan;
         0
+    }
+}
+
+/// Returns `true` if the platform reports overflow for `plan.counter_index`.
+///
+/// When no global status MSR is advertised (`0`), conservatively returns `true`
+/// so overflow handling fails safe.
+fn hw_counter_overflowed(plan: MemGuardCounterPlan) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if plan.global_status_msr == 0 {
+            return true;
+        }
+        let Ok(status) = PMU_MSR.read_msr(plan.global_status_msr) else {
+            return false;
+        };
+        plan_msrs(plan).counter_overflowed(status)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = plan;
+        false
     }
 }
 
@@ -417,6 +441,10 @@ pub fn on_overflow_irq() {
     let (Some(plan), Some(mut monitor)) = (st.plan, st.monitor) else {
         return;
     };
+    if !hw_counter_overflowed(plan) {
+        st.spurious_pmis = st.spurious_pmis.saturating_add(1);
+        return;
+    }
     let raw = hw_read_counter(plan);
     let res = monitor.overflow(raw);
     st.monitor = Some(monitor);
@@ -449,6 +477,18 @@ pub fn on_timer_tick(now_ns: u64) -> Option<Duration> {
         return None;
     };
     let raw = hw_read_counter(plan);
+    // Catch an overflow bit latched with a masked/delayed PMI before checking
+    // replenishment so throttling applies promptly inside the current period.
+    if plan.global_status_msr != 0 && hw_counter_overflowed(plan) {
+        let res = monitor.overflow(raw);
+        st.overflow_irqs = st.overflow_irqs.saturating_add(1);
+        if res == Regulation::Throttled {
+            hw_stop_counter(plan);
+            slot.throttled.store(true, Ordering::Release);
+        } else {
+            hw_clear_overflow_and_unmask(plan);
+        }
+    }
     if let Some(reload) = monitor.tick(now_ns, raw) {
         let irq_enabled = st.regulated && plan.is_regulatable();
         hw_program_counter(plan, reload, irq_enabled);
@@ -514,7 +554,7 @@ pub fn format_status(w: &mut impl Write) -> fmt::Result {
             };
             writeln!(
                 w,
-                "  mg[{cpu}] mode={mode} budget={} period_ns={} used={} throttled={} throttles={} overruns={} periods={} missed_periods={} overflow_irqs={}",
+                "  mg[{cpu}] mode={mode} budget={} period_ns={} used={} throttled={} throttles={} overruns={} periods={} missed_periods={} overflow_irqs={} spurious_pmis={}",
                 s.budget.budget,
                 st.period_ns,
                 s.used,
@@ -524,12 +564,13 @@ pub fn format_status(w: &mut impl Write) -> fmt::Result {
                 s.periods,
                 s.missed_periods,
                 st.overflow_irqs,
+                st.spurious_pmis,
             )?;
         } else {
             writeln!(
                 w,
-                "  mg[{cpu}] mode=off budget=0 period_ns=0 used=0 throttled=false throttles=0 overruns=0 periods=0 missed_periods=0 overflow_irqs={}",
-                st.overflow_irqs,
+                "  mg[{cpu}] mode=off budget=0 period_ns=0 used=0 throttled=false throttles=0 overruns=0 periods=0 missed_periods=0 overflow_irqs={} spurious_pmis={}",
+                st.overflow_irqs, st.spurious_pmis,
             )?;
         }
     }

@@ -26,7 +26,7 @@ pub use libkernel_arch as arch;
 pub use libkernel_core::{CpuOps, error};
 #[cfg(feature = "fs")]
 pub use libkernel_core::{driver, pod};
-pub use libkernel_cpu::{cpu_features, fault_recovery, fpu_state, partition};
+pub use libkernel_cpu::{cpu_features, fault_recovery, fpu_state, partition, pkru};
 pub use libkernel_pci as pci;
 #[cfg(feature = "proc")]
 pub use libkernel_proc as proc;

@@ -247,6 +247,152 @@ impl UffdOpenPolicy {
     }
 }
 
+/// Alias matching the `UffdUserModeOnlyPolicy` name used by kernel callers.
+pub type UffdUserModeOnlyPolicy = UffdOpenPolicy;
+
+/// Linux `O_CLOEXEC` flag bit accepted by `memfd_secret(2)`.
+pub const MFD_SECRET_CLOEXEC: u32 = UFFD_O_CLOEXEC;
+/// Bitmask of all flags accepted by `memfd_secret(2)`.
+pub const MFD_SECRET_ALLOWED_FLAGS: u32 = MFD_SECRET_CLOEXEC;
+/// Linux `PROT_EXEC` protection bit rejected for `memfd_secret(2)` mappings.
+pub const SECRET_PROT_EXEC: u64 = 4;
+/// Linux `MAP_SHARED` flag rejected for `memfd_secret(2)` mappings.
+pub const SECRET_MAP_SHARED: u64 = 0x0001;
+/// Linux `MAP_STACK` flag rejected for `memfd_secret(2)` mappings.
+pub const SECRET_MAP_STACK: u64 = 0x20000;
+
+/// Errors returned by `memfd_secret(2)` policy enforcement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretMappingError {
+    /// Unknown flag bits passed to `memfd_secret(2)`.
+    InvalidFlags,
+    /// `MAP_SHARED` requested on secret memory.
+    SharedMappingForbidden,
+    /// `PROT_EXEC` requested on secret memory.
+    ExecForbidden,
+    /// `MAP_STACK` requested on secret memory.
+    StackMappingForbidden,
+    /// Attempted to swap out a non-swappable secret page.
+    SwapForbidden,
+    /// Attempted to register `userfaultfd` on secret or sealed pages.
+    UffdForbidden,
+    /// Attempted to mutate protection flags on a sealed secret mapping.
+    Sealed,
+}
+
+/// Fail-closed policy governing a `memfd_secret(2)` backing object and mapping.
+///
+/// Secret pages are always non-swappable, barred from `userfaultfd`,
+/// non-executable, private-only, forbidden from `MAP_STACK`, and sealed
+/// against `mprotect(2)` relaxation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretPagePolicy {
+    /// Assigned MPK protection key (`0..=15`).
+    pub pkey: u8,
+    /// Prevents `mprotect(2)` permission changes.
+    pub sealed: bool,
+    /// Always `false` for secret memory (non-swappable).
+    pub swappable: bool,
+    /// Always `false` for secret memory (`userfaultfd` forbidden).
+    pub uffd_allowed: bool,
+}
+
+impl SecretPagePolicy {
+    /// Constructs a fail-closed secret-page policy for protection key `pkey`.
+    ///
+    /// Key `0` is allowed even when `pku_enabled` is `false`; keys `1..=15`
+    /// require `pku_enabled == true`.
+    #[inline]
+    pub const fn for_secret(pkey: u8, pku_enabled: bool) -> Result<Self, PkeyError> {
+        if (pkey as usize) >= PKRU_KEY_COUNT {
+            return Err(PkeyError::InvalidKey);
+        }
+        if pkey != 0 && !pku_enabled {
+            return Err(PkeyError::FeatureUnavailable);
+        }
+        Ok(Self {
+            pkey,
+            sealed: true,
+            swappable: false,
+            uffd_allowed: false,
+        })
+    }
+
+    /// Returns a sealed, non-swappable, `userfaultfd`-denied policy bound to key `0`.
+    #[inline]
+    pub const fn sealed_non_swappable() -> Self {
+        Self {
+            pkey: 0,
+            sealed: true,
+            swappable: false,
+            uffd_allowed: false,
+        }
+    }
+
+    /// Validates `memfd_secret(2)` creation flags, returning whether
+    /// `O_CLOEXEC` was requested.
+    #[inline]
+    pub const fn validate_create_flags(flags: u32) -> Result<bool, SecretMappingError> {
+        if (flags & !MFD_SECRET_ALLOWED_FLAGS) != 0 {
+            return Err(SecretMappingError::InvalidFlags);
+        }
+        Ok((flags & MFD_SECRET_CLOEXEC) != 0)
+    }
+
+    /// Validates an `mmap(2)` request targeting a `memfd_secret(2)` descriptor.
+    #[inline]
+    pub const fn validate_mmap(self, prot: u64, flags: u64) -> Result<(), SecretMappingError> {
+        if (flags & SECRET_MAP_SHARED) != 0 {
+            return Err(SecretMappingError::SharedMappingForbidden);
+        }
+        if (prot & SECRET_PROT_EXEC) != 0 {
+            return Err(SecretMappingError::ExecForbidden);
+        }
+        if (flags & SECRET_MAP_STACK) != 0 {
+            return Err(SecretMappingError::StackMappingForbidden);
+        }
+        Ok(())
+    }
+
+    /// Refuses swap-out of non-swappable secret pages.
+    #[inline]
+    pub const fn check_swap_out(self) -> Result<(), SecretMappingError> {
+        if !self.swappable {
+            return Err(SecretMappingError::SwapForbidden);
+        }
+        Ok(())
+    }
+
+    /// Refuses `userfaultfd` registration on secret or sealed pages.
+    #[inline]
+    pub const fn check_uffd_register(self) -> Result<(), SecretMappingError> {
+        if !self.uffd_allowed {
+            return Err(SecretMappingError::UffdForbidden);
+        }
+        Ok(())
+    }
+
+    /// Refuses `mprotect(2)` changes on sealed secret mappings.
+    #[inline]
+    pub const fn check_mprotect(self, _prot: u64) -> Result<(), SecretMappingError> {
+        if self.sealed {
+            return Err(SecretMappingError::Sealed);
+        }
+        Ok(())
+    }
+
+    /// Evaluates a `PKRU` read/write access against this secret page's key.
+    #[inline]
+    pub const fn check_pkru_access(
+        self,
+        pkru: PkruState,
+        pku_enabled: bool,
+        write: bool,
+    ) -> Result<(), PkeyError> {
+        pkru.check_feature_gated_access(pku_enabled, self.pkey, write)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +468,57 @@ mod tests {
         let priv_open = UffdOpenPolicy::validate_open(UFFD_O_NONBLOCK, true, false).unwrap();
         assert!(!priv_open.user_mode_only && priv_open.nonblock);
         assert_eq!(priv_open.check_fault(UffdFaultMode::Kernel), Ok(()));
+    }
+
+    #[test]
+    fn secret_page_policy_denies_shared_exec_stack_swap_uffd_and_mprotect() {
+        assert_eq!(SecretPagePolicy::validate_create_flags(0), Ok(false));
+        assert_eq!(
+            SecretPagePolicy::validate_create_flags(MFD_SECRET_CLOEXEC),
+            Ok(true)
+        );
+        assert_eq!(
+            SecretPagePolicy::validate_create_flags(1),
+            Err(SecretMappingError::InvalidFlags)
+        );
+
+        assert_eq!(
+            SecretPagePolicy::for_secret(16, true),
+            Err(PkeyError::InvalidKey)
+        );
+        assert_eq!(
+            SecretPagePolicy::for_secret(2, false),
+            Err(PkeyError::FeatureUnavailable)
+        );
+
+        let pol = SecretPagePolicy::for_secret(2, true).unwrap();
+        assert_eq!(pol.validate_mmap(3, 0x0002), Ok(()));
+        assert_eq!(
+            pol.validate_mmap(3, SECRET_MAP_SHARED),
+            Err(SecretMappingError::SharedMappingForbidden)
+        );
+        assert_eq!(
+            pol.validate_mmap(SECRET_PROT_EXEC, 0x0002),
+            Err(SecretMappingError::ExecForbidden)
+        );
+        assert_eq!(
+            pol.validate_mmap(3, SECRET_MAP_STACK),
+            Err(SecretMappingError::StackMappingForbidden)
+        );
+        assert_eq!(pol.check_swap_out(), Err(SecretMappingError::SwapForbidden));
+        assert_eq!(
+            pol.check_uffd_register(),
+            Err(SecretMappingError::UffdForbidden)
+        );
+        assert_eq!(pol.check_mprotect(1), Err(SecretMappingError::Sealed));
+        assert_eq!(
+            pol.check_pkru_access(PkruState::DENY_NONZERO_KEYS, true, false),
+            Err(PkeyError::AccessDenied)
+        );
+        assert_eq!(
+            pol.check_pkru_access(PkruState::ALLOW_ALL, true, true),
+            Ok(())
+        );
     }
 }
 
@@ -416,6 +613,56 @@ mod kani_proofs {
                 assert!(require_um || !has_cap);
             }
             Err(UffdError::KernelFaultDenied) => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    fn kani_secret_page_policy_fail_closed() {
+        let pkey: u8 = kani::any();
+        let pku_enabled: bool = kani::any();
+        let prot: u64 = kani::any();
+        let flags: u64 = kani::any();
+
+        match SecretPagePolicy::for_secret(pkey, pku_enabled) {
+            Ok(pol) => {
+                assert!((pkey as usize) < PKRU_KEY_COUNT);
+                assert!(pkey == 0 || pku_enabled);
+                assert_eq!(pol.check_swap_out(), Err(SecretMappingError::SwapForbidden));
+                assert_eq!(
+                    pol.check_uffd_register(),
+                    Err(SecretMappingError::UffdForbidden)
+                );
+                assert_eq!(pol.check_mprotect(prot), Err(SecretMappingError::Sealed));
+
+                let mmap_res = pol.validate_mmap(prot, flags);
+                if (flags & SECRET_MAP_SHARED) != 0 {
+                    assert_eq!(mmap_res, Err(SecretMappingError::SharedMappingForbidden));
+                } else if (prot & SECRET_PROT_EXEC) != 0 {
+                    assert_eq!(mmap_res, Err(SecretMappingError::ExecForbidden));
+                } else if (flags & SECRET_MAP_STACK) != 0 {
+                    assert_eq!(mmap_res, Err(SecretMappingError::StackMappingForbidden));
+                } else {
+                    assert_eq!(mmap_res, Ok(()));
+                }
+            }
+            Err(PkeyError::InvalidKey) => assert!((pkey as usize) >= PKRU_KEY_COUNT),
+            Err(PkeyError::FeatureUnavailable) => assert!(pkey != 0 && !pku_enabled),
+            Err(PkeyError::AccessDenied | PkeyError::WriteDenied) => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    fn kani_secret_create_flags_strict_cloexec_only() {
+        let flags: u32 = kani::any();
+        match SecretPagePolicy::validate_create_flags(flags) {
+            Ok(cloexec) => {
+                assert_eq!(flags & !MFD_SECRET_ALLOWED_FLAGS, 0);
+                assert_eq!(cloexec, (flags & MFD_SECRET_CLOEXEC) != 0);
+            }
+            Err(SecretMappingError::InvalidFlags) => {
+                assert_ne!(flags & !MFD_SECRET_ALLOWED_FLAGS, 0);
+            }
+            Err(_) => unreachable!(),
         }
     }
 }

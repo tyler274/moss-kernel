@@ -85,6 +85,7 @@ use crate::{
     },
     memory::{
         brk::sys_brk,
+        memfd_secret::sys_memfd_secret,
         mincore::sys_mincore,
         mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_mseal, sys_msync, sys_munmap},
         process_vm::{sys_process_vm_readv, sys_process_vm_writev},
@@ -1408,6 +1409,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        447 => sys_memfd_secret(&ctx, arg1 as _),
         454 => sys_futex_wake(&ctx, arg1, arg2, arg3 as _, arg4 as _),
         455 => {
             sys_futex_wait(

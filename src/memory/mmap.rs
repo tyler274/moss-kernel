@@ -2,6 +2,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     memory::{
+        memfd_secret::{MEMFD_SECRET_ANON_NAME, MEMFD_SECRET_VMA_NAME, map_secret_err},
         shared_anon::SharedAnon,
         shared_file::{SharedFileBacking, get_or_create_shared_file_backing},
     },
@@ -13,6 +14,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
+use libkernel::pkru::SecretPagePolicy;
 use libkernel::{
     error::{FsError, KernelError, Result},
     memory::{
@@ -177,8 +179,9 @@ pub async fn sys_mmap(
         };
 
         if is_shared {
-            let (memfd_backing, dev_backing, open_flags, file_inode, file_path) = {
+            let (is_secret, memfd_backing, dev_backing, open_flags, file_inode, file_path) = {
                 let mut guard = file.lock().await;
+                let is_secret = guard.0.anonymous_name() == Some(MEMFD_SECRET_ANON_NAME);
                 let open_flags = guard.1.flags;
                 let memfd_backing = guard.0.as_memfd().map(|memfd| {
                     let seals = memfd.get_seals();
@@ -195,6 +198,7 @@ pub async fn sys_mmap(
                     None
                 };
                 (
+                    is_secret,
                     memfd_backing,
                     dev_backing,
                     open_flags,
@@ -202,6 +206,12 @@ pub async fn sys_mmap(
                     file.path().map(|x| x.as_str().to_string()),
                 )
             };
+            if is_secret {
+                SecretPagePolicy::sealed_non_swappable()
+                    .validate_mmap(prot, flags)
+                    .map_err(map_secret_err)?;
+                return Err(KernelError::NotPermitted);
+            }
 
             let writable = open_flags
                 .intersects(libkernel::fs::OpenFlags::O_RDWR | libkernel::fs::OpenFlags::O_WRONLY);
@@ -253,12 +263,18 @@ pub async fn sys_mmap(
                 )
             }
         } else {
-            let device_mapped = {
+            let (device_mapped, is_secret) = {
                 let mut guard = file.lock().await;
-                guard.0.mmap_shared(0, 0).is_some()
+                let is_secret = guard.0.anonymous_name() == Some(MEMFD_SECRET_ANON_NAME);
+                (guard.0.mmap_shared(0, 0).is_some(), is_secret)
             };
             if device_mapped {
                 return Err(KernelError::InvalidValue);
+            }
+            if is_secret {
+                SecretPagePolicy::sealed_non_swappable()
+                    .validate_mmap(prot, flags)
+                    .map_err(map_secret_err)?;
             }
             let inode = file.inode().ok_or(KernelError::BadFd)?;
             if (prot & PROT_EXEC) != 0 && crate::fs::VFS.is_noexec_fs(inode.id().fs_id()) {
@@ -270,10 +286,13 @@ pub async fn sys_mmap(
             ) {
                 return Err(KernelError::NotSupported);
             }
-            let name = file
-                .path()
-                .map(|x| x.as_str().to_string())
-                .unwrap_or_default();
+            let name = if is_secret {
+                String::from(MEMFD_SECRET_VMA_NAME)
+            } else {
+                file.path()
+                    .map(|x| x.as_str().to_string())
+                    .unwrap_or_default()
+            };
 
             (VMAreaKind::new_file(inode, offset, len), name)
         }
@@ -511,17 +530,26 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
     // forbid upgrading stack VMAs (`[stack]` / `[anon:stack]`) to `PROT_EXEC`.
     let checked_range =
         addr.is_page_aligned() && len > 0 && addr.value().checked_add(len).is_some();
-    let (is_sealed, is_stack) = if checked_range {
+    let (is_sealed, is_stack, is_secret) = if checked_range {
         let aligned = region.align_to_page_boundary();
         let sealed = vm_guard.mm().ensure_unsealed(aligned).is_err();
         let stack = vm_guard
             .mm()
             .iter_vmas()
             .any(|vma| vma.region().overlaps(aligned) && is_stack_vma_name(vma.name()));
-        (sealed, stack)
+        let secret = vm_guard
+            .mm()
+            .iter_vmas()
+            .any(|vma| vma.region().overlaps(aligned) && vma.name() == MEMFD_SECRET_VMA_NAME);
+        (sealed, stack, secret)
     } else {
-        (false, false)
+        (false, false, false)
     };
+    if is_secret {
+        SecretPagePolicy::sealed_non_swappable()
+            .check_mprotect(prot)
+            .map_err(map_secret_err)?;
+    }
     MMAP_SECURITY_POLICY
         .check_mprotect(prot, is_sealed, is_stack)
         .map_err(security_err_to_kernel)?;

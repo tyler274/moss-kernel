@@ -17,6 +17,7 @@ use libkernel::{
         address_space::{AccessKind, UserAddressSpace},
         paging::permissions::PtePermissions,
     },
+    pkru::{SecretPagePolicy, UffdError as UffdPolicyError, UffdFaultMode, UffdUserModeOnlyPolicy},
     sync::{
         condvar::{CondVar, WakeupType},
         once_lock::OnceLock,
@@ -24,7 +25,7 @@ use libkernel::{
 };
 use libkernel_userfaultfd::{
     O_CLOEXEC_RAW, O_NONBLOCK_RAW, PagefaultEvent, RegisteredRangeSet, UFFD_API_IOCTLS,
-    UFFD_API_RANGE_IOCTLS, UFFD_EVENT_PAGEFAULT, UFFD_USER_MODE_ONLY, UFFDIO_API, UFFDIO_COPY,
+    UFFD_API_RANGE_IOCTLS, UFFD_EVENT_PAGEFAULT, UFFDIO_API, UFFDIO_COPY,
     UFFDIO_COPY_MODE_DONTWAKE, UFFDIO_REGISTER, UFFDIO_REGISTER_MODE_MISSING, UFFDIO_UNREGISTER,
     UFFDIO_WAKE, UFFDIO_ZEROPAGE, UFFDIO_ZEROPAGE_MODE_DONTWAKE, UffdReadQueue, UffdRegistry,
     validate_api_handshake, validate_create_flags, validate_page_range,
@@ -37,6 +38,7 @@ use crate::{
         open_file::{FileCtx, OpenFile},
     },
     memory::{
+        memfd_secret::{MEMFD_SECRET_VMA_NAME, map_secret_err},
         page::ClaimedPage,
         uaccess::{copy_from_user, copy_from_user_slice, copy_to_user},
     },
@@ -123,7 +125,7 @@ struct FaultWaitState {
 pub struct UffdState {
     vm_key: usize,
     proc_vm: Weak<SpinLock<ProcVM>>,
-    user_mode_only: bool,
+    policy: UffdUserModeOnlyPolicy,
     api_initialized: AtomicBool,
     ranges: SpinLock<RegisteredRangeSet>,
     read_cv: CondVar<UffdReadQueue<UffdMsg>, ArchImpl>,
@@ -132,11 +134,11 @@ pub struct UffdState {
 }
 
 impl UffdState {
-    fn new(vm_key: usize, proc_vm: Weak<SpinLock<ProcVM>>, user_mode_only: bool) -> Self {
+    fn new(vm_key: usize, proc_vm: Weak<SpinLock<ProcVM>>, policy: UffdUserModeOnlyPolicy) -> Self {
         Self {
             vm_key,
             proc_vm,
-            user_mode_only,
+            policy,
             api_initialized: AtomicBool::new(false),
             ranges: SpinLock::new(RegisteredRangeSet::new()),
             read_cv: CondVar::new(UffdReadQueue::new()),
@@ -183,12 +185,17 @@ fn registry() -> &'static SpinLock<UffdRegistry<Weak<UffdState>>> {
 }
 
 fn find_covering_uffd(vm_key: usize, page_addr: usize, from_user: bool) -> Option<Arc<UffdState>> {
+    let mode = if from_user {
+        UffdFaultMode::User
+    } else {
+        UffdFaultMode::Kernel
+    };
     let states = registry()
         .lock_save_irq()
         .collect_live(vm_key, Weak::upgrade);
     states
         .into_iter()
-        .find(|state| (from_user || !state.user_mode_only) && state.covers(page_addr))
+        .find(|state| state.policy.check_fault(mode).is_ok() && state.covers(page_addr))
 }
 
 /// Removes any `userfaultfd` registrations covering `[start, end)` on `munmap`.
@@ -359,13 +366,17 @@ impl FileOps for UffdFileOps {
                 }
                 let (start, end) = check_range(ureg.range.start, ureg.range.len)?;
                 let proc_vm = self.0.proc_vm.upgrade().ok_or(KernelError::InvalidValue)?;
-                if proc_vm
-                    .lock_save_irq()
-                    .mm()
-                    .find_vma(VA::from_value(start))
-                    .is_none()
                 {
-                    return Err(KernelError::NoMemory);
+                    let vm = proc_vm.lock_save_irq();
+                    let vma = vm
+                        .mm()
+                        .find_vma(VA::from_value(start))
+                        .ok_or(KernelError::NoMemory)?;
+                    if vma.is_sealed() || vma.name() == MEMFD_SECRET_VMA_NAME {
+                        SecretPagePolicy::sealed_non_swappable()
+                            .check_uffd_register()
+                            .map_err(map_secret_err)?;
+                    }
                 }
                 self.0.ranges.lock_save_irq().push(start, end);
                 ureg.ioctls = UFFD_API_RANGE_IOCTLS;
@@ -467,13 +478,24 @@ pub fn sys_userfaultfd(ctx: &ProcessCtx, flags: u32) -> Result<usize> {
     if !validate_create_flags(flags) {
         return Err(KernelError::InvalidValue);
     }
+    let has_cap_sys_ptrace = ctx
+        .shared()
+        .creds
+        .lock_save_irq()
+        .snapshot_for_security(0)
+        .cap_sys_ptrace;
+    let policy =
+        UffdUserModeOnlyPolicy::validate_open(flags, has_cap_sys_ptrace, false).map_err(|err| {
+            match err {
+                UffdPolicyError::InvalidFlags => KernelError::InvalidValue,
+                UffdPolicyError::PrivilegeRequired | UffdPolicyError::KernelFaultDenied => {
+                    KernelError::NotPermitted
+                }
+            }
+        })?;
     let proc_vm = ctx.shared().vm.shared_vm();
     let vm_key = Arc::as_ptr(&proc_vm) as usize;
-    let state = Arc::new(UffdState::new(
-        vm_key,
-        Arc::downgrade(&proc_vm),
-        (flags & UFFD_USER_MODE_ONLY) != 0,
-    ));
+    let state = Arc::new(UffdState::new(vm_key, Arc::downgrade(&proc_vm), policy));
     registry()
         .lock_save_irq()
         .insert(vm_key, Arc::downgrade(&state), |w| w.strong_count() > 0);

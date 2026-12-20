@@ -638,6 +638,29 @@ mod rt_m8_1 {
             assert!(counter_index >= 64 || counter_bits == 0 || counter_bits > 64);
         }
     }
+
+    #[kani::proof]
+    fn kani_zen5_pmu_overflow_status_check() {
+        use crate::memguard::PmuCounterMsrs;
+
+        let counter_index: u8 = kani::any();
+        let global_status: u64 = kani::any();
+        let desc = PmuCounterMsrs {
+            counter_index,
+            ctl_msr: 0,
+            ctr_msr: 0,
+            global_ctl_msr: 0,
+            global_status_clr_msr: 0,
+            raw_evtsel: 0,
+            counter_bits: 48,
+        };
+        let ovf = desc.counter_overflowed(global_status);
+        if counter_index >= 64 {
+            assert!(!ovf);
+        } else {
+            assert_eq!(ovf, (global_status & (1u64 << counter_index)) != 0);
+        }
+    }
 }
 
 mod sched_ext_proofs {
