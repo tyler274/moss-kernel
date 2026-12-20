@@ -920,6 +920,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn mirror_open_reorders_by_guid_and_rejects_foreign_or_duplicate() {
         let [d0, d1] = build_minimal_mirror_pair(8 * 1024 * 1024, 10, 12);
         // Reversed order is canonicalized by child GUID.
@@ -962,6 +963,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn mirror_read_failover_on_corruption_and_scrub_repair() {
         let [mut d0, mut d1] = build_minimal_mirror_pair(8 * 1024 * 1024, 12, 12);
         let payload = b"mirror-verified-payload-4096-bytes";
@@ -1021,6 +1023,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn mirror_replicates_writes_survives_single_disk_failure_and_translates_uberblock() {
         let [d0, d1] = build_minimal_mirror_pair(8 * 1024 * 1024, 5, 12);
         let f0 = FaultyVecDevice::new(d0);
@@ -1111,6 +1114,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn mirror_open_discovered_supports_degraded_single_disk_and_zdb_roundtrip() {
         let [d0, d1] = build_minimal_mirror_pair(8 * 1024 * 1024, 9, 12);
         let degraded = MirrorVdev::open_discovered(vec![VecDevice::new(d1.clone())]).unwrap();
@@ -1126,6 +1130,81 @@ mod tests {
     }
 
     #[test]
+    fn mirror_tree_classification_and_label_offset_math() {
+        let make_leaf = |id: u64, guid: u64| {
+            let mut leaf = NvList::new();
+            leaf.insert("type", crate::NvValue::String("disk".into()));
+            leaf.insert("id", crate::NvValue::Uint64(id));
+            leaf.insert("guid", crate::NvValue::Uint64(guid));
+            leaf
+        };
+        let mut mirror_nv = NvList::new();
+        mirror_nv.insert("type", crate::NvValue::String("mirror".into()));
+        mirror_nv.insert("id", crate::NvValue::Uint64(0));
+        mirror_nv.insert("guid", crate::NvValue::Uint64(0xABCD));
+        mirror_nv.insert(
+            "children",
+            crate::NvValue::NvListArray(vec![make_leaf(0, 1), make_leaf(1, 2)]),
+        );
+        let mirror_tree = crate::VdevTreeConfig::from_nvlist(&mirror_nv).unwrap();
+        assert_eq!(extract_mirror_tree(&mirror_tree).unwrap().guid, 0xABCD);
+
+        let mut root_nv = NvList::new();
+        root_nv.insert("type", crate::NvValue::String("root".into()));
+        root_nv.insert("id", crate::NvValue::Uint64(0));
+        root_nv.insert("guid", crate::NvValue::Uint64(0x1234));
+        root_nv.insert(
+            "children",
+            crate::NvValue::NvListArray(vec![mirror_nv.clone()]),
+        );
+        let root_tree = crate::VdevTreeConfig::from_nvlist(&root_nv).unwrap();
+        assert_eq!(extract_mirror_tree(&root_tree).unwrap().guid, 0xABCD);
+
+        // Multiple top-level vdevs under root are rejected fail-closed.
+        let mut multi_root_nv = NvList::new();
+        multi_root_nv.insert("type", crate::NvValue::String("root".into()));
+        multi_root_nv.insert("id", crate::NvValue::Uint64(0));
+        multi_root_nv.insert("guid", crate::NvValue::Uint64(0x1234));
+        multi_root_nv.insert(
+            "children",
+            crate::NvValue::NvListArray(vec![mirror_nv, make_leaf(1, 99)]),
+        );
+        let multi_root = crate::VdevTreeConfig::from_nvlist(&multi_root_nv).unwrap();
+        assert!(matches!(
+            extract_mirror_tree(&multi_root),
+            Err(ZfsError::InvalidMirror(_))
+        ));
+
+        // Non-mirror leaf node is rejected.
+        let leaf_tree = crate::VdevTreeConfig::from_nvlist(&make_leaf(0, 1)).unwrap();
+        assert!(matches!(
+            extract_mirror_tree(&leaf_tree),
+            Err(ZfsError::InvalidMirror(_))
+        ));
+
+        // L0..L3 label offset translation and data-region exclusion.
+        let size = 8 * 1024 * 1024u64;
+        assert_eq!(
+            locate_label_offset(0x2_0000, 4096, size),
+            Some((0, 0x2_0000))
+        );
+        assert_eq!(
+            locate_label_offset(VDEV_LABEL_SIZE as u64 + 0x2_0000, 4096, size),
+            Some((1, 0x2_0000))
+        );
+        assert_eq!(
+            locate_label_offset(size - VDEV_LABEL_END_SIZE + 0x2_0000, 4096, size),
+            Some((2, 0x2_0000))
+        );
+        assert_eq!(
+            locate_label_offset(size - VDEV_LABEL_SIZE as u64 + 0x2_0000, 4096, size),
+            Some((3, 0x2_0000))
+        );
+        assert_eq!(locate_label_offset(VDEV_LABEL_START_SIZE, 4096, size), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn mirror_encrypted_cow_write_and_degraded_read_on_oracle_fixture() {
         let fixture_path = std::path::Path::new("/tmp/curie-zfs-oracle-fixtures-v2/encraw.img");
         let key_path = std::path::Path::new("/tmp/curie-zfs-oracle-fixtures-v2/encrypted-raw.key");
