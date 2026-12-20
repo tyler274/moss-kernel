@@ -28,9 +28,7 @@ use crate::{
 
 use super::{HwTimer, Instant, SYS_TIMER, SysTimer};
 
-/// KVM `MSR_KVM_SYSTEM_TIME_NEW` used for exact TSC frequency discovery under KVM/Firecracker.
-const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
-const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
+use libkernel_pvclock::{KVM_FEATURE_CLOCKSOURCE2, MSR_KVM_SYSTEM_TIME_NEW, pvclock_tsc_hz};
 
 const DEFAULT_TSC_FREQ_HZ: u64 = 2_000_000_000;
 const DEFAULT_APIC_TICKS_PER_SEC: u64 = 1_000_000_000 / 16;
@@ -136,17 +134,7 @@ fn probe_kvm_pvclock_tsc_hz() -> Option<u64> {
         (mul, shift)
     };
 
-    if mul == 0 || !(-31..=31).contains(&shift) {
-        return None;
-    }
-
-    let hz_u128 = if shift >= 0 {
-        ((1_000_000_000_u128 << 32) / (mul as u128)) >> (shift as u32)
-    } else {
-        ((1_000_000_000_u128 << 32) << ((-shift) as u32)) / (mul as u128)
-    };
-    let hz = u64::try_from(hz_u128).ok()?;
-    is_sane_tsc_hz(hz).then_some(hz)
+    pvclock_tsc_hz(mul, shift)
 }
 
 /// Discovers `(tsc_freq_hz, optional_apic_bus_hz, source_label)`.

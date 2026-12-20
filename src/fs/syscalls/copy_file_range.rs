@@ -7,6 +7,11 @@ use crate::memory::uaccess::{copy_from_user, copy_to_user};
 use crate::process::fd_table::Fd;
 use crate::sched::syscall_ctx::ProcessCtx;
 
+use libkernel_copy_range::{
+    advance_offset, chunk_size_for_pipe, reject_same_file, resolve_transfer_error, validate_flags,
+    validate_signed_offset,
+};
+
 pub async fn sys_copy_file_range(
     ctx: &ProcessCtx,
     fd_in: Fd,
@@ -16,9 +21,7 @@ pub async fn sys_copy_file_range(
     size: usize,
     flags: u32,
 ) -> libkernel::error::Result<usize> {
-    if flags != 0 {
-        return Err(KernelError::InvalidValue);
-    }
+    validate_flags(flags).map_err(|_| KernelError::InvalidValue)?;
 
     if size == 0 {
         return Ok(0);
@@ -27,21 +30,15 @@ pub async fn sys_copy_file_range(
     let mut in_off: u64 = if off_in.is_null() {
         0
     } else {
-        let v = copy_from_user(off_in).await?;
-        if v < 0 {
-            return Err(KernelError::InvalidValue);
-        }
-        v as u64
+        validate_signed_offset(copy_from_user(off_in).await?)
+            .map_err(|_| KernelError::InvalidValue)?
     };
 
     let mut out_off: u64 = if off_out.is_null() {
         0
     } else {
-        let v = copy_from_user(off_out).await?;
-        if v < 0 {
-            return Err(KernelError::InvalidValue);
-        }
-        v as u64
+        validate_signed_offset(copy_from_user(off_out).await?)
+            .map_err(|_| KernelError::InvalidValue)?
     };
 
     let (reader, writer) = {
@@ -54,9 +51,7 @@ pub async fn sys_copy_file_range(
         (reader, writer)
     };
 
-    if Arc::ptr_eq(&reader, &writer) {
-        return Err(KernelError::InvalidValue);
-    }
+    reject_same_file(Arc::ptr_eq(&reader, &writer)).map_err(|_| KernelError::InvalidValue)?;
 
     // Fast path: both offset pointers are NULL, so we splice using each
     // file's internal cursor without updating user offset pointers.
@@ -72,13 +67,7 @@ pub async fn sys_copy_file_range(
         while remaining > 0 {
             let read = match reader_ops.splice_into(reader_ctx, &kbuf, remaining).await {
                 Ok(v) => v,
-                Err(e) => {
-                    return if total_written > 0 {
-                        Ok(total_written)
-                    } else {
-                        Err(e)
-                    };
-                }
+                Err(e) => return resolve_transfer_error(total_written, e),
             };
 
             if read == 0 {
@@ -126,7 +115,7 @@ pub async fn sys_copy_file_range(
     let mut total_written = 0usize;
 
     while remaining > 0 {
-        let chunk_sz = core::cmp::min(kpipe.capacity().get(), remaining);
+        let chunk_sz = chunk_size_for_pipe(kpipe.capacity().get(), remaining);
 
         // Read into the pipe using cursor-based splice, but with a temporary seek when
         // explicit offsets are requested.
@@ -149,7 +138,7 @@ pub async fn sys_copy_file_range(
             if read == 0 {
                 break;
             }
-            in_off = in_off.saturating_add(read as u64);
+            in_off = advance_offset(in_off, read);
 
             // Write from the pipe similarly, using temporary seek for explicit out offsets.
             let mut to_write = read;
@@ -173,7 +162,7 @@ pub async fn sys_copy_file_range(
 
                 if !off_out.is_null() {
                     writer_ctx.pos = saved_out;
-                    out_off = out_off.saturating_add(written as u64);
+                    out_off = advance_offset(out_off, written);
                 }
 
                 to_write -= written;
@@ -185,13 +174,7 @@ pub async fn sys_copy_file_range(
             // Input uses file cursor. We can splice directly.
             let read = match reader_ops.splice_into(reader_ctx, &kpipe, chunk_sz).await {
                 Ok(v) => v,
-                Err(e) => {
-                    return if total_written > 0 {
-                        Ok(total_written)
-                    } else {
-                        Err(e)
-                    };
-                }
+                Err(e) => return resolve_transfer_error(total_written, e),
             };
 
             if read == 0 {
@@ -220,7 +203,7 @@ pub async fn sys_copy_file_range(
 
                 if !off_out.is_null() {
                     writer_ctx.pos = saved_out;
-                    out_off = out_off.saturating_add(written as u64);
+                    out_off = advance_offset(out_off, written);
                 }
 
                 to_write -= written;

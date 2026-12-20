@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-net-sockopt"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std SOL_SOCKET option constants, send/recv flags, buffer clamping, and ucred encoding"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+
+[lints]
+workspace = true

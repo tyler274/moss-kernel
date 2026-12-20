@@ -10,20 +10,28 @@ members = [
     "crates/libkernel-bpf",
     "crates/libkernel-bpf-jit",
     "crates/libkernel-clone",
+    "crates/libkernel-copy-range",
     "crates/libkernel-core",
     "crates/libkernel-cpu",
     "crates/libkernel-dm-crypt",
     "crates/libkernel-epoll",
     "crates/libkernel-fd-table",
+    "crates/libkernel-flock",
     "crates/libkernel-futex",
     "crates/libkernel-input",
     "crates/libkernel-itimer",
+    "crates/libkernel-mount",
     "crates/libkernel-net-msg",
+    "crates/libkernel-net-sockopt",
     "crates/libkernel-nested-svm",
     "crates/libkernel-pci",
+    "crates/libkernel-pipe",
     "crates/libkernel-prctl",
     "crates/libkernel-proc",
+    "crates/libkernel-pvclock",
+    "crates/libkernel-sched-policy",
     "crates/libkernel-sched-state",
+    "crates/libkernel-stat",
     "crates/libkernel-sync",
     "crates/libkernel-tty",
     "crates/libkernel-wait",
@@ -95,17 +103,25 @@ tock-registers = "0.10.1"
 tokio = { version = "1.47.1", features = ["full"] }
 
 libkernel-clone = { path = "crates/libkernel-clone" }
+libkernel-copy-range = { path = "crates/libkernel-copy-range" }
 libkernel-core = { path = "crates/libkernel-core" }
 libkernel-cpu = { path = "crates/libkernel-cpu" }
 libkernel-epoll = { path = "crates/libkernel-epoll" }
 libkernel-fd-table = { path = "crates/libkernel-fd-table" }
+libkernel-flock = { path = "crates/libkernel-flock" }
 libkernel-futex = { path = "crates/libkernel-futex" }
 libkernel-input = { path = "crates/libkernel-input" }
 libkernel-itimer = { path = "crates/libkernel-itimer" }
+libkernel-mount = { path = "crates/libkernel-mount" }
 libkernel-net-msg = { path = "crates/libkernel-net-msg" }
+libkernel-net-sockopt = { path = "crates/libkernel-net-sockopt" }
 libkernel-nested-svm = { path = "crates/libkernel-nested-svm" }
+libkernel-pipe = { path = "crates/libkernel-pipe" }
 libkernel-prctl = { path = "crates/libkernel-prctl" }
+libkernel-pvclock = { path = "crates/libkernel-pvclock" }
+libkernel-sched-policy = { path = "crates/libkernel-sched-policy" }
 libkernel-sched-state = { path = "crates/libkernel-sched-state" }
+libkernel-stat = { path = "crates/libkernel-stat" }
 libkernel-tty = { path = "crates/libkernel-tty" }
 libkernel-wait = { path = "crates/libkernel-wait" }
 libkernel-inotify = { path = "crates/libkernel-inotify" }
@@ -162,16 +178,23 @@ bench = false
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
 libkernel-clone = { workspace = true }
+libkernel-copy-range = { workspace = true }
 libkernel-dm-crypt = { path = "crates/libkernel-dm-crypt" }
 libkernel-epoll = { workspace = true }
 libkernel-fd-table = { workspace = true }
+libkernel-flock = { workspace = true }
 libkernel-futex = { workspace = true }
 libkernel-input = { workspace = true }
 libkernel-itimer = { workspace = true }
+libkernel-mount = { workspace = true }
 libkernel-net-msg = { workspace = true }
+libkernel-net-sockopt = { workspace = true }
 libkernel-net-wg = { path = "crates/libkernel-net-wg" }
+libkernel-pipe = { workspace = true }
 libkernel-prctl = { workspace = true }
+libkernel-sched-policy = { workspace = true }
 libkernel-sched-state = { workspace = true }
+libkernel-stat = { workspace = true }
 libkernel-tty = { workspace = true }
 libkernel-wait = { workspace = true }
 libkernel-fs-anon = { workspace = true }
@@ -232,6 +255,7 @@ arm-pl011-uart = { version = "0.5.0", default-features = false }
 libkernel-iommu = { workspace = true }
 libkernel-nested-svm = { workspace = true }
 libkernel-nvme = { workspace = true }
+libkernel-pvclock = { workspace = true }
 libkernel-usb = { workspace = true }
 libkernel-vmm = { workspace = true }
 zerocopy = { version = "0.8.48", default-features = false }

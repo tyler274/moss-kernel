@@ -769,6 +769,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-copy-range"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-core"
 version = "0.2.2"
 dependencies = [
@@ -799,6 +803,10 @@ dependencies = [
  "bitflags 2.11.1",
  "libkernel-security",
 ]
+
+[[package]]
+name = "libkernel-flock"
+version = "0.1.0"
 
 [[package]]
 name = "libkernel-fs-anon"
@@ -955,6 +963,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-mount"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
+]
+
+[[package]]
 name = "libkernel-nested-svm"
 version = "0.1.0"
 dependencies = [
@@ -968,6 +983,13 @@ version = "0.1.0"
 [[package]]
 name = "libkernel-net-msg"
 version = "0.1.0"
+
+[[package]]
+name = "libkernel-net-sockopt"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
+]
 
 [[package]]
 name = "libkernel-net-unix"
@@ -1025,6 +1047,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-pipe"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-platform"
 version = "0.1.0"
 
@@ -1069,6 +1095,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-pvclock"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-rdma"
 version = "0.2.2"
 dependencies = [
@@ -1099,6 +1129,10 @@ name = "libkernel-rtl8126"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-sched-policy"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-sched-state"
 version = "0.1.0"
 dependencies = [
@@ -1110,6 +1144,13 @@ name = "libkernel-security"
 version = "0.2.2"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "libkernel-stat"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
 ]
 
 [[package]]
@@ -1299,9 +1340,11 @@ dependencies = [
  "libkernel",
  "libkernel-bpf",
  "libkernel-clone",
+ "libkernel-copy-range",
  "libkernel-dm-crypt",
  "libkernel-epoll",
  "libkernel-fd-table",
+ "libkernel-flock",
  "libkernel-fs-anon",
  "libkernel-fs-cgroup",
  "libkernel-fs-dev",
@@ -1313,9 +1356,11 @@ dependencies = [
  "libkernel-iommu",
  "libkernel-itimer",
  "libkernel-media",
+ "libkernel-mount",
  "libkernel-nested-svm",
  "libkernel-net-fw",
  "libkernel-net-msg",
+ "libkernel-net-sockopt",
  "libkernel-net-unix",
  "libkernel-net-wg",
  "libkernel-ntsync",
@@ -1323,15 +1368,19 @@ dependencies = [
  "libkernel-nvme-core",
  "libkernel-partition",
  "libkernel-perf",
+ "libkernel-pipe",
  "libkernel-platform",
  "libkernel-prctl",
  "libkernel-proc-fmt",
  "libkernel-ptrace",
+ "libkernel-pvclock",
  "libkernel-rdma",
  "libkernel-rt",
  "libkernel-rtl8126",
+ "libkernel-sched-policy",
  "libkernel-sched-state",
  "libkernel-security",
+ "libkernel-stat",
  "libkernel-timerfd",
  "libkernel-ttd",
  "libkernel-tty",

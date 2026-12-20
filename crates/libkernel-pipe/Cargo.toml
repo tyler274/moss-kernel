@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-pipe"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std POSIX pipe read/write/EOF/SIGPIPE decision state machine"
+license = "MIT"
+
+[lints]
+workspace = true

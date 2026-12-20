@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-flock"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std BSD flock(2) opcode decoding and per-inode lock state machine"
+license = "MIT"
+
+[lints]
+workspace = true

@@ -4,12 +4,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use fdt_parser::Fdt;
 use libkernel::{
     error::{KernelError, ProbeError, Result},
-    memory::address::TVA,
+    memory::address::{TVA, VA},
 };
 use log::{error, warn};
 use moss_fw_tables::fdt::{
     FDT_HEADER_LEN, Fdt as ValidatedFdt, FdtHeader, parse_fdt_header_fields,
 };
+use moss_ostd::mmio::MmioRegion;
 
 /// Maximum accepted Flattened Device Tree blob size (2 MiB).
 pub const MAX_FDT_SZ: usize = 2 * 1024 * 1024;
@@ -26,10 +27,17 @@ pub unsafe fn read_fdt_header_at(base: *const u8) -> Result<FdtHeader> {
     if base.is_null() {
         return Err(KernelError::InvalidValue);
     }
+    // Expose provenance once so `moss_ostd::mmio::MmioRegion` performs
+    // bounds-checked volatile reads instead of raw pointer arithmetic.
+    let addr = base.expose_provenance();
+    // SAFETY: Caller guarantees `base..base.add(FDT_HEADER_LEN)` stays mapped
+    // and readable without aliasing mutable Rust references during this read.
+    let region = unsafe { MmioRegion::new(VA::from_value(addr), FDT_HEADER_LEN) };
     let mut hdr_buf = [0u8; FDT_HEADER_LEN];
     for (i, slot) in hdr_buf.iter_mut().enumerate() {
-        // SAFETY: Caller guarantees `base..base.add(FDT_HEADER_LEN)` is readable.
-        *slot = unsafe { base.add(i).read_volatile() };
+        *slot = region
+            .read::<u8>(i)
+            .map_err(|_| KernelError::InvalidValue)?;
     }
     parse_fdt_header_fields(&hdr_buf).map_err(|_| KernelError::InvalidValue)
 }

@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-mount"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Linux mount(2) flags, filesystem name normalization, and ZFS mount option formatting"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+
+[lints]
+workspace = true

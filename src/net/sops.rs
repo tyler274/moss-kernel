@@ -4,31 +4,10 @@ use crate::net::{ShutdownHow, SockAddr};
 use crate::process::fd_table::PassedFd;
 use alloc::{boxed::Box, vec::Vec};
 use async_trait::async_trait;
-use bitflags::bitflags;
 use core::pin::Pin;
 use libkernel::error::KernelError;
 use libkernel::memory::address::UA;
-
-bitflags! {
-    #[derive(Copy, Clone)]
-    pub struct SendFlags: u32 {
-        const MSG_CONFIRM = 0x800;
-        const MSG_DONT_ROUTE = 0x4;
-        const MSG_DONT_WAIT = 0x40;
-        const MSG_EOR = 0x80;
-        const MSG_MORE = 0x8000;
-        const MSG_NO_SIGNAL = 0x4000;
-        const MSG_OOB = 0x1;
-    }
-}
-
-bitflags! {
-    #[derive(Copy, Clone)]
-    pub struct RecvFlags: u32 {
-        // TODO: rest of flags
-        const MSG_DONTWAIT = 0x40;
-    }
-}
+pub use libkernel_net_sockopt::{DEFAULT_SOCKBUF, RecvFlags, SendFlags};
 
 #[async_trait]
 pub trait SocketOps: Send + Sync {
@@ -102,13 +81,13 @@ pub trait SocketOps: Send + Sync {
     fn set_passcred(&mut self, _enabled: bool) {}
 
     fn sndbuf(&self) -> usize {
-        212_992
+        DEFAULT_SOCKBUF
     }
 
     fn set_sndbuf(&mut self, _size: usize) {}
 
     fn rcvbuf(&self) -> usize {
-        212_992
+        DEFAULT_SOCKBUF
     }
 
     fn set_rcvbuf(&mut self, _size: usize) {}

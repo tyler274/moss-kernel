@@ -169,10 +169,12 @@ impl RunQueue {
                         cur_task.yield_slice();
                     }
                     let higher_rt_waiting = self.eligible.peek().is_some_and(|top| {
-                        top.0.rt_priority > cur_task.rt_priority
-                            || (top.0.rt_priority == 100
-                                && cur_task.rt_priority == 100
-                                && top.0.dl_abs_deadline < cur_task.dl_abs_deadline)
+                        libkernel_sched_policy::should_preempt_rt_or_dl(
+                            top.0.rt_priority,
+                            top.0.dl_abs_deadline,
+                            cur_task.rt_priority,
+                            cur_task.dl_abs_deadline,
+                        )
                     });
                     let requeue = cur_task.tick(now) || higher_rt_waiting;
                     let mg_throttle = if cur_task.rt_priority == 0 {

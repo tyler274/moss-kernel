@@ -11,6 +11,10 @@ use crate::{
 };
 use core::pin::Pin;
 
+use super::{
+    fops::FileOps,
+    open_file::{FileCtx, OpenFile},
+};
 use alloc::{boxed::Box, sync::Arc};
 use async_trait::async_trait;
 use core::any::Any;
@@ -36,10 +40,9 @@ use libkernel::{
     proc::ids::{Gid, Uid},
     sync::condvar::WakeupType,
 };
-//
-use super::{
-    fops::FileOps,
-    open_file::{FileCtx, OpenFile},
+use libkernel_pipe::{
+    BlockingReadPoll, NonblockReadDecision, PIPE_INODE_MODE, WritePoll, decide_blocking_read,
+    decide_nonblock_read, decide_write,
 };
 
 struct PipeInode {
@@ -66,7 +69,7 @@ impl Inode for PipeInode {
             mtime: self.time,
             ctime: self.time,
             file_type: FileType::Fifo,
-            permissions: FilePermissions::from_bits_retain(0o0600),
+            permissions: FilePermissions::from_bits_retain(PIPE_INODE_MODE),
             nlinks: 1,
             uid: self.uid,
             gid: self.gid,
@@ -104,12 +107,13 @@ impl PipeReader {
             // Check the consumption future first, before we check whether the
             // other side of the pipe has gone. This ensures we drain the buffer
             // first.
-            if let Poll::Ready(r) = read_fut.as_mut().poll(cx) {
-                Poll::Ready(r)
-            } else if gone_fut.as_mut().poll(cx).is_ready() {
-                Poll::Ready(Ok(0))
-            } else {
-                Poll::Pending
+            let read_poll = read_fut.as_mut().poll(cx);
+            let gone_ready =
+                matches!(read_poll, Poll::Pending) && gone_fut.as_mut().poll(cx).is_ready();
+            match decide_blocking_read(read_poll.is_ready(), gone_ready) {
+                BlockingReadPoll::DataReady => read_poll,
+                BlockingReadPoll::Eof => Poll::Ready(Ok(0)),
+                BlockingReadPoll::Pending => Poll::Pending,
             }
         })
         .interruptable()
@@ -147,18 +151,17 @@ impl FileOps for PipeReader {
         }
         if ctx.flags.contains(OpenFlags::O_NONBLOCK) {
             let n = self.inner.buf.try_copy_to_user(u_buf, count).await?;
-            if n > 0 {
-                return Ok(n);
-            }
             let mut is_gone = false;
-            self.inner.other_side_gone.update(|g| {
-                is_gone = *g;
-                WakeupType::None
-            });
-            return if is_gone {
-                Ok(0)
-            } else {
-                Err(KernelError::TryAgain)
+            if n == 0 {
+                self.inner.other_side_gone.update(|g| {
+                    is_gone = *g;
+                    WakeupType::None
+                });
+            }
+            return match decide_nonblock_read(n, is_gone) {
+                NonblockReadDecision::Bytes(bytes) => Ok(bytes),
+                NonblockReadDecision::Eof => Ok(0),
+                NonblockReadDecision::WouldBlock => Err(KernelError::TryAgain),
             };
         }
         self.readat(u_buf, count, 0).await
@@ -223,14 +226,19 @@ impl PipeWriter {
         future::poll_fn(move |cx| {
             // Check the gone future first, before we write data into the
             // buffer. There's no point writing data if there's no consumer!
-            if gone_fut.as_mut().poll(cx).is_ready() {
-                // Other side of the pipe has been closed.
-                current_work().process.deliver_signal(SigId::SIGPIPE);
-                Poll::Ready(Err(KernelError::BrokenPipe))
-            } else if let Poll::Ready(x) = write_fut.as_mut().poll(cx) {
-                Poll::Ready(x)
-            } else {
+            let gone_ready = gone_fut.as_mut().poll(cx).is_ready();
+            let write_poll = if gone_ready {
                 Poll::Pending
+            } else {
+                write_fut.as_mut().poll(cx)
+            };
+            match decide_write(gone_ready, write_poll.is_ready()) {
+                WritePoll::BrokenPipe => {
+                    current_work().process.deliver_signal(SigId::SIGPIPE);
+                    Poll::Ready(Err(KernelError::BrokenPipe))
+                }
+                WritePoll::DataReady => write_poll,
+                WritePoll::Pending => Poll::Pending,
             }
         })
         .await

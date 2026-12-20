@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-copy-range"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std copy_file_range(2) validation, chunking, and partial-progress error policy"
+license = "MIT"
+
+[lints]
+workspace = true

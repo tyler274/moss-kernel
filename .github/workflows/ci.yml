@@ -49,7 +49,7 @@ jobs:
           -p libkernel-sync -p libkernel-memory -p libkernel-arch
           -p libkernel-vfs -p libkernel-fs-cgroup -p libkernel-fs-dev -p libkernel-fs-ext4 -p libkernel-fs-fat32 -p libkernel-fs-overlay
           -p libkernel-fs-squashfs -p libkernel-fs-sys -p libkernel-fs-tmpfs -p libkernel-iommu -p libkernel-media -p libkernel-net-fw -p libkernel-net-wg -p libkernel-nvme -p libkernel-proc-vm
-          -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p libkernel-nvme-core -p libkernel-epoll -p libkernel-fd-table -p libkernel-fs-anon -p libkernel-inotify -p libkernel-net-unix -p libkernel-partition -p libkernel-proc-fmt -p libkernel-ptrace -p libkernel-timerfd -p libkernel-userfaultfd -p libkernel-clone -p libkernel-futex -p libkernel-input -p libkernel-itimer -p libkernel-net-msg -p libkernel-nested-svm -p libkernel-prctl -p libkernel-sched-state -p libkernel-tty -p libkernel-wait -p moss-ttd -p moss-ostd -p libkernel
+          -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p libkernel-nvme-core -p libkernel-epoll -p libkernel-fd-table -p libkernel-fs-anon -p libkernel-inotify -p libkernel-net-unix -p libkernel-partition -p libkernel-proc-fmt -p libkernel-ptrace -p libkernel-timerfd -p libkernel-userfaultfd -p libkernel-clone -p libkernel-futex -p libkernel-input -p libkernel-itimer -p libkernel-net-msg -p libkernel-nested-svm -p libkernel-prctl -p libkernel-sched-state -p libkernel-tty -p libkernel-wait -p libkernel-copy-range -p libkernel-flock -p libkernel-mount -p libkernel-net-sockopt -p libkernel-pipe -p libkernel-pvclock -p libkernel-sched-policy -p libkernel-stat -p moss-ttd -p moss-ostd -p libkernel
           --target x86_64-unknown-linux-gnu
           --all-features --all-targets -- -D warnings
 
@@ -62,7 +62,7 @@ jobs:
             -p libkernel-sync -p libkernel-memory -p libkernel-arch \
             -p libkernel-vfs -p libkernel-fs-cgroup -p libkernel-fs-dev -p libkernel-fs-ext4 -p libkernel-fs-fat32 -p libkernel-fs-overlay \
             -p libkernel-fs-squashfs -p libkernel-fs-sys -p libkernel-fs-tmpfs -p libkernel-iommu -p libkernel-media -p libkernel-net-fw -p libkernel-net-wg -p libkernel-nvme -p libkernel-proc-vm \
-            -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p libkernel-nvme-core -p libkernel-epoll -p libkernel-fd-table -p libkernel-fs-anon -p libkernel-inotify -p libkernel-net-unix -p libkernel-partition -p libkernel-proc-fmt -p libkernel-ptrace -p libkernel-timerfd -p libkernel-userfaultfd -p libkernel-clone -p libkernel-futex -p libkernel-input -p libkernel-itimer -p libkernel-net-msg -p libkernel-nested-svm -p libkernel-prctl -p libkernel-sched-state -p libkernel-tty -p libkernel-wait -p moss-ttd -p moss-ostd -p libkernel -p moss-uefi \
+            -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p libkernel-nvme-core -p libkernel-epoll -p libkernel-fd-table -p libkernel-fs-anon -p libkernel-inotify -p libkernel-net-unix -p libkernel-partition -p libkernel-proc-fmt -p libkernel-ptrace -p libkernel-timerfd -p libkernel-userfaultfd -p libkernel-clone -p libkernel-futex -p libkernel-input -p libkernel-itimer -p libkernel-net-msg -p libkernel-nested-svm -p libkernel-prctl -p libkernel-sched-state -p libkernel-tty -p libkernel-wait -p libkernel-copy-range -p libkernel-flock -p libkernel-mount -p libkernel-net-sockopt -p libkernel-pipe -p libkernel-pvclock -p libkernel-sched-policy -p libkernel-stat -p moss-ttd -p moss-ostd -p libkernel -p moss-uefi \
             --all-features --target x86_64-unknown-linux-gnu
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu arm64
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu x86_64
@@ -100,7 +100,7 @@ jobs:
             libkernel-sync libkernel-memory libkernel-arch \
             libkernel-vfs libkernel-fs-cgroup libkernel-fs-dev libkernel-fs-ext4 libkernel-fs-fat32 libkernel-fs-overlay \
             libkernel-fs-squashfs libkernel-fs-sys libkernel-fs-tmpfs libkernel-iommu libkernel-media libkernel-net-fw libkernel-net-wg libkernel-nvme libkernel-proc-vm libkernel-perf libkernel-platform libkernel-rdma libkernel-zswap \
-            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs libkernel-nvme-core libkernel-epoll libkernel-fd-table libkernel-fs-anon libkernel-inotify libkernel-net-unix libkernel-partition libkernel-proc-fmt libkernel-ptrace libkernel-timerfd libkernel-userfaultfd libkernel-clone libkernel-futex libkernel-input libkernel-itimer libkernel-net-msg libkernel-nested-svm libkernel-prctl libkernel-sched-state libkernel-tty libkernel-wait moss-ostd
+            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs libkernel-nvme-core libkernel-epoll libkernel-fd-table libkernel-fs-anon libkernel-inotify libkernel-net-unix libkernel-partition libkernel-proc-fmt libkernel-ptrace libkernel-timerfd libkernel-userfaultfd libkernel-clone libkernel-futex libkernel-input libkernel-itimer libkernel-net-msg libkernel-nested-svm libkernel-prctl libkernel-sched-state libkernel-tty libkernel-wait libkernel-copy-range libkernel-flock libkernel-mount libkernel-net-sockopt libkernel-pipe libkernel-pvclock libkernel-sched-policy libkernel-stat moss-ostd
           do
             cargo check -p "$pkg" --no-default-features --target x86_64-unknown-none
           done
@@ -121,7 +121,7 @@ jobs:
             libkernel-sync libkernel-arch \
             libkernel-fs-cgroup libkernel-fs-dev libkernel-fs-ext4 libkernel-fs-fat32 libkernel-fs-overlay \
             libkernel-fs-squashfs libkernel-fs-sys libkernel-fs-tmpfs libkernel-iommu libkernel-media libkernel-net-fw libkernel-net-wg libkernel-nvme libkernel-proc-vm libkernel-perf libkernel-platform libkernel-rdma libkernel-zswap \
-            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs libkernel-nvme-core libkernel-epoll libkernel-fd-table libkernel-fs-anon libkernel-inotify libkernel-net-unix libkernel-partition libkernel-proc-fmt libkernel-ptrace libkernel-timerfd libkernel-userfaultfd libkernel-clone libkernel-futex libkernel-input libkernel-itimer libkernel-net-msg libkernel-nested-svm libkernel-prctl libkernel-sched-state libkernel-tty libkernel-wait moss-ttd moss-ostd libkernel
+            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs libkernel-nvme-core libkernel-epoll libkernel-fd-table libkernel-fs-anon libkernel-inotify libkernel-net-unix libkernel-partition libkernel-proc-fmt libkernel-ptrace libkernel-timerfd libkernel-userfaultfd libkernel-clone libkernel-futex libkernel-input libkernel-itimer libkernel-net-msg libkernel-nested-svm libkernel-prctl libkernel-sched-state libkernel-tty libkernel-wait libkernel-copy-range libkernel-flock libkernel-mount libkernel-net-sockopt libkernel-pipe libkernel-pvclock libkernel-sched-policy libkernel-stat moss-ttd moss-ostd libkernel
           do
             cargo test -p "$pkg" --target x86_64-unknown-linux-gnu
           done
@@ -309,6 +309,14 @@ jobs:
           cargo kani --package libkernel-riscv64
           cargo kani --package libkernel-proc-vm
           cargo kani --package libkernel-sync
+          cargo kani --package libkernel-copy-range
+          cargo kani --package libkernel-flock
+          cargo kani --package libkernel-mount
+          cargo kani --package libkernel-net-sockopt
+          cargo kani --package libkernel-pipe
+          cargo kani --package libkernel-pvclock
+          cargo kani --package libkernel-sched-policy
+          cargo kani --package libkernel-stat
           cargo kani --package moss-ostd
 
   tier2-loom-verification:
@@ -354,7 +362,7 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks"
         run: |
-          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-bpf -p libkernel-bpf-jit -p libkernel-sync -p libkernel-cpu -p libkernel-dm-crypt -p libkernel-proc-vm -p libkernel-pci -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-iommu -p libkernel-media -p libkernel-net-fw -p libkernel-net-wg -p libkernel-usb -p libkernel-vbs -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-fs-anon -p libkernel-fs-cgroup -p libkernel-fs-dev -p libkernel-fs-overlay -p libkernel-fs-sys -p libkernel-nvme -p libkernel-epoll -p libkernel-fd-table -p libkernel-inotify -p libkernel-net-unix -p libkernel-partition -p libkernel-proc-fmt -p libkernel-ptrace -p libkernel-timerfd -p libkernel-userfaultfd -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-clone -p libkernel-futex -p libkernel-input -p libkernel-itimer -p libkernel-net-msg -p libkernel-nested-svm -p libkernel-prctl -p libkernel-sched-state -p libkernel-tty -p libkernel-wait
+          cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-bpf -p libkernel-bpf-jit -p libkernel-sync -p libkernel-cpu -p libkernel-dm-crypt -p libkernel-proc-vm -p libkernel-pci -p libkernel-riscv64 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-iommu -p libkernel-media -p libkernel-net-fw -p libkernel-net-wg -p libkernel-usb -p libkernel-vbs -p moss-ttd -p libkernel-vfs -p libkernel-fs-tmpfs -p libkernel-fs-squashfs -p libkernel-fs-fat32 -p libkernel-fs-ext4 -p libkernel-fs-anon -p libkernel-fs-cgroup -p libkernel-fs-dev -p libkernel-fs-overlay -p libkernel-fs-sys -p libkernel-nvme -p libkernel-epoll -p libkernel-fd-table -p libkernel-inotify -p libkernel-net-unix -p libkernel-partition -p libkernel-proc-fmt -p libkernel-ptrace -p libkernel-timerfd -p libkernel-userfaultfd -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-clone -p libkernel-futex -p libkernel-input -p libkernel-itimer -p libkernel-net-msg -p libkernel-nested-svm -p libkernel-prctl -p libkernel-sched-state -p libkernel-tty -p libkernel-wait -p libkernel-copy-range -p libkernel-flock -p libkernel-mount -p libkernel-net-sockopt -p libkernel-pipe -p libkernel-pvclock -p libkernel-sched-policy -p libkernel-stat
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-core --all-features
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-vmm -- --skip proptest_tests
           cargo miri test --target x86_64-unknown-linux-gnu -p libkernel-arch
