@@ -1,12 +1,14 @@
 //! Architecture-independent PCIe ECAM, BAR decoding, MSI/MSI-X encoding, and
 //! NVMe queue/PRP geometry helpers.
 //!
-//! Pure `no_std`, zero-allocation arithmetic designed for both runtime drivers
-//! and bounded formal verification (`#[kani::proof]`).
+//! Pure `no_std` helpers (plus `alloc`-backed switch fabric planning) designed
+//! for both runtime drivers and bounded formal verification (`#[kani::proof]`).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+extern crate alloc;
 
 pub mod amd;
 pub mod amd_vi;
@@ -15,6 +17,7 @@ pub mod gsp_msgq;
 pub mod gsp_r620;
 pub mod gsp_rm;
 pub mod nvidia;
+pub mod switch;
 
 use libkernel_core::PAGE_SIZE;
 
