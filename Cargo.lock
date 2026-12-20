@@ -796,6 +796,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-iommu"
+version = "0.1.0"
+dependencies = [
+ "libkernel-core",
+ "libkernel-pci",
+ "log",
+]
+
+[[package]]
 name = "libkernel-media"
 version = "0.1.0"
 
@@ -1071,6 +1080,7 @@ dependencies = [
  "getargs",
  "libkernel",
  "libkernel-bpf",
+ "libkernel-iommu",
  "libkernel-ntsync",
  "libkernel-nvme-core",
  "libkernel-perf",

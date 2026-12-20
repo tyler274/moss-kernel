@@ -22,6 +22,7 @@ members = [
     "crates/libkernel-fs-squashfs",
     "crates/libkernel-fs-tmpfs",
     "crates/libkernel-media",
+    "crates/libkernel-iommu",
     "crates/libkernel-nvme-core",
     "crates/libkernel-proc-vm",
     "crates/libkernel-riscv64",
@@ -78,6 +79,7 @@ libkernel-fs-ext4 = { path = "crates/libkernel-fs-ext4" }
 libkernel-fs-fat32 = { path = "crates/libkernel-fs-fat32" }
 libkernel-fs-squashfs = { path = "crates/libkernel-fs-squashfs" }
 libkernel-fs-tmpfs = { path = "crates/libkernel-fs-tmpfs" }
+libkernel-iommu = { path = "crates/libkernel-iommu" }
 libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
 libkernel-rtl8126 = { path = "crates/libkernel-rtl8126" }
 libkernel-vmm = { path = "crates/libkernel-vmm" }
@@ -142,6 +144,7 @@ aarch64-cpu = "11.1.0"
 arm-pl011-uart = { version = "0.5.0", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+libkernel-iommu = { workspace = true }
 libkernel-vmm = { workspace = true }
 zerocopy = { version = "0.8.48", default-features = false }
 

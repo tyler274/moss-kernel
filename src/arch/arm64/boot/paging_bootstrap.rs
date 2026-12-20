@@ -5,12 +5,12 @@ use aarch64_cpu::registers::{MAIR_EL1, SCTLR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1}
 use libkernel::arch::arm64::memory::pg_descriptors::MemoryType;
 use libkernel::arch::arm64::memory::pg_tables::{L0Table, MapAttributes, map_range};
 use libkernel::error::{KernelError, Result};
-use libkernel::memory::address::{AddressTranslator, IdentityTranslator, PA, TPA, TVA};
+use libkernel::memory::address::{IdentityTranslator, PA, TPA, TVA, VA};
 use libkernel::memory::paging::permissions::PtePermissions;
 use libkernel::memory::paging::{
     NullTlbInvalidator, PageAllocator, PageTableMapper, PagingContext, PgTable, PgTableArray,
 };
-use libkernel::memory::region::PhysMemoryRegion;
+use libkernel::memory::region::{PhysMemoryRegion, VirtMemoryRegion};
 use libkernel::memory::{PAGE_MASK, PAGE_SIZE};
 use tock_registers::interfaces::{ReadWriteable, Writeable};
 
@@ -23,6 +23,11 @@ const MAX_FDT_SIZE: usize = 2 * 1024 * 1024;
 
 unsafe extern "C" {
     static __image_start: u8;
+    static __text_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __data_start: u8;
     static __image_end: u8;
 }
 
@@ -66,18 +71,6 @@ impl PageAllocator for StaticPageAllocator {
     }
 }
 
-struct KernelImageTranslator {}
-
-impl<T> AddressTranslator<T> for KernelImageTranslator {
-    fn virt_to_phys(_va: libkernel::memory::address::TVA<T>) -> TPA<T> {
-        unreachable!("Should only be used to translate PA -> VA")
-    }
-
-    fn phys_to_virt(_pa: TPA<T>) -> libkernel::memory::address::TVA<T> {
-        IMAGE_BASE.cast()
-    }
-}
-
 struct IdmapTranslator {}
 
 impl PageTableMapper for IdmapTranslator {
@@ -90,21 +83,74 @@ impl PageTableMapper for IdmapTranslator {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ImageSegment {
+    start: usize,
+    end: usize,
+    perms: PtePermissions,
+}
+
+fn map_image_segment(
+    table: TPA<PgTableArray<L0Table>>,
+    image_phys_base: PA,
+    image_virt_base: VA,
+    image_sym_base: usize,
+    seg: ImageSegment,
+    ctx: &mut PagingContext<'_, StaticPageAllocator, IdmapTranslator, NullTlbInvalidator>,
+) -> Result<()> {
+    if seg.start < image_sym_base || seg.end < seg.start {
+        return Err(KernelError::InvalidValue);
+    }
+    let offset = seg.start - image_sym_base;
+    let size = seg.end - seg.start;
+    if (offset & PAGE_MASK) != 0 || (size & PAGE_MASK) != 0 {
+        return Err(KernelError::InvalidValue);
+    }
+    if size == 0 {
+        return Ok(());
+    }
+    let phys = PhysMemoryRegion::new(image_phys_base.add_bytes(offset), size);
+    let virt = VirtMemoryRegion::new(image_virt_base.add_bytes(offset), size);
+    map_range(
+        table,
+        MapAttributes {
+            phys,
+            virt,
+            mem_type: MemoryType::Normal,
+            perms: seg.perms,
+        },
+        ctx,
+    )
+}
+
 fn do_paging_bootstrap(static_pages: PA, image_addr: PA, fdt_addr: PA) -> Result<PA> {
     let mut bump_alloc = StaticPageAllocator::from_phys_adr(static_pages);
 
     // SAFETY: The MMU is currently disabled, accesses to physical ram will be
     // unrestricted.
     let idmap_l0 = bump_alloc.allocate_page_table::<L0Table>()?;
+    let highmem_l0 = bump_alloc.allocate_page_table::<L0Table>()?;
 
-    // IDMAP kernel image.
-    let image_size = (&raw const __image_end).addr() - (&raw const __image_start).addr();
-
-    let kernel_range = PhysMemoryRegion::new(image_addr, image_size);
+    let image_sym_base = (&raw const __image_start).addr();
+    let segments = [
+        ImageSegment {
+            start: (&raw const __text_start).addr(),
+            end: (&raw const __text_end).addr(),
+            perms: PtePermissions::rx(false),
+        },
+        ImageSegment {
+            start: (&raw const __rodata_start).addr(),
+            end: (&raw const __rodata_end).addr(),
+            perms: PtePermissions::ro(false),
+        },
+        ImageSegment {
+            start: (&raw const __data_start).addr(),
+            end: (&raw const __image_end).addr(),
+            perms: PtePermissions::rw(false),
+        },
+    ];
 
     let mut translator = IdmapTranslator {};
-
-    let highmem_l0 = bump_alloc.allocate_page_table::<L0Table>()?;
 
     // The MMU is disabled and boot is single-core, so no ordering or
     // invalidation service is needed; see PagingContext::invalidator.
@@ -114,16 +160,28 @@ fn do_paging_bootstrap(static_pages: PA, image_addr: PA, fdt_addr: PA) -> Result
         invalidator: &NullTlbInvalidator {},
     };
 
-    map_range(
-        idmap_l0,
-        MapAttributes {
-            phys: kernel_range,
-            virt: kernel_range.map_via::<IdentityTranslator>(),
-            mem_type: MemoryType::Normal,
-            perms: PtePermissions::rwx(false),
-        },
-        &mut bootstrap_ctx,
-    )?;
+    // Map kernel image with strict W^X permissions in both TTBR0 (identity) and
+    // TTBR1 (higher-half): .text+.vectors RX, .rodata+.vdso RO, .data+.bss RW.
+    let idmap_virt_base = VA::from_value(image_addr.value());
+    let highmem_virt_base = IMAGE_BASE;
+    for seg in segments {
+        map_image_segment(
+            idmap_l0,
+            image_addr,
+            idmap_virt_base,
+            image_sym_base,
+            seg,
+            &mut bootstrap_ctx,
+        )?;
+        map_image_segment(
+            highmem_l0,
+            image_addr,
+            highmem_virt_base,
+            image_sym_base,
+            seg,
+            &mut bootstrap_ctx,
+        )?;
+    }
 
     // IDMAP FDT
     let fdt_region = PhysMemoryRegion::new(fdt_addr, MAX_FDT_SIZE);
@@ -134,19 +192,6 @@ fn do_paging_bootstrap(static_pages: PA, image_addr: PA, fdt_addr: PA) -> Result
             virt: fdt_region.map_via::<IdentityTranslator>(),
             mem_type: MemoryType::Normal,
             perms: PtePermissions::ro(false),
-        },
-        &mut bootstrap_ctx,
-    )?;
-
-    // TODO: Split out the permissions of the kernel image, such that the
-    // appropriate permissions are set for each segment of the kernel image.
-    map_range(
-        highmem_l0,
-        MapAttributes {
-            phys: kernel_range,
-            virt: kernel_range.map_via::<KernelImageTranslator>(),
-            mem_type: MemoryType::Normal,
-            perms: PtePermissions::rwx(false),
         },
         &mut bootstrap_ctx,
     )?;

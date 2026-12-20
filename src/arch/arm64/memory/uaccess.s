@@ -1,4 +1,5 @@
 
+.pushsection .text, "ax"
 __uacess_begin:
 // Copy the type 'T: UserCopyable' from userspace.
 //
@@ -78,9 +79,12 @@ __uacess_end:
 fixup:
     ret
 
-    .section .exception_fixups
+.popsection
+
+.pushsection .exception_fixups, "a"
     .global __UACCESS_FIXUP
 __UACCESS_FIXUP:
     .quad   __uacess_begin
     .quad   __uacess_end
     .quad   fixup
+.popsection

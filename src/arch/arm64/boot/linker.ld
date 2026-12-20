@@ -14,15 +14,31 @@ SECTIONS
     ASSERT((. & PAGE_MASK) == 0, "Kernel VA not page aligned")
 
     __image_start = .;
+
+    /* Read + Execute: boot entry, kernel code, and exception vectors. */
     __text_start = .;
     .text.boot : {
        KEEP(*(.text.boot._start))
        *(.text.boot)
     }
     .text : { *(.text*) }
+
+    /*
+     * Vectors are here in the binary, but they might be remapped virtually
+     * later. `.vectors` and `.vectors.impl` must remain contiguous.
+     */
+    . = ALIGN(PAGE_SIZE);
+    .vectors : {
+        __vectors_start = .;
+        KEEP(*(.vectors))
+        *(.vectors.impl)
+        __vectors_end = .;
+    }
+    . = ALIGN(PAGE_SIZE);
     __text_end = .;
 
-    .data : { *(.data*) }
+    /* Read-Only: constants, initcall/fixup tables, and kernel copy of vDSO. */
+    __rodata_start = .;
     .rodata : {
         *(.rodata*)
         . = ALIGN(8);
@@ -37,29 +53,25 @@ SECTIONS
     .exception_fixups : ALIGN(8) {
     }
 
-    .percpu : ALIGN(8) {
-        __percpu_start = .;
-        KEEP(*(.percpu))
-        __percpu_end = .;
-    }
-
-    /*
-     * Vectors are here in the binary, but they might be remapped virtually
-     * later. `.vectors` and `.vectors.impl` must remain contiguous.
-     */
-    . = ALIGN(PAGE_SIZE);
-    .vectors : {
-        __vectors_start = .;
-        KEEP(*(.vectors))
-        *(.vectors.impl)
-        __vectors_end = .;
-    }
-
     . = ALIGN(PAGE_SIZE);
     .vdso : {
         __vdso_start = .;
         KEEP(*(.vdso))
         __vdso_end = .;
+    }
+    . = ALIGN(PAGE_SIZE);
+    __rodata_end = .;
+
+    /* Read + Write: mutable data, GOT, per-CPU template, BSS, init pages, boot stack. */
+    __data_start = .;
+    .data : { *(.data*) }
+    .got : { *(.got .got.*) }
+    .got.plt : { *(.got.plt) }
+
+    .percpu : ALIGN(8) {
+        __percpu_start = .;
+        KEEP(*(.percpu))
+        __percpu_end = .;
     }
 
     .bss :
@@ -67,6 +79,7 @@ SECTIONS
         . = ALIGN(16);
         __bss_start = .;
         *(.bss*)
+        *(COMMON)
         . = ALIGN(16);
         __bss_end = .;
     }
@@ -78,7 +91,15 @@ SECTIONS
 
     . += 4K;
     __boot_stack = .;
+    . = ALIGN(PAGE_SIZE);
     __image_end = .;
+
+    ASSERT((__text_start & PAGE_MASK) == 0, "__text_start not page aligned")
+    ASSERT((__text_end & PAGE_MASK) == 0, "__text_end not page aligned")
+    ASSERT((__rodata_start & PAGE_MASK) == 0, "__rodata_start not page aligned")
+    ASSERT((__rodata_end & PAGE_MASK) == 0, "__rodata_end not page aligned")
+    ASSERT((__data_start & PAGE_MASK) == 0, "__data_start not page aligned")
+    ASSERT((__image_end & PAGE_MASK) == 0, "__image_end not page aligned")
 
     /DISCARD/ : { *(.comment*) }
 }
