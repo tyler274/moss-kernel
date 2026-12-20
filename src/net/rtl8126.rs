@@ -57,6 +57,13 @@ mod live {
         pub rx_ring_len: usize,
     }
 
+    /// Completed TX descriptors and received RX frames drained during one IRQ service pass.
+    #[derive(Clone, Debug)]
+    pub struct Rtl8126IrqBatch {
+        pub tx_completed: Vec<TxCompletion>,
+        pub rx_packets: Vec<(Vec<u8>, RxCompletion)>,
+    }
+
     /// Live attached Realtek RTL8126 5GbE PCIe controller.
     pub struct Rtl8126Device {
         pub bdf: PciBdf,
@@ -68,7 +75,9 @@ mod live {
         core: Rtl8126Core<RTL8126_TX_RING_LEN, RTL8126_RX_RING_LEN, 1>,
         tx_desc_dma: DmaBuf<DmaBuffer, CpuOwned>,
         rx_desc_dma: DmaBuf<DmaBuffer, CpuOwned>,
-        _rx_bufs: Vec<DmaBuf<DmaBuffer, DeviceOwned>>,
+        tx_bufs: Vec<Option<DmaBuf<DmaBuffer, DeviceOwned>>>,
+        tx_free_bufs: Vec<DmaBuf<DmaBuffer, CpuOwned>>,
+        rx_bufs: Vec<Option<DmaBuf<DmaBuffer, DeviceOwned>>>,
         pub irq_mode: PciInterruptMode,
         pub link_status: PhyStatus,
     }
@@ -109,19 +118,28 @@ mod live {
     fn write_hw_desc(
         ring: &mut DmaBuf<DmaBuffer, CpuOwned>,
         slot: usize,
-        opts1: u32,
-        opts2: u32,
-        dma_addr: u64,
+        desc: HwDesc,
     ) -> Result<()> {
         let base = slot
             .checked_mul(RTL8126_DESC_BYTES)
             .ok_or(KernelError::InvalidValue)?;
+        ring.fill_from(base, &desc.to_le_bytes())
+    }
+
+    fn read_hw_desc(ring: &DmaBuf<DmaBuffer, CpuOwned>, slot: usize) -> Result<HwDesc> {
+        let base = slot
+            .checked_mul(RTL8126_DESC_BYTES)
+            .ok_or(KernelError::InvalidValue)?;
+        let end = base
+            .checked_add(RTL8126_DESC_BYTES)
+            .ok_or(KernelError::InvalidValue)?;
+        let slice = ring
+            .as_slice()
+            .get(base..end)
+            .ok_or(KernelError::InvalidValue)?;
         let mut raw = [0u8; RTL8126_DESC_BYTES];
-        raw[0..4].copy_from_slice(&opts1.to_le_bytes());
-        raw[4..8].copy_from_slice(&opts2.to_le_bytes());
-        raw[8..12].copy_from_slice(&(dma_addr as u32).to_le_bytes());
-        raw[12..16].copy_from_slice(&((dma_addr >> 32) as u32).to_le_bytes());
-        ring.fill_from(base, &raw)
+        raw.copy_from_slice(slice);
+        Ok(HwDesc::from_le_bytes(raw))
     }
 
     fn read_mac_address(mmio: &MmioRegion) -> Result<[u8; 6]> {
@@ -182,10 +200,16 @@ mod live {
             let mut rx_desc_dma = DmaBuf::new_cpu_owned(DmaBuffer::alloc_zeroed(rx_desc_bytes)?);
 
             // Mark final TX descriptor with end-of-ring flag.
-            write_hw_desc(&mut tx_desc_dma, RTL8126_TX_RING_LEN - 1, DESC_EOR, 0, 0)?;
+            let mut tx_eor = HwDesc::empty();
+            tx_eor.opts1 = DESC_EOR;
+            write_hw_desc(&mut tx_desc_dma, RTL8126_TX_RING_LEN - 1, tx_eor)?;
+
+            let mut tx_bufs = Vec::with_capacity(RTL8126_TX_RING_LEN);
+            tx_bufs.resize_with(RTL8126_TX_RING_LEN, || None);
 
             // Pre-post RX DMA buffers and transfer ownership to hardware with Release fence.
             let mut rx_bufs = Vec::with_capacity(RTL8126_RX_RING_LEN);
+            rx_bufs.resize_with(RTL8126_RX_RING_LEN, || None);
             for _ in 0..RTL8126_RX_RING_LEN {
                 let buf = DmaBuf::new_cpu_owned(DmaBuffer::alloc_zeroed(RTL8126_RX_BUF_BYTES)?);
                 let pa = buf.phys_addr();
@@ -193,12 +217,12 @@ mod live {
                     .rx
                     .post_buffer(pa, RTL8126_RX_BUF_BYTES)
                     .map_err(|_| KernelError::InvalidValue)?;
-                let mut opts1 = DESC_OWN | (RTL8126_RX_BUF_BYTES as u32 & RX_LEN_MASK);
-                if owned_slot == RTL8126_RX_RING_LEN - 1 {
-                    opts1 |= DESC_EOR;
-                }
-                write_hw_desc(&mut rx_desc_dma, owned_slot, opts1, 0, pa)?;
-                rx_bufs.push(buf.hand_to_device());
+                let desc = core
+                    .rx
+                    .descriptor(owned_slot)
+                    .ok_or(KernelError::InvalidValue)?;
+                write_hw_desc(&mut rx_desc_dma, owned_slot, desc)?;
+                rx_bufs[owned_slot] = Some(buf.hand_to_device());
             }
 
             let tx_pa = tx_desc_dma.phys_addr();
@@ -257,10 +281,161 @@ mod live {
                 core,
                 tx_desc_dma,
                 rx_desc_dma,
-                _rx_bufs: rx_bufs,
+                tx_bufs,
+                tx_free_bufs: Vec::new(),
+                rx_bufs,
                 irq_mode,
                 link_status,
             })))
+        }
+
+        /// Submits an Ethernet frame onto the TX descriptor ring, transfers DMA
+        /// buffer ownership to hardware with a `Release` fence, and rings `TP_POLL_NPQ`.
+        pub fn submit_tx(&mut self, frame: &[u8], offload: TxOffload) -> Result<usize> {
+            if frame.is_empty() || frame.len() > RTL8126_RX_BUF_BYTES {
+                return Err(KernelError::InvalidValue);
+            }
+            let mut buf = match self.tx_free_bufs.pop() {
+                Some(b) => b,
+                None => DmaBuf::new_cpu_owned(DmaBuffer::alloc_zeroed(RTL8126_RX_BUF_BYTES)?),
+            };
+            buf.fill_from(0, frame)?;
+            let pa = buf.phys_addr();
+            let slot = match self.core.tx.submit(pa, frame.len(), offload) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.tx_free_bufs.push(buf);
+                    return Err(KernelError::TryAgain);
+                }
+            };
+            let desc = self
+                .core
+                .tx
+                .descriptor(slot)
+                .ok_or(KernelError::InvalidValue)?;
+            write_hw_desc(&mut self.tx_desc_dma, slot, desc)?;
+            self.tx_bufs[slot] = Some(buf.hand_to_device());
+            core::sync::atomic::fence(Ordering::Release);
+            self.regs
+                .write::<u8>(regs::TP_POLL_8125, regs::TP_POLL_NPQ)?;
+            Ok(slot)
+        }
+
+        /// Reclaims completed TX descriptors whose `DESC_OWN` bit hardware cleared,
+        /// returning buffers to the reusable CPU-owned pool.
+        pub fn poll_tx_completions(&mut self) -> Result<Vec<TxCompletion>> {
+            let mut done = Vec::new();
+            while self.core.tx.in_flight() > 0 {
+                let slot = self.core.tx.consumer();
+                let hw = read_hw_desc(&self.tx_desc_dma, slot)?;
+                if hw.is_owned() {
+                    break;
+                }
+                core::sync::atomic::fence(Ordering::Acquire);
+                self.core
+                    .tx
+                    .mark_hw_complete(slot)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                let Some(comp) = self
+                    .core
+                    .tx
+                    .complete_one()
+                    .map_err(|_| KernelError::InvalidValue)?
+                else {
+                    break;
+                };
+                let cleared = self
+                    .core
+                    .tx
+                    .descriptor(slot)
+                    .ok_or(KernelError::InvalidValue)?;
+                write_hw_desc(&mut self.tx_desc_dma, slot, cleared)?;
+                if let Some(dev_buf) = self.tx_bufs[slot].take() {
+                    self.tx_free_bufs.push(dev_buf.reclaim_from_device());
+                }
+                done.push(comp);
+            }
+            Ok(done)
+        }
+
+        /// Drains received Ethernet frames whose `DESC_OWN` bit hardware cleared,
+        /// copies valid payloads out, and immediately reposts each RX DMA buffer.
+        pub fn poll_rx_packets(&mut self) -> Result<Vec<(Vec<u8>, RxCompletion)>> {
+            let mut frames = Vec::new();
+            while self.core.rx.in_flight() > 0 {
+                let slot = self.core.rx.consumer();
+                let hw = read_hw_desc(&self.rx_desc_dma, slot)?;
+                if hw.is_owned() {
+                    break;
+                }
+                core::sync::atomic::fence(Ordering::Acquire);
+                let frame_len = (hw.opts1 & RX_LEN_MASK) as usize;
+                let offload = RxOffloadResult::from_opts(hw.opts1, hw.opts2);
+                let dev_buf = self.rx_bufs[slot].take().ok_or(KernelError::InvalidValue)?;
+                let cpu_buf = dev_buf.reclaim_from_device();
+                let valid_len = frame_len.min(RTL8126_RX_BUF_BYTES);
+                let payload = if !offload.error && valid_len > 0 {
+                    cpu_buf
+                        .as_slice()
+                        .get(..valid_len)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let deliver_len = valid_len.max(1);
+                let _ = self
+                    .core
+                    .rx
+                    .hw_deliver(slot, deliver_len, offload, 0, RssHashType::None);
+                let comp = self
+                    .core
+                    .rx
+                    .poll_one()
+                    .map_err(|_| KernelError::InvalidValue)?;
+
+                // Immediately repost the reclaimed RX buffer back to hardware.
+                let pa = cpu_buf.phys_addr();
+                let reposted = self
+                    .core
+                    .rx
+                    .post_buffer(pa, RTL8126_RX_BUF_BYTES)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                let desc = self
+                    .core
+                    .rx
+                    .descriptor(reposted)
+                    .ok_or(KernelError::InvalidValue)?;
+                write_hw_desc(&mut self.rx_desc_dma, reposted, desc)?;
+                self.rx_bufs[reposted] = Some(cpu_buf.hand_to_device());
+
+                if let Some(c) = comp
+                    && !offload.error
+                    && !payload.is_empty()
+                {
+                    frames.push((payload, c));
+                }
+            }
+            Ok(frames)
+        }
+
+        /// Acknowledges `ISR0_8125` (RW1C), refreshes link state on `INTR_LINK_CHG`,
+        /// and drains pending TX completions and RX packets.
+        pub fn service_irq(&mut self) -> Result<Rtl8126IrqBatch> {
+            let isr = self.regs.read::<u32>(regs::ISR0_8125)?;
+            if isr != 0 {
+                let _ = self.regs.write::<u32>(regs::ISR0_8125, isr);
+            }
+            if isr & regs::INTR_LINK_CHG != 0 {
+                let _ = self.poll_link();
+            }
+            let tx_completed = self.poll_tx_completions()?;
+            let rx_packets = self.poll_rx_packets()?;
+            Ok(Rtl8126IrqBatch {
+                tx_completed,
+                rx_packets,
+            })
         }
 
         /// Returns a read-only summary snapshot of this RTL8126 controller.

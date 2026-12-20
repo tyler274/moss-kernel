@@ -1795,4 +1795,102 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn tx_rx_wire_codec_and_multi_packet_loopback() {
+        let mut core = Rtl8126Core::<4, 4, 1>::new(DEFAULT_MTU).unwrap();
+        let mut tx_pool = MockDmaPool::new(0x2000_0000);
+        let mut rx_pool = MockDmaPool::new(0x3000_0000);
+
+        for i in 0..4 {
+            let slot = core
+                .rx
+                .post_buffer(rx_pool.addr_of(i), MOCK_BUF_SIZE)
+                .unwrap();
+            let raw = core.rx.descriptor(slot).unwrap().to_le_bytes();
+            let decoded = HwDesc::from_le_bytes(raw);
+            assert_eq!(decoded, core.rx.descriptor(slot).unwrap());
+            assert_eq!(decoded.is_eor(), slot == 3);
+            assert!(decoded.is_owned());
+        }
+
+        for seq in 0..10u8 {
+            let payload = [0xA0u8.wrapping_add(seq); 64];
+            let tx_idx = (seq as usize) % MOCK_POOL_SLOTS;
+            tx_pool.write_frame(tx_idx, &payload);
+
+            let offload = TxOffload {
+                ipv4_csum: true,
+                udp_csum: seq % 2 == 0,
+                tcp_csum: seq % 2 == 1,
+                vlan_tag: Some(100 + seq as u16),
+                ..TxOffload::default()
+            };
+            let tx_slot = core
+                .tx
+                .submit(tx_pool.addr_of(tx_idx), payload.len(), offload)
+                .unwrap();
+            let tx_wire = core.tx.descriptor(tx_slot).unwrap().to_le_bytes();
+            let tx_hw = HwDesc::from_le_bytes(tx_wire);
+            assert_eq!(tx_hw.addr, tx_pool.addr_of(tx_idx));
+            assert_eq!(tx_hw.is_eor(), tx_slot == 3);
+
+            let rx_slot = core.rx.consumer();
+            let rx_addr = core.rx.descriptor(rx_slot).unwrap().addr;
+            let frame = tx_pool.read_frame(tx_hw.addr, payload.len()).to_vec();
+            let rx_idx = rx_pool.idx_of(rx_addr);
+            rx_pool.write_frame(rx_idx, &frame);
+            let rx_offload = RxOffloadResult {
+                error: false,
+                ip_csum_ok: true,
+                l4_csum_ok: true,
+                is_ipv4: true,
+                is_ipv6: false,
+                is_tcp: offload.tcp_csum,
+                is_udp: offload.udp_csum,
+                vlan_tag: offload.vlan_tag,
+            };
+            core.rx
+                .hw_deliver(
+                    rx_slot,
+                    frame.len(),
+                    rx_offload,
+                    0x1234_0000 + seq as u32,
+                    RssHashType::Ipv4Udp,
+                )
+                .unwrap();
+
+            core.tx.mark_hw_complete(tx_slot).unwrap();
+            let tx_done = core.tx.complete_one().unwrap().unwrap();
+            assert_eq!(tx_done.slot, tx_slot);
+            assert_eq!(tx_done.len, payload.len());
+            assert_eq!(tx_done.offload.vlan_tag, offload.vlan_tag);
+
+            let rx_done = core.rx.poll_one().unwrap().unwrap();
+            assert_eq!(rx_done.slot, rx_slot);
+            assert_eq!(rx_done.len, payload.len());
+            assert_eq!(rx_done.offload, rx_offload);
+            assert_eq!(rx_done.rss_hash, 0x1234_0000 + seq as u32);
+            assert_eq!(rx_pool.read_frame(rx_done.dma_addr, rx_done.len), &payload);
+
+            let reposted = core
+                .rx
+                .post_buffer(rx_done.dma_addr, MOCK_BUF_SIZE)
+                .unwrap();
+            assert_eq!(reposted, rx_slot);
+            assert_eq!(
+                core.rx.descriptor(reposted).unwrap().is_eor(),
+                reposted == 3
+            );
+        }
+
+        assert_eq!(core.tx.in_flight(), 0);
+        assert_eq!(core.tx.total_submitted, 10);
+        assert_eq!(core.tx.total_completed, 10);
+        assert_eq!(core.tx.wrap_count, 2);
+        assert_eq!(core.rx.in_flight(), 4);
+        assert_eq!(core.rx.total_received, 10);
+        // 1 wrap from initial pre-post of 4 slots + 2 wraps across 10 reposts.
+        assert_eq!(core.rx.wrap_count, 3);
+    }
 }
