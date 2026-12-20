@@ -351,12 +351,13 @@ pub struct Wpr2Bounds {
 impl Wpr2Bounds {
     /// Decodes `NV_PFB_PRI_MMU_WPR2_ADDR_LO` and `HI` register values: `bits [31:4]`
     /// encode VRAM physical address bits `[39:12]`, while `bits [3:0]` are flags.
-    /// Returns `None` if `WPR2` is disabled (`lo == 0` or `hi <= lo`).
+    /// Returns `None` if `WPR2` is disabled (`lo_pfn == 0`, including flag-only
+    /// values `1..=15`, or `hi_pfn <= lo_pfn`).
     #[inline]
     pub const fn from_regs(lo_reg: u32, hi_reg: u32) -> Option<Self> {
         let lo_pfn = (lo_reg as u64) >> 4;
         let hi_pfn = (hi_reg as u64) >> 4;
-        if lo_reg == 0 || hi_pfn <= lo_pfn {
+        if lo_pfn == 0 || hi_pfn <= lo_pfn {
             return None;
         }
         let start = lo_pfn << 12;
@@ -796,6 +797,13 @@ mod tests {
         assert_eq!(hi_vram.start, 0x5_E000_0000);
         assert_eq!(hi_vram.end, 0x5_E0FF_FFFF);
         assert!(Wpr2Bounds::from_regs(0x2000_0000, 0x1000_0000).is_none());
+        // Flag-only `lo_reg` values (`1..=15`) carry `lo_pfn == 0` and must be rejected.
+        for flag_only in 0..=0xFu32 {
+            assert!(
+                Wpr2Bounds::from_regs(flag_only, 0x1000).is_none(),
+                "flag_only={flag_only}"
+            );
+        }
     }
 
     #[test]
@@ -959,10 +967,13 @@ mod kani_proofs {
         let lo: u32 = kani::any();
         let hi: u32 = kani::any();
         if let Some(wpr2) = Wpr2Bounds::from_regs(lo, hi) {
+            assert!(wpr2.start != 0);
             assert_eq!(wpr2.start & 0xFFF, 0);
             assert_eq!(wpr2.end & 0xFFF, 0xFFF);
             assert!(wpr2.end > wpr2.start);
             assert!(wpr2.size_bytes() >= 4096);
+        } else if (lo >> 4) == 0 {
+            assert!(Wpr2Bounds::from_regs(lo, hi).is_none());
         }
     }
 

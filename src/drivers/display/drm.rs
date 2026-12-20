@@ -55,6 +55,8 @@ const MAX_DUMB_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 /// `DRM_CLOEXEC` and `DRM_RDWR`, the only flags `PRIME_HANDLE_TO_FD` accepts.
 const DRM_CLOEXEC: u32 = OpenFlags::O_CLOEXEC.bits();
 const DRM_RDWR: u32 = OpenFlags::O_RDWR.bits();
+/// `DRM_FORMAT_XRGB8888` (`"XR24"` little-endian).
+const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod)]
@@ -188,9 +190,18 @@ crate::impl_user_copyable_pod!(
     DrmPrimeHandle,
 );
 
+#[derive(Clone, Copy, Default)]
+struct DumbGeom {
+    width: u32,
+    height: u32,
+    pitch: u32,
+    fourcc: u32,
+}
+
 struct DumbBuffer {
     map_offset: u64,
     size: u64,
+    geom: DumbGeom,
     backing: Arc<SharedAnon>,
 }
 
@@ -208,7 +219,12 @@ impl DrmFileOps {
     }
 
     /// Adds `backing` under a fresh handle with its own fake `mmap` offset.
-    fn insert_buffer(&mut self, size: u64, backing: Arc<SharedAnon>) -> Result<u32> {
+    fn insert_buffer(
+        &mut self,
+        size: u64,
+        geom: DumbGeom,
+        backing: Arc<SharedAnon>,
+    ) -> Result<u32> {
         let mut buffers = self.dumb_buffers.lock_save_irq();
         if buffers.len() >= MAX_DUMB_BUFFERS_PER_FD {
             return Err(KernelError::NoMemory);
@@ -225,6 +241,7 @@ impl DrmFileOps {
                     DumbBuffer {
                         map_offset,
                         size,
+                        geom,
                         backing,
                     },
                 );
@@ -414,11 +431,11 @@ impl FileOps for DrmFileOps {
                 })
                 .map_err(|_| KernelError::InvalidValue)?
                 .consume();
-                let (backing, size) = self
+                let (backing, size, geom) = self
                     .dumb_buffers
                     .lock_save_irq()
                     .get(&req.handle)
-                    .map(|b| (b.backing.clone(), b.size))
+                    .map(|b| (b.backing.clone(), b.size, b.geom))
                     .ok_or(FsError::NotFound)?;
                 let mut open_flags = if req.flags & DRM_RDWR != 0 {
                     OpenFlags::O_RDWR
@@ -431,7 +448,25 @@ impl FileOps for DrmFileOps {
                 } else {
                     FdFlags::empty()
                 };
-                let file = dma_buf::export(backing, size, open_flags);
+                let file = if !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty() {
+                    let meta = dma_buf::NvidiaGemMeta {
+                        gpu_index: 0,
+                        width: geom.width,
+                        height: geom.height,
+                        pitch: geom.pitch,
+                        fourcc: geom.fourcc,
+                    };
+                    match dma_buf::export_nvidia_gem(backing.clone(), size, open_flags, meta) {
+                        Ok(f) => f,
+                        // Fall back cleanly if the GPU disappeared or generic export applies.
+                        Err(KernelError::Fs(FsError::NoDevice)) => {
+                            dma_buf::export(backing, size, open_flags)
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    dma_buf::export(backing, size, open_flags)
+                };
                 // Reserve, copy, then install, as Linux `get_unused_fd_flags` and
                 // `fd_install`: a faulting or cancelled copy drops `reserved`,
                 // releasing the number without closing anything reused.
@@ -462,9 +497,21 @@ impl FileOps for DrmFileOps {
                     .iter()
                     .find(|(_, b)| Arc::ptr_eq(&b.backing, buf.backing()))
                     .map(|(&handle, _)| handle);
+                let imported_geom = match buf.origin() {
+                    dma_buf::DmaBufOrigin::NvidiaGem(meta) => DumbGeom {
+                        width: meta.width,
+                        height: meta.height,
+                        pitch: meta.pitch,
+                        fourcc: meta.fourcc,
+                    },
+                    dma_buf::DmaBufOrigin::GenericGem => DumbGeom::default(),
+                };
                 let (handle, created) = match existing {
                     Some(handle) => (handle, false),
-                    None => (self.insert_buffer(buf.size(), buf.backing().clone())?, true),
+                    None => (
+                        self.insert_buffer(buf.size(), imported_geom, buf.backing().clone())?,
+                        true,
+                    ),
                 };
                 req.handle = handle;
                 if let Err(e) = copy_to_user(TUA::<DrmPrimeHandle>::from_value(argp), req).await {
@@ -553,7 +600,17 @@ impl FileOps for DrmFileOps {
                 let backing = Arc::new(SharedAnon::new());
                 backing.truncate(aligned_size as usize);
 
-                let handle = self.insert_buffer(aligned_size, backing)?;
+                let geom = DumbGeom {
+                    width: req.width,
+                    height: req.height,
+                    pitch,
+                    fourcc: if req.bpp == 32 {
+                        DRM_FORMAT_XRGB8888
+                    } else {
+                        0
+                    },
+                };
+                let handle = self.insert_buffer(aligned_size, geom, backing)?;
 
                 req.handle = handle;
                 req.pitch = pitch;

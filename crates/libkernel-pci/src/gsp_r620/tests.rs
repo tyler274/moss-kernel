@@ -1094,3 +1094,179 @@ fn boot_seq_elf_staging_and_state_machine() {
     seq.reset();
     assert_eq!(seq.phase(), GspBootPhase::Dormant);
 }
+
+/// Mock `BAR0` MMIO register bank covering `NV_PGSP_{QUEUE,MSGQ}_{HEAD,TAIL}(0)`
+/// and `NV_PFB_PRI_MMU_WPR2_ADDR_{LO,HI}`.
+struct MockBar0Mmio {
+    cmd_head: u32,
+    cmd_tail: u32,
+    msg_head: u32,
+    msg_tail: u32,
+    wpr2_lo: u32,
+    wpr2_hi: u32,
+}
+
+impl MockBar0Mmio {
+    fn new(wpr2_lo: u32, wpr2_hi: u32) -> Self {
+        Self {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 0,
+            wpr2_lo,
+            wpr2_hi,
+        }
+    }
+
+    fn read_wpr2(&self) -> Option<crate::nvidia::Wpr2Bounds> {
+        crate::nvidia::Wpr2Bounds::from_regs(self.wpr2_lo, self.wpr2_hi)
+    }
+}
+
+impl QueueRegs for MockBar0Mmio {
+    fn write_cmd_head(&mut self, ptr: u32) {
+        self.cmd_head = ptr;
+    }
+    fn read_cmd_tail(&mut self) -> u32 {
+        self.cmd_tail
+    }
+    fn read_msg_head(&mut self) -> u32 {
+        self.msg_head
+    }
+    fn write_msg_tail(&mut self, ptr: u32) {
+        self.msg_tail = ptr;
+    }
+}
+
+#[test]
+fn mock_mmio_gsp_init_done_end_to_end() {
+    use crate::nvidia::Wpr2Bounds;
+    use boot_seq::{
+        BootSeqError, EVENT_GSP_INIT_DONE, EVENT_POST_NOCAT_RECORD, EVENT_UCODE_LIBOS_PRINT_R535,
+        GspBootPhase, GspBootSequencer, LIBOS_ARGS_BYTES, LIBOS_ID_CMDQ, LIBOS_ID_MSGQ,
+        LibosBootArgs, NOCAT_HEADER_SIZE, encode_wpr2_regs, parse_ada_fw_elf,
+    };
+
+    // Flag-only WPR2_ADDR_LO is rejected by the fixed Wpr2Bounds::from_regs.
+    assert!(
+        MockBar0Mmio::new(0x0000_0003, 0x0000_05ff)
+            .read_wpr2()
+            .is_none()
+    );
+
+    let planned = Wpr2Bounds {
+        start: 0x05e0_0000,
+        end: 0x05ff_ffff,
+    };
+    let (lo, hi) = encode_wpr2_regs(planned).unwrap();
+    // Set WPR2 low flag bits to confirm decoding preserves bounds cleanly.
+    let mut mmio = MockBar0Mmio::new(lo | 0x3, hi | 0x5);
+    let wpr = mmio.read_wpr2().expect("valid WPR2");
+    assert_eq!(wpr, planned);
+
+    let mut b = bufs();
+    let elf = ada_fw_fixture(true);
+    let mut seq = GspBootSequencer::new();
+    seq.mark_bars_validated().unwrap();
+    seq.mark_queues_allocated().unwrap();
+    let fw = parse_ada_fw_elf(&elf).unwrap();
+    assert!(!fw.image.is_empty());
+    seq.stage_firmware(&elf).unwrap();
+    let image_addr = seq.validate_wpr2(wpr, 0x05f0_0000).unwrap();
+    assert_eq!(image_addr & 0xffff, 0);
+
+    let mut args = LibosBootArgs::new();
+    args.push_sysmem(LIBOS_ID_CMDQ, 0x0020_0000, QUEUE as u64)
+        .unwrap();
+    args.push_sysmem(LIBOS_ID_MSGQ, 0x0030_0000, QUEUE as u64)
+        .unwrap();
+    let mut args_wire = [0u8; LIBOS_ARGS_BYTES];
+    assert_eq!(args.encode_table(&mut args_wire).unwrap(), 64);
+    seq.commit_libos_args(&args).unwrap();
+    seq.mark_boot_launched().unwrap();
+
+    // Populate status queue as GSP-RM would: NOCAT record, LIBOS print, INIT_DONE.
+    let stat_ring = Ring::init_tx(&mut b.stat).unwrap();
+    let mut tx_ptr = 0u32;
+    let mut push_rpc = |function: u32, rpc_result: u32, payload: &[u8]| {
+        let mut h = rpc_header(function, 0, payload.len());
+        h[16..20].copy_from_slice(&rpc_result.to_le_bytes());
+        let n = stat_ring
+            .write_element(&mut b.stat, tx_ptr, NVDM_TYPE_RM_RPC, &[&h, payload])
+            .unwrap();
+        tx_ptr = tx_ptr.wrapping_add(n);
+    };
+    let mut nocat = [0u8; NOCAT_HEADER_SIZE + 4];
+    nocat[0..4].copy_from_slice(&1u32.to_le_bytes());
+    nocat[4..8].copy_from_slice(&0x77u32.to_le_bytes());
+    nocat[16..20].copy_from_slice(&4u32.to_le_bytes());
+    nocat[24..28].copy_from_slice(b"diag");
+    push_rpc(EVENT_POST_NOCAT_RECORD, NV_OK, &nocat);
+    push_rpc(EVENT_UCODE_LIBOS_PRINT_R535, NV_OK, b"gsp ready\n");
+    push_rpc(EVENT_GSP_INIT_DONE, NV_OK, &[]);
+    mmio.msg_head = tx_ptr;
+
+    struct DrainHost<'a> {
+        seq: &'a mut GspBootSequencer,
+        prints: usize,
+    }
+    impl Host<MockBar0Mmio> for DrainHost<'_> {
+        fn wait(&mut self, _cmd: &mut [u8], _stat: &mut [u8], _regs: &mut MockBar0Mmio) -> bool {
+            false
+        }
+        fn event(&mut self, msg: &Inbound<'_>) -> Result<(), CallError> {
+            if let Inbound::Rpc(r) = msg {
+                match boot_seq::decode_rpc_event_raw(r.function, r.result, r.payload) {
+                    Ok(boot_seq::GspBootEvent::LibosPrint { .. }) => self.prints += 1,
+                    Ok(ev) => {
+                        let _ = self.seq.observe_event(&ev);
+                    }
+                    Err(_) => return Err(CallError::Event),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut ch = Channel::new(&mut b.cmd, &mut b.stat, &mut b.rx, mmio, 16).unwrap();
+    let mut host = DrainHost {
+        seq: &mut seq,
+        prints: 0,
+    };
+    let len = ch
+        .await_msg(
+            &mut host,
+            EVENT_GSP_INIT_DONE,
+            |m| matches!(m, Inbound::Rpc(r) if r.function == EVENT_GSP_INIT_DONE),
+        )
+        .unwrap();
+    let Inbound::Rpc(done) = Inbound::parse(&ch.rx_buf[..len]).unwrap() else {
+        panic!("expected RPC GSP_INIT_DONE");
+    };
+    host.seq
+        .observe_rpc_raw(done.function, done.result, done.payload)
+        .unwrap();
+    assert_eq!(host.prints, 1);
+    assert_eq!(ch.regs().msg_tail, tx_ptr);
+    assert_eq!(get32(&b.stat, stat_ring.slot_off(0)), MCTP_MAGIC_SEEN);
+    assert_eq!(seq.phase(), GspBootPhase::InitDone);
+    assert_eq!(seq.snapshot().nocat_count, 1);
+    assert_eq!(seq.snapshot().last_nocat_type, 0x77);
+    assert_eq!(seq.snapshot().init_status, Some(NV_OK));
+
+    // Re-running with non-OK GSP_INIT_DONE latches Failed.
+    seq.reset();
+    seq.mark_bars_validated().unwrap();
+    seq.mark_queues_allocated().unwrap();
+    seq.stage_firmware(&elf).unwrap();
+    seq.validate_wpr2(wpr, 0x05f0_0000).unwrap();
+    seq.commit_libos_args(&args).unwrap();
+    seq.mark_boot_launched().unwrap();
+    assert!(matches!(
+        seq.observe_rpc_raw(EVENT_GSP_INIT_DONE, 0x56, &[]),
+        Err(BootSeqError::Event(boot_seq::GspEventError::InitFailed {
+            status: 0x56
+        }))
+    ));
+    assert_eq!(seq.phase(), GspBootPhase::Failed);
+}

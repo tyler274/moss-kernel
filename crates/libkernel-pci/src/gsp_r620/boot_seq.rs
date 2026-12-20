@@ -972,22 +972,16 @@ mod kani_proofs {
     fn wpr2_regs_roundtrip_zero_assume() {
         let lo: u32 = kani::any();
         let hi: u32 = kani::any();
-        // `Wpr2Bounds::from_regs` checks `lo_reg != 0` rather than `lo_pfn != 0`,
-        // so flag-only `lo_reg` values (`1..=15`) yield `start == 0`, which
-        // `encode_wpr2_regs` intentionally rejects.
         if let Some(bounds) = Wpr2Bounds::from_regs(lo, hi) {
-            if bounds.start == 0 {
-                assert_eq!(encode_wpr2_regs(bounds), None);
-            } else {
-                assert!(bounds.start < bounds.end);
-                assert!(bounds.end < WPR2_PA_LIMIT);
-                assert!(bounds.size_bytes() >= 4096);
-                let encoded = encode_wpr2_regs(bounds);
-                assert!(encoded.is_some());
-                let (lo2, hi2) = encoded.unwrap();
-                let decoded = Wpr2Bounds::from_regs(lo2, hi2);
-                assert_eq!(decoded, Some(bounds));
-            }
+            assert!(bounds.start != 0);
+            assert!(bounds.start < bounds.end);
+            assert!(bounds.end < WPR2_PA_LIMIT);
+            assert!(bounds.size_bytes() >= 4096);
+            let encoded = encode_wpr2_regs(bounds);
+            assert!(encoded.is_some());
+            let (lo2, hi2) = encoded.unwrap();
+            let decoded = Wpr2Bounds::from_regs(lo2, hi2);
+            assert_eq!(decoded, Some(bounds));
         }
     }
 

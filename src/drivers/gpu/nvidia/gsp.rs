@@ -387,16 +387,30 @@ impl GspRpcChannel {
         );
 
         hs.booter_started().map_err(|_| KernelError::InvalidValue)?;
-        t.wait_init_done(&mut hs).map_err(|e| {
+        let init_res = t.wait_init_done(&mut hs);
+        let post_res = if init_res.is_ok() {
+            info!("nvidia: GSP-RM r535 phase 3/4: GSP_INIT_DONE received (NV_OK)");
+            Some(gsp_rm::post_init(&mut t, &hs))
+        } else {
+            None
+        };
+        if let Err(e) = init_res {
             warn!("nvidia: GSP-RM r535 handshake failed before GSP_INIT_DONE: {e:?}");
-            KernelError::InvalidValue
-        })?;
-        info!("nvidia: GSP-RM r535 phase 3/4: GSP_INIT_DONE received (NV_OK)");
+            self.boot_seq.mark_failed();
+            return Err(KernelError::InvalidValue);
+        }
+        let _ = self
+            .boot_seq
+            .observe_event(&GspBootEvent::InitDone { payload: &[] });
 
-        let objs = gsp_rm::post_init(&mut t, &hs).map_err(|e| {
-            warn!("nvidia: GSP-RM r535 post-init failed: {e:?}");
-            KernelError::InvalidValue
-        })?;
+        let objs = match post_res.expect("checked init_res.is_ok()") {
+            Ok(objs) => objs,
+            Err(e) => {
+                warn!("nvidia: GSP-RM r535 post-init failed: {e:?}");
+                self.boot_seq.mark_failed();
+                return Err(KernelError::InvalidValue);
+            }
+        };
         info!(
             "nvidia: GSP-RM r535 phase 4/4: RM objects ready (client=0x{:x} device=0x{:x} subdevice=0x{:x})",
             objs.client, objs.device, objs.subdevice
