@@ -19,6 +19,7 @@ pub mod mglru;
 pub mod pool;
 pub mod shrinker;
 pub mod swap_slot;
+pub mod uapi;
 pub mod watermark;
 pub mod zram;
 pub mod zsmalloc;
@@ -56,6 +57,20 @@ pub use shrinker::{
 pub use swap_slot::{
     BackingSlot, FolioDescriptor, FolioId, SwapEntryKind, SwapOffset, SwapSlotEntry,
     VirtualSwapTable, detect_same_filled, fill_same_filled, folio_byte_len, folio_page_count,
+};
+pub use uapi::{
+    DEFAULT_ZRAM_CODEC, DEFAULT_ZRAM_DISKSIZE_PAGES, DEFAULT_ZRAM_MEM_LIMIT_PAGES,
+    ZRAM_BACKING_CHECK_REQ_SIZE, ZRAM_CODEC_REQ_SIZE, ZRAM_DISCARD_REQ_SIZE,
+    ZRAM_DISKSIZE_REQ_SIZE, ZRAM_IOC_CHECK_BACKING, ZRAM_IOC_DISCARD, ZRAM_IOC_EVAL_WATERMARK,
+    ZRAM_IOC_GET_STATS, ZRAM_IOC_READ_PAGE, ZRAM_IOC_RESET, ZRAM_IOC_SET_CODEC,
+    ZRAM_IOC_SET_DISKSIZE, ZRAM_IOC_SET_MEM_LIMIT, ZRAM_IOC_SHRINK, ZRAM_IOC_WRITE_PAGE,
+    ZRAM_IOCTL_MAGIC, ZRAM_MEM_LIMIT_REQ_SIZE, ZRAM_PAGE_REQ_HEADER_SIZE, ZRAM_PAGE_REQ_SIZE,
+    ZRAM_SHRINK_REQ_SIZE, ZRAM_SHRINK_RESULT_SIZE, ZRAM_STATS_SNAPSHOT_SIZE,
+    ZRAM_WATERMARK_REQ_SIZE, ZRAM_WATERMARK_RESULT_SIZE, ZramCodecReq, ZramController,
+    ZramDiscardReq, ZramDisksizeReq, ZramMemLimitReq, ZramPageHeader, ZramShrinkReq,
+    ZramShrinkResult, ZramStatsSnapshot, ZramWatermarkReq, ZramWatermarkResult,
+    decode_backing_kind, decode_codec_kind, decode_sensitivity, encode_codec_kind,
+    encode_pressure_level, encode_sensitivity,
 };
 pub use watermark::{
     MemoryTelemetry, PressureLevel, ReclaimDirective, WatermarkConfig, WatermarkCoordinator,

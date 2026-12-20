@@ -342,6 +342,11 @@ impl<C: Compressor> ZswapPool<C> {
         &self.compressor
     }
 
+    /// Replaces the active compressor when no entries depend on the old format.
+    pub(crate) fn set_compressor(&mut self, compressor: C) {
+        self.compressor = compressor;
+    }
+
     /// Updates the backing slab pool's page and byte quotas.
     pub(crate) fn set_limits(&mut self, max_pages: usize, max_bytes: usize) {
         self.config.max_pages = max_pages;

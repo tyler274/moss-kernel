@@ -83,6 +83,7 @@ libkernel-iommu = { path = "crates/libkernel-iommu" }
 libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
 libkernel-rtl8126 = { path = "crates/libkernel-rtl8126" }
 libkernel-vmm = { path = "crates/libkernel-vmm" }
+libkernel-zswap = { path = "crates/libkernel-zswap" }
 moss-fw-tables = { path = "crates/moss-fw-tables" }
 moss-ostd = { path = "crates/moss-ostd" }
 
@@ -114,6 +115,7 @@ libkernel-rtl8126 = { workspace = true }
 libkernel-rt = { path = "crates/libkernel-rt" }
 libkernel-security = { path = "crates/libkernel-security" }
 libkernel-ttd = { path = "crates/libkernel-ttd" }
+libkernel-zswap = { workspace = true }
 moss-macros = { path = "moss-macros" }
 moss-zfs = { path = "crates/moss-zfs" }
 moss-zfs-ioctl = { path = "crates/moss-zfs-ioctl" }

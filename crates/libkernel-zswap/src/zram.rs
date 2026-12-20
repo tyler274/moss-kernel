@@ -860,6 +860,87 @@ impl<C: Compressor, B: BackingStore, K: SwapCipher> ZramDevice<C, B, K> {
         self.pool.set_limits(max_pages, max_bytes);
     }
 
+    /// Returns `true` if any logical page is currently stored (RAM or backing).
+    #[inline]
+    pub fn has_mapped_pages(&self) -> bool {
+        !self.pages.is_empty()
+    }
+
+    /// Returns the stored slab byte length for `page_idx` (`0` for `same_filled`),
+    /// or `None` if unmapped.
+    pub fn stored_len_of(&self, page_idx: u64) -> Option<usize> {
+        let rec = self.pages.get(&page_idx)?;
+        match rec.location {
+            PageLocation::InRam => match self.pool.entry(page_idx).map(|e| e.kind) {
+                Some(SwapEntryKind::SameFilled { .. }) => Some(0),
+                Some(SwapEntryKind::Compressed { stored_len, .. }) => Some(stored_len),
+                None => None,
+            },
+            PageLocation::WrittenBack { stored_len, .. } => Some(stored_len),
+        }
+    }
+
+    /// Returns all currently mapped page indices in `start_page..end_page_exclusive`.
+    pub fn mapped_page_keys_in_range(&self, start_page: u64, end_page_exclusive: u64) -> Vec<u64> {
+        if start_page >= end_page_exclusive {
+            return Vec::new();
+        }
+        self.pages
+            .range(start_page..end_page_exclusive)
+            .map(|(&idx, _)| idx)
+            .collect()
+    }
+
+    /// Updates logical disksize (in `PAGE_SIZE` pages) when no pages are mapped.
+    pub fn set_disksize_pages(&mut self, disksize_pages: u64) -> Result<(), ZramError> {
+        if disksize_pages == 0 {
+            return Err(ZramError::InvalidConfig);
+        }
+        disksize_pages
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(ZramError::InvalidConfig)?;
+        disksize_pages
+            .checked_mul(SECTORS_PER_PAGE)
+            .ok_or(ZramError::InvalidConfig)?;
+        if !self.pages.is_empty() {
+            return Err(ZramError::DeviceBusy);
+        }
+        self.config.disksize_pages = disksize_pages;
+        Ok(())
+    }
+
+    /// Replaces the compressor in place when no pages are mapped.
+    pub fn set_compressor(&mut self, compressor: C) -> Result<(), ZramError> {
+        if !self.pages.is_empty() {
+            return Err(ZramError::DeviceBusy);
+        }
+        self.pool.set_compressor(compressor);
+        Ok(())
+    }
+
+    /// Discards and zeroizes all mapped pages while keeping device configuration
+    /// and backing attachment intact.
+    pub fn reset_pages(&mut self) -> usize {
+        let keys: Vec<u64> = self.pages.keys().copied().collect();
+        let count = keys.len();
+        for idx in keys {
+            let _ = self.discard_page(idx);
+        }
+        self.stream_writes.fill(0);
+        self.next_lru_seq = 1;
+        count
+    }
+
+    /// Checks whether `kind` is allowed as swap/zram backing storage, recording
+    /// any anti-double-compression rejection on this device.
+    pub fn check_backing_allowed(&mut self, kind: BackingDeviceKind) -> Result<(), ZramError> {
+        if let Err(err) = check_swap_backing_allowed(kind) {
+            self.double_compression_rejections += 1;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Replaces the compression algorithm when the device has no mapped pages.
     pub fn reconfigure_compressor<C2: Compressor>(
         self,

@@ -1090,6 +1090,7 @@ dependencies = [
  "libkernel-security",
  "libkernel-ttd",
  "libkernel-vmm",
+ "libkernel-zswap",
  "log",
  "moss-fw-tables",
  "moss-macros",
