@@ -16,7 +16,7 @@ pub enum V4l2PixelFormat {
     Mjpeg,
     /// Packed 24-bit RGB (`RGB3`, 24 bpp).
     Rgb24,
-    /// Packed 32-bit RGBA (`AB24` / `RGB4`, 32 bpp).
+    /// Packed 32-bit RGBA (`AB24`, 32 bpp).
     Rgba32,
 }
 
@@ -29,7 +29,7 @@ impl V4l2PixelFormat {
             Self::Nv12 => *b"NV12",
             Self::Mjpeg => *b"MJPG",
             Self::Rgb24 => *b"RGB3",
-            Self::Rgba32 => *b"RGBA",
+            Self::Rgba32 => *b"AB24",
         }
     }
 
@@ -394,7 +394,11 @@ mod tests {
         assert_eq!(nv12.size_image, 1920 * 1080 * 3 / 2);
         assert!(V4l2FormatConfig::new(V4l2PixelFormat::Nv12, 1921, 1080).is_none());
         assert!(V4l2FormatConfig::new(V4l2PixelFormat::Yuyv, u32::MAX, 2).is_none());
+        assert_eq!(V4l2PixelFormat::Yuyv.fourcc(), *b"YUYV");
+        assert_eq!(V4l2PixelFormat::Nv12.fourcc(), *b"NV12");
         assert_eq!(V4l2PixelFormat::Mjpeg.fourcc(), *b"MJPG");
+        assert_eq!(V4l2PixelFormat::Rgb24.fourcc(), *b"RGB3");
+        assert_eq!(V4l2PixelFormat::Rgba32.fourcc(), *b"AB24");
     }
 
     #[test]
