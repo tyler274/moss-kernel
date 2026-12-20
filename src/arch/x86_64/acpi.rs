@@ -495,11 +495,11 @@ fn parse_acpi_madt(mem: &EarlyPhysMem, rsdp_hint: usize, bsp_apic_id: u32) -> Op
             break;
         };
         match entry {
-            moss_fw_tables::acpi::MadtEntry::LocalApic { apic_id, flags, .. } => {
-                if (flags & 0x3) != 0 && raw_count < MAX_CPUS {
-                    raw_apics[raw_count] = apic_id as u32;
-                    raw_count += 1;
-                }
+            moss_fw_tables::acpi::MadtEntry::LocalApic { apic_id, flags, .. }
+                if (flags & 0x3) != 0 && raw_count < MAX_CPUS =>
+            {
+                raw_apics[raw_count] = apic_id as u32;
+                raw_count += 1;
             }
             moss_fw_tables::acpi::MadtEntry::IoApic {
                 ioapic_id: id,
@@ -515,11 +515,9 @@ fn parse_acpi_madt(mem: &EarlyPhysMem, rsdp_hint: usize, bsp_apic_id: u32) -> Op
             }
             moss_fw_tables::acpi::MadtEntry::LocalX2Apic {
                 x2apic_id, flags, ..
-            } => {
-                if (flags & 0x3) != 0 && raw_count < MAX_CPUS {
-                    raw_apics[raw_count] = x2apic_id;
-                    raw_count += 1;
-                }
+            } if (flags & 0x3) != 0 && raw_count < MAX_CPUS => {
+                raw_apics[raw_count] = x2apic_id;
+                raw_count += 1;
             }
             _ => {}
         }
@@ -612,26 +610,22 @@ fn parse_mp_table(mem: &EarlyPhysMem, bsp_apic_id: u32) -> Option<SmpTopology> {
             break;
         };
         match entry {
-            MpEntry::Processor { apic_id, flags, .. } => {
-                if (flags & 0x1) != 0 && raw_count < MAX_CPUS {
-                    raw_apics[raw_count] = apic_id as u32;
-                    raw_count += 1;
-                }
+            MpEntry::Processor { apic_id, flags, .. }
+                if (flags & 0x1) != 0 && raw_count < MAX_CPUS =>
+            {
+                raw_apics[raw_count] = apic_id as u32;
+                raw_count += 1;
             }
             MpEntry::IoApic {
                 ioapic_id: id,
                 flags,
                 ioapic_addr,
                 ..
-            } => {
-                if (flags & 0x1) != 0 {
-                    ioapic_id = id;
-                    ioapic_phys = ioapic_addr as u64;
-                }
+            } if (flags & 0x1) != 0 => {
+                ioapic_id = id;
+                ioapic_phys = ioapic_addr as u64;
             }
-            MpEntry::Bus { .. }
-            | MpEntry::IoInterruptAssignment { .. }
-            | MpEntry::LocalInterruptAssignment { .. } => {}
+            _ => {}
         }
         offset += consumed;
     }
