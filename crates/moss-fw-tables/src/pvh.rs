@@ -3,6 +3,8 @@
 //! Field layouts match Xen `include/public/arch-x86/hvm/start_info.h`,
 //! Firecracker's PVH direct boot contract, and Moss's `moss-uefi` handoff.
 
+use core::fmt;
+
 use crate::cursor::{TableCursor, TableError};
 
 /// Expected magic value in `HvmStartInfo::magic` (`"xEn3"` little-endian).
@@ -70,7 +72,7 @@ pub struct HvmModlistEntry {
 }
 
 /// Parsed early-boot TPM2-unsealed root-key handoff record (64 bytes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MossBootKeyHandoff {
     /// Handoff magic value.
     pub magic: u64,
@@ -88,6 +90,21 @@ pub struct MossBootKeyHandoff {
     pub reserved: u32,
     /// Raw 32-byte key buffer.
     pub key: [u8; 32],
+}
+
+impl fmt::Debug for MossBootKeyHandoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MossBootKeyHandoff")
+            .field("magic", &self.magic)
+            .field("version", &self.version)
+            .field("flags", &self.flags)
+            .field("key_len", &self.key_len)
+            .field("tpm_handle", &self.tpm_handle)
+            .field("tpm_rc", &self.tpm_rc)
+            .field("reserved", &self.reserved)
+            .field("key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Parses and validates a 56-byte PVH `hvm_start_info` structure.

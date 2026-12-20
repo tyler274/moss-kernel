@@ -390,7 +390,12 @@ fn mp_table_and_pvh_and_fdt_parsing() {
 
     let mut bk = [0u8; 64];
     bk[32..64].fill(0x5A);
-    assert_eq!(parse_boot_key_handoff(&bk).unwrap().key, [0x5A; 32]);
+    let parsed_bk = parse_boot_key_handoff(&bk).unwrap();
+    assert_eq!(parsed_bk.key, [0x5A; 32]);
+    let dbg = format!("{parsed_bk:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("90, 90"));
+    assert!(!dbg.contains("5a"));
 
     // Synthetic valid FDT blob.
     let rsv_off = FDT_HEADER_LEN; // 40 (8-byte aligned)
