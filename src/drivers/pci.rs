@@ -57,17 +57,25 @@ pub struct PciDevice {
     pub bdf: PciBdf,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub subsystem_vendor_id: u16,
+    pub subsystem_device_id: u16,
     pub class_code: u8,
     pub subclass: u8,
     pub prog_if: u8,
     pub header_type: u8,
     pub irq_line: u8,
+    pub parent_bus: Option<u8>,
+    pub depth: u8,
     pub bars: [Option<PciBar>; 6],
     pub msi_cap_offset: Option<u8>,
     pub msix_cap_offset: Option<u8>,
     pub pcie_cap_offset: Option<u8>,
+    pub pcie_port_type: Option<switch::PciePortType>,
+    pub link_caps: Option<switch::PcieLinkCaps>,
     pub aer_cap_offset: Option<u16>,
+    pub aer_summary: Option<switch::AerSummary>,
     pub aspm_mode: Option<switch::AspmMode>,
+    pub switch_role: Option<switch::SwitchPortRole>,
     pub bridge_header: Option<switch::Type1BridgeHeader>,
 }
 
@@ -401,13 +409,15 @@ fn probe_and_decode_bars(bdf: PciBdf, bar_slots: usize) -> [Option<PciBar>; 6] {
 fn scan_bus(
     segment: u16,
     bus: u8,
+    parent_bus: Option<u8>,
     parent_range: switch::BusRange,
     parent_mem: Option<switch::MmioWindow>,
     parent_pref: Option<switch::MmioWindow>,
     depth: u8,
     planner: &mut switch::SwitchPlanner,
     out: &mut Vec<PciDevice>,
-) {
+) -> u8 {
+    let mut max_bus_seen = bus;
     let mut siblings = switch::SiblingTracker::new();
 
     for device in 0..32u8 {
@@ -444,6 +454,13 @@ fn scan_bus(
             let raw_header_type = config_read8(bdf, 0x0E);
             let header_type = raw_header_type & switch::PCI_HEADER_TYPE_MASK;
             let irq_line = config_read8(bdf, 0x3C);
+            let (subsystem_vendor_id, subsystem_device_id) =
+                if header_type == switch::PCI_HEADER_TYPE_ENDPOINT {
+                    let subsys = config_read32(bdf, 0x2C);
+                    ((subsys & 0xFFFF) as u16, (subsys >> 16) as u16)
+                } else {
+                    (0, 0)
+                };
 
             let bar_slots = if header_type == switch::PCI_HEADER_TYPE_ENDPOINT {
                 6
@@ -452,10 +469,19 @@ fn scan_bus(
             };
             let bars = probe_and_decode_bars(bdf, bar_slots);
             let (msi_cap_offset, msix_cap_offset, pcie_cap_offset) = find_capabilities(bdf, 0x34);
+            let pcie_port_type = pcie_cap_offset
+                .map(|off| switch::decode_pcie_port_type(config_read16(bdf, off as u16 + 0x02)));
+            let link_caps = pcie_cap_offset
+                .map(|off| switch::decode_link_caps(config_read32(bdf, off as u16 + 0x0C)));
             let aspm_mode = pcie_cap_offset
                 .map(|off| switch::decode_link_control(config_read16(bdf, off as u16 + 0x10)).aspm);
             let aer_cap_offset = pcie_cap_offset
                 .and_then(|_| switch::find_aer_cap_offset(|off| config_read32(bdf, off)));
+            let is_root_port = matches!(pcie_port_type, Some(switch::PciePortType::RootPort));
+            let aer_summary = aer_cap_offset.and_then(|aer| {
+                switch::read_aer_summary(aer, is_root_port, |off| config_read32(bdf, off))
+            });
+            let switch_role = switch::lookup_known_switch(vendor_id, device_id).map(|k| k.role);
 
             let mut bridge_header = if switch::is_type1_bridge(raw_header_type) {
                 switch::decode_type1_bridge(
@@ -472,6 +498,7 @@ fn scan_bus(
 
             // Traverse PCI-to-PCI / PCIe Root and Switch Port bridges recursively.
             let mut next_child_range = None;
+            let mut assigned_unconfigured = false;
             if switch::is_pci_to_pci_bridge(raw_header_type, class_code, subclass)
                 && let Some(ref mut hdr) = bridge_header
             {
@@ -484,9 +511,13 @@ fn scan_bus(
                         *next_bus_guard = candidate.checked_add(1);
                         hdr.primary_bus = bus;
                         hdr.secondary_bus = candidate;
-                        hdr.subordinate_bus = candidate;
-                        let bus_reg =
-                            (bus as u32) | ((candidate as u32) << 8) | ((candidate as u32) << 16);
+                        // Temporarily open the subordinate window to parent_range.subordinate
+                        // so nested multi-level switches (e.g. Promontory21 upstream -> downstream)
+                        // can allocate buses underneath; tighten after recursion returns.
+                        hdr.subordinate_bus = parent_range.subordinate;
+                        let bus_reg = (bus as u32)
+                            | ((candidate as u32) << 8)
+                            | ((parent_range.subordinate as u32) << 16);
                         config_write32(bdf, switch::PCI_BUS_NUMBER_REG, bus_reg);
                         config_write16(
                             bdf,
@@ -496,6 +527,7 @@ fn scan_bus(
                                 | PCI_CMD_MEMORY_SPACE
                                 | PCI_CMD_BUS_MASTER,
                         );
+                        assigned_unconfigured = true;
                     }
                 }
 
@@ -511,7 +543,7 @@ fn scan_bus(
                     Ok(child_range) => {
                         if let Some(known) = switch::lookup_known_switch(vendor_id, device_id) {
                             info!(
-                                "pcie: switch {:04x}:{:02x}:{:02x}.{} {} ({:04x}:{:04x}) buses={:02x}..={:02x} depth={}",
+                                "pcie: switch {:04x}:{:02x}:{:02x}.{} {} ({:04x}:{:04x}) role={:?} buses={:02x}..={:02x} depth={}",
                                 segment,
                                 bus,
                                 device,
@@ -519,6 +551,7 @@ fn scan_bus(
                                 known.name,
                                 vendor_id,
                                 device_id,
+                                known.role,
                                 child_range.secondary,
                                 child_range.subordinate,
                                 depth,
@@ -535,30 +568,40 @@ fn scan_bus(
                 }
             }
 
+            let dev_idx = out.len();
             let dev = PciDevice {
                 bdf,
                 vendor_id,
                 device_id,
+                subsystem_vendor_id,
+                subsystem_device_id,
                 class_code,
                 subclass,
                 prog_if,
                 header_type,
                 irq_line,
+                parent_bus,
+                depth,
                 bars,
                 msi_cap_offset,
                 msix_cap_offset,
                 pcie_cap_offset,
+                pcie_port_type,
+                link_caps,
                 aer_cap_offset,
+                aer_summary,
                 aspm_mode,
+                switch_role,
                 bridge_header,
             };
             out.push(dev);
 
             if let Some((child_range, child_mem, child_pref)) = next_child_range {
                 ensure_ecam_bus_mapped(segment, child_range.secondary);
-                scan_bus(
+                let sub_used = scan_bus(
                     segment,
                     child_range.secondary,
+                    Some(bus),
                     child_range,
                     child_mem,
                     child_pref,
@@ -566,9 +609,23 @@ fn scan_bus(
                     planner,
                     out,
                 );
+                if assigned_unconfigured {
+                    let final_sub = sub_used.max(child_range.secondary);
+                    let bus_reg = (bus as u32)
+                        | ((child_range.secondary as u32) << 8)
+                        | ((final_sub as u32) << 16);
+                    config_write32(bdf, switch::PCI_BUS_NUMBER_REG, bus_reg);
+                    if let Some(ref mut hdr) = out[dev_idx].bridge_header {
+                        hdr.subordinate_bus = final_sub;
+                    }
+                    max_bus_seen = max_bus_seen.max(final_sub);
+                } else {
+                    max_bus_seen = max_bus_seen.max(child_range.subordinate.max(sub_used));
+                }
             }
         }
     }
+    max_bus_seen
 }
 
 /// Discovers all PCIe devices via ACPI `MCFG` ECAM (plus legacy `0xCF8`/`0xCFC`
@@ -643,15 +700,31 @@ pub fn probe_all(cmdline: &str) {
         secondary: 0,
         subordinate: u8::MAX,
     };
-    scan_bus(
+    let _ = scan_bus(
         0,
         0,
+        None,
         root_range,
         None,
         None,
         0,
         &mut planner,
         &mut discovered,
+    );
+
+    let bridge_count = discovered
+        .iter()
+        .filter(|d| d.bridge_header.is_some())
+        .count();
+    let known_switch_count = discovered
+        .iter()
+        .filter(|d| d.switch_role.is_some())
+        .count();
+    info!(
+        "pcie: enumerated {} devices ({} bridges, {} known Cyrene switch ports)",
+        discovered.len(),
+        bridge_count,
+        known_switch_count
     );
 
     for d in &discovered {
@@ -665,7 +738,7 @@ pub fn probe_all(cmdline: &str) {
             _ => None,
         });
         info!(
-            "pcie: {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}.{:02x}.{:02x} msi={:?} msix={:?} pcie={:?} aer={:?} aspm={:?} bar0={:?}",
+            "pcie: {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}.{:02x}.{:02x} depth={} port={:?} msi={:?} msix={:?} pcie={:?} aer={:?} aspm={:?} bar0={:?}",
             d.bdf.segment,
             d.bdf.bus,
             d.bdf.device,
@@ -675,6 +748,8 @@ pub fn probe_all(cmdline: &str) {
             d.class_code,
             d.subclass,
             d.prog_if,
+            d.depth,
+            d.pcie_port_type,
             d.msi_cap_offset,
             d.msix_cap_offset,
             d.pcie_cap_offset,
@@ -690,6 +765,40 @@ pub fn probe_all(cmdline: &str) {
 /// Returns a snapshot of all discovered PCIe devices.
 pub fn devices() -> Vec<PciDevice> {
     PCI_DEVICES.lock_save_irq().clone()
+}
+
+/// Returns all discovered Type-1 PCI-to-PCI bridges and switch ports.
+pub fn switch_ports() -> Vec<PciDevice> {
+    PCI_DEVICES
+        .lock_save_irq()
+        .iter()
+        .filter(|d| d.bridge_header.is_some() || d.switch_role.is_some())
+        .cloned()
+        .collect()
+}
+
+/// Looks up the first discovered device matching `(vendor_id, device_id)`.
+pub fn find_device(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
+    PCI_DEVICES
+        .lock_save_irq()
+        .iter()
+        .find(|d| d.vendor_id == vendor_id && d.device_id == device_id)
+        .cloned()
+}
+
+/// Returns all discovered Type-1 bridges whose `[secondary, subordinate]` bus
+/// range encloses `bus`.
+pub fn bridges_for_bus(bus: u8) -> Vec<PciDevice> {
+    PCI_DEVICES
+        .lock_save_irq()
+        .iter()
+        .filter(|d| {
+            d.bridge_header
+                .and_then(|hdr| hdr.bus_range())
+                .is_some_and(|range| range.contains_bus(bus))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Maps a PCIe memory BAR using `MemoryType::WC` when prefetchable (`gpu` BAR1)
@@ -821,5 +930,106 @@ pub fn configure_msi_or_msix(dev: &PciDevice, handler: Option<fn(u8)>) -> PciInt
         PciInterruptMode::IntX { gsi: dev.irq_line }
     } else {
         PciInterruptMode::Polled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::switch;
+    use alloc::vec;
+    use libkernel::pci::PciBdf;
+    use moss_macros::ktest;
+
+    #[ktest]
+    fn cyrene_prom21_switch_hierarchy_decodes_and_validates() {
+        let mut planner = switch::SwitchPlanner::new(0, switch::DEFAULT_MAX_SWITCH_DEPTH);
+        let root_range = switch::BusRange {
+            secondary: 0,
+            subordinate: u8::MAX,
+        };
+        let mut root_siblings = switch::SiblingTracker::new();
+
+        // AMD Promontory21 upstream port on bus 0 -> subordinate window [1..=8]
+        let up_role = switch::lookup_known_switch(0x1022, 0x43F4).expect("Prom21 upstream");
+        assert_eq!(up_role.role, switch::SwitchPortRole::Upstream);
+        let mut up_hdr = switch::decode_type1_bridge(
+            0x01,
+            0x00_08_01_00, // pri=0, sec=1, sub=8
+            0xF0F0_E000,   // mem 0xE000_0000..=0xF0FF_FFFF
+            0x0000_FFF0,
+            0,
+            0,
+        )
+        .expect("type1 upstream header");
+        let up_range = planner
+            .validate_and_enter(
+                0,
+                root_range,
+                None,
+                None,
+                0,
+                &mut root_siblings,
+                &mut up_hdr,
+            )
+            .expect("enter Prom21 upstream");
+        assert_eq!(up_range.secondary, 1);
+        assert_eq!(up_range.subordinate, 8);
+
+        // Two downstream ports on bus 1 -> [2..=3] and [4..=5]
+        let dn_role = switch::lookup_known_switch(0x1022, 0x43F5).expect("Prom21 downstream");
+        assert_eq!(dn_role.role, switch::SwitchPortRole::Downstream);
+        let mut bus1_siblings = switch::SiblingTracker::new();
+        for (sec, sub, mem_reg) in [(2u8, 3u8, 0xE3F0_E000u32), (4u8, 5u8, 0xE7F0_E400u32)] {
+            let bus_reg = 1u32 | ((sec as u32) << 8) | ((sub as u32) << 16);
+            let mut dn_hdr = switch::decode_type1_bridge(0x01, bus_reg, mem_reg, 0x0000_FFF0, 0, 0)
+                .expect("type1 downstream header");
+            let dn_range = planner
+                .validate_and_enter(
+                    1,
+                    up_range,
+                    up_hdr.memory_window,
+                    None,
+                    1,
+                    &mut bus1_siblings,
+                    &mut dn_hdr,
+                )
+                .expect("enter Prom21 downstream");
+            assert!(dn_range.contains_bus(sec));
+            assert!(dn_range.contains_bus(sub));
+        }
+
+        // Overlapping sibling on bus 1 must be rejected fail-closed.
+        let mut bad_hdr =
+            switch::decode_type1_bridge(0x01, 0x00_04_03_01, 0xE8F0_E800, 0x0000_FFF0, 0, 0)
+                .expect("overlap header");
+        assert!(
+            planner
+                .validate_and_enter(
+                    1,
+                    up_range,
+                    up_hdr.memory_window,
+                    None,
+                    1,
+                    &mut bus1_siblings,
+                    &mut bad_hdr,
+                )
+                .is_err()
+        );
+
+        // Verify ASMedia ASM4242 USB4/PCIe switch lookup too.
+        assert_eq!(
+            switch::lookup_known_switch(0x1B21, 0x2421).map(|k| k.role),
+            Some(switch::SwitchPortRole::Upstream)
+        );
+        assert_eq!(
+            switch::lookup_known_switch(0x1B21, 0x2423).map(|k| k.role),
+            Some(switch::SwitchPortRole::Downstream)
+        );
+        let _ = vec![PciBdf {
+            segment: 0,
+            bus: 2,
+            device: 0,
+            function: 0,
+        }];
     }
 }

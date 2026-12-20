@@ -879,6 +879,7 @@ pub fn kmain(args: String, ctx_frame: *mut UserCtx) {
         drivers::iommu::probe_x86_64(&args);
         drivers::nvme::probe_pci_nvme();
         drivers::virtio::probe_x86_64(&args);
+        net::rtl8126::probe_pci_rtl8126();
         drivers::gpu::nvidia::probe_pci_nvidia();
 
         // Transition all CPUs into Moss's EEVDF scheduler and launch init from the
