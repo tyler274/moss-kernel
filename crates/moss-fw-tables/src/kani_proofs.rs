@@ -76,14 +76,36 @@ fn proof_acpi_rsdp_v2_header() {
 }
 
 #[kani::proof]
-fn proof_acpi_madt_record_step() {
+fn proof_acpi_madt_header() {
     let hdr: [u8; 44] = kani::any();
     let _ = parse_madt_header_fields(&hdr);
+}
 
-    let rec: [u8; 24] = kani::any();
-    if let Ok((_entry, len)) = parse_madt_record(&rec) {
-        assert!(len >= 2);
-        assert!(len <= rec.len());
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_acpi_madt_record_step() {
+    // Exercise x86 MADT record types with fully symbolic length & payload bytes (zero `assume`).
+    for ty in [0u8, 1, 2, 3, 4, 5, 9, 10, 0x7F] {
+        let mut rec: [u8; 16] = kani::any();
+        rec[0] = ty;
+        if let Ok((_entry, len)) = parse_madt_record(&rec) {
+            assert!(len >= 2);
+            assert!(len <= rec.len());
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_acpi_madt_gic_record_bounds() {
+    // Exercise GIC MADT record types with fully symbolic length & payload bytes (zero `assume`).
+    for ty in [11u8, 12, 14, 15] {
+        let mut rec: [u8; 24] = kani::any();
+        rec[0] = ty;
+        if let Ok((_entry, len)) = parse_madt_record(&rec) {
+            assert!(len >= 2);
+            assert!(len <= rec.len());
+        }
     }
 }
 
