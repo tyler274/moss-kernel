@@ -792,6 +792,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-media"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-memory"
 version = "0.2.2"
 dependencies = [
