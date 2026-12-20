@@ -1,0 +1,11 @@
+[package]
+name = "libkernel-nvme-core"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std NVMe protective MBR/GPT parser and Host Memory Buffer (HMB) state machine"
+license = "MIT"
+
+[dependencies]
+
+[lints]
+workspace = true

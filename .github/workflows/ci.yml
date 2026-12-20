@@ -49,7 +49,7 @@ jobs:
           -p libkernel-sync -p libkernel-memory -p libkernel-arch
           -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32
           -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-media -p libkernel-proc-vm
-          -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p moss-ttd -p moss-ostd -p libkernel
+          -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p libkernel-nvme-core -p moss-ttd -p moss-ostd -p libkernel
           --target x86_64-unknown-linux-gnu
           --all-features --all-targets -- -D warnings
 
@@ -62,7 +62,7 @@ jobs:
             -p libkernel-sync -p libkernel-memory -p libkernel-arch \
             -p libkernel-vfs -p libkernel-fs-ext4 -p libkernel-fs-fat32 \
             -p libkernel-fs-squashfs -p libkernel-fs-tmpfs -p libkernel-media -p libkernel-proc-vm \
-            -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p moss-ttd -p moss-ostd -p libkernel -p moss-uefi \
+            -p libkernel-perf -p libkernel-platform -p libkernel-rdma -p libkernel-zswap -p libkernel-riscv64 -p libkernel-rtl8126 -p libkernel-rt -p libkernel-ftmr -p libkernel-security -p libkernel-ttd -p libkernel-usb -p libkernel-vbs -p libkernel-nvme-core -p moss-ttd -p moss-ostd -p libkernel -p moss-uefi \
             --all-features --target x86_64-unknown-linux-gnu
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu arm64
           cargo test -p libkernel-arch --target x86_64-unknown-linux-gnu x86_64
@@ -100,7 +100,7 @@ jobs:
             libkernel-sync libkernel-memory libkernel-arch \
             libkernel-vfs libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-media libkernel-proc-vm libkernel-perf libkernel-platform libkernel-rdma libkernel-zswap \
-            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs moss-ostd
+            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs libkernel-nvme-core moss-ostd
           do
             cargo check -p "$pkg" --no-default-features --target x86_64-unknown-none
           done
@@ -121,7 +121,7 @@ jobs:
             libkernel-sync libkernel-arch \
             libkernel-fs-ext4 libkernel-fs-fat32 \
             libkernel-fs-squashfs libkernel-fs-tmpfs libkernel-media libkernel-proc-vm libkernel-perf libkernel-platform libkernel-rdma libkernel-zswap \
-            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs moss-ttd moss-ostd libkernel
+            libkernel-riscv64 libkernel-rtl8126 libkernel-rt libkernel-ftmr libkernel-security libkernel-ttd libkernel-usb libkernel-vbs libkernel-nvme-core moss-ttd moss-ostd libkernel
           do
             cargo test -p "$pkg" --target x86_64-unknown-linux-gnu
           done

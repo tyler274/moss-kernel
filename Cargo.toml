@@ -21,6 +21,7 @@ members = [
     "crates/libkernel-fs-squashfs",
     "crates/libkernel-fs-tmpfs",
     "crates/libkernel-media",
+    "crates/libkernel-nvme-core",
     "crates/libkernel-proc-vm",
     "crates/libkernel-riscv64",
     "crates/libkernel-rtl8126",
@@ -69,6 +70,7 @@ libkernel-pci = { path = "crates/libkernel-pci" }
 libkernel-proc = { path = "crates/libkernel-proc" }
 libkernel-sync = { path = "crates/libkernel-sync" }
 libkernel-memory = { path = "crates/libkernel-memory" }
+libkernel-nvme-core = { path = "crates/libkernel-nvme-core" }
 libkernel-arch = { path = "crates/libkernel-arch" }
 libkernel-vfs = { path = "crates/libkernel-vfs" }
 libkernel-fs-ext4 = { path = "crates/libkernel-fs-ext4" }
@@ -103,6 +105,7 @@ libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
 libkernel-perf = { path = "crates/libkernel-perf" }
 libkernel-ntsync = { path = "crates/libkernel-ntsync" }
+libkernel-nvme-core = { workspace = true }
 libkernel-rdma = { path = "crates/libkernel-rdma" }
 libkernel-rtl8126 = { workspace = true }
 libkernel-rt = { path = "crates/libkernel-rt" }
