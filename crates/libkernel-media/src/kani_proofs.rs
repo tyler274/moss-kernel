@@ -14,6 +14,12 @@ use crate::uac::{
     UacParseContext, VolumeRange, decode_uac1_cur_rate, encode_uac1_cur_rate,
     parse_next_descriptor, parse_uac2_sample_rate_ranges, step_feedback_frames,
 };
+use crate::uapi::{
+    AlsaPcmCaps, AlsaPcmHwParams, AlsaPcmState, AlsaPcmStateMachine, AlsaPcmStatus,
+    AlsaPcmSwParams, SND_PCM_HW_PARAMS_SIZE, SND_PCM_STATUS_SIZE, SND_PCM_SW_PARAMS_SIZE,
+    SNDRV_PCM_FORMAT_S32_LE, V4L2_CAPABILITY_SIZE, V4L2_FORMAT_SIZE, V4l2Capability, V4l2Format,
+    validate_v4l2_format_config,
+};
 use crate::uvc::{
     AssemblyEvent, UVC_STREAM_EOH, UvcFrameAssembler, UvcPayloadHeader, parse_payload_header,
 };
@@ -309,4 +315,158 @@ fn uvc_frame_assembler_never_panics_and_bounds() {
         assert!(asm.dropped_frames() >= expected_drop);
         i += 1;
     }
+}
+
+#[kani::proof]
+fn uapi_alsa_hw_params_refine_bounded() {
+    let mut raw = [0u8; SND_PCM_HW_PARAMS_SIZE];
+    // Symbolically populate channels, rate, and period_size intervals.
+    let ch_lo: u32 = kani::any();
+    let ch_hi: u32 = kani::any();
+    let rate_lo: u32 = kani::any();
+    let rate_hi: u32 = kani::any();
+    let per_lo: u32 = kani::any();
+    let per_hi: u32 = kani::any();
+    raw[284..288].copy_from_slice(&ch_lo.to_le_bytes());
+    raw[288..292].copy_from_slice(&ch_hi.to_le_bytes());
+    raw[296..300].copy_from_slice(&rate_lo.to_le_bytes());
+    raw[300..304].copy_from_slice(&rate_hi.to_le_bytes());
+    raw[320..324].copy_from_slice(&per_lo.to_le_bytes());
+    raw[324..328].copy_from_slice(&per_hi.to_le_bytes());
+
+    let caps = AlsaPcmCaps {
+        sample_rate_hz: 48_000,
+        max_channels: 8,
+        pcm_format: SNDRV_PCM_FORMAT_S32_LE,
+        sample_bits: 32,
+        ring_capacity_frames: 4096,
+    };
+
+    if let Ok((params, wire)) = AlsaPcmHwParams::refine(&raw, caps) {
+        assert!(params.channels >= 1 && params.channels <= caps.max_channels);
+        assert!(params.rate_hz == caps.sample_rate_hz);
+        assert!(params.period_size >= 1 && params.period_size <= caps.ring_capacity_frames / 2);
+        assert!(params.buffer_size == caps.ring_capacity_frames);
+        assert!(AlsaPcmHwParams::decode(&wire) == Ok(params));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn uapi_alsa_state_machine_invariants() {
+    let params = AlsaPcmHwParams {
+        pcm_format: SNDRV_PCM_FORMAT_S32_LE,
+        channels: 2,
+        rate_hz: 48_000,
+        period_size: 256,
+        periods: 16,
+        buffer_size: 4096,
+        buffer_bytes: 32_768,
+        msbits: 32,
+    };
+    let mut sm = AlsaPcmStateMachine::new();
+    let mut i = 0;
+    while i < 4 {
+        match kani::any::<u8>() % 7 {
+            0 => {
+                let _ = sm.set_hw_params(params);
+            }
+            1 => {
+                let _ = sm.prepare();
+            }
+            2 => {
+                let _ = sm.start();
+            }
+            3 => {
+                let _ = sm.pause(kani::any::<bool>());
+            }
+            4 => {
+                let _ = sm.drop_stream();
+            }
+            5 => {
+                let _ = sm.drain();
+            }
+            _ => {
+                let _ = sm.hw_free();
+            }
+        }
+        if sm.state() == AlsaPcmState::Running || sm.state() == AlsaPcmState::Paused {
+            assert!(sm.hw_params().is_some());
+        }
+        i += 1;
+    }
+}
+
+#[kani::proof]
+fn uapi_v4l2_format_and_cap_codec_never_panics() {
+    let mut fmt_buf = [0u8; V4L2_FORMAT_SIZE];
+    let buf_type: u32 = kani::any();
+    let width: u32 = kani::any();
+    let height: u32 = kani::any();
+    let fourcc: u32 = match kani::any::<u8>() % 6 {
+        0 => u32::from_le_bytes(*b"YUYV"),
+        1 => u32::from_le_bytes(*b"NV12"),
+        2 => u32::from_le_bytes(*b"MJPG"),
+        3 => u32::from_le_bytes(*b"RGB3"),
+        4 => u32::from_le_bytes(*b"AB24"),
+        _ => kani::any(),
+    };
+    fmt_buf[0..4].copy_from_slice(&buf_type.to_le_bytes());
+    fmt_buf[8..12].copy_from_slice(&width.to_le_bytes());
+    fmt_buf[12..16].copy_from_slice(&height.to_le_bytes());
+    fmt_buf[16..20].copy_from_slice(&fourcc.to_le_bytes());
+
+    if let Ok(decoded) = V4l2Format::decode(&fmt_buf) {
+        assert!(decoded.buf_type == 1 || decoded.buf_type == 2);
+        assert!(validate_v4l2_format_config(decoded.config));
+        let reencoded = decoded.encode();
+        assert!(reencoded[0..4] == buf_type.to_le_bytes());
+        assert!(reencoded[8..12] == width.to_le_bytes());
+        assert!(reencoded[12..16] == height.to_le_bytes());
+    }
+
+    let mut cap_buf = [0u8; V4L2_CAPABILITY_SIZE];
+    cap_buf[80..84].copy_from_slice(&kani::any::<u32>().to_le_bytes());
+    cap_buf[84..88].copy_from_slice(&kani::any::<u32>().to_le_bytes());
+    cap_buf[88..92].copy_from_slice(&kani::any::<u32>().to_le_bytes());
+    assert!(V4l2Capability::decode(&cap_buf).is_ok());
+}
+
+#[kani::proof]
+fn uapi_alsa_sw_params_and_status_roundtrip() {
+    let sw = AlsaPcmSwParams {
+        tstamp_mode: kani::any(),
+        period_step: kani::any(),
+        avail_min: kani::any(),
+        start_threshold: kani::any(),
+        stop_threshold: kani::any(),
+        silence_threshold: kani::any(),
+        silence_size: kani::any(),
+        boundary: kani::any(),
+    };
+    let sw_wire = sw.encode();
+    assert!(sw_wire.len() == SND_PCM_SW_PARAMS_SIZE);
+    assert!(AlsaPcmSwParams::decode(&sw_wire) == Ok(sw));
+
+    let state = match kani::any::<u8>() % 8 {
+        0 => AlsaPcmState::Open,
+        1 => AlsaPcmState::Setup,
+        2 => AlsaPcmState::Prepared,
+        3 => AlsaPcmState::Running,
+        4 => AlsaPcmState::Xrun,
+        5 => AlsaPcmState::Draining,
+        6 => AlsaPcmState::Paused,
+        _ => AlsaPcmState::Suspended,
+    };
+    let st = AlsaPcmStatus {
+        state,
+        appl_ptr: kani::any(),
+        hw_ptr: kani::any(),
+        avail: kani::any(),
+        avail_max: kani::any(),
+        overrange: kani::any(),
+    };
+    let st_wire = st.encode();
+    assert!(st_wire.len() == SND_PCM_STATUS_SIZE);
+    assert!(AlsaPcmStatus::decode(&st_wire) == Ok(st));
 }

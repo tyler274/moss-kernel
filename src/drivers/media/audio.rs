@@ -1,11 +1,14 @@
 //! Audio driver wiring for PCIe Intel HDA and USB Audio Class devices.
 //!
 //! Built entirely without `unsafe` on top of [`libkernel_media::hda`],
-//! [`libkernel_media::uac`], and [`libkernel_media::iso_ring`]. Exposes
-//! `/dev/snd/controlC{n}` and `/dev/snd/pcmC{n}D0{p,c}` character devices on
-//! demand when matching controllers or USB audio descriptors are attached.
+//! [`libkernel_media::uac`], [`libkernel_media::iso_ring`], and
+//! [`libkernel_media::uapi`]. Exposes `/dev/snd/controlC{n}` and
+//! `/dev/snd/pcmC{n}D0{p,c}` character devices on demand when matching
+//! controllers or USB audio descriptors are attached.
 
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box, collections::btree_map::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec,
+};
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,8 +19,16 @@ use libkernel::{
     memory::address::UA,
 };
 use libkernel_media::{
-    CorbRing, HdaPciId, HdaQuirks, IsoPcmRing, IsoRingStats, IsoSyncType, PcmSampleFormat,
-    RirbRing, StreamFormat, UacDescriptor, UacDescriptorIter, UacQuirks, UacVersion,
+    AlsaPcmCaps, AlsaPcmHwParams, AlsaPcmInfo, AlsaPcmState, AlsaPcmStateMachine, AlsaPcmStatus,
+    AlsaPcmSwParams, CorbRing, HdaPciId, HdaQuirks, IsoPcmRing, IsoRingStats, IsoSyncType,
+    MediaUapiError, PcmSampleFormat, RirbRing, SND_PCM_HW_PARAMS_SIZE, SND_PCM_SW_PARAMS_SIZE,
+    SNDRV_PCM_FORMAT_S16_LE, SNDRV_PCM_FORMAT_S24_LE, SNDRV_PCM_FORMAT_S32_LE,
+    SNDRV_PCM_IOCTL_DELAY, SNDRV_PCM_IOCTL_DRAIN, SNDRV_PCM_IOCTL_DROP, SNDRV_PCM_IOCTL_HW_FREE,
+    SNDRV_PCM_IOCTL_HW_PARAMS, SNDRV_PCM_IOCTL_HW_REFINE, SNDRV_PCM_IOCTL_HWSYNC,
+    SNDRV_PCM_IOCTL_INFO, SNDRV_PCM_IOCTL_PAUSE, SNDRV_PCM_IOCTL_PREPARE, SNDRV_PCM_IOCTL_PVERSION,
+    SNDRV_PCM_IOCTL_RESET, SNDRV_PCM_IOCTL_START, SNDRV_PCM_IOCTL_STATUS,
+    SNDRV_PCM_IOCTL_SW_PARAMS, SNDRV_PCM_STREAM_CAPTURE, SNDRV_PCM_STREAM_PLAYBACK,
+    SNDRV_PCM_VERSION, StreamFormat, UacDescriptor, UacDescriptorIter, UacQuirks, UacVersion,
     UsbAudioProfile, UsbId, lookup_cyrene_usb_audio, nominal_feedback_q16_16,
     profile_supports_rate,
 };
@@ -140,20 +151,158 @@ pub struct UsbAudioAttachment {
     pub cyrene_profile: Option<&'static str>,
 }
 
+/// Multi-fd-safe wrapper around the lock-free SPSC [`IsoPcmRing`].
+///
+/// Separate `producer_lock` and `consumer_lock` serialize concurrent writers
+/// and concurrent readers respectively without blocking a single producer
+/// against a single consumer.
+struct SerializedPcmRing {
+    ring: IsoPcmRing<PCM_RING_FRAMES>,
+    producer_lock: SpinLock<()>,
+    consumer_lock: SpinLock<()>,
+    fsm: SpinLock<AlsaPcmStateMachine>,
+    appl_ptr: AtomicU64,
+    hw_ptr: AtomicU64,
+    avail_max: AtomicU64,
+}
+
+impl SerializedPcmRing {
+    const fn new() -> Self {
+        Self {
+            ring: IsoPcmRing::new(),
+            producer_lock: SpinLock::new(()),
+            consumer_lock: SpinLock::new(()),
+            fsm: SpinLock::new(AlsaPcmStateMachine::new()),
+            appl_ptr: AtomicU64::new(0),
+            hw_ptr: AtomicU64::new(0),
+            avail_max: AtomicU64::new(0),
+        }
+    }
+
+    fn write_frames(&self, frames: &[u32], sof: u16) -> (usize, usize) {
+        let _guard = self.producer_lock.lock_save_irq();
+        let (accepted, dropped) = self.ring.write_frames(frames, sof);
+        if accepted > 0 {
+            self.appl_ptr.fetch_add(accepted as u64, Ordering::Relaxed);
+            let avail = self.ring.len() as u64;
+            let _ = self.avail_max.fetch_max(avail, Ordering::Relaxed);
+        }
+        (accepted, dropped)
+    }
+
+    fn read_frames(&self, dst: &mut [u32]) -> (usize, usize) {
+        let _guard = self.consumer_lock.lock_save_irq();
+        let (taken, silence) = self.ring.read_frames(dst);
+        if taken > 0 {
+            self.hw_ptr.fetch_add(taken as u64, Ordering::Relaxed);
+        }
+        (taken, silence)
+    }
+
+    fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ring.is_empty()
+    }
+
+    fn stats(&self) -> IsoRingStats {
+        self.ring.stats()
+    }
+
+    fn reset_pointers(&self) {
+        self.appl_ptr.store(0, Ordering::Release);
+        self.hw_ptr.store(0, Ordering::Release);
+        self.avail_max.store(0, Ordering::Release);
+    }
+
+    fn status(&self, direction: PcmDirection) -> AlsaPcmStatus {
+        let state = self.fsm.lock_save_irq().state();
+        let queued = self.ring.len() as u64;
+        let avail = match direction {
+            PcmDirection::Playback => (PCM_RING_FRAMES as u64).saturating_sub(queued),
+            PcmDirection::Capture => queued,
+        };
+        let stats = self.ring.stats();
+        AlsaPcmStatus {
+            state,
+            appl_ptr: self.appl_ptr.load(Ordering::Acquire),
+            hw_ptr: self.hw_ptr.load(Ordering::Acquire),
+            avail,
+            avail_max: self.avail_max.load(Ordering::Acquire),
+            overrange: match direction {
+                PcmDirection::Playback => stats.overrun_drops,
+                PcmDirection::Capture => stats.underrun_frames,
+            },
+        }
+    }
+}
+
 struct AudioCard {
     summary: AudioDeviceSummary,
-    playback_ring: Option<Arc<IsoPcmRing<PCM_RING_FRAMES>>>,
-    capture_ring: Option<Arc<IsoPcmRing<PCM_RING_FRAMES>>>,
+    playback_ring: Option<Arc<SerializedPcmRing>>,
+    capture_ring: Option<Arc<SerializedPcmRing>>,
     _corb: Option<CorbRing>,
     _rirb: Option<RirbRing>,
     _default_format: Option<StreamFormat>,
     sof_seq: AtomicU64,
 }
 
+impl AudioCard {
+    fn pcm_caps(&self, direction: PcmDirection) -> AlsaPcmCaps {
+        let (max_channels, pcm_format, sample_bits) = match self.summary.bus {
+            AudioBusInfo::PciHda { .. } => (2, SNDRV_PCM_FORMAT_S16_LE, 16),
+            AudioBusInfo::UsbAudio {
+                sample_format,
+                capture_channels,
+                playback_channels,
+                ..
+            } => {
+                let ch = match direction {
+                    PcmDirection::Playback => playback_channels,
+                    PcmDirection::Capture => capture_channels,
+                };
+                let (fmt, bits) = match sample_format {
+                    PcmSampleFormat::S16Le => (SNDRV_PCM_FORMAT_S16_LE, 16),
+                    PcmSampleFormat::S24Le | PcmSampleFormat::S24_3Le => {
+                        (SNDRV_PCM_FORMAT_S24_LE, 24)
+                    }
+                    PcmSampleFormat::S32Le => (SNDRV_PCM_FORMAT_S32_LE, 32),
+                };
+                (u32::from(ch.max(1)), fmt, bits)
+            }
+        };
+        AlsaPcmCaps {
+            sample_rate_hz: self.summary.sample_rate_hz,
+            max_channels,
+            pcm_format,
+            sample_bits,
+            ring_capacity_frames: PCM_RING_FRAMES as u32,
+        }
+    }
+
+    fn pcm_info(&self, direction: PcmDirection) -> AlsaPcmInfo {
+        let stream = match direction {
+            PcmDirection::Playback => SNDRV_PCM_STREAM_PLAYBACK,
+            PcmDirection::Capture => SNDRV_PCM_STREAM_CAPTURE,
+        };
+        AlsaPcmInfo::new(
+            self.summary.card as u32,
+            0,
+            stream,
+            self.summary.control_node.as_bytes(),
+            self.summary.name.as_bytes(),
+            b"subdevice #0",
+        )
+    }
+}
+
 struct SndState {
     major: Option<u64>,
-    cards: Vec<Arc<AudioCard>>,
-    devices: Vec<(u64, Arc<dyn OpenableDevice>)>,
+    next_card_index: usize,
+    cards: BTreeMap<usize, Arc<AudioCard>>,
+    devices: BTreeMap<u64, Arc<dyn OpenableDevice>>,
     node_names: Vec<String>,
 }
 
@@ -161,16 +310,25 @@ impl SndState {
     const fn new() -> Self {
         Self {
             major: None,
-            cards: Vec::new(),
-            devices: Vec::new(),
+            next_card_index: 0,
+            cards: BTreeMap::new(),
+            devices: BTreeMap::new(),
             node_names: Vec::new(),
         }
     }
 
+    fn reserve_card_index(&mut self) -> Result<(usize, u64)> {
+        let idx = self.next_card_index;
+        let base_minor = u64::try_from(idx)
+            .ok()
+            .and_then(|v| v.checked_mul(SND_MINOR_STRIDE))
+            .ok_or(KernelError::Overflow)?;
+        self.next_card_index = idx.checked_add(1).ok_or(KernelError::Overflow)?;
+        Ok((idx, base_minor))
+    }
+
     fn find_device(&self, minor: u64) -> Option<Arc<dyn OpenableDevice>> {
-        self.devices
-            .iter()
-            .find_map(|(m, dev)| (*m == minor).then(|| dev.clone()))
+        self.devices.get(&minor).cloned()
     }
 }
 
@@ -200,7 +358,7 @@ impl OpenableDevice for SndControlOpenable {
 struct SndPcmOpenable {
     card: Arc<AudioCard>,
     direction: PcmDirection,
-    ring: Arc<IsoPcmRing<PCM_RING_FRAMES>>,
+    ring: Arc<SerializedPcmRing>,
 }
 
 impl OpenableDevice for SndPcmOpenable {
@@ -213,6 +371,14 @@ impl OpenableDevice for SndPcmOpenable {
             }),
             flags,
         )))
+    }
+}
+
+fn map_uapi_err(err: MediaUapiError) -> KernelError {
+    match err {
+        MediaUapiError::Truncated | MediaUapiError::InvalidArgument => KernelError::InvalidValue,
+        MediaUapiError::BadState => KernelError::OpNotSupported,
+        MediaUapiError::Busy => KernelError::InUse,
     }
 }
 
@@ -313,7 +479,7 @@ impl FileOps for SndControlFileOps {
 struct SndPcmFileOps {
     card: Arc<AudioCard>,
     direction: PcmDirection,
-    ring: Arc<IsoPcmRing<PCM_RING_FRAMES>>,
+    ring: Arc<SerializedPcmRing>,
 }
 
 #[async_trait]
@@ -377,6 +543,139 @@ impl FileOps for SndPcmFileOps {
         Err(KernelError::SeekPipe)
     }
 
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        let cmd = u32::try_from(request).map_err(|_| KernelError::NotATty)?;
+        let dst = UA::from_value(argp);
+        match cmd {
+            SNDRV_PCM_IOCTL_PVERSION => {
+                let ver = SNDRV_PCM_VERSION.to_le_bytes();
+                validate_user_buf(dst, ver.len()).map_err(|_| KernelError::Fault)?;
+                copy_to_user_slice(&ver, dst).await?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_INFO => {
+                let info = self.card.pcm_info(self.direction).encode();
+                validate_user_buf(dst, info.len()).map_err(|_| KernelError::Fault)?;
+                copy_to_user_slice(&info, dst).await?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_HW_REFINE | SNDRV_PCM_IOCTL_HW_PARAMS => {
+                validate_user_buf(dst, SND_PCM_HW_PARAMS_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = vec![0u8; SND_PCM_HW_PARAMS_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let caps = self.card.pcm_caps(self.direction);
+                let (params, updated) =
+                    AlsaPcmHwParams::refine(&raw, caps).map_err(map_uapi_err)?;
+                if cmd == SNDRV_PCM_IOCTL_HW_PARAMS {
+                    self.ring
+                        .fsm
+                        .lock_save_irq()
+                        .set_hw_params(params)
+                        .map_err(map_uapi_err)?;
+                }
+                copy_to_user_slice(&updated, dst).await?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_HW_FREE => {
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .hw_free()
+                    .map_err(map_uapi_err)?;
+                self.ring.reset_pointers();
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_SW_PARAMS => {
+                validate_user_buf(dst, SND_PCM_SW_PARAMS_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; SND_PCM_SW_PARAMS_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let sw = AlsaPcmSwParams::decode(&raw).map_err(map_uapi_err)?;
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .set_sw_params(sw)
+                    .map_err(map_uapi_err)?;
+                let encoded = sw.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_STATUS => {
+                let status = self.ring.status(self.direction).encode();
+                validate_user_buf(dst, status.len()).map_err(|_| KernelError::Fault)?;
+                copy_to_user_slice(&status, dst).await?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_DELAY => {
+                let delay = (self.ring.len() as i64).to_le_bytes();
+                validate_user_buf(dst, delay.len()).map_err(|_| KernelError::Fault)?;
+                copy_to_user_slice(&delay, dst).await?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_HWSYNC => {
+                if self.ring.fsm.lock_save_irq().state() == AlsaPcmState::Open {
+                    return Err(KernelError::OpNotSupported);
+                }
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_PREPARE => {
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .prepare()
+                    .map_err(map_uapi_err)?;
+                self.ring.reset_pointers();
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_RESET => {
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .reset()
+                    .map_err(map_uapi_err)?;
+                self.ring.reset_pointers();
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_START => {
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .start()
+                    .map_err(map_uapi_err)?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_DROP => {
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .drop_stream()
+                    .map_err(map_uapi_err)?;
+                self.ring.reset_pointers();
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_DRAIN => {
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .drain()
+                    .map_err(map_uapi_err)?;
+                Ok(0)
+            }
+            SNDRV_PCM_IOCTL_PAUSE => {
+                let mut raw = [0u8; 4];
+                validate_user_buf(dst, raw.len()).map_err(|_| KernelError::Fault)?;
+                copy_from_user_slice(dst, &mut raw).await?;
+                let enable = u32::from_le_bytes(raw) != 0;
+                self.ring
+                    .fsm
+                    .lock_save_irq()
+                    .pause(enable)
+                    .map_err(map_uapi_err)?;
+                Ok(0)
+            }
+            _ => Err(KernelError::NotATty),
+        }
+    }
+
     async fn release(&mut self, _ctx: &FileCtx) -> Result<()> {
         let _ = self.direction;
         Ok(())
@@ -397,11 +696,11 @@ pub(super) fn init_snd_chardev(dm: &mut DriverManager) -> Result<()> {
     Ok(())
 }
 
-fn ensure_snd_major() -> Result<u64> {
-    SND_STATE
-        .lock_save_irq()
-        .major
-        .ok_or(KernelError::OpNotSupported)
+fn ensure_snd_major_and_reserve() -> Result<(u64, usize, u64)> {
+    let mut state = SND_STATE.lock_save_irq();
+    let major = state.major.ok_or(KernelError::OpNotSupported)?;
+    let (card_idx, base_minor) = state.reserve_card_index()?;
+    Ok((major, card_idx, base_minor))
 }
 
 struct HdaCardResources {
@@ -418,14 +717,10 @@ fn register_card_nodes(
     has_capture: bool,
     hda: Option<HdaCardResources>,
 ) -> Result<AudioDeviceSummary> {
-    let major = ensure_snd_major()?;
+    // Atomically reserve `(card_idx, base_minor)` under SND_STATE before
+    // dropping the lock for devfs operations, eliminating concurrent TOCTOU.
+    let (major, card_idx, base_minor) = ensure_snd_major_and_reserve()?;
     let perms = FilePermissions::from_bits_retain(0o660);
-
-    let (card_idx, base_minor) = {
-        let state = SND_STATE.lock_save_irq();
-        let idx = state.cards.len();
-        (idx, (idx as u64).saturating_mul(SND_MINOR_STRIDE))
-    };
 
     let control_node = format!("controlC{card_idx}");
     let playback_node = has_playback.then(|| format!("pcmC{card_idx}D0p"));
@@ -441,8 +736,8 @@ fn register_card_nodes(
         bus,
     };
 
-    let playback_ring = has_playback.then(|| Arc::new(IsoPcmRing::new()));
-    let capture_ring = has_capture.then(|| Arc::new(IsoPcmRing::new()));
+    let playback_ring = has_playback.then(|| Arc::new(SerializedPcmRing::new()));
+    let capture_ring = has_capture.then(|| Arc::new(SerializedPcmRing::new()));
 
     let (corb, rirb, default_format) = match hda {
         Some(res) => (Some(res.corb), Some(res.rirb), Some(res.default_format)),
@@ -510,8 +805,10 @@ fn register_card_nodes(
     }
 
     let mut state = SND_STATE.lock_save_irq();
-    state.cards.push(card);
-    state.devices.extend(new_devs);
+    state.cards.insert(card_idx, card);
+    for (minor, dev) in new_devs {
+        state.devices.insert(minor, dev);
+    }
     state.node_names.extend(new_names);
 
     Ok(summary)
@@ -740,7 +1037,7 @@ pub fn attached_audio_devices() -> Vec<AudioDeviceSummary> {
     SND_STATE
         .lock_save_irq()
         .cards
-        .iter()
+        .values()
         .map(|c| c.summary.clone())
         .collect()
 }
@@ -750,7 +1047,7 @@ pub fn hda_controller_count() -> usize {
     SND_STATE
         .lock_save_irq()
         .cards
-        .iter()
+        .values()
         .filter(|c| matches!(c.summary.bus, AudioBusInfo::PciHda { .. }))
         .count()
 }
@@ -760,7 +1057,7 @@ pub fn usb_audio_count() -> usize {
     SND_STATE
         .lock_save_irq()
         .cards
-        .iter()
+        .values()
         .filter(|c| matches!(c.summary.bus, AudioBusInfo::UsbAudio { .. }))
         .count()
 }

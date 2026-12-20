@@ -1,12 +1,16 @@
 //! Video driver wiring for UVC 1.0/1.1/1.5 cameras and virtual `v4l2loopback`
 //! queues.
 //!
-//! Built entirely without `unsafe` on top of [`libkernel_media::uvc`] and
-//! [`libkernel_media::loopback`]. Exposes `/dev/video*` character devices on
-//! demand and stays dormant when no camera or loopback queue is attached.
+//! Built entirely without `unsafe` on top of [`libkernel_media::uvc`],
+//! [`libkernel_media::loopback`], and [`libkernel_media::uapi`]. Exposes
+//! `/dev/video*` character devices on demand and stays dormant when no camera
+//! or loopback queue is attached.
 
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box, collections::btree_map::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec,
+};
 use async_trait::async_trait;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use libkernel::{
     driver::CharDevDescriptor,
@@ -15,9 +19,13 @@ use libkernel::{
     memory::address::UA,
 };
 use libkernel_media::{
-    AssemblyEvent, LoopbackError, LoopbackStats, OverflowPolicy, UsbId, UvcCameraProfile,
-    UvcFrameAssembler, UvcProbeCommit, UvcQuirks, UvcVsDescriptor, V4l2FormatConfig, V4l2FrameMeta,
-    V4l2LoopbackQueue, lookup_cyrene_uvc, parse_payload_header, parse_vs_descriptor,
+    AssemblyEvent, LoopbackError, LoopbackStats, MediaUapiError, OverflowPolicy, UsbId,
+    UvcCameraProfile, UvcFrameAssembler, UvcProbeCommit, UvcQuirks, UvcVsDescriptor,
+    V4L2_CAP_READWRITE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4L2_CAP_VIDEO_OUTPUT,
+    V4L2_FIELD_NONE, V4L2_FORMAT_SIZE, V4l2Capability, V4l2Format, V4l2FormatConfig, V4l2FrameMeta,
+    V4l2LoopbackQueue, V4l2PixelFormat, VIDIOC_G_FMT, VIDIOC_QUERYCAP, VIDIOC_S_FMT,
+    VIDIOC_STREAMOFF, VIDIOC_STREAMON, lookup_cyrene_uvc, parse_payload_header,
+    parse_vs_descriptor, validate_v4l2_format_config, validate_v4l2_stream_type,
 };
 use log::info;
 
@@ -39,6 +47,9 @@ pub const DEFAULT_MAX_UVC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum raw UVC packet size accepted in one `write(2)` call.
 const MAX_UVC_PACKET_BYTES: usize = 65_536;
+
+/// Synthetic Linux-style driver version reported in `VIDIOC_QUERYCAP`.
+const MOSS_V4L2_VERSION: u32 = 0x0006_0800;
 
 /// Kind of `/dev/video*` device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,15 +102,28 @@ pub struct LoopbackAttachment {
     pub summary: VideoDeviceSummary,
 }
 
+struct UvcStreamState {
+    format: V4l2FormatConfig,
+    streaming: bool,
+}
+
 struct UvcCameraDevice {
     summary: VideoDeviceSummary,
     assembler: SpinLock<UvcFrameAssembler>,
+    stream: SpinLock<UvcStreamState>,
     _probe: Option<UvcProbeCommit>,
+}
+
+struct LoopbackStreamState {
+    queue: V4l2LoopbackQueue<LOOPBACK_SLOTS>,
+    policy: OverflowPolicy,
+    streaming: bool,
 }
 
 struct LoopbackDevice {
     summary: VideoDeviceSummary,
-    queue: SpinLock<V4l2LoopbackQueue<LOOPBACK_SLOTS>>,
+    state: SpinLock<LoopbackStreamState>,
+    open_count: AtomicUsize,
 }
 
 enum VideoEntry {
@@ -118,8 +142,9 @@ impl VideoEntry {
 
 struct VideoState {
     major: Option<u64>,
-    entries: Vec<VideoEntry>,
-    devices: Vec<(u64, Arc<dyn OpenableDevice>)>,
+    next_video_index: usize,
+    entries: BTreeMap<usize, VideoEntry>,
+    devices: BTreeMap<u64, Arc<dyn OpenableDevice>>,
     node_names: Vec<String>,
 }
 
@@ -127,16 +152,22 @@ impl VideoState {
     const fn new() -> Self {
         Self {
             major: None,
-            entries: Vec::new(),
-            devices: Vec::new(),
+            next_video_index: 0,
+            entries: BTreeMap::new(),
+            devices: BTreeMap::new(),
             node_names: Vec::new(),
         }
     }
 
+    fn reserve_video_index(&mut self) -> Result<(usize, u64)> {
+        let idx = self.next_video_index;
+        let minor = u64::try_from(idx).map_err(|_| KernelError::Overflow)?;
+        self.next_video_index = idx.checked_add(1).ok_or(KernelError::Overflow)?;
+        Ok((idx, minor))
+    }
+
     fn find_device(&self, minor: u64) -> Option<Arc<dyn OpenableDevice>> {
-        self.devices
-            .iter()
-            .find_map(|(m, dev)| (*m == minor).then(|| dev.clone()))
+        self.devices.get(&minor).cloned()
     }
 }
 
@@ -167,6 +198,7 @@ struct LoopbackOpenable(Arc<LoopbackDevice>);
 
 impl OpenableDevice for LoopbackOpenable {
     fn open(&self, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        self.0.open_count.fetch_add(1, Ordering::AcqRel);
         Ok(Arc::new(OpenFile::new(
             Box::new(LoopbackFileOps {
                 dev: Arc::clone(&self.0),
@@ -176,10 +208,19 @@ impl OpenableDevice for LoopbackOpenable {
     }
 }
 
+fn map_uapi_err(err: MediaUapiError) -> KernelError {
+    match err {
+        MediaUapiError::Truncated | MediaUapiError::InvalidArgument => KernelError::InvalidValue,
+        MediaUapiError::BadState => KernelError::OpNotSupported,
+        MediaUapiError::Busy => KernelError::InUse,
+    }
+}
+
 fn render_uvc_info(dev: &UvcCameraDevice) -> String {
     let asm = dev.assembler.lock_save_irq();
+    let streaming = dev.stream.lock_save_irq().streaming;
     let mut out = format!(
-        "video={} node={} name=\"{}\" kind=uvc completed_frames={} dropped_frames={}\n",
+        "video={} node={} name=\"{}\" kind=uvc streaming={streaming} completed_frames={} dropped_frames={}\n",
         dev.summary.index,
         dev.summary.node,
         dev.summary.name,
@@ -208,7 +249,7 @@ fn render_uvc_info(dev: &UvcCameraDevice) -> String {
 }
 
 fn render_loopback_info(dev: &LoopbackDevice) -> String {
-    let st = dev.queue.lock_save_irq().stats();
+    let st = dev.state.lock_save_irq().queue.stats();
     format!(
         "video={} node={} name=\"{}\" kind=loopback free={} prod={} ready={} cons={} produced={} consumed={} dropped={} reclaimed={}\n",
         dev.summary.index,
@@ -223,6 +264,13 @@ fn render_loopback_info(dev: &LoopbackDevice) -> String {
         st.frames_dropped,
         st.reclaimed_slots
     )
+}
+
+async fn read_u32_user(src: UA) -> Result<u32> {
+    let mut raw = [0u8; 4];
+    validate_user_buf(src, raw.len()).map_err(|_| KernelError::Fault)?;
+    copy_from_user_slice(src, &mut raw).await?;
+    Ok(u32::from_le_bytes(raw))
 }
 
 struct UvcVideoFileOps {
@@ -264,6 +312,74 @@ impl FileOps for UvcVideoFileOps {
     async fn writeat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
         Err(KernelError::SeekPipe)
     }
+
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        let cmd = u32::try_from(request).map_err(|_| KernelError::NotATty)?;
+        let dst = UA::from_value(argp);
+        match cmd {
+            VIDIOC_QUERYCAP => {
+                let bus = format!("usb:video{}", self.dev.summary.index);
+                let cap = V4l2Capability::new(
+                    b"moss-uvc",
+                    self.dev.summary.name.as_bytes(),
+                    bus.as_bytes(),
+                    MOSS_V4L2_VERSION,
+                    V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_READWRITE,
+                )
+                .encode();
+                validate_user_buf(dst, cap.len()).map_err(|_| KernelError::Fault)?;
+                copy_to_user_slice(&cap, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_G_FMT => {
+                validate_user_buf(dst, V4L2_FORMAT_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FORMAT_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let buf_type = V4l2Format::decode_buf_type(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(buf_type, true, false).map_err(map_uapi_err)?;
+                let cfg = self.dev.stream.lock_save_irq().format;
+                let encoded = V4l2Format {
+                    buf_type,
+                    config: cfg,
+                    field: V4L2_FIELD_NONE,
+                }
+                .encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_S_FMT => {
+                validate_user_buf(dst, V4L2_FORMAT_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FORMAT_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let fmt = V4l2Format::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(fmt.buf_type, true, false).map_err(map_uapi_err)?;
+                {
+                    let mut stream = self.dev.stream.lock_save_irq();
+                    if stream.streaming {
+                        return Err(KernelError::InUse);
+                    }
+                    stream.format = fmt.config;
+                }
+                let encoded = fmt.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_STREAMON => {
+                let buf_type = read_u32_user(dst).await?;
+                validate_v4l2_stream_type(buf_type, true, false).map_err(map_uapi_err)?;
+                self.dev.stream.lock_save_irq().streaming = true;
+                Ok(0)
+            }
+            VIDIOC_STREAMOFF => {
+                let buf_type = read_u32_user(dst).await?;
+                validate_v4l2_stream_type(buf_type, true, false).map_err(map_uapi_err)?;
+                self.dev.stream.lock_save_irq().streaming = false;
+                self.dev.assembler.lock_save_irq().reset();
+                Ok(0)
+            }
+            _ => Err(KernelError::NotATty),
+        }
+    }
 }
 
 struct LoopbackFileOps {
@@ -289,8 +405,87 @@ impl FileOps for LoopbackFileOps {
         Err(KernelError::OpNotSupported)
     }
 
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        let cmd = u32::try_from(request).map_err(|_| KernelError::NotATty)?;
+        let dst = UA::from_value(argp);
+        match cmd {
+            VIDIOC_QUERYCAP => {
+                let bus = format!("platform:v4l2loopback-{}", self.dev.summary.index);
+                let cap = V4l2Capability::new(
+                    b"v4l2loopback",
+                    self.dev.summary.name.as_bytes(),
+                    bus.as_bytes(),
+                    MOSS_V4L2_VERSION,
+                    V4L2_CAP_VIDEO_CAPTURE
+                        | V4L2_CAP_VIDEO_OUTPUT
+                        | V4L2_CAP_STREAMING
+                        | V4L2_CAP_READWRITE,
+                )
+                .encode();
+                validate_user_buf(dst, cap.len()).map_err(|_| KernelError::Fault)?;
+                copy_to_user_slice(&cap, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_G_FMT => {
+                validate_user_buf(dst, V4L2_FORMAT_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FORMAT_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let buf_type = V4l2Format::decode_buf_type(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(buf_type, true, true).map_err(map_uapi_err)?;
+                let cfg = self.dev.state.lock_save_irq().queue.format();
+                let encoded = V4l2Format {
+                    buf_type,
+                    config: cfg,
+                    field: V4L2_FIELD_NONE,
+                }
+                .encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_S_FMT => {
+                validate_user_buf(dst, V4L2_FORMAT_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FORMAT_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let fmt = V4l2Format::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(fmt.buf_type, true, true).map_err(map_uapi_err)?;
+                {
+                    let mut st = self.dev.state.lock_save_irq();
+                    if st.streaming {
+                        return Err(KernelError::InUse);
+                    }
+                    let policy = st.policy;
+                    st.queue = V4l2LoopbackQueue::new(fmt.config, policy);
+                }
+                let encoded = fmt.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_STREAMON => {
+                let buf_type = read_u32_user(dst).await?;
+                validate_v4l2_stream_type(buf_type, true, true).map_err(map_uapi_err)?;
+                self.dev.state.lock_save_irq().streaming = true;
+                Ok(0)
+            }
+            VIDIOC_STREAMOFF => {
+                let buf_type = read_u32_user(dst).await?;
+                validate_v4l2_stream_type(buf_type, true, true).map_err(map_uapi_err)?;
+                let mut st = self.dev.state.lock_save_irq();
+                st.streaming = false;
+                let _ = st.queue.stream_off();
+                Ok(0)
+            }
+            _ => Err(KernelError::NotATty),
+        }
+    }
+
     async fn release(&mut self, _ctx: &FileCtx) -> Result<()> {
-        let _ = self.dev.queue.lock_save_irq().stream_off();
+        // Reclaim in-flight slots only when the last open descriptor closes so
+        // an auxiliary status fd cannot interrupt an active stream.
+        if self.dev.open_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut st = self.dev.state.lock_save_irq();
+            st.streaming = false;
+            let _ = st.queue.stream_off();
+        }
         Ok(())
     }
 }
@@ -310,11 +505,11 @@ pub(super) fn init_video_chardev(dm: &mut DriverManager) -> Result<()> {
     Ok(())
 }
 
-fn ensure_video_major() -> Result<u64> {
-    VIDEO_STATE
-        .lock_save_irq()
-        .major
-        .ok_or(KernelError::OpNotSupported)
+fn ensure_video_major_and_reserve() -> Result<(u64, usize, u64)> {
+    let mut state = VIDEO_STATE.lock_save_irq();
+    let major = state.major.ok_or(KernelError::OpNotSupported)?;
+    let (index, minor) = state.reserve_video_index()?;
+    Ok((major, index, minor))
 }
 
 fn parse_vs_chain(vs_desc: &[u8]) -> (usize, bool, bool, u16, u16) {
@@ -348,6 +543,19 @@ fn parse_vs_chain(vs_desc: &[u8]) -> (usize, bool, bool, u16, u16) {
     (count, has_mjpeg, has_yuy2, max_w, max_h)
 }
 
+fn default_uvc_format(supports_mjpeg: bool, width: u16, height: u16) -> V4l2FormatConfig {
+    let pix = if supports_mjpeg {
+        V4l2PixelFormat::Mjpeg
+    } else {
+        V4l2PixelFormat::Yuyv
+    };
+    let w = u32::from(width.max(640) & !1);
+    let h = u32::from(height.max(480) & !1);
+    V4l2FormatConfig::new(pix, w, h)
+        .or_else(|| V4l2FormatConfig::new(V4l2PixelFormat::Mjpeg, 640, 480))
+        .expect("640x480 MJPEG is always valid")
+}
+
 /// Attaches a UVC camera from its USB VID/PID and VideoStreaming descriptor
 /// bytes. Returns `Ok(None)` when neither a known Cyrene profile nor a valid
 /// VideoStreaming descriptor is present.
@@ -356,7 +564,6 @@ pub fn attach_uvc_camera(
     product_id: u16,
     vs_desc: &[u8],
 ) -> Result<Option<UvcCameraAttachment>> {
-    let major = ensure_video_major()?;
     let profile: Option<&'static UvcCameraProfile> = lookup_cyrene_uvc(vendor_id, product_id);
     let (vs_descriptors_parsed, desc_mjpeg, desc_yuy2, desc_w, desc_h) = parse_vs_chain(vs_desc);
 
@@ -387,9 +594,9 @@ pub fn attach_uvc_camera(
             )
         };
 
-    let index = VIDEO_STATE.lock_save_irq().entries.len();
+    // Atomically reserve `(index, minor)` under VIDEO_STATE before devfs mknod.
+    let (major, index, minor) = ensure_video_major_and_reserve()?;
     let node = format!("video{index}");
-    let minor = index as u64;
     let perms = FilePermissions::from_bits_retain(0o660);
 
     devfs().mknod(node.clone(), CharDevDescriptor { major, minor }, perms)?;
@@ -416,12 +623,18 @@ pub fn attach_uvc_camera(
     let dev = Arc::new(UvcCameraDevice {
         summary: summary.clone(),
         assembler: SpinLock::new(UvcFrameAssembler::new(DEFAULT_MAX_UVC_FRAME_BYTES)),
+        stream: SpinLock::new(UvcStreamState {
+            format: default_uvc_format(supports_mjpeg, max_width, max_height),
+            streaming: false,
+        }),
         _probe: None,
     });
 
     let mut state = VIDEO_STATE.lock_save_irq();
-    state.entries.push(VideoEntry::Uvc(Arc::clone(&dev)));
-    state.devices.push((minor, Arc::new(UvcOpenable(dev))));
+    state
+        .entries
+        .insert(index, VideoEntry::Uvc(Arc::clone(&dev)));
+    state.devices.insert(minor, Arc::new(UvcOpenable(dev)));
     state.node_names.push(node);
 
     info!(
@@ -440,7 +653,7 @@ pub fn attach_uvc_camera(
 pub fn ingest_uvc_packet(video_index: usize, packet: &[u8]) -> Result<AssemblyEvent> {
     let dev = {
         let state = VIDEO_STATE.lock_save_irq();
-        match state.entries.get(video_index) {
+        match state.entries.get(&video_index) {
             Some(VideoEntry::Uvc(dev)) => Arc::clone(dev),
             _ => return Err(KernelError::InvalidValue),
         }
@@ -461,14 +674,20 @@ fn map_loopback_err(err: LoopbackError) -> KernelError {
 }
 
 /// Creates a virtual `v4l2loopback` device node under `/dev/video{n}`.
+///
+/// Pre-validates `format` against canonical pixel layout rules before
+/// reserving an index or creating any `/dev/video*` node.
 pub fn create_loopback_device(
     format: V4l2FormatConfig,
     policy: OverflowPolicy,
 ) -> Result<LoopbackAttachment> {
-    let major = ensure_video_major()?;
-    let index = VIDEO_STATE.lock_save_irq().entries.len();
+    if !validate_v4l2_format_config(format) {
+        return Err(KernelError::InvalidValue);
+    }
+
+    // Atomically reserve `(index, minor)` under VIDEO_STATE before devfs mknod.
+    let (major, index, minor) = ensure_video_major_and_reserve()?;
     let node = format!("video{index}");
-    let minor = index as u64;
     let perms = FilePermissions::from_bits_retain(0o660);
 
     devfs().mknod(node.clone(), CharDevDescriptor { major, minor }, perms)?;
@@ -486,12 +705,19 @@ pub fn create_loopback_device(
 
     let dev = Arc::new(LoopbackDevice {
         summary: summary.clone(),
-        queue: SpinLock::new(V4l2LoopbackQueue::new(format, policy)),
+        state: SpinLock::new(LoopbackStreamState {
+            queue: V4l2LoopbackQueue::new(format, policy),
+            policy,
+            streaming: false,
+        }),
+        open_count: AtomicUsize::new(0),
     });
 
     let mut state = VIDEO_STATE.lock_save_irq();
-    state.entries.push(VideoEntry::Loopback(Arc::clone(&dev)));
-    state.devices.push((minor, Arc::new(LoopbackOpenable(dev))));
+    state
+        .entries
+        .insert(index, VideoEntry::Loopback(Arc::clone(&dev)));
+    state.devices.insert(minor, Arc::new(LoopbackOpenable(dev)));
     state.node_names.push(node);
 
     info!(
@@ -504,7 +730,7 @@ pub fn create_loopback_device(
 
 fn get_loopback(video_index: usize) -> Result<Arc<LoopbackDevice>> {
     let state = VIDEO_STATE.lock_save_irq();
-    match state.entries.get(video_index) {
+    match state.entries.get(&video_index) {
         Some(VideoEntry::Loopback(dev)) => Ok(Arc::clone(dev)),
         _ => Err(KernelError::InvalidValue),
     }
@@ -513,8 +739,9 @@ fn get_loopback(video_index: usize) -> Result<Arc<LoopbackDevice>> {
 /// Acquires a producer slot on a `v4l2loopback` device.
 pub fn loopback_acquire_producer(video_index: usize) -> Result<usize> {
     get_loopback(video_index)?
-        .queue
+        .state
         .lock_save_irq()
+        .queue
         .acquire_producer_slot()
         .map_err(map_loopback_err)
 }
@@ -528,8 +755,9 @@ pub fn loopback_commit_producer(
     keyframe: bool,
 ) -> Result<u64> {
     get_loopback(video_index)?
-        .queue
+        .state
         .lock_save_irq()
+        .queue
         .commit_producer_slot(slot, bytes_used, timestamp_ns, keyframe)
         .map_err(map_loopback_err)
 }
@@ -537,8 +765,9 @@ pub fn loopback_commit_producer(
 /// Dequeues the oldest ready frame slot for a `v4l2loopback` consumer.
 pub fn loopback_dequeue_consumer(video_index: usize) -> Result<(usize, V4l2FrameMeta)> {
     get_loopback(video_index)?
-        .queue
+        .state
         .lock_save_irq()
+        .queue
         .dequeue_consumer_slot()
         .map_err(map_loopback_err)
 }
@@ -546,23 +775,28 @@ pub fn loopback_dequeue_consumer(video_index: usize) -> Result<(usize, V4l2Frame
 /// Releases a consumer-owned slot back to `Free`.
 pub fn loopback_release_consumer(video_index: usize, slot: usize) -> Result<()> {
     get_loopback(video_index)?
-        .queue
+        .state
         .lock_save_irq()
+        .queue
         .release_consumer_slot(slot)
         .map_err(map_loopback_err)
 }
 
 /// Reclaims all in-flight slots on a `v4l2loopback` device (`VIDIOC_STREAMOFF`).
 pub fn loopback_stream_off(video_index: usize) -> Result<usize> {
-    Ok(get_loopback(video_index)?
-        .queue
-        .lock_save_irq()
-        .stream_off())
+    let dev = get_loopback(video_index)?;
+    let mut st = dev.state.lock_save_irq();
+    st.streaming = false;
+    Ok(st.queue.stream_off())
 }
 
 /// Returns current queue statistics for a `v4l2loopback` device.
 pub fn loopback_stats(video_index: usize) -> Result<LoopbackStats> {
-    Ok(get_loopback(video_index)?.queue.lock_save_irq().stats())
+    Ok(get_loopback(video_index)?
+        .state
+        .lock_save_irq()
+        .queue
+        .stats())
 }
 
 /// Returns snapshots of all registered `/dev/video*` devices.
@@ -570,7 +804,7 @@ pub fn attached_video_devices() -> Vec<VideoDeviceSummary> {
     VIDEO_STATE
         .lock_save_irq()
         .entries
-        .iter()
+        .values()
         .map(VideoEntry::summary)
         .collect()
 }
@@ -580,7 +814,7 @@ pub fn uvc_camera_count() -> usize {
     VIDEO_STATE
         .lock_save_irq()
         .entries
-        .iter()
+        .values()
         .filter(|e| matches!(e, VideoEntry::Uvc(_)))
         .count()
 }
@@ -590,7 +824,7 @@ pub fn loopback_device_count() -> usize {
     VIDEO_STATE
         .lock_save_irq()
         .entries
-        .iter()
+        .values()
         .filter(|e| matches!(e, VideoEntry::Loopback(_)))
         .count()
 }

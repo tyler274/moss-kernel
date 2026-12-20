@@ -18,6 +18,8 @@
 //!   camera profile (`328f:00e2`).
 //! - [`loopback`]: Virtual `v4l2loopback` frame-queue ring model with explicit
 //!   slot conservation and zero-leak `stream_off` reclamation.
+//! - [`uapi`]: Pure-safe Linux ALSA PCM and V4L2 binary ioctl wire codecs and
+//!   substream lifecycle state machine.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -27,6 +29,7 @@ pub mod hda;
 pub mod iso_ring;
 pub mod loopback;
 pub mod uac;
+pub mod uapi;
 pub mod uvc;
 
 #[cfg(kani)]
@@ -55,6 +58,22 @@ pub use uac::{
     encode_uac2_volume, lookup_cyrene_usb_audio, nominal_feedback_q16_16, parse_next_descriptor,
     parse_uac2_sample_rate_ranges, parse_uac2_volume_ranges, profile_supports_rate,
     step_feedback_frames, validate_sample_rate,
+};
+pub use uapi::{
+    AlsaPcmCaps, AlsaPcmHwParams, AlsaPcmInfo, AlsaPcmState, AlsaPcmStateMachine, AlsaPcmStatus,
+    AlsaPcmSwParams, MediaUapiError, SND_PCM_HW_PARAMS_SIZE, SND_PCM_INFO_SIZE,
+    SND_PCM_STATUS_SIZE, SND_PCM_SW_PARAMS_SIZE, SNDRV_PCM_FORMAT_S16_LE, SNDRV_PCM_FORMAT_S24_LE,
+    SNDRV_PCM_FORMAT_S32_LE, SNDRV_PCM_IOCTL_DELAY, SNDRV_PCM_IOCTL_DRAIN, SNDRV_PCM_IOCTL_DROP,
+    SNDRV_PCM_IOCTL_HW_FREE, SNDRV_PCM_IOCTL_HW_PARAMS, SNDRV_PCM_IOCTL_HW_REFINE,
+    SNDRV_PCM_IOCTL_HWSYNC, SNDRV_PCM_IOCTL_INFO, SNDRV_PCM_IOCTL_PAUSE, SNDRV_PCM_IOCTL_PREPARE,
+    SNDRV_PCM_IOCTL_PVERSION, SNDRV_PCM_IOCTL_RESET, SNDRV_PCM_IOCTL_START, SNDRV_PCM_IOCTL_STATUS,
+    SNDRV_PCM_IOCTL_SW_PARAMS, SNDRV_PCM_STREAM_CAPTURE, SNDRV_PCM_STREAM_PLAYBACK,
+    SNDRV_PCM_VERSION, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUF_TYPE_VIDEO_OUTPUT,
+    V4L2_CAP_DEVICE_CAPS, V4L2_CAP_READWRITE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
+    V4L2_CAP_VIDEO_OUTPUT, V4L2_CAPABILITY_SIZE, V4L2_FIELD_NONE, V4L2_FORMAT_SIZE, V4l2Capability,
+    V4l2Format, VIDIOC_G_FMT, VIDIOC_QUERYCAP, VIDIOC_S_FMT, VIDIOC_STREAMOFF, VIDIOC_STREAMON,
+    copy_cstr_padded, pixel_format_from_fourcc_le, pixel_format_to_fourcc_le,
+    validate_v4l2_format_config, validate_v4l2_stream_type,
 };
 pub use uvc::{
     AssemblyEvent, CYRENE_UVC_CAMERAS, EMEET_C960_VIDEO_ID, UvcCameraProfile, UvcError,
