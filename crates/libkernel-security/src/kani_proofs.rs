@@ -6,6 +6,10 @@ use crate::bpf_cap::{
 };
 use crate::capsicum::CapMode;
 use crate::mitigations::{CpuMitigationCaps, KptrRestrict, MitigationPolicy, scrub_kptr};
+use crate::pinsyscalls::{
+    MAP_STACK, MapStackPolicy, PAGE_SIZE, PinDecision, PinError, PinSyscallsTable, RipRange,
+    SIGABRT, SIGSEGV, StackDecision, StackKind, StackVma,
+};
 use crate::ptrace::{CredSnapshot, DumpableState, PtraceMode, can_ptrace_or_vm_access};
 use crate::seccomp::{
     AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, SeccompData, SockFilter, X32_SYSCALL_BIT, action_rank,
@@ -523,5 +527,213 @@ fn kani_binfmt_recursion_never_exceeds_max_depth() {
         assert!(dispatch.next_depth <= policy.max_depth());
         assert_eq!(dispatch.target, target);
         assert_ne!(allowed_mask & target.policy_bit(), 0);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_pinsyscalls_seal_is_monotonic_and_immutable() {
+    let mut table = PinSyscallsTable::<2>::empty();
+    let nr0: u32 = kani::any();
+    let start0: u64 = kani::any();
+    let len0: u64 = kani::any();
+    let enable_first: bool = kani::any();
+
+    let added_range = RipRange::new(start0, len0);
+    if let Ok(r) = added_range {
+        let _ = table.add_rip_range(nr0, r);
+    }
+    if enable_first {
+        let _ = table.enable();
+    }
+
+    table.seal();
+    assert!(table.is_sealed());
+    table.seal();
+    assert!(table.is_sealed());
+
+    let snapshot = table.clone();
+    let q_nr: u32 = kani::any();
+    let q_rip: u64 = kani::any();
+    let q_len: u64 = kani::any();
+
+    assert_eq!(table.add_pin(q_nr, q_rip), Err(PinError::Sealed));
+    assert_eq!(table.add_range(q_nr, q_rip, q_len), Err(PinError::Sealed));
+    if let Ok(r) = RipRange::new(q_rip, q_len) {
+        assert_eq!(table.add_rip_range(q_nr, r), Err(PinError::Sealed));
+        assert_eq!(table.remove_pin(q_nr, r), Err(PinError::Sealed));
+    }
+    assert_eq!(table.remove_syscall(q_nr), Err(PinError::Sealed));
+    assert_eq!(table.clear(), Err(PinError::Sealed));
+    assert_eq!(table.enable(), Err(PinError::Sealed));
+    assert_eq!(table.disable(), Err(PinError::Sealed));
+    assert_eq!(table, snapshot);
+    assert!(table.is_sealed());
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_pinsyscalls_allow_implies_exact_pinned_match_when_enabled() {
+    let mut table = PinSyscallsTable::<2>::empty();
+    let nr0: u32 = kani::any();
+    let s0: u64 = kani::any();
+    let l0: u64 = kani::any();
+    let r0 = RipRange::new(s0, l0).ok();
+    if let Some(r) = r0 {
+        let _ = table.add_rip_range(nr0, r);
+    }
+    let nr1: u32 = kani::any();
+    let s1: u64 = kani::any();
+    let l1: u64 = kani::any();
+    let r1 = RipRange::new(s1, l1).ok();
+    if let Some(r) = r1 {
+        let _ = table.add_rip_range(nr1, r);
+    }
+    let _ = table.enable();
+    table.seal();
+
+    let query_nr: u32 = kani::any();
+    let query_rip: u64 = kani::any();
+    let decision = table.check_syscall(query_nr, query_rip);
+
+    let m0 = matches!(r0, Some(r) if nr0 == query_nr && r.contains(query_rip));
+    let m1 = matches!(r1, Some(r) if nr1 == query_nr && r.contains(query_rip));
+    let canonical = crate::uaccess::is_canonical_user_va(query_rip);
+    let expected_allow = canonical && (m0 || m1);
+
+    if expected_allow {
+        assert_eq!(decision, PinDecision::Allow);
+        assert_eq!(decision.signal(), None);
+    } else {
+        assert_eq!(decision, PinDecision::DenySigAbrt);
+        assert_eq!(decision.signal(), Some(SIGABRT));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_map_stack_guard_page_excluded_and_non_overlapping() {
+    let base: u64 = kani::any();
+    let len: u64 = kani::any();
+    let guard_pages: u64 = kani::any();
+    let flags: u64 = kani::any();
+    let probe_rsp: u64 = kani::any();
+
+    if let Ok(vma) = StackVma::new_with_flags(base, len, guard_pages, StackKind::ThreadStack, flags)
+    {
+        assert_ne!(flags & MAP_STACK, 0);
+        assert!(vma.is_map_stack());
+        assert!(vma.base() > 0);
+        assert!(vma.end() <= USER_VA_MAX);
+        assert!(vma.base() % PAGE_SIZE == 0);
+        assert!(vma.end() % PAGE_SIZE == 0);
+        assert!(vma.usable_start() >= vma.base());
+        assert!(vma.usable_start() < vma.end());
+        assert_eq!(
+            guard_pages.checked_mul(PAGE_SIZE),
+            Some(vma.usable_start() - vma.base())
+        );
+
+        // Guard region is strictly excluded from usable stack checks.
+        if probe_rsp >= vma.base() && probe_rsp < vma.usable_start() {
+            assert!(!vma.contains_usable_rsp(probe_rsp));
+        }
+
+        // Overlap check rejects any second VMA colliding even on guard pages.
+        let mut policy = MapStackPolicy::<2>::empty();
+        assert!(policy.register_vma(vma).is_ok());
+        policy.enable_enforcement();
+        assert!(policy.is_enforced());
+
+        if probe_rsp >= vma.base() && probe_rsp < vma.usable_start() {
+            assert_eq!(
+                policy.check_syscall_rsp(probe_rsp),
+                StackDecision::DenySigSegv
+            );
+            assert_eq!(policy.check_syscall_rsp(probe_rsp).signal(), Some(SIGSEGV));
+        }
+
+        if let Ok(other) = StackVma::new(
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            StackKind::ThreadStack,
+        ) {
+            let res = policy.register_vma(other);
+            if res.is_ok() {
+                assert!(!vma.overlaps(other));
+            } else {
+                assert!(vma.overlaps(other));
+            }
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_map_stack_signal_frame_overflow_free_containment() {
+    let mut policy = MapStackPolicy::<1>::empty();
+    let thread = StackVma::new(
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        StackKind::ThreadStack,
+    )
+    .ok();
+    if let Some(v) = thread {
+        let _ = policy.register_vma(v);
+    }
+    let alt = StackVma::new(
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        StackKind::SigAltStack,
+    )
+    .ok();
+    let installed_alt = if let Some(a) = alt
+        && policy.set_sigaltstack(a).is_ok()
+    {
+        Some(a)
+    } else {
+        None
+    };
+
+    policy.enable_enforcement();
+    assert!(policy.is_enforced());
+
+    let rsp: u64 = kani::any();
+    let frame_size: u64 = kani::any();
+    let down = policy.check_signal_frame(rsp, frame_size);
+    if down == StackDecision::Allow {
+        assert!(frame_size > 0);
+        assert!(rsp <= USER_VA_MAX);
+        let start = rsp.checked_sub(frame_size);
+        assert!(start.is_some());
+        if let Some(s) = start {
+            assert!(crate::uaccess::is_canonical_user_va(s));
+            let in_thread = matches!(thread, Some(v) if v.contains_usable_span(s, rsp));
+            let in_alt = matches!(installed_alt, Some(a) if a.contains_usable_span(s, rsp));
+            assert!(in_thread || in_alt);
+        }
+    } else {
+        assert_eq!(down.signal(), Some(SIGSEGV));
+    }
+
+    let span_start: u64 = kani::any();
+    let span_len: u64 = kani::any();
+    let up = policy.check_signal_frame_span(span_start, span_len);
+    if up == StackDecision::Allow {
+        assert!(span_len > 0);
+        assert!(crate::uaccess::is_canonical_user_va(span_start));
+        let end = span_start.checked_add(span_len);
+        assert!(end.is_some());
+        if let Some(e) = end {
+            assert!(e <= USER_VA_MAX);
+            let in_thread = matches!(thread, Some(v) if v.contains_usable_span(span_start, e));
+            let in_alt = matches!(installed_alt, Some(a) if a.contains_usable_span(span_start, e));
+            assert!(in_thread || in_alt);
+        }
+    } else {
+        assert_eq!(up.signal(), Some(SIGSEGV));
     }
 }

@@ -3,6 +3,7 @@
 //! - [`bpf_cap`]: signed BPF bytecode policy, `BPF_TOKEN` delegation & BPF rights.
 //! - [`capsicum`]: per-descriptor rights and one-way capability mode.
 //! - [`uaccess`]: fail-closed canonical userspace slice & `iovec` validation.
+//! - [`pinsyscalls`]: OpenBSD-style syscall-origin pinning & `MAP_STACK` pivot policy.
 //! - [`ptrace`]: Linux `ptrace_may_access` & `INTEGRITY` partition confinement.
 //! - [`mitigations`]: `kptr_restrict` scrubbing & x86_64/Zen 5 CPU mitigations.
 //! - [`seccomp`]: cBPF `seccomp` filter validator, bounded interpreter & ABI guard.
@@ -19,6 +20,7 @@ pub mod capsicum;
 pub mod io_uring_cbpf;
 pub mod landlock;
 pub mod mitigations;
+pub mod pinsyscalls;
 pub mod ptrace;
 pub mod seccomp;
 pub mod sud;
@@ -30,6 +32,12 @@ mod kani_proofs;
 
 #[cfg(all(test, not(miri)))]
 mod proptest_tests;
+
+pub use pinsyscalls::{
+    MAP_STACK, MAX_PIN_ENTRIES, MAX_STACK_VMAS, MapStackPolicy, PAGE_SIZE, PinDecision, PinEntry,
+    PinError, PinMode, PinSyscallsTable, RipRange, SIGABRT, SIGSEGV, StackDecision, StackError,
+    StackKind, StackVma,
+};
 
 /// Unified POSIX-mapped error codes returned by security policy checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
