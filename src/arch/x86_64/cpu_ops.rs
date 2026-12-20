@@ -1,5 +1,7 @@
 //! Low-level x86_64 CPU interrupt, MSR, CPUID, TSC, and I/O port primitives.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
@@ -14,7 +16,9 @@ use libkernel::{
         CpuidRaw, MAX_XSAVE_SIZE, XCR0_SSE, XCR0_X87, XsaveMode,
     },
 };
+use moss_ostd::typed_io::{Msr, MsrBackend, Ro, Wo};
 
+use crate::arch::x86_64::typed_io::X86Msr;
 use crate::sync::OnceLock;
 
 /// RFLAGS bit 8: Trap Flag (TF).
@@ -62,13 +66,16 @@ pub const EFER_SCE: u64 = 1 << 0;
 #[inline]
 pub fn local_irq_save() -> u64 {
     let flags: u64;
+    // SAFETY: Ring-0 kernel context; `pushfq`/`pop` saves `RFLAGS` on the
+    // stack and `cli` clears `RFLAGS.IF`. `preserves_flags` is intentionally
+    // omitted because `cli` modifies `IF`.
     unsafe {
         asm!(
             "pushfq",
             "pop {0}",
             "cli",
             out(reg) flags,
-            options(nomem, preserves_flags),
+            options(nomem),
         );
     }
     flags
@@ -85,22 +92,28 @@ pub fn local_irq_restore(flags: u64) {
 /// Disables maskable interrupts (`cli`).
 #[inline]
 pub fn disable_interrupts() {
+    // SAFETY: Ring-0 kernel context; `preserves_flags` is omitted because
+    // `cli` clears `RFLAGS.IF`.
     unsafe {
-        asm!("cli", options(nomem, nostack, preserves_flags));
+        asm!("cli", options(nomem, nostack));
     }
 }
 
 /// Enables maskable interrupts (`sti`).
 #[inline]
 pub fn enable_interrupts() {
+    // SAFETY: Ring-0 kernel context; `preserves_flags` is omitted because
+    // `sti` sets `RFLAGS.IF`.
     unsafe {
-        asm!("sti", options(nomem, nostack, preserves_flags));
+        asm!("sti", options(nomem, nostack));
     }
 }
 
 /// Halts the CPU until the next interrupt (`hlt`).
 #[inline]
 pub fn halt_once() {
+    // SAFETY: Ring-0 kernel context; `hlt` suspends execution until the next
+    // enabled interrupt or reset without touching memory, stack, or flags.
     unsafe {
         asm!("hlt", options(nomem, nostack, preserves_flags));
     }
@@ -128,8 +141,9 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
     let ebx: u32;
     let ecx: u32;
     let edx: u32;
+    // SAFETY: `CPUID` is architecturally guaranteed on x86_64. `RBX` is saved
+    // and restored because LLVM may reserve it; `ebx_out` cannot alias `RBX`.
     unsafe {
-        // Save/restore RBX because LLVM reserves RBX in some codegen modes.
         asm!(
             "push rbx",
             "cpuid",
@@ -169,6 +183,8 @@ pub fn rdrand64() -> Option<u64> {
     for _ in 0..10 {
         let val: u64;
         let ok: u8;
+        // SAFETY: `CPUID.01H:ECX[30]` (`RDRAND`) was checked above; `preserves_flags`
+        // is omitted because `RDRAND` updates status flags (`CF`).
         unsafe {
             asm!(
                 "rdrand {val}",
@@ -195,6 +211,8 @@ pub fn rdseed64() -> Option<u64> {
     for _ in 0..32 {
         let val: u64;
         let ok: u8;
+        // SAFETY: `CpuFeatureFlags::RDSEED` was checked above; `preserves_flags`
+        // is omitted because `RDSEED` updates status flags (`CF`).
         unsafe {
             asm!(
                 "rdseed {val}",
@@ -220,6 +238,7 @@ pub fn rdseed64() -> Option<u64> {
 pub unsafe fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: Caller guarantees `msr` is a valid readable MSR on this CPU.
     unsafe {
         asm!(
             "rdmsr",
@@ -240,6 +259,7 @@ pub unsafe fn rdmsr(msr: u32) -> u64 {
 pub unsafe fn wrmsr(msr: u32, value: u64) {
     let lo = value as u32;
     let hi = (value >> 32) as u32;
+    // SAFETY: Caller guarantees `msr` is writable and `value` preserves CPU invariants.
     unsafe {
         asm!(
             "wrmsr",
@@ -256,6 +276,7 @@ pub unsafe fn wrmsr(msr: u32, value: u64) {
 pub fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `LFENCE` and `RDTSC` are architectural on all x86_64 CPUs.
     unsafe {
         asm!(
             "lfence",
@@ -276,6 +297,7 @@ pub fn rdtscp() -> (u64, u32) {
         let lo: u32;
         let hi: u32;
         let aux: u32;
+        // SAFETY: `CpuFeatureFlags::RDTSCP` was checked above.
         unsafe {
             asm!(
                 "rdtscp",
@@ -297,6 +319,7 @@ pub fn rdtscp() -> (u64, u32) {
 pub fn rdpid() -> u32 {
     if cpu_features().flags.contains(CpuFeatureFlags::RDPID) {
         let pid: u64;
+        // SAFETY: `CpuFeatureFlags::RDPID` was checked above.
         unsafe {
             asm!(
                 "rdpid {0}",
@@ -318,6 +341,7 @@ pub fn rdpid() -> u32 {
 pub unsafe fn xgetbv(idx: u32) -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: Caller guarantees `CR4.OSXSAVE` is enabled on this CPU.
     unsafe {
         asm!(
             "xgetbv",
@@ -339,6 +363,7 @@ pub unsafe fn xgetbv(idx: u32) -> u64 {
 pub unsafe fn xsetbv(idx: u32, value: u64) {
     let lo = value as u32;
     let hi = (value >> 32) as u32;
+    // SAFETY: Caller guarantees `CR4.OSXSAVE` is set and `value` is valid for `idx`.
     unsafe {
         asm!(
             "xsetbv",
@@ -356,6 +381,7 @@ pub unsafe fn xsetbv(idx: u32, value: u64) {
 /// Writing to hardware I/O ports can reconfigure or reset system devices.
 #[inline]
 pub unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: Caller guarantees Ring-0 access to `port` is valid.
     unsafe {
         asm!(
             "out dx, al",
@@ -366,18 +392,42 @@ pub unsafe fn outb(port: u16, value: u8) {
     }
 }
 
+/// Orders prior weakly ordered stores (`CLZERO`, `MOVDIR64B`) before later ones.
+#[inline]
+fn sfence() {
+    // SAFETY: `SFENCE` is architecturally guaranteed on all x86_64 CPUs.
+    unsafe {
+        asm!("sfence", options(nostack, preserves_flags));
+    }
+}
+
+/// Returns an `X86Msr` capability token for Ring-0 MSR operations gated by this
+/// module.
+///
+/// # Safety
+/// Caller must run in Ring 0 and access only valid, architecturally supported
+/// MSR addresses with invariant-preserving values.
+#[inline]
+const unsafe fn msr_backend() -> X86Msr {
+    // SAFETY: Caller upholds all `X86Msr::new()` preconditions.
+    unsafe { X86Msr::new() }
+}
+
 /// Reads the user TLS `FS` base, with `RDFSBASE` once `CR4.FSGSBASE` is set
 /// and the `IA32_FS_BASE` MSR otherwise.
 #[inline]
 pub fn read_fs_base() -> u64 {
     if (active_cr4_features() & CR4_FSGSBASE) != 0 {
         let val: u64;
+        // SAFETY: `CR4.FSGSBASE` is active in `ACTIVE_CR4_FEATURES`.
         unsafe {
             asm!("rdfsbase {}", out(reg) val, options(nomem, nostack, preserves_flags));
         }
         val
     } else {
-        unsafe { rdmsr(IA32_FS_BASE) }
+        // SAFETY: Ring-0 kernel context; `IA32_FS_BASE` is architectural on x86_64.
+        let msr = unsafe { msr_backend() };
+        Msr::<IA32_FS_BASE, Ro>::new().read(&msr).unwrap_or(0)
     }
 }
 
@@ -386,11 +436,15 @@ pub fn read_fs_base() -> u64 {
 #[inline]
 pub fn write_fs_base(val: u64) {
     if (active_cr4_features() & CR4_FSGSBASE) != 0 {
+        // SAFETY: `CR4.FSGSBASE` is active and caller supplies a canonical `val`.
         unsafe {
             asm!("wrfsbase {}", in(reg) val, options(nomem, nostack, preserves_flags));
         }
     } else {
-        unsafe { wrmsr(IA32_FS_BASE, val) }
+        // SAFETY: Ring-0 kernel context; `IA32_FS_BASE` is architectural and
+        // caller supplies a canonical `val`.
+        let msr = unsafe { msr_backend() };
+        let _ = Msr::<IA32_FS_BASE, Wo>::new().write(&msr, val);
     }
 }
 
@@ -428,7 +482,7 @@ pub fn zero_lines(buf: &mut [u8]) {
             asm!("clzero", in("rax") line.as_mut_ptr(), options(nostack, preserves_flags));
         }
     }
-    unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+    sfence();
 }
 
 /// `INVPCID` type 3: invalidates all non-global translations for every PCID.
@@ -460,6 +514,8 @@ pub fn invpcid_all_non_global() -> bool {
 /// 8-byte write.
 #[inline]
 pub unsafe fn movdiri64(dst: *mut u64, val: u64) {
+    // SAFETY: Caller guarantees `MOVDIRI` is supported and `dst` is valid for
+    // an aligned 8-byte write.
     unsafe {
         asm!("movdiri [{dst}], {val}", dst = in(reg) dst, val = in(reg) val, options(nostack, preserves_flags));
     }
@@ -473,6 +529,8 @@ pub unsafe fn movdiri64(dst: *mut u64, val: u64) {
 /// for a 64-byte write.
 #[inline]
 pub unsafe fn movdir64b(dst: *mut [u8; 64], src: &[u8; 64]) {
+    // SAFETY: Caller guarantees `MOVDIR64B` is supported and `dst` is 64-byte
+    // aligned and valid for a 64-byte write (`src` has 1-byte alignment req).
     unsafe {
         asm!("movdir64b {dst}, [{src}]", dst = in(reg) dst, src = in(reg) src.as_ptr(), options(nostack, preserves_flags));
     }
@@ -506,11 +564,15 @@ pub fn self_test_cpu_features() {
     };
     let movdiri = if f.flags.contains(CpuFeatureFlags::MOVDIRI) {
         let mut word = 0u64;
-        unsafe { movdiri64(&raw mut word, 0x5A5A_1234_DEAD_BEEF) };
-        if unsafe { core::ptr::read_volatile(&raw const word) } == 0x5A5A_1234_DEAD_BEEF {
-            "ok"
-        } else {
-            "FAIL"
+        // SAFETY: `MOVDIRI` feature bit is set and `&raw mut word` is a valid,
+        // naturally aligned stack `u64`.
+        unsafe {
+            movdiri64(&raw mut word, 0x5A5A_1234_DEAD_BEEF);
+            if core::ptr::read_volatile(&raw const word) == 0x5A5A_1234_DEAD_BEEF {
+                "ok"
+            } else {
+                "FAIL"
+            }
         }
     } else {
         "off"
@@ -518,8 +580,10 @@ pub fn self_test_cpu_features() {
     let movdir64b = if f.flags.contains(CpuFeatureFlags::MOVDIR64B) {
         let src = core::array::from_fn::<u8, 64, _>(|i| i as u8);
         let mut dst = Line([0; 64]);
+        // SAFETY: `MOVDIR64B` feature bit is set and `dst` is `#[repr(C, align(64))]`.
         unsafe { movdir64b(&raw mut dst.0, &src) };
-        unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+        sfence();
+        // SAFETY: `dst` is a valid, initialized local `Line([u8; 64])`.
         if unsafe { core::ptr::read_volatile(&raw const dst.0) } == src {
             "ok"
         } else {
@@ -738,6 +802,9 @@ pub fn enable_cpu_features(cpu_id: usize) {
         derive_zen5_xcr0(hw_desired, 0)
     };
 
+    // SAFETY: Ring-0 CPU bring-up; enables x87/SSE/CPUID-gated `CR4` bits
+    // (`SMAP` only after `clac`, `PCIDE` only after verifying `CR3[11:0] == 0`),
+    // programs `XCR0` once `CR4.OSXSAVE` is set, and initializes x87/MXCSR.
     unsafe {
         let mut cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
@@ -768,16 +835,6 @@ pub fn enable_cpu_features(cpu_id: usize) {
 
         if desired_xcr0 != 0 {
             xsetbv(0, desired_xcr0);
-            if features.flags.contains(CpuFeatureFlags::XSAVES) {
-                // Supervisor XSAVE components unused; keep IA32_XSS = 0.
-                wrmsr(IA32_XSS, 0);
-            }
-        }
-
-        if features.flags.contains(CpuFeatureFlags::RDTSCP)
-            || features.flags.contains(CpuFeatureFlags::RDPID)
-        {
-            wrmsr(IA32_TSC_AUX, cpu_id as u64);
         }
 
         asm!(
@@ -788,15 +845,26 @@ pub fn enable_cpu_features(cpu_id: usize) {
         );
     }
 
+    // SAFETY: Ring-0 CPU bring-up; each MSR write below is strictly gated on
+    // the corresponding CPUID feature check (`XSAVES`, `RDTSCP`/`RDPID`, `PAT`).
+    let msr = unsafe { msr_backend() };
+    if desired_xcr0 != 0 && features.flags.contains(CpuFeatureFlags::XSAVES) {
+        // Supervisor XSAVE components unused; keep IA32_XSS = 0.
+        let _ = Msr::<IA32_XSS, Wo>::new().write(&msr, 0);
+    }
+    if features.flags.contains(CpuFeatureFlags::RDTSCP)
+        || features.flags.contains(CpuFeatureFlags::RDPID)
+    {
+        let _ = Msr::<IA32_TSC_AUX, Wo>::new().write(&msr, cpu_id as u64);
+    }
+
     // Program IA32_PAT on every CPU so PAT index 4 maps Write-Combining (WC)
     // matching `libkernel::arch::x86_64::memory::pg_descriptors::MemoryType::WC`.
     if (cpuid(1, 0).edx & (1 << 16)) != 0 {
-        unsafe {
-            wrmsr(
-                IA32_PAT,
-                libkernel::arch::x86_64::memory::pg_descriptors::IA32_PAT_DEFAULT_WITH_WC,
-            );
-        }
+        let _ = Msr::<IA32_PAT, Wo>::new().write(
+            &msr,
+            libkernel::arch::x86_64::memory::pg_descriptors::IA32_PAT_DEFAULT_WITH_WC,
+        );
     }
 
     if cpu_id == 0 {
@@ -818,6 +886,7 @@ pub fn enable_cpu_features(cpu_id: usize) {
         );
 
         let live_xcr0 = if desired_xcr0 != 0 {
+            // SAFETY: `CR4.OSXSAVE` was set above whenever `desired_xcr0 != 0`.
             unsafe { xgetbv(0) }
         } else {
             0
@@ -864,7 +933,8 @@ pub fn apply_task_qos(clos_id: u16, rmid: u16) {
         LAST_PQR_ASSOC[cpu_id].store(msr_val, Ordering::Relaxed);
         // SAFETY: `encode_pqr_assoc` returned `Some` only when `PQE` + (`CAT_L3`|`MBA`)
         // are set in `CPUID` and `clos_id` is clamped to `[0, cos_max]`.
-        unsafe { wrmsr(IA32_PQR_ASSOC, msr_val) };
+        let msr = unsafe { msr_backend() };
+        let _ = Msr::<IA32_PQR_ASSOC, Wo>::new().write(&msr, msr_val);
     }
 }
 
@@ -877,18 +947,21 @@ pub fn program_qos_policy(
     mba_delay_pct: Option<u16>,
 ) {
     let features = cpu_features();
+    // SAFETY: Ring-0 context; each MSR write below is gated on `CPUID` feature
+    // flags and bounded to `[0, cos_max]`.
+    let msr = unsafe { msr_backend() };
     if let Some(cbm) = cat_l3_cbm
         && features.flags.contains(CpuFeatureFlags::CAT_L3)
         && clos_id <= features.cat_l3_cos_max
     {
-        unsafe { wrmsr(IA32_L3_MASK_0 + (clos_id as u32), cbm as u64) };
+        let _ = msr.write_msr(IA32_L3_MASK_0 + (clos_id as u32), cbm as u64);
     }
     if let Some(delay) = mba_delay_pct
         && let Some(mba_base) = features.mba_msr_base()
         && clos_id <= features.mba_cos_max
     {
         let clamped = delay.min(features.mba_max_delay_pct);
-        unsafe { wrmsr(mba_base + (clos_id as u32), clamped as u64) };
+        let _ = msr.write_msr(mba_base + (clos_id as u32), clamped as u64);
     }
     apply_task_qos(clos_id, rmid);
 }
@@ -962,6 +1035,8 @@ pub unsafe fn save_fpu(buf: *mut u8) {
     debug_assert!(buf.addr().is_multiple_of(64));
     let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
     if mode == XSAVE_MODE_FXSAVE {
+        // SAFETY: Caller guarantees `buf` is valid, 64-byte aligned, and at
+        // least `MAX_XSAVE_SIZE` bytes.
         unsafe {
             asm!("fxsave64 [{}]", in(reg) buf, options(nostack, preserves_flags));
         }
@@ -971,6 +1046,8 @@ pub unsafe fn save_fpu(buf: *mut u8) {
     let xcr0 = ACTIVE_XCR0.load(Ordering::Relaxed);
     let lo = xcr0 as u32;
     let hi = (xcr0 >> 32) as u32;
+    // SAFETY: Caller guarantees `buf` is valid, 64-byte aligned, and at least
+    // `MAX_XSAVE_SIZE` bytes; `mode` and `xcr0` match probed CPU capabilities.
     unsafe {
         match mode {
             XSAVE_MODE_XSAVES => asm!(
@@ -1009,6 +1086,8 @@ pub unsafe fn restore_fpu(buf: *const u8) {
     debug_assert!(buf.addr().is_multiple_of(64));
     let mode = ACTIVE_XSAVE_MODE.load(Ordering::Relaxed);
     if mode == XSAVE_MODE_FXSAVE {
+        // SAFETY: Caller guarantees `buf` is valid, 64-byte aligned, at least
+        // `MAX_XSAVE_SIZE` bytes, and holds legal MXCSR bits.
         unsafe {
             asm!("fxrstor64 [{}]", in(reg) buf, options(nostack, preserves_flags));
         }
@@ -1018,6 +1097,8 @@ pub unsafe fn restore_fpu(buf: *const u8) {
     let xcr0 = ACTIVE_XCR0.load(Ordering::Relaxed);
     let lo = xcr0 as u32;
     let hi = (xcr0 >> 32) as u32;
+    // SAFETY: Caller guarantees `buf` is valid, 64-byte aligned, at least
+    // `MAX_XSAVE_SIZE` bytes, and holds sanitized MXCSR/XSAVE header bits.
     unsafe {
         if mode == XSAVE_MODE_XSAVES {
             asm!(
@@ -1046,6 +1127,7 @@ pub unsafe fn restore_fpu(buf: *const u8) {
 #[inline]
 pub unsafe fn inb(port: u16) -> u8 {
     let value: u8;
+    // SAFETY: Caller guarantees Ring-0 access to `port` is valid.
     unsafe {
         asm!(
             "in al, dx",
@@ -1064,6 +1146,7 @@ pub unsafe fn inb(port: u16) -> u8 {
 #[inline]
 pub unsafe fn inw(port: u16) -> u16 {
     let value: u16;
+    // SAFETY: Caller guarantees Ring-0 access to `port` is valid.
     unsafe {
         asm!(
             "in ax, dx",
@@ -1081,6 +1164,7 @@ pub unsafe fn inw(port: u16) -> u16 {
 /// Writing to hardware I/O ports can reconfigure or reset system devices.
 #[inline]
 pub unsafe fn outw(port: u16, value: u16) {
+    // SAFETY: Caller guarantees Ring-0 access to `port` is valid.
     unsafe {
         asm!(
             "out dx, ax",
@@ -1097,6 +1181,7 @@ pub unsafe fn outw(port: u16, value: u16) {
 /// Writing to hardware I/O ports can reconfigure or reset system devices.
 #[inline]
 pub unsafe fn outl(port: u16, value: u32) {
+    // SAFETY: Caller guarantees Ring-0 access to `port` is valid.
     unsafe {
         asm!(
             "out dx, eax",
@@ -1114,6 +1199,7 @@ pub unsafe fn outl(port: u16, value: u32) {
 #[inline]
 pub unsafe fn inl(port: u16) -> u32 {
     let value: u32;
+    // SAFETY: Caller guarantees Ring-0 access to `port` is valid.
     unsafe {
         asm!(
             "in eax, dx",
