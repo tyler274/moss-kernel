@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-seek"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std regular-file seek arithmetic (i64::MIN-safe) and transfer chunk sizing"
+license = "MIT"
+
+[lints]
+workspace = true

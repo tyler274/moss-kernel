@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-stat-abi"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std POSIX stat mode composition and timestamp field helpers"
+license = "MIT"
+
+[lints]
+workspace = true

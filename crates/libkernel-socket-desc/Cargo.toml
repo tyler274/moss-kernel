@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-socket-desc"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std socket(2) and socketpair(2) creation flag and tuple decoding"
+license = "MIT"
+
+[lints]
+workspace = true

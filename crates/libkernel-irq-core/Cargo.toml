@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-irq-core"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std interrupt descriptor types and duplicate-free claim registry"
+license = "MIT"
+
+[lints]
+workspace = true

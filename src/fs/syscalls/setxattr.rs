@@ -5,19 +5,13 @@ use crate::process::{fd_table::Fd, inotify::notify_attrib};
 use crate::sched::syscall_ctx::ProcessCtx;
 use alloc::sync::Arc;
 use alloc::vec;
-use bitflags::bitflags;
 use core::ffi::c_char;
 use libkernel::error::{FsError, KernelError, Result};
 use libkernel::fs::Inode;
 use libkernel::fs::path::Path;
 use libkernel::memory::address::{TUA, UA};
-
-bitflags! {
-    pub struct SetXattrFlags: i32 {
-        const CREATE = 0x1;
-        const REPLACE = 0x2;
-    }
-}
+pub use libkernel_xattr::SetXattrFlags;
+use libkernel_xattr::{XattrError, validate_setxattr_request};
 
 async fn setxattr(
     node: Arc<dyn Inode>,
@@ -26,18 +20,10 @@ async fn setxattr(
     size: usize,
     flags: i32,
 ) -> Result<usize> {
-    let flags = match flags {
-        0 => SetXattrFlags::empty(),
-        1 => SetXattrFlags::CREATE,
-        2 => SetXattrFlags::REPLACE,
-        _ => return Err(KernelError::InvalidValue),
-    };
-    if name.is_empty() || name.len() > 255 {
-        return Err(KernelError::RangeError);
-    }
-    if size > 2 * 1024 * 1024 {
-        return Err(KernelError::RangeError);
-    }
+    let flags = validate_setxattr_request(name.len(), size, flags).map_err(|err| match err {
+        XattrError::InvalidValue => KernelError::InvalidValue,
+        XattrError::RangeError => KernelError::RangeError,
+    })?;
     let mut value_vec = vec![0u8; size];
     if size > 0 {
         copy_from_user_slice(value, &mut value_vec[..]).await?;

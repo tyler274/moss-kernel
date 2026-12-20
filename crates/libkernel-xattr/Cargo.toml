@@ -1,0 +1,12 @@
+[package]
+name = "libkernel-xattr"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Linux extended-attribute (xattr) flag, name, and value-size validation"
+license = "MIT"
+
+[dependencies]
+bitflags = { workspace = true }
+
+[lints]
+workspace = true

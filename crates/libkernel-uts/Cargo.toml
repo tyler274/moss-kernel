@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-uts"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std POSIX uname(2) field constants, zero-padded C-string copy, and version format checks"
+license = "MIT"
+
+[lints]
+workspace = true

@@ -1,9 +1,10 @@
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
     sync::{Arc, Weak},
 };
 use libkernel::error::{KernelError, Result};
+use libkernel_irq_core::IrqClaimTable;
+pub use libkernel_irq_core::{InterruptConfig, InterruptDescriptor, TriggerMode};
 use log::{debug, info, warn};
 
 use crate::{
@@ -12,27 +13,6 @@ use crate::{
 };
 
 pub mod cpu_messenger;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerMode {
-    EdgeRising,
-    EdgeFalling,
-    LevelHigh,
-    LevelLow,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum InterruptDescriptor {
-    Spi(usize),
-    Ppi(usize),
-    Ipi(usize),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InterruptConfig {
-    pub descriptor: InterruptDescriptor,
-    pub trigger: TriggerMode,
-}
 
 /// Represents an active interrupt being handled. Implementors should signal
 /// end-of-interrupt on drop.
@@ -71,7 +51,7 @@ pub trait InterruptHandler: Send + Sync {
 pub struct InterruptManager {
     name: &'static str,
     controller: Arc<SpinLock<dyn InterruptController>>,
-    claimed_interrupts: SpinLock<BTreeMap<InterruptDescriptor, ClaimedInterrupt>>,
+    claimed_interrupts: SpinLock<IrqClaimTable<ClaimedInterrupt>>,
 }
 
 impl InterruptManager {
@@ -84,7 +64,7 @@ impl InterruptManager {
 
         Arc::new(Self {
             name,
-            claimed_interrupts: SpinLock::new(BTreeMap::new()),
+            claimed_interrupts: SpinLock::new(IrqClaimTable::new()),
             controller: driver,
         })
     }
@@ -109,7 +89,7 @@ impl InterruptManager {
     {
         let mut claimed_int = self.claimed_interrupts.lock_save_irq();
 
-        if claimed_int.contains_key(&config.descriptor) {
+        if claimed_int.contains(&config.descriptor) {
             return Err(KernelError::InUse);
         }
 
@@ -122,7 +102,7 @@ impl InterruptManager {
 
             let driver = constructor(handle.clone());
 
-            claimed_int.insert(config.descriptor, handle);
+            let _ = claimed_int.try_insert(config.descriptor, handle);
 
             driver
         });

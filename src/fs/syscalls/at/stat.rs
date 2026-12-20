@@ -11,6 +11,7 @@ use libkernel::{
     memory::address::TUA,
     pod::Pod,
 };
+use libkernel_stat_abi::{combine_stat_mode, duration_to_stat_ts};
 
 use super::AtFlags;
 
@@ -68,11 +69,11 @@ pub struct Stat {
 
 #[cfg(target_arch = "x86_64")]
 const _: () = {
-    assert!(core::mem::size_of::<Stat>() == 144);
-    assert!(core::mem::offset_of!(Stat, st_nlink) == 16);
-    assert!(core::mem::offset_of!(Stat, st_mode) == 24);
-    assert!(core::mem::offset_of!(Stat, st_size) == 48);
-    assert!(core::mem::offset_of!(Stat, st_atime) == 72);
+    assert!(core::mem::size_of::<Stat>() == libkernel_stat_abi::STAT_SIZE_X86_64);
+    assert!(core::mem::offset_of!(Stat, st_nlink) == libkernel_stat_abi::STAT_OFF_NLINK_X86_64);
+    assert!(core::mem::offset_of!(Stat, st_mode) == libkernel_stat_abi::STAT_OFF_MODE_X86_64);
+    assert!(core::mem::offset_of!(Stat, st_size) == libkernel_stat_abi::STAT_OFF_SIZE_X86_64);
+    assert!(core::mem::offset_of!(Stat, st_atime) == libkernel_stat_abi::STAT_OFF_ATIME_X86_64);
 };
 
 crate::impl_user_copyable_pod!(Stat);
@@ -83,7 +84,7 @@ impl From<FileAttr> for Stat {
         Self {
             st_dev: value.id.fs_id(),
             st_ino: value.id.inode_id(),
-            st_mode: value.mode().bits() as u32 | u32::from(value.file_type),
+            st_mode: combine_stat_mode(value.mode().bits(), u32::from(value.file_type)),
             st_nlink: value.nlinks,
             st_uid: value.uid.into(),
             st_gid: value.gid.into(),
@@ -93,12 +94,12 @@ impl From<FileAttr> for Stat {
             st_blksize: value.block_size as _,
             __pad2: 0,
             st_blocks: 0,
-            st_atime: value.atime.as_secs() as _,
-            st_atime_nsec: value.atime.subsec_nanos() as _,
-            st_mtime: value.mtime.as_secs() as _,
-            st_mtime_nsec: value.mtime.subsec_nanos() as _,
-            st_ctime: value.ctime.as_secs() as _,
-            st_ctime_nsec: value.ctime.subsec_nanos() as _,
+            st_atime: duration_to_stat_ts(value.atime).0,
+            st_atime_nsec: duration_to_stat_ts(value.atime).1,
+            st_mtime: duration_to_stat_ts(value.mtime).0,
+            st_mtime_nsec: duration_to_stat_ts(value.mtime).1,
+            st_ctime: duration_to_stat_ts(value.ctime).0,
+            st_ctime_nsec: duration_to_stat_ts(value.ctime).1,
             __unused4: 0,
             __unused5: 0,
         }
@@ -112,7 +113,7 @@ impl From<FileAttr> for Stat {
             st_dev: value.id.fs_id(),
             st_ino: value.id.inode_id(),
             st_nlink: value.nlinks as u64,
-            st_mode: value.mode().bits() as u32 | u32::from(value.file_type),
+            st_mode: combine_stat_mode(value.mode().bits(), u32::from(value.file_type)),
             st_uid: value.uid.into(),
             st_gid: value.gid.into(),
             __pad0: 0,
@@ -120,12 +121,12 @@ impl From<FileAttr> for Stat {
             st_size: value.size as _,
             st_blksize: value.block_size as _,
             st_blocks: 0,
-            st_atime: value.atime.as_secs() as _,
-            st_atime_nsec: value.atime.subsec_nanos() as _,
-            st_mtime: value.mtime.as_secs() as _,
-            st_mtime_nsec: value.mtime.subsec_nanos() as _,
-            st_ctime: value.ctime.as_secs() as _,
-            st_ctime_nsec: value.ctime.subsec_nanos() as _,
+            st_atime: duration_to_stat_ts(value.atime).0,
+            st_atime_nsec: duration_to_stat_ts(value.atime).1,
+            st_mtime: duration_to_stat_ts(value.mtime).0,
+            st_mtime_nsec: duration_to_stat_ts(value.mtime).1,
+            st_ctime: duration_to_stat_ts(value.ctime).0,
+            st_ctime_nsec: duration_to_stat_ts(value.ctime).1,
             __unused: [0; 3],
         }
     }

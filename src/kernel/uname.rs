@@ -6,16 +6,14 @@ use crate::{
     memory::uaccess::{UserCopyable, copy_to_user},
 };
 use alloc::ffi::CString;
+#[cfg(test)]
 use core::ffi::CStr;
 use core::ffi::c_char;
 use core::str::FromStr;
 use libkernel::{error::Result, memory::address::TUA};
-
-const SYSNAME: &CStr = c"Moss";
-
-/// Systemd uses the release field to determine compatibility.
-/// It's also necessary for libc programs; otherwise they exit with an error Kernel too old.
-const RELEASE: &CStr = c"6.12.0";
+use libkernel_uts::{
+    DEFAULT_RELEASE as RELEASE, DEFAULT_SYSNAME as SYSNAME, UTS_FIELD_LEN, copy_bytes_to_c_char_arr,
+};
 
 ///  POSIX specifies the order when using -a (equivalent to -snrvm):
 ///   1. sysname (-s) - OS name
@@ -26,21 +24,21 @@ const RELEASE: &CStr = c"6.12.0";
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct OldUtsname {
-    sysname: [c_char; 65],
-    nodename: [c_char; 65],
-    release: [c_char; 65],
-    version: [c_char; 65],
-    machine: [c_char; 65],
+    sysname: [c_char; UTS_FIELD_LEN],
+    nodename: [c_char; UTS_FIELD_LEN],
+    release: [c_char; UTS_FIELD_LEN],
+    version: [c_char; UTS_FIELD_LEN],
+    machine: [c_char; UTS_FIELD_LEN],
 }
 
 impl Default for OldUtsname {
     fn default() -> Self {
         Self {
-            sysname: [0; 65],
-            nodename: [0; 65],
-            release: [0; 65],
-            version: [0; 65],
-            machine: [0; 65],
+            sysname: [0; UTS_FIELD_LEN],
+            nodename: [0; UTS_FIELD_LEN],
+            release: [0; UTS_FIELD_LEN],
+            version: [0; UTS_FIELD_LEN],
+            machine: [0; UTS_FIELD_LEN],
         }
     }
 }
@@ -48,14 +46,7 @@ impl Default for OldUtsname {
 unsafe impl UserCopyable for OldUtsname {}
 
 fn copy_str_to_c_char_arr(dest: &mut [c_char], src: &[u8]) {
-    let len = core::cmp::min(dest.len(), src.len());
-
-    // `c_char` is `u8` on AArch64 and `i8` on x86_64; convert element-wise so
-    // copying works safely across both architectures without unsafe casts.
-    for (dst, &byte) in dest[..len].iter_mut().zip(&src[..len]) {
-        *dst = byte as c_char;
-    }
-    // The rest of `dest` remains zeroed from `OldUtsname::default()`.
+    copy_bytes_to_c_char_arr(dest, src);
 }
 
 /// Build an `OldUtsname` struct with the current system information, without involving the
@@ -112,59 +103,15 @@ mod tests {
         assert_eq!(sysname_cstr, SYSNAME);
     }
 
-    fn validate_datetime(datetime: &str) {
-        let mut parts = datetime.splitn(6, ' ');
-        let day_of_week = parts.next().expect("Day of week"); // "Tue"
-        let month = parts.next().expect("Month"); // "Feb"
-        let day = parts.next().expect("Day"); // "20"
-        let time = parts.next().expect("Time"); // "12:34:56"
-        let timezone = parts.next().expect("TimeZone"); // "UTC"
-        let year = parts.next().expect("Year"); // "2024"
-
-        assert_eq!(timezone, "UTC");
-        assert!(year.parse::<u16>().is_ok());
-        assert!(year.starts_with("20"));
-        assert!(time.split(':').all(|s| s.len() == 2));
-        assert_eq!(month.len(), 3);
-        assert_eq!(day_of_week.len(), 3);
-        assert!(day.parse::<u8>().is_ok());
-    }
-
-    fn validate_version(version: &str, smp: bool) {
-        let mut parts = if smp {
-            version.splitn(4, ' ')
-        } else {
-            version.splitn(3, ' ')
-        };
-
-        let build_num = parts.next().unwrap(); // "#1"
-        assert!(
-            build_num.starts_with('#'),
-            "Build number should start with '#'"
-        );
-
-        let sysname = parts.next().unwrap(); // "Moss"
-        assert_eq!(sysname, "Moss");
-
-        if smp {
-            let smp = parts.next().unwrap(); // "SMP"
-            assert_eq!(smp, "SMP");
-        }
-
-        let datetime = parts.next().unwrap(); // "Tue Feb 20 12:34:56 UTC 2024"
-        validate_datetime(datetime);
-    }
-
-    // Test that the version string is of the format "#1 Moss SMP Tue Feb 20 12:34:56 UTC 2024"
     #[ktest]
     fn version_format_smp() {
         let uts = build_utsname();
         let version_cstr = unsafe { CStr::from_ptr(uts.version.as_ptr()) };
         let version = version_cstr.to_str().unwrap();
 
-        #[cfg(feature = "smp")]
-        validate_version(version, true);
-        #[cfg(not(feature = "smp"))]
-        validate_version(version, false);
+        assert!(libkernel_uts::is_valid_uts_version(
+            version,
+            cfg!(feature = "smp")
+        ));
     }
 }

@@ -19,22 +19,30 @@ members = [
     "crates/libkernel-flock",
     "crates/libkernel-futex",
     "crates/libkernel-input",
+    "crates/libkernel-irq-core",
     "crates/libkernel-itimer",
     "crates/libkernel-mount",
     "crates/libkernel-net-msg",
     "crates/libkernel-net-sockopt",
     "crates/libkernel-nested-svm",
+    "crates/libkernel-open-flags",
     "crates/libkernel-pci",
     "crates/libkernel-pipe",
     "crates/libkernel-prctl",
     "crates/libkernel-proc",
+    "crates/libkernel-proc-dir",
     "crates/libkernel-pvclock",
     "crates/libkernel-sched-policy",
     "crates/libkernel-sched-state",
+    "crates/libkernel-seek",
+    "crates/libkernel-socket-desc",
     "crates/libkernel-stat",
+    "crates/libkernel-stat-abi",
     "crates/libkernel-sync",
     "crates/libkernel-tty",
+    "crates/libkernel-uts",
     "crates/libkernel-wait",
+    "crates/libkernel-xattr",
     "crates/libkernel-memory",
     "crates/libkernel-arch",
     "crates/libkernel-vfs",
@@ -111,19 +119,27 @@ libkernel-fd-table = { path = "crates/libkernel-fd-table" }
 libkernel-flock = { path = "crates/libkernel-flock" }
 libkernel-futex = { path = "crates/libkernel-futex" }
 libkernel-input = { path = "crates/libkernel-input" }
+libkernel-irq-core = { path = "crates/libkernel-irq-core" }
 libkernel-itimer = { path = "crates/libkernel-itimer" }
 libkernel-mount = { path = "crates/libkernel-mount" }
 libkernel-net-msg = { path = "crates/libkernel-net-msg" }
 libkernel-net-sockopt = { path = "crates/libkernel-net-sockopt" }
 libkernel-nested-svm = { path = "crates/libkernel-nested-svm" }
+libkernel-open-flags = { path = "crates/libkernel-open-flags" }
 libkernel-pipe = { path = "crates/libkernel-pipe" }
 libkernel-prctl = { path = "crates/libkernel-prctl" }
+libkernel-proc-dir = { path = "crates/libkernel-proc-dir" }
 libkernel-pvclock = { path = "crates/libkernel-pvclock" }
 libkernel-sched-policy = { path = "crates/libkernel-sched-policy" }
 libkernel-sched-state = { path = "crates/libkernel-sched-state" }
+libkernel-seek = { path = "crates/libkernel-seek" }
+libkernel-socket-desc = { path = "crates/libkernel-socket-desc" }
 libkernel-stat = { path = "crates/libkernel-stat" }
+libkernel-stat-abi = { path = "crates/libkernel-stat-abi" }
 libkernel-tty = { path = "crates/libkernel-tty" }
+libkernel-uts = { path = "crates/libkernel-uts" }
 libkernel-wait = { path = "crates/libkernel-wait" }
+libkernel-xattr = { path = "crates/libkernel-xattr" }
 libkernel-inotify = { path = "crates/libkernel-inotify" }
 libkernel-net-unix = { path = "crates/libkernel-net-unix" }
 libkernel-partition = { path = "crates/libkernel-partition" }
@@ -186,18 +202,26 @@ libkernel-fd-table = { workspace = true }
 libkernel-flock = { workspace = true }
 libkernel-futex = { workspace = true }
 libkernel-input = { workspace = true }
+libkernel-irq-core = { workspace = true }
 libkernel-itimer = { workspace = true }
 libkernel-mount = { workspace = true }
 libkernel-net-msg = { workspace = true }
 libkernel-net-sockopt = { workspace = true }
 libkernel-net-wg = { path = "crates/libkernel-net-wg" }
+libkernel-open-flags = { workspace = true }
 libkernel-pipe = { workspace = true }
 libkernel-prctl = { workspace = true }
+libkernel-proc-dir = { workspace = true }
 libkernel-sched-policy = { workspace = true }
 libkernel-sched-state = { workspace = true }
+libkernel-seek = { workspace = true }
+libkernel-socket-desc = { workspace = true }
 libkernel-stat = { workspace = true }
+libkernel-stat-abi = { workspace = true }
 libkernel-tty = { workspace = true }
+libkernel-uts = { workspace = true }
 libkernel-wait = { workspace = true }
+libkernel-xattr = { workspace = true }
 libkernel-fs-anon = { workspace = true }
 libkernel-fs-cgroup = { workspace = true }
 libkernel-fs-dev = { workspace = true }

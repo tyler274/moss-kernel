@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-proc-dir"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std /proc root entry classification and static entry table"
+license = "MIT"
+
+[lints]
+workspace = true

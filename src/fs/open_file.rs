@@ -87,7 +87,12 @@ impl OpenFile {
         // by musl is an immutable open flag, not an invalid status request.
         let mutable = OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK;
         let mut state = self.state.lock().await;
-        state.1.flags = (state.1.flags & !mutable) | (flags & mutable);
+        let merged = libkernel_open_flags::merge_status_flags(
+            state.1.flags.bits(),
+            flags.bits(),
+            mutable.bits(),
+        );
+        state.1.flags = OpenFlags::from_bits_retain(merged);
     }
 
     pub async fn lock(&self) -> AsyncMutexGuard<'_, (Box<dyn FileOps>, FileCtx)> {

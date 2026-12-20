@@ -16,7 +16,9 @@ use libkernel::{
     memory::{PAGE_SIZE, address::UA},
 };
 
-const SPLICE_BUF_SZ: usize = 32;
+use libkernel_seek::{
+    SPLICE_BUF_SZ, SeekOrigin, bounded_chunk_size, resolve_seek, write_start_pos,
+};
 
 pub struct RegFile {
     inode: Arc<dyn Inode>,
@@ -43,7 +45,7 @@ impl FileOps for RegFile {
         let mut total_bytes_read = 0;
 
         while count > 0 {
-            let chunk_sz = min(PAGE_SIZE, count);
+            let chunk_sz = bounded_chunk_size(PAGE_SIZE, count);
             copy_from_user_slice(user_buf, &mut kbuf[..chunk_sz]).await?;
 
             let bytes_read = self.inode.read_at(offset, &mut kbuf[..chunk_sz]).await?;
@@ -67,7 +69,8 @@ impl FileOps for RegFile {
     /// `O_APPEND`, and advances the cursor past the data written.
     async fn write(&mut self, ctx: &mut FileCtx, buf: UA, count: usize) -> Result<usize> {
         if ctx.flags.contains(OpenFlags::O_APPEND) {
-            ctx.pos = self.inode.getattr().await?.size;
+            let size = self.inode.getattr().await?.size;
+            ctx.pos = write_start_pos(ctx.pos, size, true);
         }
         let bytes_written = self.writeat(buf, count, ctx.pos).await?;
         ctx.pos += bytes_written as u64;
@@ -82,7 +85,7 @@ impl FileOps for RegFile {
         let mut total_bytes_written = 0;
 
         while count > 0 {
-            let chunk_sz = min(PAGE_SIZE, count);
+            let chunk_sz = bounded_chunk_size(PAGE_SIZE, count);
 
             copy_from_user_slice(buf, &mut kbuf[..chunk_sz]).await?;
 
@@ -127,21 +130,12 @@ impl FileOps for RegFile {
     /// Returns the new position from the start of the file.
     async fn seek(&mut self, ctx: &mut FileCtx, pos: SeekFrom) -> Result<u64> {
         let size = self.inode.getattr().await?.size;
-
-        fn saturating_add_signed(u: u64, i: i64) -> u64 {
-            if i >= 0 {
-                u.saturating_add(i as u64)
-            } else {
-                u.saturating_sub((-i) as u64)
-            }
-        }
-
-        match pos {
-            SeekFrom::Start(x) => ctx.pos = x,
-            SeekFrom::End(x) => ctx.pos = saturating_add_signed(size, x),
-            SeekFrom::Current(x) => ctx.pos = saturating_add_signed(ctx.pos, x),
-        }
-
+        let origin = match pos {
+            SeekFrom::Start(x) => SeekOrigin::Start(x),
+            SeekFrom::End(x) => SeekOrigin::End(x),
+            SeekFrom::Current(x) => SeekOrigin::Current(x),
+        };
+        ctx.pos = resolve_seek(ctx.pos, size, origin);
         Ok(ctx.pos)
     }
 

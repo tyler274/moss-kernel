@@ -940,6 +940,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-irq-core"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-itimer"
 version = "0.1.0"
 
@@ -1021,6 +1025,10 @@ name = "libkernel-nvme-core"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-open-flags"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-partition"
 version = "0.1.0"
 dependencies = [
@@ -1065,6 +1073,10 @@ dependencies = [
  "bitflags 2.11.1",
  "libkernel-core",
 ]
+
+[[package]]
+name = "libkernel-proc-dir"
+version = "0.1.0"
 
 [[package]]
 name = "libkernel-proc-fmt"
@@ -1147,11 +1159,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-seek"
+version = "0.1.0"
+
+[[package]]
+name = "libkernel-socket-desc"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-stat"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.11.1",
 ]
+
+[[package]]
+name = "libkernel-stat-abi"
+version = "0.1.0"
 
 [[package]]
 name = "libkernel-sync"
@@ -1188,6 +1212,10 @@ version = "0.1.0"
 
 [[package]]
 name = "libkernel-userfaultfd"
+version = "0.1.0"
+
+[[package]]
+name = "libkernel-uts"
 version = "0.1.0"
 
 [[package]]
@@ -1228,6 +1256,13 @@ dependencies = [
 [[package]]
 name = "libkernel-wireless"
 version = "0.1.0"
+
+[[package]]
+name = "libkernel-xattr"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
+]
 
 [[package]]
 name = "libkernel-zswap"
@@ -1355,6 +1390,7 @@ dependencies = [
  "libkernel-inotify",
  "libkernel-input",
  "libkernel-iommu",
+ "libkernel-irq-core",
  "libkernel-itimer",
  "libkernel-media",
  "libkernel-mount",
@@ -1367,11 +1403,13 @@ dependencies = [
  "libkernel-ntsync",
  "libkernel-nvme",
  "libkernel-nvme-core",
+ "libkernel-open-flags",
  "libkernel-partition",
  "libkernel-perf",
  "libkernel-pipe",
  "libkernel-platform",
  "libkernel-prctl",
+ "libkernel-proc-dir",
  "libkernel-proc-fmt",
  "libkernel-ptrace",
  "libkernel-pvclock",
@@ -1381,15 +1419,20 @@ dependencies = [
  "libkernel-sched-policy",
  "libkernel-sched-state",
  "libkernel-security",
+ "libkernel-seek",
+ "libkernel-socket-desc",
  "libkernel-stat",
+ "libkernel-stat-abi",
  "libkernel-timerfd",
  "libkernel-ttd",
  "libkernel-tty",
  "libkernel-usb",
  "libkernel-userfaultfd",
+ "libkernel-uts",
  "libkernel-vmm",
  "libkernel-wait",
  "libkernel-wireless",
+ "libkernel-xattr",
  "libkernel-zswap",
  "log",
  "moss-fw-tables",

@@ -3,10 +3,7 @@ use crate::fs::open_file::OpenFile;
 use crate::memory::uaccess::copy_to_user_slice;
 use crate::net::tcp::TcpSocket;
 use crate::net::unix::UnixSocket;
-use crate::net::{
-    AF_INET, AF_NETLINK, AF_UNIX, IPPROTO_TCP, NETLINK_NETFILTER, SOCK_DGRAM, SOCK_RAW,
-    SOCK_SEQPACKET, SOCK_STREAM,
-};
+use crate::net::{AF_NETLINK, NETLINK_NETFILTER, SOCK_DGRAM, SOCK_RAW};
 use crate::process::fd_table::FdFlags;
 use crate::sched::syscall_ctx::ProcessCtx;
 use alloc::boxed::Box;
@@ -14,9 +11,18 @@ use alloc::sync::Arc;
 use libkernel::error::KernelError;
 use libkernel::fs::OpenFlags;
 use libkernel::memory::address::UA;
+use libkernel_socket_desc::{
+    SocketKind, SocketPlanError, UnixPairKind, decode_socket_request, decode_socketpair_request,
+    encode_socketpair_fds,
+};
 
-pub const CLOSE_ON_EXEC: i32 = 0x80000;
-pub const NONBLOCK: i32 = 0x800;
+fn map_sock_err(err: SocketPlanError) -> KernelError {
+    match err {
+        SocketPlanError::AddressFamilyNotSupported => KernelError::AddressFamilyNotSupported,
+        SocketPlanError::InvalidValue => KernelError::InvalidValue,
+        SocketPlanError::Fault => KernelError::Fault,
+    }
+}
 
 pub async fn sys_socket(
     ctx: &ProcessCtx,
@@ -25,33 +31,44 @@ pub async fn sys_socket(
     protocol: i32,
 ) -> libkernel::error::Result<usize> {
     crate::process::capsicum::check_global(&ctx.shared().process)?;
-    let close_on_exec = (type_ & CLOSE_ON_EXEC) != 0;
-    let nonblock = (type_ & NONBLOCK) != 0;
-    // Mask out flags
-    let type_ = type_ & !(CLOSE_ON_EXEC | NONBLOCK);
-    let new_socket: Box<dyn FileOps> = match (domain, type_, protocol) {
-        (AF_INET, SOCK_STREAM, 0) | (AF_INET, SOCK_STREAM, IPPROTO_TCP) => {
-            Box::new(TcpSocket::new())
-        }
-        (AF_UNIX, SOCK_STREAM, _) => Box::new(UnixSocket::new_stream()),
-        (AF_UNIX, SOCK_DGRAM, _) => Box::new(UnixSocket::new_datagram()),
-        (AF_UNIX, SOCK_SEQPACKET, _) => Box::new(UnixSocket::new_seqpacket()),
-        (
-            crate::net::wireguard::AF_NETLINK,
-            crate::net::wireguard::SOCK_RAW | SOCK_DGRAM,
-            crate::net::wireguard::NETLINK_GENERIC,
-        ) => Box::new(crate::net::wireguard::GenlWgSocket::new()),
-        (AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER) | (AF_NETLINK, SOCK_DGRAM, NETLINK_NETFILTER) => {
-            Box::new(crate::net::firewall::NetfilterNetlinkSocket::new())
-        }
-        _ => return Err(KernelError::AddressFamilyNotSupported),
-    };
+    let (new_socket, cloexec, nonblock): (Box<dyn FileOps>, bool, bool) =
+        match decode_socket_request(domain, type_, protocol) {
+            Ok(plan) => {
+                let sock: Box<dyn FileOps> = match plan.kind {
+                    SocketKind::InetStream => Box::new(TcpSocket::new()),
+                    SocketKind::UnixStream => Box::new(UnixSocket::new_stream()),
+                    SocketKind::UnixDgram => Box::new(UnixSocket::new_datagram()),
+                    SocketKind::UnixSeqpacket => Box::new(UnixSocket::new_seqpacket()),
+                };
+                (sock, plan.cloexec, plan.nonblock)
+            }
+            Err(SocketPlanError::AddressFamilyNotSupported) => {
+                let cloexec = (type_ & libkernel_socket_desc::CLOSE_ON_EXEC) != 0;
+                let nonblock = (type_ & libkernel_socket_desc::NONBLOCK) != 0;
+                let sock_type = type_
+                    & !(libkernel_socket_desc::CLOSE_ON_EXEC | libkernel_socket_desc::NONBLOCK);
+                let sock: Box<dyn FileOps> = match (domain, sock_type, protocol) {
+                    (
+                        crate::net::wireguard::AF_NETLINK,
+                        crate::net::wireguard::SOCK_RAW | SOCK_DGRAM,
+                        crate::net::wireguard::NETLINK_GENERIC,
+                    ) => Box::new(crate::net::wireguard::GenlWgSocket::new()),
+                    (AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER)
+                    | (AF_NETLINK, SOCK_DGRAM, NETLINK_NETFILTER) => {
+                        Box::new(crate::net::firewall::NetfilterNetlinkSocket::new())
+                    }
+                    _ => return Err(KernelError::AddressFamilyNotSupported),
+                };
+                (sock, cloexec, nonblock)
+            }
+            Err(err) => return Err(map_sock_err(err)),
+        };
     let open_flags = if nonblock {
         OpenFlags::O_NONBLOCK
     } else {
         OpenFlags::empty()
     };
-    let fd_flags = if close_on_exec {
+    let fd_flags = if cloexec {
         FdFlags::CLOEXEC
     } else {
         FdFlags::empty()
@@ -72,39 +89,30 @@ pub async fn sys_socketpair(
     protocol: i32,
     sv: UA,
 ) -> libkernel::error::Result<usize> {
-    if sv.is_null() {
-        return Err(KernelError::Fault);
-    }
-    let close_on_exec = (type_ & CLOSE_ON_EXEC) != 0;
-    let nonblock = (type_ & NONBLOCK) != 0;
-    let sock_type = type_ & !(CLOSE_ON_EXEC | NONBLOCK);
+    let plan =
+        decode_socketpair_request(sv.is_null(), domain, type_, protocol).map_err(map_sock_err)?;
 
-    if domain != AF_UNIX || protocol != 0 {
-        return Err(KernelError::AddressFamilyNotSupported);
-    }
-
-    let (sock_a, sock_b): (Box<dyn FileOps>, Box<dyn FileOps>) = match sock_type {
-        SOCK_STREAM => {
+    let (sock_a, sock_b): (Box<dyn FileOps>, Box<dyn FileOps>) = match plan.kind {
+        UnixPairKind::Stream => {
             let (a, b) = UnixSocket::new_stream_pair();
             (Box::new(a), Box::new(b))
         }
-        SOCK_DGRAM => {
+        UnixPairKind::Dgram => {
             let (a, b) = UnixSocket::new_datagram_pair();
             (Box::new(a), Box::new(b))
         }
-        SOCK_SEQPACKET => {
+        UnixPairKind::Seqpacket => {
             let (a, b) = UnixSocket::new_seqpacket_pair();
             (Box::new(a), Box::new(b))
         }
-        _ => return Err(KernelError::InvalidValue),
     };
 
-    let open_flags = if nonblock {
+    let open_flags = if plan.nonblock {
         OpenFlags::O_NONBLOCK
     } else {
         OpenFlags::empty()
     };
-    let fd_flags = if close_on_exec {
+    let fd_flags = if plan.cloexec {
         FdFlags::CLOEXEC
     } else {
         FdFlags::empty()
@@ -122,9 +130,7 @@ pub async fn sys_socketpair(
         }
     };
 
-    let mut out = [0u8; 8];
-    out[0..4].copy_from_slice(&fd0.as_raw().to_ne_bytes());
-    out[4..8].copy_from_slice(&fd1.as_raw().to_ne_bytes());
+    let out = encode_socketpair_fds(fd0.as_raw(), fd1.as_raw());
     if let Err(e) = copy_to_user_slice(&out, sv).await {
         let mut table = ctx.shared().fd_table.lock_save_irq();
         let _ = table.remove(fd0);

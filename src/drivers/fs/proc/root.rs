@@ -21,6 +21,7 @@ use libkernel::error;
 use libkernel::error::FsError;
 use libkernel::fs::attr::{FileAttr, FilePermissions};
 use libkernel::fs::{DirStream, Dirent, FileType, Inode, InodeId, PROCFS_ID, SimpleDirStream};
+use libkernel_proc_dir::{PROC_ROOT_MODE, ProcRootEntry, parse_proc_root_entry};
 
 pub struct ProcRootInode {
     id: InodeId,
@@ -33,7 +34,7 @@ impl ProcRootInode {
             id: InodeId::from_fsid_and_inodeid(PROCFS_ID, 0),
             attr: FileAttr {
                 file_type: FileType::Directory,
-                permissions: FilePermissions::from_bits_retain(0o555),
+                permissions: FilePermissions::from_bits_retain(PROC_ROOT_MODE),
                 ..FileAttr::default()
             },
         }
@@ -49,54 +50,60 @@ impl Inode for ProcRootInode {
     async fn lookup(&self, name: &str) -> error::Result<Arc<dyn Inode>> {
         let current = current_work();
 
-        // Lookup a PID directory.
-        let desc = if name == "self" {
-            // FIXME: The group leader may have exited.
-            TaskDescriptor::from_tgid_tid(current.pgid(), Tid::from_tgid(current.pgid()))
-        } else if name == "thread-self" {
-            current.descriptor()
-        } else if name == "stat" {
-            return Ok(Arc::new(ProcStatInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["stat"])),
-            )));
-        } else if name == "meminfo" {
-            return Ok(Arc::new(ProcMeminfoInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["meminfo"])),
-            )));
-        } else if name == "cmdline" {
-            return Ok(Arc::new(ProcCmdlineInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["cmdline"])),
-            )));
-        } else if name == "kmsg" {
-            return Ok(Arc::new(ProcKmsgInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["kmsg"])),
-            )));
-        } else if name == "kdebug" {
-            return Ok(Arc::new(ProcKdebugInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["kdebug"])),
-            )));
-        } else if name == "kallsyms" {
-            return Ok(Arc::new(ProcKallsymsInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["kallsyms"])),
-            )));
-        } else if name == "moss_trace" {
-            return Ok(Arc::new(ProcMossTraceInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_trace"])),
-            )));
-        } else if name == "moss_perf" {
-            return Ok(Arc::new(ProcMossPerfInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_perf"])),
-            )));
-        } else if name == "moss_wire" {
-            return Ok(Arc::new(ProcMossWireInode::new(
-                InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_wire"])),
-            )));
-        } else {
-            let pid: PidT = name.parse().map_err(|_| FsError::NotFound)?;
-            // Search for the task descriptor.
-            find_task_by_tid(Tid::from_pid_t(pid))
+        let desc = match parse_proc_root_entry(name).ok_or(FsError::NotFound)? {
+            ProcRootEntry::Self_ => {
+                // FIXME: The group leader may have exited.
+                TaskDescriptor::from_tgid_tid(current.pgid(), Tid::from_tgid(current.pgid()))
+            }
+            ProcRootEntry::ThreadSelf => current.descriptor(),
+            ProcRootEntry::Stat => {
+                return Ok(Arc::new(ProcStatInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["stat"])),
+                )));
+            }
+            ProcRootEntry::Meminfo => {
+                return Ok(Arc::new(ProcMeminfoInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["meminfo"])),
+                )));
+            }
+            ProcRootEntry::Cmdline => {
+                return Ok(Arc::new(ProcCmdlineInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["cmdline"])),
+                )));
+            }
+            ProcRootEntry::Kmsg => {
+                return Ok(Arc::new(ProcKmsgInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["kmsg"])),
+                )));
+            }
+            ProcRootEntry::Kdebug => {
+                return Ok(Arc::new(ProcKdebugInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["kdebug"])),
+                )));
+            }
+            ProcRootEntry::Kallsyms => {
+                return Ok(Arc::new(ProcKallsymsInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["kallsyms"])),
+                )));
+            }
+            ProcRootEntry::MossTrace => {
+                return Ok(Arc::new(ProcMossTraceInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_trace"])),
+                )));
+            }
+            ProcRootEntry::MossPerf => {
+                return Ok(Arc::new(ProcMossPerfInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_perf"])),
+                )));
+            }
+            ProcRootEntry::MossWire => {
+                return Ok(Arc::new(ProcMossWireInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_wire"])),
+                )));
+            }
+            ProcRootEntry::Pid(pid) => find_task_by_tid(Tid::from_pid_t(pid as PidT))
                 .ok_or(FsError::NotFound)?
-                .descriptor()
+                .descriptor(),
         };
 
         Ok(Arc::new(ProcTaskInode::new(
