@@ -12,21 +12,31 @@ pub const CCP_V5_Q_MASK_REG: usize = 0x0000;
 pub const CCP_V5_Q_PRIO_REG: usize = 0x0004;
 /// CCP v5 request ID register offset.
 pub const CCP_V5_REQID_REG: usize = 0x0008;
-/// CCP v5 LSB public mask register offset.
-pub const CCP_V5_LSB_PUBLIC_MASK_LO: usize = 0x000C;
-/// CCP v5 hardware TRNG output register offset.
+/// CCP v5 hardware TRNG output register offset (`TRNG_OUT_REG`).
 pub const CCP_V5_TRNG_OUT_REG: usize = 0x000C;
 /// CCP v5 command status register offset.
 pub const CCP_V5_CMD_STATUS_REG: usize = 0x0010;
+/// CCP v5 LSB public mask low register offset (`LSB_PUBLIC_MASK_LO_OFFSET`).
+pub const CCP_V5_LSB_PUBLIC_MASK_LO: usize = 0x0018;
 
-/// PSP mailbox command/response register (`C2PMSG_32` offset in BAR2).
-pub const PSP_C2PMSG_CMD_RESP: usize = 0x10570;
-/// PSP mailbox command buffer low physical address (`C2PMSG_33`).
-pub const PSP_C2PMSG_BUF_ADDR_LO: usize = 0x10574;
-/// PSP mailbox command buffer high physical address (`C2PMSG_34`).
-pub const PSP_C2PMSG_BUF_ADDR_HI: usize = 0x10578;
-/// PSP capability/feature register (`C2PMSG_10` / feature status).
-pub const PSP_C2PMSG_FEATURE_REG: usize = 0x10550;
+/// PSP mailbox `C2PMSG_0` base offset in BAR2.
+pub const PSP_C2PMSG_0_BASE: usize = 0x10500;
+/// PSP `C2PMSG_10` register offset (`0x10500 + 10 * 4`).
+pub const PSP_C2PMSG_10: usize = 0x10528;
+/// PSP `C2PMSG_20` register offset (`0x10500 + 20 * 4`).
+pub const PSP_C2PMSG_20: usize = 0x10550;
+/// PSP v1 (`sevv1`) mailbox command/response register (`C2PMSG_32`).
+pub const PSP_V1_CMD_RESP: usize = 0x10580;
+/// PSP v1 (`sevv1`) command buffer low physical address (`C2PMSG_56`).
+pub const PSP_V1_BUF_ADDR_LO: usize = 0x105E0;
+/// PSP v1 (`sevv1`) command buffer high physical address (`C2PMSG_57`).
+pub const PSP_V1_BUF_ADDR_HI: usize = 0x105E4;
+/// PSP v2 (`sevv2`) mailbox command/response register.
+pub const PSP_V2_CMD_RESP: usize = 0x10980;
+/// PSP v2 (`sevv2`) command buffer low physical address.
+pub const PSP_V2_BUF_ADDR_LO: usize = 0x109E0;
+/// PSP v2 (`sevv2`) command buffer high physical address.
+pub const PSP_V2_BUF_ADDR_HI: usize = 0x109E4;
 
 /// `C2PMSG_CMD_RESP`: PSP ready / response complete bit.
 pub const PSP_RESP_READY: u32 = 1 << 31;
@@ -204,7 +214,7 @@ impl PspMailbox {
     }
 
     /// Validates a command buffer and returns `(cmd_resp, addr_lo, addr_hi)` to
-    /// program into `C2PMSG_32..=34`.
+    /// program into the active PSP mailbox registers (`PSP_V1_*` / `PSP_V2_*`).
     pub fn submit(
         &mut self,
         cmd_id: u16,
@@ -338,5 +348,12 @@ mod tests {
         assert!(caps.sev_present);
         assert!(!caps.tsme_active);
         assert!(caps.trng_present);
+        assert_ne!(CCP_V5_TRNG_OUT_REG, CCP_V5_LSB_PUBLIC_MASK_LO);
+        assert_eq!(PSP_C2PMSG_10, PSP_C2PMSG_0_BASE + 10 * 4);
+        assert_eq!(PSP_C2PMSG_20, PSP_C2PMSG_0_BASE + 20 * 4);
+        assert_eq!(PSP_V1_CMD_RESP, PSP_C2PMSG_0_BASE + 32 * 4);
+        assert_eq!(PSP_V1_BUF_ADDR_LO, PSP_C2PMSG_0_BASE + 56 * 4);
+        assert_eq!(PSP_V1_BUF_ADDR_HI, PSP_C2PMSG_0_BASE + 57 * 4);
+        assert_eq!(PSP_V2_BUF_ADDR_HI, PSP_V2_BUF_ADDR_LO + 4);
     }
 }
