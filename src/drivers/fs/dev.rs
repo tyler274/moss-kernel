@@ -1,282 +1,38 @@
-use crate::drivers::{Driver, FilesystemDriver};
-use crate::sync::{OnceLock, SpinLock};
-use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
-    string::{String, ToString},
-    sync::Arc,
-};
+//! Device virtual filesystem (`devfs`) kernel facade.
+//!
+//! All directory, device-node, and stream logic lives in the pure-safe
+//! `#![forbid(unsafe_code)]` crate `libkernel_fs_dev`.
+
+use alloc::{boxed::Box, sync::Arc};
 use async_trait::async_trait;
-use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
-use libkernel::fs::attr::{FileAttr, FilePermissions};
-use libkernel::fs::{BlockDevice, DirStream, Dirent, Filesystem};
 use libkernel::{
-    driver::CharDevDescriptor,
-    error::{FsError, KernelError, Result},
-    fs::{DEVFS_ID, FileType, Inode, InodeId},
+    error::{KernelError, Result},
+    fs::{BlockDevice, Filesystem},
 };
 use log::warn;
 
-pub struct DevFs {
-    root: Arc<DevFsINode>,
-    next_inode_id: AtomicU64,
-}
+use crate::{
+    arch::ArchImpl,
+    drivers::{Driver, FilesystemDriver},
+    sync::OnceLock,
+};
 
-impl DevFs {
-    pub fn new() -> Arc<Self> {
-        let shm = DevFsINode {
-            id: InodeId::from_fsid_and_inodeid(DEVFS_ID, 1),
-            attr: SpinLock::new(FileAttr {
-                file_type: FileType::Directory,
-                permissions: FilePermissions::from_bits_retain(0o755),
-                ..FileAttr::default()
-            }),
-            kind: InodeKind::Directory(SpinLock::new(BTreeMap::new())),
-        };
-        let mut root_children = BTreeMap::new();
-        root_children.insert("shm".to_string(), Arc::new(shm));
-        let root_inode = Arc::new(DevFsINode {
-            id: InodeId::from_fsid_and_inodeid(DEVFS_ID, 0),
-            attr: SpinLock::new(FileAttr {
-                file_type: FileType::Directory,
-                permissions: FilePermissions::from_bits_retain(0o755),
-                ..FileAttr::default()
-            }),
-            kind: InodeKind::Directory(SpinLock::new(root_children)),
-        });
-
-        Arc::new(Self {
-            root: root_inode,
-            next_inode_id: AtomicU64::new(2),
-        })
-    }
-
-    pub fn mknod(
-        &self,
-        name: String,
-        device_id: CharDevDescriptor,
-        permissions: FilePermissions,
-    ) -> Result<()> {
-        let InodeKind::Directory(ref children) = self.root.kind else {
-            // This should be impossible as the root is always a directory.
-            return Err(FsError::InvalidFs.into());
-        };
-
-        let mut children = children.lock_save_irq();
-        if children.contains_key(&name) {
-            return Err(KernelError::InUse);
-        }
-
-        let id = InodeId::from_fsid_and_inodeid(
-            DEVFS_ID,
-            self.next_inode_id.fetch_add(1, Ordering::SeqCst),
-        );
-
-        let new_inode = Arc::new(DevFsINode {
-            id,
-            attr: SpinLock::new(FileAttr {
-                id,
-                file_type: FileType::CharDevice(device_id),
-                permissions,
-                ..FileAttr::default()
-            }),
-            // This is the crucial part: we store the device handle.
-            kind: InodeKind::CharDevice { device_id },
-        });
-
-        children.insert(name.to_string(), new_inode);
-        Ok(())
-    }
-
-    /// Creates a character device node inside `/dev/<dir_name>/<name>`,
-    /// creating the subdirectory `/dev/<dir_name>` on demand.
-    pub fn mknod_in_dir(
-        &self,
-        dir_name: &str,
-        name: &str,
-        device_id: CharDevDescriptor,
-        permissions: FilePermissions,
-    ) -> Result<()> {
-        let InodeKind::Directory(ref root_children) = self.root.kind else {
-            return Err(FsError::InvalidFs.into());
-        };
-
-        let subdir = {
-            let mut root_map = root_children.lock_save_irq();
-            if let Some(existing) = root_map.get(dir_name) {
-                existing.clone()
-            } else {
-                let dir_id = InodeId::from_fsid_and_inodeid(
-                    DEVFS_ID,
-                    self.next_inode_id.fetch_add(1, Ordering::SeqCst),
-                );
-                let created = Arc::new(DevFsINode {
-                    id: dir_id,
-                    attr: SpinLock::new(FileAttr {
-                        id: dir_id,
-                        file_type: FileType::Directory,
-                        permissions: FilePermissions::from_bits_retain(0o755),
-                        ..FileAttr::default()
-                    }),
-                    kind: InodeKind::Directory(SpinLock::new(BTreeMap::new())),
-                });
-                root_map.insert(dir_name.to_string(), created.clone());
-                created
-            }
-        };
-
-        let InodeKind::Directory(ref dir_children) = subdir.kind else {
-            return Err(FsError::NotADirectory.into());
-        };
-
-        let mut children = dir_children.lock_save_irq();
-        if children.contains_key(name) {
-            return Err(KernelError::InUse);
-        }
-
-        let id = InodeId::from_fsid_and_inodeid(
-            DEVFS_ID,
-            self.next_inode_id.fetch_add(1, Ordering::SeqCst),
-        );
-        let new_inode = Arc::new(DevFsINode {
-            id,
-            attr: SpinLock::new(FileAttr {
-                id,
-                file_type: FileType::CharDevice(device_id),
-                permissions,
-                ..FileAttr::default()
-            }),
-            kind: InodeKind::CharDevice { device_id },
-        });
-        children.insert(name.to_string(), new_inode);
-        Ok(())
-    }
-
-    /// Removes a device node under `/dev/<dir_name>/<name>`, returning `true` if present.
-    pub fn unlink_in_dir(&self, dir_name: &str, name: &str) -> bool {
-        let InodeKind::Directory(ref root_children) = self.root.kind else {
-            return false;
-        };
-        let subdir = {
-            let root_map = root_children.lock_save_irq();
-            root_map.get(dir_name).cloned()
-        };
-        let Some(subdir) = subdir else {
-            return false;
-        };
-        let InodeKind::Directory(ref dir_children) = subdir.kind else {
-            return false;
-        };
-        dir_children.lock_save_irq().remove(name).is_some()
-    }
-}
-
-#[async_trait]
-impl Filesystem for DevFs {
-    async fn root_inode(&self) -> Result<Arc<dyn Inode>> {
-        // The root inode is now stored directly in the struct.
-        Ok(self.root.clone())
-    }
-
-    fn id(&self) -> u64 {
-        DEVFS_ID
-    }
-
-    fn magic(&self) -> u64 {
-        // TODO: Is this the right value
-        0x01021994 // TMPFS_MAGIC
-    }
-}
-
-enum InodeKind {
-    /// A directory, which contains a map of names to child inodes.
-    Directory(SpinLock<BTreeMap<String, Arc<DevFsINode>>>),
-    /// A character device, which stores its major/minor handle (`dev_t`).
-    CharDevice { device_id: CharDevDescriptor },
-}
-
-struct DevDirStreamer {
-    children: BTreeMap<String, Arc<DevFsINode>>,
-    idx: usize,
-}
-
-#[async_trait]
-impl DirStream for DevDirStreamer {
-    async fn next_entry(&mut self) -> Result<Option<Dirent>> {
-        if let Some((name, inode)) = self.children.iter().nth(self.idx) {
-            self.idx += 1;
-
-            Ok(Some(Dirent {
-                id: inode.id,
-                name: name.clone(),
-                file_type: inode.attr.lock_save_irq().file_type,
-                offset: self.idx as u64,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-/// Represents an Inode within `devfs`. This is now a self-contained metadata object.
-struct DevFsINode {
-    id: InodeId,
-    attr: SpinLock<FileAttr>,
-    kind: InodeKind,
-}
-
-#[async_trait]
-impl Inode for DevFsINode {
-    fn id(&self) -> InodeId {
-        self.id
-    }
-
-    async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
-        match &self.kind {
-            InodeKind::Directory(children) => {
-                let children = children.lock_save_irq();
-                children
-                    .get(name)
-                    .map(|inode| inode.clone() as Arc<dyn Inode>)
-                    .ok_or_else(|| FsError::NotFound.into())
-            }
-            InodeKind::CharDevice { .. } => Err(FsError::NotADirectory.into()),
-        }
-    }
-
-    async fn getattr(&self) -> Result<FileAttr> {
-        let mut attr = self.attr.lock_save_irq().clone();
-        if let InodeKind::CharDevice { device_id } = self.kind {
-            attr.file_type = FileType::CharDevice(device_id);
-        }
-        Ok(attr)
-    }
-
-    async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
-        match &self.kind {
-            InodeKind::Directory(children) => {
-                let children = children.lock_save_irq().clone();
-                Ok(Box::new(DevDirStreamer {
-                    children,
-                    idx: start_offset as usize,
-                }))
-            }
-            InodeKind::CharDevice { .. } => Err(FsError::NotADirectory.into()),
-        }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+/// In-memory `devfs` bound to the kernel's CPU interrupt-save ops.
+pub type DevFs = libkernel_fs_dev::DevFs<ArchImpl>;
 
 /// The driver for the `devfs` filesystem itself.
 pub struct DevFsDriver {}
 
 impl DevFsDriver {
+    #[must_use]
     pub fn new() -> Self {
         Self {}
+    }
+}
+
+impl Default for DevFsDriver {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -299,7 +55,6 @@ impl FilesystemDriver for DevFsDriver {
     ) -> Result<Arc<dyn Filesystem>> {
         if device.is_some() {
             warn!("devfs should have no backing store");
-
             return Err(KernelError::InvalidValue);
         }
         Ok(devfs())
@@ -310,7 +65,6 @@ impl FilesystemDriver for DevFsDriver {
 static DEVFS_INSTANCE: OnceLock<Arc<DevFs>> = OnceLock::new();
 
 /// Initializes and/or returns the global singleton `DevFs` instance.
-/// This is the main entry point for the rest of the kernel to interact with devfs.
 pub fn devfs() -> Arc<DevFs> {
     DEVFS_INSTANCE
         .get_or_init(|| {

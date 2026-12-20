@@ -4,6 +4,8 @@
 //! `linux-loader` PVH direct ELF boot contract. All wire decoding is delegated
 //! to the pure-safe `#![forbid(unsafe_code)]` [`moss_fw_tables::pvh`] module.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use core::cell::SyncUnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};

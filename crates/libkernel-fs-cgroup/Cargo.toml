@@ -1,0 +1,19 @@
+[package]
+name = "libkernel-fs-cgroup"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std cgroup v2 hierarchy and control-file filesystem built on libkernel-vfs and libkernel-sync"
+license = "MIT"
+
+[dependencies]
+async-trait = { workspace = true }
+libkernel-core = { workspace = true }
+libkernel-sync = { workspace = true }
+libkernel-vfs = { workspace = true }
+
+[dev-dependencies]
+libkernel-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

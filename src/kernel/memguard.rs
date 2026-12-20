@@ -4,6 +4,8 @@
 //! plans from [`libkernel_perf::pmu`], overflow interrupts, periodic timer
 //! replenishment, scheduler best-effort throttling, and `/proc/kdebug`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use core::{
     fmt::{self, Write},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},

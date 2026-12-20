@@ -734,6 +734,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-fs-cgroup"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libkernel-core",
+ "libkernel-sync",
+ "libkernel-vfs",
+ "tokio",
+]
+
+[[package]]
+name = "libkernel-fs-dev"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libkernel-core",
+ "libkernel-sync",
+ "libkernel-vfs",
+ "tokio",
+]
+
+[[package]]
 name = "libkernel-fs-ext4"
 version = "0.2.2"
 dependencies = [
@@ -761,6 +783,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-fs-overlay"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libkernel-core",
+ "libkernel-sync",
+ "libkernel-vfs",
+ "tokio",
+]
+
+[[package]]
 name = "libkernel-fs-squashfs"
 version = "0.2.2"
 dependencies = [
@@ -770,6 +803,17 @@ dependencies = [
  "libkernel-proc",
  "libkernel-vfs",
  "log",
+ "tokio",
+]
+
+[[package]]
+name = "libkernel-fs-sys"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libkernel-core",
+ "libkernel-vfs",
+ "rustc-hash",
  "tokio",
 ]
 
@@ -828,6 +872,16 @@ name = "libkernel-ntsync"
 version = "0.1.0"
 dependencies = [
  "loom",
+]
+
+[[package]]
+name = "libkernel-nvme"
+version = "0.1.0"
+dependencies = [
+ "libkernel-core",
+ "libkernel-nvme-core",
+ "libkernel-pci",
+ "log",
 ]
 
 [[package]]
@@ -1080,8 +1134,13 @@ dependencies = [
  "getargs",
  "libkernel",
  "libkernel-bpf",
+ "libkernel-fs-cgroup",
+ "libkernel-fs-dev",
+ "libkernel-fs-overlay",
+ "libkernel-fs-sys",
  "libkernel-iommu",
  "libkernel-ntsync",
+ "libkernel-nvme",
  "libkernel-nvme-core",
  "libkernel-perf",
  "libkernel-rdma",

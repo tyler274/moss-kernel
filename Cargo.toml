@@ -18,11 +18,16 @@ members = [
     "crates/libkernel-arch",
     "crates/libkernel-vfs",
     "crates/libkernel-fs-ext4",
+    "crates/libkernel-fs-cgroup",
+    "crates/libkernel-fs-dev",
     "crates/libkernel-fs-fat32",
+    "crates/libkernel-fs-overlay",
     "crates/libkernel-fs-squashfs",
+    "crates/libkernel-fs-sys",
     "crates/libkernel-fs-tmpfs",
     "crates/libkernel-media",
     "crates/libkernel-iommu",
+    "crates/libkernel-nvme",
     "crates/libkernel-nvme-core",
     "crates/libkernel-proc-vm",
     "crates/libkernel-riscv64",
@@ -76,9 +81,14 @@ libkernel-nvme-core = { path = "crates/libkernel-nvme-core" }
 libkernel-arch = { path = "crates/libkernel-arch" }
 libkernel-vfs = { path = "crates/libkernel-vfs" }
 libkernel-fs-ext4 = { path = "crates/libkernel-fs-ext4" }
+libkernel-fs-cgroup = { path = "crates/libkernel-fs-cgroup" }
+libkernel-fs-dev = { path = "crates/libkernel-fs-dev" }
 libkernel-fs-fat32 = { path = "crates/libkernel-fs-fat32" }
+libkernel-fs-overlay = { path = "crates/libkernel-fs-overlay" }
 libkernel-fs-squashfs = { path = "crates/libkernel-fs-squashfs" }
+libkernel-fs-sys = { path = "crates/libkernel-fs-sys" }
 libkernel-fs-tmpfs = { path = "crates/libkernel-fs-tmpfs" }
+libkernel-nvme = { path = "crates/libkernel-nvme" }
 libkernel-iommu = { path = "crates/libkernel-iommu" }
 libkernel-proc-vm = { path = "crates/libkernel-proc-vm" }
 libkernel-rtl8126 = { path = "crates/libkernel-rtl8126" }
@@ -108,6 +118,10 @@ bench = false
 [dependencies]
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
+libkernel-fs-cgroup = { workspace = true }
+libkernel-fs-dev = { workspace = true }
+libkernel-fs-overlay = { workspace = true }
+libkernel-fs-sys = { workspace = true }
 libkernel-perf = { path = "crates/libkernel-perf" }
 libkernel-ntsync = { path = "crates/libkernel-ntsync" }
 libkernel-nvme-core = { workspace = true }
@@ -148,6 +162,7 @@ arm-pl011-uart = { version = "0.5.0", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 libkernel-iommu = { workspace = true }
+libkernel-nvme = { workspace = true }
 libkernel-usb = { workspace = true }
 libkernel-vmm = { workspace = true }
 zerocopy = { version = "0.8.48", default-features = false }

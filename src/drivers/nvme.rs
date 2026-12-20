@@ -1,26 +1,25 @@
 //! NVM Express (NVMe) PCIe block device driver implementing `BlockDevice`.
 //!
-//! Supports PCIe ECAM enumeration (`class 01:08:02`), 64-bit UC MMIO BAR0,
-//! MSI-X/MSI interrupt delivery, Admin Identify Controller/Namespace, optional
-//! Host Memory Buffer (`FID = 0x0D`) enablement, multi-controller registry
-//! (`nvme0n1`..`nvme3n1`+), I/O queue creation, PRP1/PRP2/PRP-list DMA
-//! transfers, and Flush.
+//! All protocol, queue-pair, PRP-list, and HMB negotiation logic lives in the
+//! pure-safe `#![forbid(unsafe_code)]` crate `libkernel_nvme`. This module binds
+//! that state machine to PCIe BAR0 MMIO, coherent DMA buffers, MSI/MSI-X IRQ
+//! registration, GPT partition discovery, and VFS `BlockDevice` handles.
 
 pub mod gpt;
-pub mod hmb;
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
-use core::{
-    mem::size_of,
-    sync::atomic::{AtomicU64, Ordering, fence},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use libkernel::{
     error::{IoError, KernelError, Result},
     fs::BlockDevice,
     memory::PAGE_SIZE,
-    pci::{NvmeQueueRing, PciBar},
+    pci::PciBar,
+};
+use libkernel_nvme::{
+    self as core_nvme, MAX_DMA_BYTES, NVME_REG_ACQ, NVME_REG_AQA, NVME_REG_ASQ, NVME_REG_CAP,
+    NVME_REG_CC, NvmeDmaBuf, NvmeMmio, NvmePlatform, NvmeQueuePair, NvmeSqe, QUEUE_DEPTH,
 };
 use log::{info, warn};
 
@@ -35,80 +34,67 @@ use crate::{
     sync::SpinLock,
 };
 
-const NVME_REG_CAP: usize = 0x00;
-const NVME_REG_CC: usize = 0x14;
-const NVME_REG_CSTS: usize = 0x1C;
-const NVME_REG_AQA: usize = 0x24;
-const NVME_REG_ASQ: usize = 0x28;
-const NVME_REG_ACQ: usize = 0x30;
-const NVME_REG_DBS: usize = 0x1000;
+struct KernelDma(DmaBuffer);
 
-const QUEUE_DEPTH: u16 = 64;
-const MAX_PRPS_PER_PAGE: usize = PAGE_SIZE / size_of::<u64>();
-const MAX_DMA_BYTES: usize = 128 * 1024;
-/// Maximum HMB segment size in 4 KiB pages (4 MiB, matching buddy `MAX_ORDER = 10`).
-const MAX_HMB_SEGMENT_PAGES: u32 = 1024;
-/// Maximum HMB descriptor entries fitting in a single 4 KiB descriptor-list page.
-const MAX_HMB_DESCRIPTORS: usize = PAGE_SIZE / hmb::HMB_DESCRIPTOR_SIZE;
+impl NvmeDmaBuf for KernelDma {
+    #[inline]
+    fn alloc_zeroed(len: usize) -> Result<Self> {
+        DmaBuffer::alloc_zeroed(len).map(Self)
+    }
 
-const _: () = {
-    assert!(PAGE_SIZE == hmb::NVME_HMB_PAGE_SIZE);
-};
+    #[inline]
+    fn phys_addr(&self) -> u64 {
+        self.0.phys_addr()
+    }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NvmeSqe {
-    cdw0: u32,
-    nsid: u32,
-    rsvd2: [u32; 2],
-    mptr: u64,
-    prp1: u64,
-    prp2: u64,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-}
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NvmeCqe {
-    dw0: u32,
-    rsvd: u32,
-    sq_head_id: u32,
-    cid_status: u32,
-}
+    #[inline]
+    fn write_sqe_dwords(&mut self, offset: usize, dwords: [u32; 16]) -> Result<()> {
+        self.0.write_volatile(offset, dwords)
+    }
 
-impl NvmeSqe {
-    /// Encodes the entry as the 16 dwords the controller reads.
-    fn to_dwords(self) -> [u32; 16] {
-        [
-            self.cdw0,
-            self.nsid,
-            self.rsvd2[0],
-            self.rsvd2[1],
-            self.mptr as u32,
-            (self.mptr >> 32) as u32,
-            self.prp1 as u32,
-            (self.prp1 >> 32) as u32,
-            self.prp2 as u32,
-            (self.prp2 >> 32) as u32,
-            self.cdw10,
-            self.cdw11,
-            self.cdw12,
-            self.cdw13,
-            self.cdw14,
-            self.cdw15,
-        ]
+    #[inline]
+    fn read_cqe_dwords(&self, offset: usize) -> Result<[u32; 4]> {
+        self.0.read_volatile(offset)
+    }
+
+    #[inline]
+    fn write_prp_u64(&mut self, offset: usize, pa: u64) -> Result<()> {
+        self.0.write_volatile(offset, pa)
     }
 }
 
-const _: () = {
-    assert!(size_of::<NvmeSqe>() == 64);
-    assert!(size_of::<NvmeCqe>() == 16);
-};
+struct KernelMmio(MmioRegion);
+
+impl NvmeMmio for KernelMmio {
+    #[inline]
+    fn read32(&self, offset: usize) -> Result<u32> {
+        self.0.read::<u32>(offset)
+    }
+
+    #[inline]
+    fn write32(&self, offset: usize, val: u32) -> Result<()> {
+        self.0.write::<u32>(offset, val)
+    }
+}
+
+struct KernelNvmePlatform;
+
+impl NvmePlatform for KernelNvmePlatform {
+    type Dma = KernelDma;
+    type Mmio = KernelMmio;
+
+    #[inline]
+    fn pause() {
+        cpu_ops::pause();
+    }
+}
+
+type NvmeController = core_nvme::NvmeController<KernelNvmePlatform>;
 
 static NVME_DEVICES: SpinLock<Vec<Arc<NvmeDevice>>> = SpinLock::new(Vec::new());
 static NVME_PARTITIONS: SpinLock<Vec<Arc<NvmePartitionHandle>>> = SpinLock::new(Vec::new());
@@ -116,354 +102,6 @@ static NVME_MSI_HOOK_HITS: AtomicU64 = AtomicU64::new(0);
 
 fn on_nvme_msi(_vec: u8) {
     NVME_MSI_HOOK_HITS.fetch_add(1, Ordering::Relaxed);
-}
-
-struct NvmeQueuePair {
-    qid: u16,
-    sq_buf: DmaBuffer,
-    cq_buf: DmaBuffer,
-    ring: NvmeQueueRing,
-}
-
-impl NvmeQueuePair {
-    fn new(qid: u16) -> Result<Self> {
-        let sq_buf = DmaBuffer::alloc_zeroed(QUEUE_DEPTH as usize * size_of::<NvmeSqe>())?;
-        let cq_buf = DmaBuffer::alloc_zeroed(QUEUE_DEPTH as usize * size_of::<NvmeCqe>())?;
-        let ring = NvmeQueueRing::new(QUEUE_DEPTH).ok_or(KernelError::InvalidValue)?;
-        Ok(Self {
-            qid,
-            sq_buf,
-            cq_buf,
-            ring,
-        })
-    }
-
-    fn write_sqe(&mut self, slot: u16, sqe: NvmeSqe) -> Result<()> {
-        self.sq_buf
-            .write_volatile(slot as usize * size_of::<NvmeSqe>(), sqe.to_dwords())
-    }
-
-    fn read_cqe(&self, slot: u16) -> Result<NvmeCqe> {
-        let dw: [u32; 4] = self
-            .cq_buf
-            .read_volatile(slot as usize * size_of::<NvmeCqe>())?;
-        Ok(NvmeCqe {
-            dw0: dw[0],
-            rsvd: dw[1],
-            sq_head_id: dw[2],
-            cid_status: dw[3],
-        })
-    }
-}
-
-/// Owned DMA backing for an active controller Host Memory Buffer.
-struct HmbAllocation {
-    _desc_list: DmaBuffer,
-    _segments: Vec<DmaBuffer>,
-    total_pages: u32,
-}
-
-struct NvmeController {
-    bar0: MmioRegion,
-    db_stride_bytes: usize,
-    admin_q: NvmeQueuePair,
-    io_q: NvmeQueuePair,
-    prp_list_buf: DmaBuffer,
-    hmb: Option<HmbAllocation>,
-}
-
-impl NvmeController {
-    #[inline]
-    fn read32(&self, off: usize) -> Result<u32> {
-        self.bar0.read::<u32>(off)
-    }
-
-    #[inline]
-    fn write32(&self, off: usize, val: u32) -> Result<()> {
-        self.bar0.write::<u32>(off, val)
-    }
-
-    #[inline]
-    fn read64(&self, off: usize) -> Result<u64> {
-        let lo = self.read32(off)? as u64;
-        let hi = self.read32(off + 4)? as u64;
-        Ok(lo | (hi << 32))
-    }
-
-    #[inline]
-    fn write64(&self, off: usize, val: u64) -> Result<()> {
-        self.write32(off, val as u32)?;
-        self.write32(off + 4, (val >> 32) as u32)
-    }
-
-    /// Byte offset of the submission (`cq == false`) or completion queue
-    /// doorbell for queue `qid`.
-    #[inline]
-    fn doorbell_offset(qid: u16, cq: bool, db_stride_bytes: usize) -> usize {
-        NVME_REG_DBS + (2 * qid as usize + cq as usize) * db_stride_bytes
-    }
-
-    #[inline]
-    fn ring_doorbell(
-        bar0: &MmioRegion,
-        db_stride_bytes: usize,
-        qid: u16,
-        cq: bool,
-        val: u16,
-    ) -> Result<()> {
-        fence(Ordering::SeqCst);
-        bar0.write::<u32>(Self::doorbell_offset(qid, cq, db_stride_bytes), val as u32)
-    }
-
-    fn wait_ready(&self, expect_ready: bool) -> Result<()> {
-        for _ in 0..2_000_000u32 {
-            let csts = self.read32(NVME_REG_CSTS)?;
-            let rdy = (csts & 1) != 0;
-            if (csts & (1 << 1)) != 0 {
-                return Err(KernelError::Io(IoError::OutOfBounds));
-            }
-            if rdy == expect_ready {
-                return Ok(());
-            }
-            cpu_ops::pause();
-        }
-        Err(KernelError::TimedOut)
-    }
-
-    fn submit_sync(
-        q: &mut NvmeQueuePair,
-        bar0: &MmioRegion,
-        db_stride_bytes: usize,
-        mut sqe: NvmeSqe,
-    ) -> Result<NvmeCqe> {
-        let (slot, cid) = q.ring.alloc_submission();
-        sqe.cdw0 = (sqe.cdw0 & 0xFFFF) | ((cid as u32) << 16);
-        q.write_sqe(slot, sqe)?;
-
-        Self::ring_doorbell(bar0, db_stride_bytes, q.qid, false, q.ring.sq_tail)?;
-
-        for _ in 0..5_000_000u32 {
-            fence(Ordering::SeqCst);
-            let cqe = q.read_cqe(q.ring.cq_head)?;
-            let phase = ((cqe.cid_status >> 16) & 1) != 0;
-            if phase == q.ring.cq_phase {
-                let cqe_cid = (cqe.cid_status & 0xFFFF) as u16;
-                let next_head = q.ring.advance_cq_head();
-                Self::ring_doorbell(bar0, db_stride_bytes, q.qid, true, next_head)?;
-                if cqe_cid != cid {
-                    continue;
-                }
-                let status_code = (cqe.cid_status >> 17) & 0x7FFF;
-                if status_code != 0 {
-                    return Err(KernelError::Io(IoError::OutOfBounds));
-                }
-                return Ok(cqe);
-            }
-            cpu_ops::pause();
-        }
-
-        Err(KernelError::TimedOut)
-    }
-
-    fn admin_cmd(&mut self, sqe: NvmeSqe) -> Result<NvmeCqe> {
-        Self::submit_sync(&mut self.admin_q, &self.bar0, self.db_stride_bytes, sqe)
-    }
-
-    fn io_cmd(&mut self, sqe: NvmeSqe) -> Result<NvmeCqe> {
-        Self::submit_sync(&mut self.io_q, &self.bar0, self.db_stride_bytes, sqe)
-    }
-
-    /// Negotiates and enables HMB (`FID = 0x0D`) when the controller reports
-    /// `HMPRE > 0`. Falls back cleanly to `None` on allocation failure or
-    /// controller rejection so non-HMB devices remain unaffected.
-    fn try_enable_hmb(
-        &mut self,
-        pci_dev: &PciDevice,
-        identify_ctrl: &[u8],
-    ) -> Option<HmbAllocation> {
-        let caps = match hmb::HmbCapabilities::parse_identify_controller(identify_ctrl) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("nvme: failed to parse HMB Identify fields: {e:?}");
-                return None;
-            }
-        };
-        if !caps.is_supported() {
-            return None;
-        }
-        let target_pages = match hmb::negotiate_hmb_pages(caps, hmb::DEFAULT_HMB_BUDGET_BYTES) {
-            Ok(hmb::HmbPlan::Enabled { pages, .. }) => pages,
-            Ok(hmb::HmbPlan::Disabled) => return None,
-            Err(e) => {
-                warn!(
-                    "nvme: HMB negotiation skipped for {:02x}:{:02x}.{} (hmpre={} hmmin={}): {e:?}",
-                    pci_dev.bdf.bus,
-                    pci_dev.bdf.device,
-                    pci_dev.bdf.function,
-                    caps.hmpre_pages,
-                    caps.hmmin_pages,
-                );
-                return None;
-            }
-        };
-
-        let max_descs = if caps.hmmaxd > 0 {
-            (caps.hmmaxd as usize).min(MAX_HMB_DESCRIPTORS)
-        } else {
-            MAX_HMB_DESCRIPTORS
-        };
-        let min_seg = caps.hmminds_pages.max(1);
-
-        let mut remaining = target_pages;
-        let mut total_pages: u32 = 0;
-        let mut segments: Vec<DmaBuffer> = Vec::new();
-        let mut descriptors: Vec<hmb::HmbDescriptor> = Vec::new();
-
-        while remaining >= min_seg && descriptors.len() < max_descs {
-            // Pick the largest power-of-two chunk <= remaining and <= MAX_HMB_SEGMENT_PAGES
-            // so the buddy allocator never wastes rounding slack.
-            let max_chunk = remaining.min(MAX_HMB_SEGMENT_PAGES);
-            let mut chunk_pages = 1u32 << (31 - max_chunk.leading_zeros());
-            let mut allocated = None;
-            while chunk_pages >= min_seg {
-                let bytes = (chunk_pages as usize) * PAGE_SIZE;
-                if let Ok(buf) = DmaBuffer::alloc_zeroed(bytes) {
-                    allocated = Some((buf, chunk_pages));
-                    break;
-                }
-                chunk_pages >>= 1;
-            }
-            let Some((buf, pages)) = allocated else {
-                break;
-            };
-            let Ok(desc) = hmb::HmbDescriptor::new(buf.phys_addr(), pages) else {
-                warn!(
-                    "nvme: HMB DMA segment misaligned at 0x{:x}",
-                    buf.phys_addr()
-                );
-                break;
-            };
-            segments.push(buf);
-            descriptors.push(desc);
-            total_pages = total_pages.saturating_add(pages);
-            remaining = remaining.saturating_sub(pages);
-        }
-
-        if total_pages == 0 || total_pages < caps.hmmin_pages {
-            warn!(
-                "nvme: HMB fallback disabled for {:02x}:{:02x}.{} (allocated {} pages < hmmin {})",
-                pci_dev.bdf.bus,
-                pci_dev.bdf.device,
-                pci_dev.bdf.function,
-                total_pages,
-                caps.hmmin_pages,
-            );
-            return None;
-        }
-
-        let mut desc_list = match DmaBuffer::alloc_zeroed(PAGE_SIZE) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("nvme: HMB descriptor list allocation failed: {e}");
-                return None;
-            }
-        };
-        let encoded_pages = match hmb::HmbDescriptor::encode_list(
-            &descriptors,
-            caps.hmmaxd,
-            caps.hmminds_pages,
-            desc_list.as_mut_slice(),
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("nvme: HMB descriptor list encoding failed: {e:?}");
-                return None;
-            }
-        };
-        let cmd = match hmb::HmbSetFeaturesCmd::encode_enable(
-            encoded_pages,
-            desc_list.phys_addr(),
-            descriptors.len() as u32,
-            false,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("nvme: HMB Set Features encoding failed: {e:?}");
-                return None;
-            }
-        };
-
-        fence(Ordering::SeqCst);
-        if let Err(e) = self.admin_cmd(NvmeSqe {
-            cdw0: cmd.cdw0,
-            cdw10: cmd.cdw10,
-            cdw11: cmd.cdw11,
-            cdw12: cmd.cdw12,
-            cdw13: cmd.cdw13,
-            cdw14: cmd.cdw14,
-            cdw15: cmd.cdw15,
-            ..Default::default()
-        }) {
-            warn!(
-                "nvme: HMB Set Features rejected by {:02x}:{:02x}.{}: {e}",
-                pci_dev.bdf.bus, pci_dev.bdf.device, pci_dev.bdf.function
-            );
-            return None;
-        }
-
-        info!(
-            "nvme: enabled HMB {} MiB ({} pages, {} descriptors{}) on {:02x}:{:02x}.{}",
-            (encoded_pages as u64 * PAGE_SIZE as u64) / (1024 * 1024),
-            encoded_pages,
-            descriptors.len(),
-            if hmb::is_crucial_p310(pci_dev.vendor_id, pci_dev.device_id) {
-                ", crucial-p310"
-            } else {
-                ""
-            },
-            pci_dev.bdf.bus,
-            pci_dev.bdf.device,
-            pci_dev.bdf.function,
-        );
-
-        Some(HmbAllocation {
-            _desc_list: desc_list,
-            _segments: segments,
-            total_pages: encoded_pages,
-        })
-    }
-
-    fn encode_prps(&mut self, dma_phys: u64, byte_len: usize) -> Result<(u64, u64)> {
-        if byte_len == 0 || byte_len > MAX_DMA_BYTES {
-            return Err(KernelError::InvalidValue);
-        }
-        let first_page_bytes = PAGE_SIZE - (dma_phys as usize & (PAGE_SIZE - 1));
-        let prp1 = dma_phys;
-        if byte_len <= first_page_bytes {
-            return Ok((prp1, 0));
-        }
-
-        let mut remaining = byte_len - first_page_bytes;
-        let mut cur_pa = dma_phys + first_page_bytes as u64;
-        if remaining <= PAGE_SIZE {
-            return Ok((prp1, cur_pa));
-        }
-
-        let pages = remaining.div_ceil(PAGE_SIZE);
-        if pages > MAX_PRPS_PER_PAGE {
-            return Err(KernelError::TooLarge);
-        }
-
-        for i in 0..pages {
-            self.prp_list_buf
-                .write_volatile(i * size_of::<u64>(), cur_pa)?;
-            cur_pa += PAGE_SIZE as u64;
-            remaining = remaining.saturating_sub(PAGE_SIZE);
-        }
-        let _ = remaining;
-        fence(Ordering::SeqCst);
-        Ok((prp1, self.prp_list_buf.phys_addr()))
-    }
 }
 
 /// Active PCIe NVMe namespace 1 block device.
@@ -524,7 +162,7 @@ impl NvmeDevice {
         let Some(bar0 @ PciBar::Memory { .. }) = pci_dev.bars[0] else {
             return Err(KernelError::NoMemRegion);
         };
-        let bar0 = pci::map_bar_region(bar0)?;
+        let bar0 = KernelMmio(pci::map_bar_region(bar0)?);
         let interrupt_mode = pci::configure_msi_or_msix(pci_dev, Some(on_nvme_msi));
 
         let mut ctrl = NvmeController {
@@ -532,7 +170,7 @@ impl NvmeDevice {
             db_stride_bytes: 4,
             admin_q: NvmeQueuePair::new(0)?,
             io_q: NvmeQueuePair::new(1)?,
-            prp_list_buf: DmaBuffer::alloc_zeroed(PAGE_SIZE)?,
+            prp_list_buf: KernelDma::alloc_zeroed(PAGE_SIZE)?,
             hmb: None,
         };
 
@@ -569,13 +207,17 @@ impl NvmeDevice {
             cdw10: 1,
             ..Default::default()
         })?;
-        let model = core::str::from_utf8(&id_buf.as_slice()[24..64])
-            .unwrap_or("NVMe Controller")
-            .trim();
-        let model = String::from(model);
+        let model = core_nvme::parse_identify_controller_model(id_buf.as_slice());
 
         // Optional Host Memory Buffer setup (no-op when HMPRE == 0).
-        let hmb_alloc = ctrl.try_enable_hmb(pci_dev, id_buf.as_slice());
+        let hmb_alloc = ctrl.try_enable_hmb(
+            pci_dev.vendor_id,
+            pci_dev.device_id,
+            pci_dev.bdf.bus,
+            pci_dev.bdf.device,
+            pci_dev.bdf.function,
+            id_buf.as_slice(),
+        );
         let hmb_pages = hmb_alloc.as_ref().map_or(0, |h| h.total_pages);
         ctrl.hmb = hmb_alloc;
 
@@ -589,16 +231,7 @@ impl NvmeDevice {
             cdw10: 0,
             ..Default::default()
         })?;
-
-        let id_ns = id_buf.as_slice();
-        let num_lbas = u64::from_le_bytes(id_ns[0..8].try_into().unwrap());
-        let flbas = id_ns[26] & 0xF;
-        let lbaf_off = 128 + (flbas as usize) * 4;
-        let lbads = id_ns[lbaf_off + 2];
-        if !(9..=16).contains(&lbads) {
-            return Err(KernelError::InvalidValue);
-        }
-        let lba_size = 1usize << (lbads as usize);
+        let (num_lbas, lba_size) = core_nvme::parse_identify_namespace(id_buf.as_slice())?;
 
         // Admin Create I/O Completion Queue (opcode 0x05): QID=1, QSIZE=63, IV=0, IEN=1, PC=1.
         let ien_bit = match interrupt_mode {
@@ -782,7 +415,6 @@ impl NvmePartitionHandle {
         self.kind
     }
 
-    /// Resolves a partition-relative I/O request to an absolute parent LBA.
     fn resolve_abs_lba(&self, rel_lba: u64, byte_len: usize) -> Result<u64> {
         gpt::resolve_partition_io(
             self.first_lba,
@@ -833,7 +465,6 @@ impl BlockDevice for NvmePartitionHandle {
     }
 }
 
-/// Boxed `BlockDevice` wrapper cloning a shared [`NvmePartitionHandle`].
 struct NvmePartitionRef(Arc<NvmePartitionHandle>);
 
 #[async_trait]
@@ -939,8 +570,7 @@ pub fn primary_nvme_block_device() -> Option<Box<dyn BlockDevice>> {
     primary_nvme_device().map(|dev| Box::new(NvmeBlockHandle(dev)) as Box<dyn BlockDevice>)
 }
 
-/// Looks up an attached NVMe device by name (e.g. `"nvme0n1"`, `"nvme1n1"`,
-/// `"nvme2n1"`, `"nvme3n1"`, or `"/dev/nvme2n1"`).
+/// Looks up an attached NVMe device by name.
 pub fn nvme_device_by_name(name: &str) -> Option<Arc<NvmeDevice>> {
     let short = name.strip_prefix("/dev/").unwrap_or(name);
     NVME_DEVICES
@@ -950,8 +580,7 @@ pub fn nvme_device_by_name(name: &str) -> Option<Arc<NvmeDevice>> {
         .cloned()
 }
 
-/// Looks up a discovered GPT partition on an attached NVMe namespace by name
-/// (e.g. `"nvme0n1p2"` or `"/dev/nvme0n1p2"`).
+/// Looks up a discovered GPT partition on an attached NVMe namespace by name.
 pub fn nvme_partition_by_name(name: &str) -> Option<Arc<NvmePartitionHandle>> {
     let short = name.strip_prefix("/dev/").unwrap_or(name);
     NVME_PARTITIONS

@@ -2,6 +2,8 @@
 //! `AMD SVM` (`src/arch/x86_64/svm.rs`), `crates/libkernel-vmm`, and optional
 //! `AMD-Vi` strict-domain DMA containment.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
@@ -691,17 +693,51 @@ struct KvmVcpu {
     run_page: Arc<SharedAnon>,
 }
 
+fn encode_kvm_run(run: &KvmRun, payload: &[u8]) -> [u8; 288] {
+    const {
+        assert!(size_of::<KvmRun>() == 288);
+    }
+    let mut buf = [0u8; 288];
+    buf[0] = run.request_interrupt_window;
+    buf[1] = run.immediate_exit;
+    buf[8..12].copy_from_slice(&run.exit_reason.to_le_bytes());
+    buf[12] = run.ready_for_interrupt_injection;
+    buf[13] = run.if_flag;
+    buf[14..16].copy_from_slice(&run.flags.to_le_bytes());
+    buf[16..24].copy_from_slice(&run.cr8.to_le_bytes());
+    buf[24..32].copy_from_slice(&run.apic_base.to_le_bytes());
+    let copy_len = payload.len().min(256);
+    buf[32..32 + copy_len].copy_from_slice(&payload[..copy_len]);
+    buf
+}
+
+fn encode_kvm_run_io(io: &KvmRunIo) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0] = io.direction;
+    buf[1] = io.size;
+    buf[2..4].copy_from_slice(&io.port.to_le_bytes());
+    buf[4..8].copy_from_slice(&io.count.to_le_bytes());
+    buf[8..16].copy_from_slice(&io.data_offset.to_le_bytes());
+    buf
+}
+
+fn encode_kvm_run_mmio(mmio: &KvmRunMmio) -> [u8; 24] {
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&mmio.phys_addr.to_le_bytes());
+    buf[8..16].copy_from_slice(&mmio.data);
+    buf[16..20].copy_from_slice(&mmio.len.to_le_bytes());
+    buf[20] = mmio.is_write;
+    buf
+}
+
 impl KvmVcpu {
     fn new(vm: Arc<KvmVm>, vcpu_id: u32) -> Result<Self> {
         let ncr3 = vm.npt.lock_save_irq().root_pa();
         let run_page = Arc::new(SharedAnon::new());
         run_page.truncate(PAGE_SIZE);
         let init_run = KvmRun::default();
-        // SAFETY: `init_run` is a `#[repr(C)]` value initialized cleanly with no uninit bytes read beyond POD bounds.
-        let run_bytes = unsafe {
-            core::slice::from_raw_parts((&raw const init_run) as *const u8, size_of::<KvmRun>())
-        };
-        run_page.write_at(0, run_bytes)?;
+        let run_bytes = encode_kvm_run(&init_run, &[]);
+        run_page.write_at(0, &run_bytes)?;
 
         Ok(Self {
             vm,
@@ -712,12 +748,9 @@ impl KvmVcpu {
         })
     }
 
-    fn write_kvm_run(&self, run: &KvmRun) -> Result<()> {
-        // SAFETY: `run` is a live `#[repr(C)]` `KvmRun` value and `size_of::<KvmRun>()` matches its initialized byte span.
-        let bytes = unsafe {
-            core::slice::from_raw_parts((run as *const KvmRun) as *const u8, size_of::<KvmRun>())
-        };
-        self.run_page.write_at(0, bytes)
+    fn write_kvm_run(&self, run: &KvmRun, payload: &[u8]) -> Result<()> {
+        let bytes = encode_kvm_run(run, payload);
+        self.run_page.write_at(0, &bytes)
     }
 
     fn get_regs(&self) -> KvmRegs {
@@ -887,6 +920,7 @@ impl KvmVcpu {
         }
 
         let mut out_run = KvmRun::default();
+        let mut out_payload = [0u8; 256];
 
         for _ in 0..MAX_KERNEL_EXITS_PER_RUN {
             {
@@ -1003,7 +1037,8 @@ impl KvmVcpu {
                             mmio.len = 4;
                             mmio.is_write = u8::from(is_write);
                             out_run.exit_reason = exit_reason::MMIO;
-                            out_run.exit_data.mmio = mmio;
+                            let encoded = encode_kvm_run_mmio(&mmio);
+                            out_payload[..encoded.len()].copy_from_slice(&encoded);
                             break;
                         }
                         Err(_) => {
@@ -1090,7 +1125,7 @@ impl KvmVcpu {
                         st.pending_io_in = Some((size, KVM_IO_DATA_OFFSET));
                     }
                     out_run.exit_reason = exit_reason::IO;
-                    out_run.exit_data.io = KvmRunIo {
+                    let encoded = encode_kvm_run_io(&KvmRunIo {
                         direction: if is_out {
                             KVM_EXIT_IO_OUT
                         } else {
@@ -1100,7 +1135,8 @@ impl KvmVcpu {
                         port,
                         count: 1,
                         data_offset: KVM_IO_DATA_OFFSET as u64,
-                    };
+                    });
+                    out_payload[..encoded.len()].copy_from_slice(&encoded);
                     break;
                 }
                 VmExitReason::Hlt => {
@@ -1127,7 +1163,7 @@ impl KvmVcpu {
         }
 
         drop(st);
-        self.write_kvm_run(&out_run)?;
+        self.write_kvm_run(&out_run, &out_payload)?;
         Ok(0)
     }
 

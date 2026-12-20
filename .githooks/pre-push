@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+# Full formatting check across root workspace and all standalone crates.
+cargo fmt --all -- --check
+for manifest in \
+    crates/moss-zfs/Cargo.toml \
+    crates/moss-zfs-cli/Cargo.toml \
+    crates/moss-zfs-ioctl/Cargo.toml \
+    crates/moss-zfs-simd/Cargo.toml
+do
+    if [[ -f "${manifest}" ]]; then
+        cargo fmt --manifest-path "${manifest}" -- --check
+    fi
+done
+
+# Clippy across standalone ZFS host crates.
+for crate in moss-zfs moss-zfs-cli moss-zfs-ioctl; do
+    cargo clippy \
+        --manifest-path "crates/${crate}/Cargo.toml" \
+        --target x86_64-unknown-linux-gnu \
+        --all-targets -- -D warnings
+done
+
+# Clippy across both bare-metal kernel architectures.
+cargo clippy --target x86_64-unknown-none -- -D warnings
+cargo clippy --target aarch64-unknown-none-softfloat -- -D warnings

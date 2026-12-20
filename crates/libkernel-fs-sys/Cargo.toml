@@ -1,0 +1,18 @@
+[package]
+name = "libkernel-fs-sys"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std static sysfs virtual filesystem built on libkernel-vfs"
+license = "MIT"
+
+[dependencies]
+async-trait = { workspace = true }
+libkernel-core = { workspace = true }
+libkernel-vfs = { workspace = true }
+rustc-hash = { version = "2.1", default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true
