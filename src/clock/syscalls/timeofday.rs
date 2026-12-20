@@ -1,16 +1,18 @@
 use crate::clock::realtime::{date, set_date};
 use crate::clock::timespec::TimeSpec;
-use crate::memory::uaccess::{UserCopyable, copy_from_user, copy_to_user};
+use crate::memory::uaccess::{copy_from_user, copy_to_user};
 use core::time::Duration;
 use libkernel::{error::Result, memory::address::TUA};
 
-#[derive(Copy, Clone)]
+#[repr(C)]
+#[derive(Copy, Clone, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct TimeZone {
     _tz_minuteswest: i32,
     _tz_dsttime: i32,
 }
 
-unsafe impl UserCopyable for TimeZone {}
+crate::impl_user_copyable_pod!(TimeZone);
 
 pub async fn sys_gettimeofday(tv: TUA<TimeSpec>, tz: TUA<TimeZone>) -> Result<usize> {
     let time: TimeSpec = date().into();

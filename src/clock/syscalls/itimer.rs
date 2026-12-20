@@ -1,6 +1,6 @@
 use crate::clock::timer::{TimerNamespace, make_timer_id, parse_timer_id};
 use crate::drivers::timer::{Instant, now};
-use crate::memory::uaccess::{UserCopyable, copy_from_user, copy_to_user};
+use crate::memory::uaccess::{copy_from_user, copy_to_user};
 use crate::process::thread_group::signal::SigId;
 use crate::process::{ITimer, Task, Tid, find_task_by_tid};
 use crate::sched::syscall_ctx::ProcessCtx;
@@ -8,7 +8,8 @@ use alloc::boxed::Box;
 use core::time::Duration;
 use libkernel::{error::KernelError, memory::address::TUA};
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 #[repr(C)]
 pub struct TimeVal {
     pub tv_sec: i64,
@@ -55,7 +56,8 @@ impl TryFrom<i32> for ITimerType {
     }
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 #[repr(C)]
 pub struct ITimerVal {
     it_interval: TimeVal,
@@ -72,7 +74,7 @@ impl ITimerVal {
     }
 }
 
-unsafe impl UserCopyable for ITimerVal {}
+crate::impl_user_copyable_pod!(ITimerVal);
 
 pub fn itimer_irq_handler(tid: Tid, id: u64) -> Option<Instant> {
     let (namespace, ty) = parse_timer_id(id);

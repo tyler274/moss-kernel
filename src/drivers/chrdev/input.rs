@@ -26,7 +26,7 @@ use crate::fs::fops::FileOps;
 use crate::fs::open_file::{FileCtx, OpenFile};
 use crate::kernel_driver;
 use crate::memory::uaccess::{
-    UserCopyable, copy_from_user, copy_from_user_slice, copy_to_user, copy_to_user_slice,
+    copy_from_user, copy_from_user_slice, copy_to_user, copy_to_user_slice,
 };
 use crate::sync::{CondVar, OnceLock, SpinLock};
 
@@ -49,7 +49,8 @@ const MAX_QUEUED_EVENTS: usize = 1024;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct InputId {
     bustype: u16,
     vendor: u16,
@@ -58,7 +59,8 @@ struct InputId {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UinputUserDev {
     name: [u8; UINPUT_MAX_NAME_SIZE],
     id: InputId,
@@ -70,7 +72,8 @@ struct UinputUserDev {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UinputSetup {
     id: InputId,
     name: [u8; UINPUT_MAX_NAME_SIZE],
@@ -78,7 +81,8 @@ struct UinputSetup {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct InputEvent {
     tv_sec: i64,
     tv_usec: i64,
@@ -95,11 +99,7 @@ const _: () = {
     assert!(align_of::<InputEvent>() == 8);
 };
 
-// SAFETY: Input ABI structs are plain `#[repr(C)]` `Copy` POD values.
-unsafe impl UserCopyable for InputId {}
-unsafe impl UserCopyable for UinputUserDev {}
-unsafe impl UserCopyable for UinputSetup {}
-unsafe impl UserCopyable for InputEvent {}
+crate::impl_user_copyable_pod!(InputId, UinputUserDev, UinputSetup, InputEvent);
 
 struct EventQueueState {
     events: VecDeque<InputEvent>,
@@ -228,9 +228,8 @@ impl FileOps for UinputFileOps {
             let now_usec = i64::from(now.subsec_micros());
             let mut events = Vec::with_capacity(n_events);
             for chunk in raw.as_chunks::<{ size_of::<InputEvent>() }>().0 {
-                // SAFETY: `chunk` is 24 bytes and `InputEvent` is `Copy` POD;
-                // `read_unaligned` handles arbitrary `u8` buffer alignment.
-                let mut ev = unsafe { chunk.as_ptr().cast::<InputEvent>().read_unaligned() };
+                let mut ev = libkernel::pod::from_bytes::<InputEvent>(chunk)
+                    .ok_or(KernelError::InvalidValue)?;
                 if ev.tv_sec == 0 && ev.tv_usec == 0 {
                     ev.tv_sec = now_sec;
                     ev.tv_usec = now_usec;
@@ -372,9 +371,7 @@ impl FileOps for EvdevFileOps {
             if !drained.is_empty() {
                 let mut raw = Vec::with_capacity(drained.len() * ev_sz);
                 for ev in drained {
-                    // SAFETY: `InputEvent` is `#[repr(C)]` `Copy` POD with no padding holes.
-                    let bytes =
-                        unsafe { core::slice::from_raw_parts((&raw const ev).cast::<u8>(), ev_sz) };
+                    let bytes = libkernel::pod::as_bytes(&ev);
                     raw.extend_from_slice(bytes);
                 }
                 copy_to_user_slice(&raw, buf).await?;

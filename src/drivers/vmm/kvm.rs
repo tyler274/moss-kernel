@@ -64,9 +64,7 @@ use crate::{
     kernel_driver,
     memory::{
         shared_anon::SharedAnon,
-        uaccess::{
-            UserCopyable, copy_from_user, copy_from_user_slice, copy_to_user, copy_to_user_slice,
-        },
+        uaccess::{copy_from_user, copy_from_user_slice, copy_to_user, copy_to_user_slice},
     },
     process::fd_table::FdFlags,
     sched::current_work,
@@ -185,18 +183,110 @@ const _: () = {
 };
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct UserKvmRegs(KvmRegs);
-// SAFETY: `UserKvmRegs` is a `#[repr(C)]` POD wrapper with no padding invariants.
-unsafe impl UserCopyable for UserKvmRegs {}
+#[derive(Clone, Copy, Default, Pod)]
+#[pod(crate = libkernel)]
+struct UserKvmRegs {
+    rax: u64,
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rsp: u64,
+    rbp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rip: u64,
+    rflags: u64,
+}
 
-crate::impl_user_copyable_pod!(KvmSregs);
+impl From<KvmRegs> for UserKvmRegs {
+    fn from(r: KvmRegs) -> Self {
+        Self {
+            rax: r.rax,
+            rbx: r.rbx,
+            rcx: r.rcx,
+            rdx: r.rdx,
+            rsi: r.rsi,
+            rdi: r.rdi,
+            rsp: r.rsp,
+            rbp: r.rbp,
+            r8: r.r8,
+            r9: r.r9,
+            r10: r.r10,
+            r11: r.r11,
+            r12: r.r12,
+            r13: r.r13,
+            r14: r.r14,
+            r15: r.r15,
+            rip: r.rip,
+            rflags: r.rflags,
+        }
+    }
+}
+
+impl From<UserKvmRegs> for KvmRegs {
+    fn from(r: UserKvmRegs) -> Self {
+        Self {
+            rax: r.rax,
+            rbx: r.rbx,
+            rcx: r.rcx,
+            rdx: r.rdx,
+            rsi: r.rsi,
+            rdi: r.rdi,
+            rsp: r.rsp,
+            rbp: r.rbp,
+            r8: r.r8,
+            r9: r.r9,
+            r10: r.r10,
+            r11: r.r11,
+            r12: r.r12,
+            r13: r.r13,
+            r14: r.r14,
+            r15: r.r15,
+            rip: r.rip,
+            rflags: r.rflags,
+        }
+    }
+}
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct UserKvmMemRegion(KvmUserspaceMemoryRegion);
-// SAFETY: `UserKvmMemRegion` is a `#[repr(C)]` POD wrapper with no padding invariants.
-unsafe impl UserCopyable for UserKvmMemRegion {}
+#[derive(Clone, Copy, Default, Pod)]
+#[pod(crate = libkernel)]
+struct UserKvmMemRegion {
+    slot: u32,
+    flags: u32,
+    guest_phys_addr: u64,
+    memory_size: u64,
+    userspace_addr: u64,
+}
+
+impl From<UserKvmMemRegion> for KvmUserspaceMemoryRegion {
+    fn from(m: UserKvmMemRegion) -> Self {
+        Self {
+            slot: m.slot,
+            flags: m.flags,
+            guest_phys_addr: m.guest_phys_addr,
+            memory_size: m.memory_size,
+            userspace_addr: m.userspace_addr,
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<UserKvmRegs>() == size_of::<KvmRegs>());
+    assert!(align_of::<UserKvmRegs>() == align_of::<KvmRegs>());
+    assert!(size_of::<UserKvmMemRegion>() == size_of::<KvmUserspaceMemoryRegion>());
+    assert!(align_of::<UserKvmMemRegion>() == align_of::<KvmUserspaceMemoryRegion>());
+};
+
+crate::impl_user_copyable_pod!(KvmSregs, UserKvmRegs, UserKvmMemRegion);
 
 fn vmcb_seg_to_kvm(seg: VmcbSeg) -> KvmSegment {
     let a = seg.attrib;
@@ -1219,20 +1309,19 @@ impl FileOps for KvmVmFileOps {
                 let raw = copy_from_user(TUA::<UserKvmMemRegion>::from_value(argp)).await?;
                 let reg = SingleFetchGuard::from_single_copy(raw)
                     .validate(|r| {
-                        let m = r.0;
-                        if (m.guest_phys_addr & 0xFFF) != 0
-                            || (m.memory_size & 0xFFF) != 0
-                            || (m.userspace_addr & 0xFFF) != 0
-                            || m.memory_size == 0
-                            || m.memory_size > 256 * 1024 * 1024
+                        if (r.guest_phys_addr & 0xFFF) != 0
+                            || (r.memory_size & 0xFFF) != 0
+                            || (r.userspace_addr & 0xFFF) != 0
+                            || r.memory_size == 0
+                            || r.memory_size > 256 * 1024 * 1024
                         {
                             return Err(SecurityError::Einval);
                         }
-                        validate_user_slice(m.userspace_addr, m.memory_size as usize).map(|_| ())
+                        validate_user_slice(r.userspace_addr, r.memory_size as usize).map(|_| ())
                     })
                     .map_err(|_| KernelError::InvalidValue)?
                     .consume();
-                self.vm.set_user_memory_region(reg.0).await?;
+                self.vm.set_user_memory_region(reg.into()).await?;
                 Ok(0)
             }
             x if x == KVM_CREATE_VCPU as usize => {
@@ -1285,7 +1374,7 @@ impl FileOps for KvmVcpuFileOps {
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
         match request {
             x if x == KVM_GET_REGS as usize => {
-                let regs = UserKvmRegs(self.vcpu.get_regs());
+                let regs = UserKvmRegs::from(self.vcpu.get_regs());
                 copy_to_user(TUA::<UserKvmRegs>::from_value(argp), regs).await?;
                 Ok(0)
             }
@@ -1296,7 +1385,7 @@ impl FileOps for KvmVcpuFileOps {
                 .validate(|_| Ok(()))
                 .map_err(|_| KernelError::InvalidValue)?
                 .consume();
-                self.vcpu.set_regs(regs.0);
+                self.vcpu.set_regs(regs.into());
                 Ok(0)
             }
             x if x == KVM_GET_SREGS as usize => {

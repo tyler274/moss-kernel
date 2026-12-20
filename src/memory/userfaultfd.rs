@@ -32,7 +32,7 @@ use crate::{
     fs::{fops::FileOps, open_file::FileCtx, open_file::OpenFile},
     memory::{
         page::ClaimedPage,
-        uaccess::{UserCopyable, copy_from_user, copy_from_user_slice, copy_to_user},
+        uaccess::{copy_from_user, copy_from_user_slice, copy_to_user},
     },
     process::ProcVM,
     sched::syscall_ctx::ProcessCtx,
@@ -62,36 +62,34 @@ const UFFDIO_ZEROPAGE: usize = 0xC020_AA04;
 const UFFDIO_API: usize = 0xC018_AA3F;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UffdioApi {
     api: u64,
     features: u64,
     ioctls: u64,
 }
 
-unsafe impl UserCopyable for UffdioApi {}
-
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UffdioRange {
     start: u64,
     len: u64,
 }
 
-unsafe impl UserCopyable for UffdioRange {}
-
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UffdioRegister {
     range: UffdioRange,
     mode: u64,
     ioctls: u64,
 }
 
-unsafe impl UserCopyable for UffdioRegister {}
-
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UffdioCopy {
     dst: u64,
     src: u64,
@@ -100,20 +98,18 @@ struct UffdioCopy {
     copy: i64,
 }
 
-unsafe impl UserCopyable for UffdioCopy {}
-
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UffdioZeroPage {
     range: UffdioRange,
     mode: u64,
     zeropage: i64,
 }
 
-unsafe impl UserCopyable for UffdioZeroPage {}
-
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 struct UffdMsg {
     event: u8,
     reserved1: u8,
@@ -122,7 +118,14 @@ struct UffdMsg {
     arg: [u64; 3],
 }
 
-unsafe impl UserCopyable for UffdMsg {}
+crate::impl_user_copyable_pod!(
+    UffdioApi,
+    UffdioRange,
+    UffdioRegister,
+    UffdioCopy,
+    UffdioZeroPage,
+    UffdMsg
+);
 
 #[derive(Clone, Copy)]
 struct RegisteredRange {

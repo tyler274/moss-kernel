@@ -26,7 +26,7 @@ use crate::clock::{ClockId, Deadline};
 use crate::drivers::timer::uptime;
 use crate::fs::fops::FileOps;
 use crate::fs::open_file::{FileCtx, OpenFile};
-use crate::memory::uaccess::{UserCopyable, copy_to_user};
+use crate::memory::uaccess::copy_to_user;
 use crate::process::fd_table::{Fd, FdFlags};
 use crate::sched::syscall_ctx::ProcessCtx;
 use crate::sync::SpinLock;
@@ -38,7 +38,8 @@ const TFD_TIMER_CANCEL_ON_SET: i32 = 1 << 1;
 
 /// Linux `struct itimerspec` (32 bytes on 64-bit targets).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct ITimerSpec {
     pub it_interval: TimeSpec,
     pub it_value: TimeSpec,
@@ -48,7 +49,7 @@ const _: () = {
     assert!(size_of::<ITimerSpec>() == 32);
 };
 
-unsafe impl UserCopyable for ITimerSpec {}
+crate::impl_user_copyable_pod!(ITimerSpec);
 
 impl ITimerSpec {
     async fn copy_from_user(src: TUA<Self>) -> Result<Self> {
