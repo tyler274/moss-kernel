@@ -35,6 +35,7 @@ mod uverbs;
 mod wave6e;
 mod wave6f;
 mod wave6g;
+mod wireguard;
 
 pub struct Test {
     pub test_text: &'static str,

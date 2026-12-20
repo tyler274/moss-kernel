@@ -57,6 +57,38 @@ pub const WGDEVICE_A_LISTEN_PORT: u16 = 5;
 pub const WGDEVICE_A_FWMARK: u16 = 6;
 /// Nested peer array attribute.
 pub const WGDEVICE_A_PEERS: u16 = 7;
+/// Device flags attribute (`u32`, e.g. [`WGDEVICE_F_REPLACE_PEERS`]).
+///
+/// Additive slot preserving this crate's existing `WGDEVICE_A_LISTEN_PORT` (5),
+/// `WGDEVICE_A_FWMARK` (6), and `WGDEVICE_A_PEERS` (7) IDs.
+pub const WGDEVICE_A_FLAGS: u16 = 8;
+
+/// Linux `AF_NETLINK` address family.
+pub const AF_NETLINK: i32 = 16;
+/// Linux `NETLINK_GENERIC` protocol number.
+pub const NETLINK_GENERIC: i32 = 16;
+/// Size of a netlink message header (`struct nlmsghdr`) in bytes.
+pub const NLMSG_HDR_LEN: usize = 16;
+/// Netlink error / ACK message type (`NLMSG_ERROR`).
+pub const NLMSG_ERROR: u16 = 2;
+/// Netlink multipart-end message type (`NLMSG_DONE`).
+pub const NLMSG_DONE: u16 = 3;
+/// Netlink flag marking a userspace request (`NLM_F_REQUEST`).
+pub const NLM_F_REQUEST: u16 = 1;
+/// Netlink flag requesting an explicit ACK (`NLM_F_ACK`).
+pub const NLM_F_ACK: u16 = 4;
+/// Generic Netlink controller family ID (`GENL_ID_CTRL`).
+pub const GENL_ID_CTRL: u16 = 0x10;
+/// Generic Netlink controller command: resolve family metadata by name.
+pub const CTRL_CMD_GETFAMILY: u8 = 3;
+/// Controller attribute: resolved numeric family ID (`u16`).
+pub const CTRL_ATTR_FAMILY_ID: u16 = 1;
+/// Controller attribute: NUL-terminated family name string.
+pub const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+/// Controller attribute: family version (`u32`).
+pub const CTRL_ATTR_VERSION: u16 = 3;
+/// Assigned Generic Netlink family ID advertised for `"wireguard"`.
+pub const WG_GENL_FAMILY_ID: u16 = 0x11;
 
 /// `WGPEER_A_*` attribute IDs.
 pub const WGPEER_A_PUBLIC_KEY: u16 = 1;
@@ -364,12 +396,141 @@ pub struct WgDeviceConfig {
     pub private_key: Option<PrivateKey>,
     /// Device public key.
     pub public_key: Option<PublicKey>,
+    /// Device flags (`WGDEVICE_F_*`).
+    pub flags: u32,
     /// UDP listen port.
     pub listen_port: Option<u16>,
     /// Routing firewall mark (`fwmark`).
     pub fwmark: Option<u32>,
     /// Configured peers.
     pub peers: Vec<WgPeerConfig>,
+}
+
+/// 16-byte Linux `struct nlmsghdr` netlink message framing header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NlMsgHeader {
+    /// Total message length in bytes, including this 16-byte header.
+    pub len: u32,
+    /// Message type (`GENL_ID_CTRL`, `WG_GENL_FAMILY_ID`, `NLMSG_ERROR`, ...).
+    pub msg_type: u16,
+    /// Message flags (`NLM_F_*`).
+    pub flags: u16,
+    /// Caller sequence number echoed in replies.
+    pub seq: u32,
+    /// Port ID echoed in replies.
+    pub pid: u32,
+}
+
+impl NlMsgHeader {
+    /// Encodes the 16-byte `nlmsghdr` in native (little-endian) byte order.
+    pub fn encode(&self) -> [u8; NLMSG_HDR_LEN] {
+        let mut out = [0u8; NLMSG_HDR_LEN];
+        out[0..4].copy_from_slice(&self.len.to_le_bytes());
+        out[4..6].copy_from_slice(&self.msg_type.to_le_bytes());
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        out[12..16].copy_from_slice(&self.pid.to_le_bytes());
+        out
+    }
+
+    /// Decodes a `nlmsghdr` and returns `(header, payload_slice)` with full
+    /// bounds checking (`len >= 16 && len <= buf.len()`).
+    pub fn decode(buf: &[u8]) -> Result<(Self, &[u8]), WgError> {
+        if buf.len() < NLMSG_HDR_LEN {
+            return Err(WgError::InvalidNetlink);
+        }
+        let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let len_usize = len as usize;
+        if len_usize < NLMSG_HDR_LEN || len_usize > buf.len() {
+            return Err(WgError::InvalidNetlink);
+        }
+        let hdr = Self {
+            len,
+            msg_type: u16::from_le_bytes([buf[4], buf[5]]),
+            flags: u16::from_le_bytes([buf[6], buf[7]]),
+            seq: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            pid: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+        };
+        Ok((hdr, &buf[NLMSG_HDR_LEN..len_usize]))
+    }
+}
+
+/// Wraps a `genetlink` payload in a 16-byte `nlmsghdr`.
+pub fn encode_genl_nlmsg(
+    msg_type: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, WgError> {
+    let total = NLMSG_HDR_LEN
+        .checked_add(payload.len())
+        .ok_or(WgError::InvalidLength)?;
+    if total > u32::MAX as usize {
+        return Err(WgError::InvalidLength);
+    }
+    let hdr = NlMsgHeader {
+        len: total as u32,
+        msg_type,
+        flags,
+        seq,
+        pid,
+    };
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&hdr.encode());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Encodes a standard `NLMSG_ERROR` ACK (`error == 0`) or negative errno reply.
+pub fn encode_nlmsg_error(error: i32, req_hdr: &NlMsgHeader) -> Vec<u8> {
+    let total = NLMSG_HDR_LEN + 4 + NLMSG_HDR_LEN;
+    let hdr = NlMsgHeader {
+        len: total as u32,
+        msg_type: NLMSG_ERROR,
+        flags: 0,
+        seq: req_hdr.seq,
+        pid: req_hdr.pid,
+    };
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&hdr.encode());
+    out.extend_from_slice(&error.to_le_bytes());
+    out.extend_from_slice(&req_hdr.encode());
+    out
+}
+
+/// Encodes a `GENL_ID_CTRL` `CTRL_CMD_GETFAMILY` reply advertising `name`,
+/// `family_id`, and `version`.
+pub fn encode_ctrl_family_reply(
+    seq: u32,
+    pid: u32,
+    name: &str,
+    family_id: u16,
+    version: u8,
+) -> Result<Vec<u8>, WgError> {
+    let mut w = NlAttrWriter::new();
+    w.buf.extend_from_slice(
+        &GenlHeader {
+            cmd: CTRL_CMD_GETFAMILY,
+            version: 1,
+        }
+        .encode(),
+    );
+    w.put_u16(CTRL_ATTR_FAMILY_ID, family_id)?;
+    w.put_strz(CTRL_ATTR_FAMILY_NAME, name)?;
+    w.put_u32(CTRL_ATTR_VERSION, u32::from(version))?;
+    encode_genl_nlmsg(GENL_ID_CTRL, 0, seq, pid, &w.into_bytes())
+}
+
+/// Extracts `CTRL_ATTR_FAMILY_NAME` from a `CTRL_CMD_GETFAMILY` attribute payload.
+pub fn decode_ctrl_getfamily_name(attrs: &[u8]) -> Result<Option<String>, WgError> {
+    for attr in NlAttrIter::new(attrs) {
+        let attr = attr?;
+        if attr.attr_type == CTRL_ATTR_FAMILY_NAME {
+            return Ok(Some(decode_strz(attr.payload)?));
+        }
+    }
+    Ok(None)
 }
 
 /// Generic Netlink 4-byte command header (`genlmsghdr`).
@@ -434,6 +595,9 @@ pub fn encode_genl_device_cmd(cmd: u8, cfg: &WgDeviceConfig) -> Result<Vec<u8>, 
     if let Some(mark) = cfg.fwmark {
         w.put_u32(WGDEVICE_A_FWMARK, mark)?;
     }
+    if cfg.flags != 0 {
+        w.put_u32(WGDEVICE_A_FLAGS, cfg.flags)?;
+    }
     if !cfg.peers.is_empty() {
         let peers_start = w.begin_nested(WGDEVICE_A_PEERS);
         for (i, peer) in cfg.peers.iter().enumerate() {
@@ -484,6 +648,7 @@ pub fn decode_genl_device_cmd(buf: &[u8]) -> Result<(GenlHeader, WgDeviceConfig)
         ifname: None,
         private_key: None,
         public_key: None,
+        flags: 0,
         listen_port: None,
         fwmark: None,
         peers: Vec::new(),
@@ -527,6 +692,14 @@ pub fn decode_genl_device_cmd(buf: &[u8]) -> Result<(GenlHeader, WgDeviceConfig)
                     attr.payload[3],
                 ]));
             }
+            WGDEVICE_A_FLAGS if attr.payload.len() == 4 => {
+                cfg.flags = u32::from_le_bytes([
+                    attr.payload[0],
+                    attr.payload[1],
+                    attr.payload[2],
+                    attr.payload[3],
+                ]);
+            }
             WGDEVICE_A_PEERS => {
                 for peer_attr in NlAttrIter::new(attr.payload) {
                     let peer_attr = peer_attr?;
@@ -537,7 +710,8 @@ pub fn decode_genl_device_cmd(buf: &[u8]) -> Result<(GenlHeader, WgDeviceConfig)
             | WGDEVICE_A_PRIVATE_KEY
             | WGDEVICE_A_PUBLIC_KEY
             | WGDEVICE_A_LISTEN_PORT
-            | WGDEVICE_A_FWMARK => return Err(WgError::InvalidNetlink),
+            | WGDEVICE_A_FWMARK
+            | WGDEVICE_A_FLAGS => return Err(WgError::InvalidNetlink),
             _ => {}
         }
     }
@@ -817,6 +991,7 @@ mod tests {
             ifname: Some(String::from("wg0")),
             private_key: Some(PrivateKey::new([0x11; KEY_LEN])),
             public_key: Some(PublicKey::new([0x22; KEY_LEN])),
+            flags: WGDEVICE_F_REPLACE_PEERS,
             listen_port: Some(51820),
             fwmark: Some(0x1234),
             peers: alloc::vec![WgPeerConfig {
@@ -842,6 +1017,7 @@ mod tests {
         assert_eq!(hdr.version, WG_GENL_VERSION);
         assert_eq!(dec.ifindex, Some(7));
         assert_eq!(dec.ifname.as_deref(), Some("wg0"));
+        assert_eq!(dec.flags, WGDEVICE_F_REPLACE_PEERS);
         assert_eq!(dec.listen_port, Some(51820));
         assert_eq!(dec.fwmark, Some(0x1234));
         assert_eq!(dec.peers.len(), 1);
@@ -903,5 +1079,27 @@ mod tests {
         let truncated = [20u8, 0, 1, 0, 0xaa, 0xbb];
         let mut iter = NlAttrIter::new(&truncated);
         assert_eq!(iter.next(), Some(Err(WgError::InvalidNetlink)));
+    }
+
+    #[test]
+    fn nlmsg_header_and_ctrl_getfamily_roundtrip() {
+        let reply =
+            encode_ctrl_family_reply(42, 7, WG_GENL_NAME, WG_GENL_FAMILY_ID, WG_GENL_VERSION)
+                .unwrap();
+        let (hdr, body) = NlMsgHeader::decode(&reply).unwrap();
+        assert_eq!(hdr.msg_type, GENL_ID_CTRL);
+        assert_eq!(hdr.seq, 42);
+        assert_eq!(hdr.pid, 7);
+        let (ghdr, attrs) = GenlHeader::decode(body).unwrap();
+        assert_eq!(ghdr.cmd, CTRL_CMD_GETFAMILY);
+        assert_eq!(
+            decode_ctrl_getfamily_name(attrs).unwrap().as_deref(),
+            Some(WG_GENL_NAME)
+        );
+        let ack = encode_nlmsg_error(0, &hdr);
+        let (ahdr, abody) = NlMsgHeader::decode(&ack).unwrap();
+        assert_eq!(ahdr.msg_type, NLMSG_ERROR);
+        assert_eq!(&abody[..4], &0i32.to_le_bytes());
+        assert_eq!(NlMsgHeader::decode(&[0u8; 8]), Err(WgError::InvalidNetlink));
     }
 }

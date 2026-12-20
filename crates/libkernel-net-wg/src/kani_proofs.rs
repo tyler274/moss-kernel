@@ -7,7 +7,7 @@ use crate::crypto::{
     ChainingKey, CookieKey, HASH_LEN, MAC_LEN, PrivateKey, PublicKey, SecretBytes, SymmetricKey,
     TAG_LEN, WireGuardCrypto, XNONCE_LEN, aead_open_strict,
 };
-use crate::netlink::NlAttrIter;
+use crate::netlink::{NLMSG_HDR_LEN, NlAttrIter, NlMsgHeader};
 use crate::noise::{
     HandshakeEvent, HandshakePhase, MAX_HANDSHAKE_INITIATIONS_PER_ATTEMPT, SessionKeypair,
     step_phase,
@@ -340,4 +340,23 @@ fn kani_chacha20_poly1305_short_buffer_zeroizes() {
     let err2 = check_aead_open_bounds(9 + TAG_LEN + extra, &mut out);
     assert_eq!(err2, Err(WgError::BufferTooSmall));
     assert!(out.iter().all(|&b| b == 0));
+}
+
+/// Proves `NlMsgHeader::decode` validates header and declared payload lengths
+/// strictly within the input slice without panicking or `kani::assume`.
+#[kani::proof]
+fn kani_nlmsg_header_decode_bounds_safe() {
+    let buf: [u8; 24] = kani::any();
+    let len = (kani::any::<u8>() as usize) % (buf.len() + 1);
+    let slice = &buf[..len];
+    match NlMsgHeader::decode(slice) {
+        Ok((hdr, payload)) => {
+            assert!(slice.len() >= NLMSG_HDR_LEN);
+            assert!(hdr.len as usize >= NLMSG_HDR_LEN);
+            assert!(hdr.len as usize <= slice.len());
+            assert_eq!(payload.len(), hdr.len as usize - NLMSG_HDR_LEN);
+        }
+        Err(WgError::InvalidNetlink) => {}
+        Err(_) => unreachable!("unexpected error variant"),
+    }
 }

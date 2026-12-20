@@ -33,6 +33,11 @@ pub async fn sys_socket(
         (AF_UNIX, SOCK_STREAM, _) => Box::new(UnixSocket::new_stream()),
         (AF_UNIX, SOCK_DGRAM, _) => Box::new(UnixSocket::new_datagram()),
         (AF_UNIX, SOCK_SEQPACKET, _) => Box::new(UnixSocket::new_seqpacket()),
+        (
+            crate::net::wireguard::AF_NETLINK,
+            crate::net::wireguard::SOCK_RAW | SOCK_DGRAM,
+            crate::net::wireguard::NETLINK_GENERIC,
+        ) => Box::new(crate::net::wireguard::GenlWgSocket::new()),
         _ => return Err(KernelError::AddressFamilyNotSupported),
     };
     let open_flags = if nonblock {
