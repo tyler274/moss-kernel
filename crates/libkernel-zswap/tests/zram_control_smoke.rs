@@ -5,11 +5,12 @@
 //! secret/RT/VTL1/DMA refusal (`ZramError::NonSwappable`).
 
 use libkernel_zswap::{
-    BackingDeviceKind, CgroupId, CgroupZswapConfig, CodecKind, DEFAULT_NR_GENS,
-    InMemoryBackingStore, MemoryTelemetry, PAGE_SIZE, PageSensitivity, PressureLevel,
-    SECTORS_PER_PAGE, ZRAM_PAGE_FLAG_MLOCKED, ZramCodecReq, ZramController, ZramDiscardReq,
-    ZramDisksizeReq, ZramError, ZramMemLimitReq, ZramMmStat, ZramPageHeader, ZramShrinkReq,
-    ZramShrinkResult, ZramStatsSnapshot, ZramWatermarkReq, ZramWatermarkResult, ZswapError,
+    AnonSwapMeta, BackingDeviceKind, CgroupId, CgroupZswapConfig, CodecKind, DEFAULT_NR_GENS,
+    InMemoryBackingStore, MEMFD_SECRET_VMA_NAME, MemoryTelemetry, PAGE_SIZE, PageSensitivity,
+    PressureLevel, SECTORS_PER_PAGE, ZRAM_PAGE_FLAG_MLOCKED, ZramCodecReq, ZramController,
+    ZramDiscardReq, ZramDisksizeReq, ZramError, ZramMemLimitReq, ZramMmStat, ZramPageHeader,
+    ZramShrinkReq, ZramShrinkResult, ZramStatsSnapshot, ZramWatermarkReq, ZramWatermarkResult,
+    ZswapError,
 };
 
 fn pattern_page(seed: u8) -> Vec<u8> {
@@ -426,4 +427,73 @@ fn mglru_4gen_aging_cgroup_quotas_mlock_and_arc_pressure_coordination() {
             .expect("preserved policy")
             .local_writeback_enabled
     );
+}
+
+#[test]
+fn anon_page_swap_out_in_and_secret_mlock_rt_refusal() {
+    let mut ctrl = ZramController::with_defaults().expect("default controller");
+    let page = pattern_page(0x6C);
+
+    // Every protected classification is refused with NonSwappable and zero side effects.
+    let refused_metas = [
+        AnonSwapMeta {
+            vma_name: Some(MEMFD_SECRET_VMA_NAME),
+            ..AnonSwapMeta::default()
+        },
+        AnonSwapMeta {
+            mlocked: true,
+            ..AnonSwapMeta::default()
+        },
+        AnonSwapMeta {
+            is_hard_rt: true,
+            ..AnonSwapMeta::default()
+        },
+        AnonSwapMeta {
+            is_dma_pinned: true,
+            ..AnonSwapMeta::default()
+        },
+        AnonSwapMeta {
+            is_vtl1_private: true,
+            ..AnonSwapMeta::default()
+        },
+        AnonSwapMeta {
+            sensitivity: Some(PageSensitivity::MemfdSecret),
+            ..AnonSwapMeta::default()
+        },
+    ];
+    for meta in refused_metas {
+        assert_eq!(
+            ctrl.swap_out_anon_page(CgroupId::ROOT, 0, &page, meta, 10),
+            Err(ZramError::NonSwappable)
+        );
+    }
+    assert_eq!(ctrl.stats_snapshot().non_swappable_rejections, 6);
+    assert_eq!(ctrl.in_ram_compr_bytes(), 0);
+    assert_eq!(ctrl.mglru_len(), 0);
+
+    // Normal anonymous page swaps out, swaps in cached, then releases cleanly.
+    ctrl.swap_out_anon_page(CgroupId::ROOT, 3, &page, AnonSwapMeta::default(), 20)
+        .expect("normal anon swap out");
+    assert!(ctrl.in_ram_compr_bytes() > 0);
+    assert_eq!(ctrl.mglru_len(), 1);
+    assert!(ctrl.check_cgroup_invariants());
+
+    let mut out = vec![0u8; PAGE_SIZE];
+    assert_eq!(ctrl.swap_in_anon_page(3, &mut out, 30), Ok(PAGE_SIZE));
+    assert_eq!(out, page);
+    assert_eq!(ctrl.mglru_len(), 1);
+
+    let mut out2 = vec![0xAAu8; PAGE_SIZE];
+    assert_eq!(
+        ctrl.swap_in_anon_page_release(3, &mut out2, 40),
+        Ok(PAGE_SIZE)
+    );
+    assert_eq!(out2, page);
+    assert_eq!(ctrl.in_ram_compr_bytes(), 0);
+    assert_eq!(ctrl.mglru_len(), 0);
+    assert!(ctrl.check_cgroup_invariants());
+
+    // Subsequent read returns zeroed page (never stale data).
+    assert_eq!(ctrl.swap_in_anon_page(3, &mut out2, 50), Ok(PAGE_SIZE));
+    assert!(out2.iter().all(|&b| b == 0));
 }

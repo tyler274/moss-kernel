@@ -28,6 +28,73 @@ use crate::{PAGE_SIZE, ZswapError};
 /// that must never be compressed or swapped.
 pub const ZRAM_PAGE_FLAG_MLOCKED: u8 = 0x01;
 
+/// Canonical VMA name for `memfd_secret(2)` mappings in Moss.
+pub const MEMFD_SECRET_VMA_NAME: &str = "[anon:secret]";
+
+/// Classification metadata for an anonymous page entering swap-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AnonSwapMeta {
+    /// Optional VMA label (e.g. `Some("[anon:secret]")`).
+    pub vma_name: Option<&'static str>,
+    /// Explicit sensitivity class.
+    pub sensitivity: Option<PageSensitivity>,
+    /// Whether the page belongs to an `mlock(2)`-locked range.
+    pub mlocked: bool,
+    /// Whether the owning task runs in a hard real-time partition.
+    pub is_hard_rt: bool,
+    /// Whether the page is currently pinned for active DMA.
+    pub is_dma_pinned: bool,
+    /// Whether the page belongs to a hypervisor-isolated VTL1 domain.
+    pub is_vtl1_private: bool,
+}
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Derives the strictest applicable [`PageSensitivity`] for an anonymous page.
+#[must_use]
+pub const fn classify_anon_page(meta: AnonSwapMeta) -> PageSensitivity {
+    if let Some(s) = meta.sensitivity
+        && !s.is_swappable()
+    {
+        return s;
+    }
+    if let Some(name) = meta.vma_name
+        && const_str_eq(name, MEMFD_SECRET_VMA_NAME)
+    {
+        return PageSensitivity::MemfdSecret;
+    }
+    if meta.is_vtl1_private {
+        return PageSensitivity::Vtl1Private;
+    }
+    if meta.is_dma_pinned {
+        return PageSensitivity::DmaPinned;
+    }
+    if meta.is_hard_rt {
+        return PageSensitivity::HardRtPartition;
+    }
+    PageSensitivity::Normal
+}
+
+/// Evaluates whether an anonymous page may be swapped out into `zswap`/zram.
+#[inline]
+pub const fn anon_page_swappable(meta: AnonSwapMeta) -> Result<(), ZramError> {
+    check_swap_eligible(classify_anon_page(meta), meta.mlocked)
+}
+
 /// Evaluates combined sensitivity and `mlock(2)` eligibility, returning
 /// [`ZramError::NonSwappable`] for any protected or locked page.
 #[inline]
@@ -1057,6 +1124,43 @@ impl ZramController {
         if self.dev.is_mapped(page_idx) {
             let _ = self.reclaimer.record_access(page_idx, now_ms);
         }
+        Ok(n)
+    }
+
+    /// Swaps out an anonymous page after enforcing `memfd_secret`, `mlock`,
+    /// `Vtl1Private`, `DmaPinned`, and `HardRtPartition` refusal.
+    pub fn swap_out_anon_page(
+        &mut self,
+        cgroup: CgroupId,
+        page_idx: u64,
+        page: &[u8],
+        meta: AnonSwapMeta,
+        now_ms: u64,
+    ) -> Result<(), ZramError> {
+        let sensitivity = classify_anon_page(meta);
+        self.write_page_for_cgroup(cgroup, page_idx, page, sensitivity, meta.mlocked, now_ms)
+    }
+
+    /// Swaps in an anonymous page, keeping the compressed swap slot cached.
+    pub fn swap_in_anon_page(
+        &mut self,
+        page_idx: u64,
+        out: &mut [u8],
+        now_ms: u64,
+    ) -> Result<usize, ZramError> {
+        self.read_page(page_idx, out, now_ms)
+    }
+
+    /// Swaps in an anonymous page and immediately zeroes/releases the swap slot,
+    /// pruning MGLRU tracking and uncharging the owning cgroup.
+    pub fn swap_in_anon_page_release(
+        &mut self,
+        page_idx: u64,
+        out: &mut [u8],
+        now_ms: u64,
+    ) -> Result<usize, ZramError> {
+        let n = self.read_page(page_idx, out, now_ms)?;
+        let _ = self.discard_sectors(page_idx * SECTORS_PER_PAGE, SECTORS_PER_PAGE, now_ms)?;
         Ok(n)
     }
 

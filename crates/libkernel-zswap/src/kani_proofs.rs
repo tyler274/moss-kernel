@@ -829,3 +829,56 @@ fn kani_arc_pressure_writeback_cap_and_non_swappable_guard() {
         assert_eq!(budget, 0);
     }
 }
+
+#[kani::proof]
+fn kani_anon_page_classify_and_swap_eligibility() {
+    let tag: u8 = kani::any();
+    let use_explicit: bool = kani::any();
+    let secret_name: bool = kani::any();
+    let mlocked: bool = kani::any();
+    let is_hard_rt: bool = kani::any();
+    let is_dma_pinned: bool = kani::any();
+    let is_vtl1_private: bool = kani::any();
+
+    let sensitivity = if use_explicit {
+        Some(match tag % 5 {
+            0 => PageSensitivity::Normal,
+            1 => PageSensitivity::MemfdSecret,
+            2 => PageSensitivity::Vtl1Private,
+            3 => PageSensitivity::DmaPinned,
+            _ => PageSensitivity::HardRtPartition,
+        })
+    } else {
+        None
+    };
+
+    let meta = crate::uapi::AnonSwapMeta {
+        vma_name: if secret_name {
+            Some(crate::uapi::MEMFD_SECRET_VMA_NAME)
+        } else {
+            None
+        },
+        sensitivity,
+        mlocked,
+        is_hard_rt,
+        is_dma_pinned,
+        is_vtl1_private,
+    };
+
+    let explicit_protected = matches!(
+        sensitivity,
+        Some(s) if !matches!(s, PageSensitivity::Normal)
+    );
+    let protected = explicit_protected
+        || secret_name
+        || mlocked
+        || is_hard_rt
+        || is_dma_pinned
+        || is_vtl1_private;
+    let res = crate::uapi::anon_page_swappable(meta);
+    if protected {
+        assert_eq!(res, Err(ZramError::NonSwappable));
+    } else {
+        assert_eq!(res, Ok(()));
+    }
+}

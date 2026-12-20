@@ -39,6 +39,7 @@ mod wave6e;
 mod wave6f;
 mod wave6g;
 mod wireguard;
+mod zram;
 
 pub struct Test {
     pub test_text: &'static str,

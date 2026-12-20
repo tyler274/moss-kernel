@@ -26,7 +26,7 @@ use libkernel::{
     proc::caps::CapabilitiesFlags,
 };
 use libkernel_zswap::{
-    CgroupId, PAGE_SIZE, PageSensitivity, SECTOR_SIZE, ZRAM_BACKING_CHECK_REQ_SIZE,
+    AnonSwapMeta, CgroupId, PAGE_SIZE, PageSensitivity, SECTOR_SIZE, ZRAM_BACKING_CHECK_REQ_SIZE,
     ZRAM_CODEC_REQ_SIZE, ZRAM_DISCARD_REQ_SIZE, ZRAM_DISKSIZE_REQ_SIZE, ZRAM_IOC_CHECK_BACKING,
     ZRAM_IOC_DISCARD, ZRAM_IOC_EVAL_WATERMARK, ZRAM_IOC_GET_STATS, ZRAM_IOC_READ_PAGE,
     ZRAM_IOC_RESET, ZRAM_IOC_SET_CODEC, ZRAM_IOC_SET_DISKSIZE, ZRAM_IOC_SET_MEM_LIMIT,
@@ -234,18 +234,18 @@ impl FileOps for ZramFileOps {
                 let hdr = ZramPageHeader::decode(&raw.0[..ZRAM_PAGE_REQ_HEADER_SIZE])
                     .map_err(zram_err)?;
                 let page = &raw.0[ZRAM_PAGE_REQ_HEADER_SIZE..ZRAM_PAGE_REQ_SIZE];
-                let mlocked = (hdr.flags & ZRAM_PAGE_FLAG_MLOCKED) != 0;
+                let meta = AnonSwapMeta {
+                    vma_name: None,
+                    sensitivity: Some(hdr.sensitivity),
+                    mlocked: (hdr.flags & ZRAM_PAGE_FLAG_MLOCKED) != 0,
+                    is_hard_rt: false,
+                    is_dma_pinned: false,
+                    is_vtl1_private: false,
+                };
                 self.shared
                     .ctrl
                     .lock_save_irq()
-                    .write_page_for_cgroup(
-                        CgroupId::ROOT,
-                        hdr.page_idx,
-                        page,
-                        hdr.sensitivity,
-                        mlocked,
-                        hdr.now_ms,
-                    )
+                    .swap_out_anon_page(CgroupId::ROOT, hdr.page_idx, page, meta, hdr.now_ms)
                     .map_err(zram_err)?;
                 Ok(0)
             }
@@ -260,7 +260,7 @@ impl FileOps for ZramFileOps {
                     .shared
                     .ctrl
                     .lock_save_irq()
-                    .read_page(hdr.page_idx, &mut page.0, hdr.now_ms)
+                    .swap_in_anon_page(hdr.page_idx, &mut page.0, hdr.now_ms)
                     .map_err(zram_err)?;
                 let data_ptr = UA::from_value(
                     argp.checked_add(ZRAM_PAGE_REQ_HEADER_SIZE)
