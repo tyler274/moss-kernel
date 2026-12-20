@@ -174,10 +174,11 @@ fn format_ctl_status() -> String {
         return String::from("nvidia: dormant (gpus=0)\n");
     }
     let prime_exports = crate::drivers::display::dma_buf::exported_count();
+    let rm_objs = super::rm_object_count();
     let mut out = format!("nvidia: active (gpus={})\n", gpus.len());
     for (idx, g) in gpus.iter().enumerate() {
         out.push_str(&format!(
-            "nvidia{idx}: {:04x}:{:04x} bdf={:02x}:{:02x}.{} arch={} chip={} (0x{:x} rev {}.{}) name=\"{}\" bar0={}MiB bar1={}MiB wpr2={} gsp_rm={} gsp_queue=checked gsp_boot={} gsp_phase={} nocat={} prime_exports={prime_exports}\n",
+            "nvidia{idx}: {:04x}:{:04x} bdf={:02x}:{:02x}.{} arch={} chip={} (0x{:x} rev {}.{}) name=\"{}\" bar0={}MiB bar1={}MiB wpr2={} gsp_rm={} gsp_queue=checked gsp_boot={} gsp_phase={} nocat={} prime_exports={prime_exports} rm_objs={rm_objs}\n",
             g.vendor_id,
             g.device_id,
             g.bus,
@@ -351,7 +352,7 @@ impl FileOps for NvidiaFileOps {
                 let params_bytes = snap
                     .take_bytes(req.params_size as usize)
                     .map_err(|_| KernelError::InvalidValue)?;
-                super::submit_rm_control(0, req.cmd, params_bytes)?;
+                super::submit_rm_control(0, req.h_client, req.h_object, req.cmd, params_bytes)?;
                 Ok(0)
             }
             NV_ESC_RM_ALLOC => {

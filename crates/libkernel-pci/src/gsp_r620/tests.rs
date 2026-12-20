@@ -1470,3 +1470,133 @@ fn kms_edid_parsing_and_atomic_modeset() {
     assert_eq!(kms.active_crtc_count(), 0);
     assert_eq!(kms.connected_count(), 0);
 }
+
+#[test]
+fn mock_mmio_init_done_rm_alloc_ctrl_prime_free_e2e() {
+    use boot_seq::{
+        EVENT_GSP_INIT_DONE, GspBootPhase, GspBootSequencer, LIBOS_ID_CMDQ, LIBOS_ID_MSGQ,
+        LibosBootArgs, encode_wpr2_regs,
+    };
+    use kms::{
+        DRM_CONNECTOR_ID_BASE, DRM_CRTC_ID_BASE, DRM_ENCODER_ID_BASE, DRM_MODE_CONNECTED,
+        ModesetState, ScanoutFb, parse_edid,
+    };
+    use rm_ctrl::{RM_CONTROL_HDR_SIZE, RmControl, RmObjectError, RmObjectTable, ctrl};
+
+    // 1. WPR2 + LIBOS + firmware stage -> GSP_INIT_DONE over mock BAR0 MMIO.
+    let wpr = crate::nvidia::Wpr2Bounds {
+        start: 0x05e0_0000,
+        end: 0x05ff_ffff,
+    };
+    let (lo, hi) = encode_wpr2_regs(wpr).unwrap();
+    let mut mmio = MockBar0Mmio::new(lo | 0x3, hi | 0x1);
+    let decoded_wpr = mmio.read_wpr2().unwrap();
+    let mut b = bufs();
+    let elf = ada_fw_fixture(true);
+    let mut seq = GspBootSequencer::new();
+    seq.mark_bars_validated().unwrap();
+    seq.mark_queues_allocated().unwrap();
+    seq.stage_firmware(&elf).unwrap();
+    seq.validate_wpr2(decoded_wpr, 0x05f0_0000).unwrap();
+    let mut args = LibosBootArgs::new();
+    args.push_sysmem(LIBOS_ID_CMDQ, 0x0020_0000, QUEUE as u64)
+        .unwrap();
+    args.push_sysmem(LIBOS_ID_MSGQ, 0x0030_0000, QUEUE as u64)
+        .unwrap();
+    seq.commit_libos_args(&args).unwrap();
+    seq.mark_boot_launched().unwrap();
+
+    // Seed GSP_INIT_DONE element on status queue and drain through mock MMIO.
+    let stat_ring = Ring::init_tx(&mut b.stat).unwrap();
+    let mut done_hdr = rpc_header(EVENT_GSP_INIT_DONE, 0, 0);
+    done_hdr[16..20].copy_from_slice(&NV_OK.to_le_bytes());
+    let n = stat_ring
+        .write_element(&mut b.stat, 0, NVDM_TYPE_RM_RPC, &[&done_hdr])
+        .unwrap();
+    mmio.msg_head = n;
+
+    struct NoopHost;
+    impl Host<MockBar0Mmio> for NoopHost {
+        fn wait(&mut self, _cmd: &mut [u8], _stat: &mut [u8], _regs: &mut MockBar0Mmio) -> bool {
+            false
+        }
+        fn event(&mut self, _msg: &Inbound<'_>) -> Result<(), CallError> {
+            Ok(())
+        }
+    }
+    let mut ch = Channel::new(&mut b.cmd, &mut b.stat, &mut b.rx, mmio, 16).unwrap();
+    let len = ch
+        .await_msg(
+            &mut NoopHost,
+            EVENT_GSP_INIT_DONE,
+            |m| matches!(m, Inbound::Rpc(r) if r.function == EVENT_GSP_INIT_DONE),
+        )
+        .unwrap();
+    let Inbound::Rpc(done) = Inbound::parse(&ch.rx_buf[..len]).unwrap() else {
+        panic!("expected GSP_INIT_DONE");
+    };
+    seq.observe_rpc_raw(done.function, done.result, done.payload)
+        .unwrap();
+    assert_eq!(seq.phase(), GspBootPhase::InitDone);
+
+    // 2. RM_ALLOC hierarchy (root -> device -> subdevice -> display).
+    let mut objs = RmObjectTable::<8>::new();
+    let (c, d, s, disp) = (
+        lifecycle::ROOT_CLIENT_HANDLE,
+        lifecycle::DEVICE_HANDLE,
+        lifecycle::SUBDEVICE_HANDLE,
+        0x0073_0001u32,
+    );
+    objs.alloc(c, 0, c, lifecycle::NV01_ROOT).unwrap();
+    objs.alloc(c, c, d, lifecycle::NV01_DEVICE_0).unwrap();
+    objs.alloc(c, d, s, lifecycle::NV20_SUBDEVICE_0).unwrap();
+    objs.alloc(c, d, disp, 0x0073).unwrap();
+    assert_eq!(objs.len(), 4);
+
+    // 3. RM_CONTROL DISP_GET_CONNECT_STATE validated against live object table.
+    assert!(objs.has_object(c, disp));
+    let req_params = [0x01u8, 0x00, 0x00, 0x00];
+    let ctrl_req = RmControl {
+        h_client: c,
+        h_object: disp,
+        cmd: ctrl::DISP_GET_CONNECT_STATE,
+        flags: 0,
+        params: &req_params,
+    };
+    let mut ctrl_wire = [0u8; RM_CONTROL_HDR_SIZE + 4];
+    let wire_len = ctrl_req.encode_into(&mut ctrl_wire).unwrap();
+    assert_eq!(
+        ctrl_req.check_reply(&ctrl_wire[..wire_len]),
+        Ok(&req_params[..])
+    );
+
+    // 4. PRIME_EXPORT scanout geometry -> KMS commit -> GET{CRTC,CONNECTOR,ENCODER}.
+    let edid = parse_edid(&edid_1080p60_fixture()).unwrap();
+    let fb = ScanoutFb {
+        width: 1920,
+        height: 1080,
+        pitch: 1920 * 4,
+        size_bytes: 0x0080_0000,
+        fourcc: u32::from_le_bytes(*b"XR24"),
+    };
+    let mut kms = ModesetState::new();
+    kms.set_connected(0, Some(edid)).unwrap();
+    kms.commit_modeset(0, 0, edid.preferred_mode, fb).unwrap();
+    let cq = kms.query_crtc(DRM_CRTC_ID_BASE).unwrap();
+    assert!(cq.enabled);
+    assert_eq!(cq.connector_id, Some(DRM_CONNECTOR_ID_BASE));
+    assert_eq!(cq.fb_dims, Some((1920, 1080)));
+    let connq = kms.query_connector(DRM_CONNECTOR_ID_BASE).unwrap();
+    assert_eq!(connq.connection, DRM_MODE_CONNECTED);
+    assert_eq!(connq.active_encoder_id, DRM_ENCODER_ID_BASE);
+    let encq = kms.query_encoder(DRM_ENCODER_ID_BASE).unwrap();
+    assert_eq!(encq.crtc_id, DRM_CRTC_ID_BASE);
+    assert!(kms.query_crtc(999).is_none());
+
+    // 5. Parent-free leak protection, then full subtree teardown leaving 0 leaked handles.
+    assert_eq!(objs.free(c, c), Err(RmObjectError::HasChildren));
+    assert_eq!(objs.free(c, d), Err(RmObjectError::HasChildren));
+    let freed = objs.free_client_subtree(c);
+    assert_eq!(freed, 4);
+    assert!(objs.is_empty());
+}

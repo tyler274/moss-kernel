@@ -16,6 +16,69 @@ pub const MAX_CRTCS: usize = 4;
 pub const FB_PITCH_ALIGN: u32 = 64;
 /// Page size for framebuffer size alignment.
 pub const FB_PAGE_SIZE: u64 = 4096;
+/// Base DRM object ID assigned to CRTC 0 (`100..104`).
+pub const DRM_CRTC_ID_BASE: u32 = 100;
+/// Base DRM object ID assigned to connector 0 (`200..204`).
+pub const DRM_CONNECTOR_ID_BASE: u32 = 200;
+/// Base DRM object ID assigned to encoder 0 (`300..304`).
+pub const DRM_ENCODER_ID_BASE: u32 = 300;
+/// Linux DRM `DRM_MODE_CONNECTED`.
+pub const DRM_MODE_CONNECTED: u32 = 1;
+/// Linux DRM `DRM_MODE_DISCONNECTED`.
+pub const DRM_MODE_DISCONNECTED: u32 = 2;
+/// Linux DRM `DRM_MODE_CONNECTOR_DisplayPort`.
+pub const DRM_MODE_CONNECTOR_DISPLAYPORT: u32 = 10;
+/// Linux DRM `DRM_MODE_ENCODER_TMDS`.
+pub const DRM_MODE_ENCODER_TMDS: u32 = 2;
+
+/// Snapshot returned for `DRM_IOCTL_MODE_GETCRTC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrtcQuery {
+    /// DRM CRTC object ID.
+    pub crtc_id: u32,
+    /// Whether the CRTC is actively scanning out.
+    pub enabled: bool,
+    /// Active connector DRM ID, if bound.
+    pub connector_id: Option<u32>,
+    /// Active display timing mode, if enabled.
+    pub mode: Option<DisplayMode>,
+    /// Active framebuffer `(width, height)`, if bound.
+    pub fb_dims: Option<(u32, u32)>,
+}
+
+/// Snapshot returned for `DRM_IOCTL_MODE_GETCONNECTOR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectorQuery {
+    /// DRM connector object ID.
+    pub connector_id: u32,
+    /// `DRM_MODE_CONNECTOR_*` type (DisplayPort).
+    pub connector_type: u32,
+    /// 1-based per-type connector index.
+    pub connector_type_id: u32,
+    /// `DRM_MODE_CONNECTED` or `DRM_MODE_DISCONNECTED`.
+    pub connection: u32,
+    /// Active encoder DRM ID (`0` when unbound).
+    pub active_encoder_id: u32,
+    /// Paired encoder DRM ID reported in `encoders_ptr`.
+    pub encoder_id: u32,
+    /// Preferred or active timing mode, if available.
+    pub preferred_mode: Option<DisplayMode>,
+}
+
+/// Snapshot returned for `DRM_IOCTL_MODE_GETENCODER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderQuery {
+    /// DRM encoder object ID.
+    pub encoder_id: u32,
+    /// `DRM_MODE_ENCODER_*` type (TMDS).
+    pub encoder_type: u32,
+    /// Active CRTC DRM ID (`0` when unbound).
+    pub crtc_id: u32,
+    /// Bitmask of CRTC indices usable with this encoder.
+    pub possible_crtcs: u32,
+    /// Bitmask of encoder indices cloneable with this encoder.
+    pub possible_clones: u32,
+}
 
 /// Errors returned while parsing an EDID base block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,6 +530,112 @@ impl ModesetState {
         self.commits = self.commits.saturating_add(1);
         Ok(())
     }
+
+    /// Maps a DRM CRTC object ID to its internal index.
+    pub const fn crtc_index(crtc_id: u32) -> Option<usize> {
+        if crtc_id >= DRM_CRTC_ID_BASE && (crtc_id - DRM_CRTC_ID_BASE) < MAX_CRTCS as u32 {
+            Some((crtc_id - DRM_CRTC_ID_BASE) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Maps a DRM connector object ID to its internal index.
+    pub const fn connector_index(connector_id: u32) -> Option<usize> {
+        if connector_id >= DRM_CONNECTOR_ID_BASE
+            && (connector_id - DRM_CONNECTOR_ID_BASE) < MAX_CONNECTORS as u32
+        {
+            Some((connector_id - DRM_CONNECTOR_ID_BASE) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Maps a DRM encoder object ID to its internal index.
+    pub const fn encoder_index(encoder_id: u32) -> Option<usize> {
+        if encoder_id >= DRM_ENCODER_ID_BASE
+            && (encoder_id - DRM_ENCODER_ID_BASE) < MAX_CONNECTORS as u32
+        {
+            Some((encoder_id - DRM_ENCODER_ID_BASE) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Answers `DRM_IOCTL_MODE_GETCRTC` for `crtc_id`.
+    pub const fn query_crtc(&self, crtc_id: u32) -> Option<CrtcQuery> {
+        let Some(idx) = Self::crtc_index(crtc_id) else {
+            return None;
+        };
+        let c = self.crtcs[idx];
+        let connector_id = match c.connector_idx {
+            Some(ci) if ci < MAX_CONNECTORS => Some(DRM_CONNECTOR_ID_BASE + ci as u32),
+            _ => None,
+        };
+        let fb_dims = match c.fb {
+            Some(fb) => Some((fb.width, fb.height)),
+            None => None,
+        };
+        Some(CrtcQuery {
+            crtc_id,
+            enabled: c.enabled,
+            connector_id,
+            mode: c.mode,
+            fb_dims,
+        })
+    }
+
+    /// Answers `DRM_IOCTL_MODE_GETCONNECTOR` for `connector_id`.
+    pub const fn query_connector(&self, connector_id: u32) -> Option<ConnectorQuery> {
+        let Some(idx) = Self::connector_index(connector_id) else {
+            return None;
+        };
+        let conn = self.connectors[idx];
+        let encoder_id = DRM_ENCODER_ID_BASE + idx as u32;
+        let active_encoder_id = if conn.active_crtc.is_some() {
+            encoder_id
+        } else {
+            0
+        };
+        let preferred_mode = match conn.edid {
+            Some(edid) => Some(edid.preferred_mode),
+            None => match conn.active_crtc {
+                Some(ci) if ci < MAX_CRTCS => self.crtcs[ci].mode,
+                _ => None,
+            },
+        };
+        Some(ConnectorQuery {
+            connector_id,
+            connector_type: DRM_MODE_CONNECTOR_DISPLAYPORT,
+            connector_type_id: (idx as u32) + 1,
+            connection: if conn.connected {
+                DRM_MODE_CONNECTED
+            } else {
+                DRM_MODE_DISCONNECTED
+            },
+            active_encoder_id,
+            encoder_id,
+            preferred_mode,
+        })
+    }
+
+    /// Answers `DRM_IOCTL_MODE_GETENCODER` for `encoder_id`.
+    pub const fn query_encoder(&self, encoder_id: u32) -> Option<EncoderQuery> {
+        let Some(idx) = Self::encoder_index(encoder_id) else {
+            return None;
+        };
+        let crtc_id = match self.connectors[idx].active_crtc {
+            Some(ci) if ci < MAX_CRTCS => DRM_CRTC_ID_BASE + ci as u32,
+            _ => 0,
+        };
+        Some(EncoderQuery {
+            encoder_id,
+            encoder_type: DRM_MODE_ENCODER_TMDS,
+            crtc_id,
+            possible_crtcs: (1u32 << MAX_CRTCS) - 1,
+            possible_clones: 0,
+        })
+    }
 }
 
 #[cfg(kani)]
@@ -543,6 +712,87 @@ mod kani_proofs {
         } else {
             assert!(!kms.crtcs[0].enabled);
             assert_eq!(kms.commits, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn kms_queries_consistent_with_state() {
+        let mut kms = ModesetState::new();
+        let crtc_id: u32 = kani::any();
+        let conn_id: u32 = kani::any();
+        let enc_id: u32 = kani::any();
+        let mode = DisplayMode {
+            clock_khz: 148_500,
+            h_active: 1920,
+            h_sync_start: 2008,
+            h_sync_end: 2052,
+            h_total: 2200,
+            v_active: 1080,
+            v_sync_start: 1084,
+            v_sync_end: 1089,
+            v_total: 1125,
+        };
+        let fb = ScanoutFb {
+            width: 1920,
+            height: 1080,
+            pitch: 1920 * 4,
+            size_bytes: 0x0080_0000,
+            fourcc: 0x3432_5258,
+        };
+        let active: bool = kani::any();
+        if active {
+            assert!(kms.set_connected(0, None).is_ok());
+            assert!(kms.commit_modeset(0, 0, mode, fb).is_ok());
+        }
+        if let Some(cq) = kms.query_crtc(crtc_id) {
+            assert!(crtc_id >= DRM_CRTC_ID_BASE && crtc_id < DRM_CRTC_ID_BASE + MAX_CRTCS as u32);
+            if crtc_id == DRM_CRTC_ID_BASE {
+                assert_eq!(cq.enabled, active);
+                assert_eq!(
+                    cq.connector_id,
+                    if active {
+                        Some(DRM_CONNECTOR_ID_BASE)
+                    } else {
+                        None
+                    }
+                );
+            } else {
+                assert!(!cq.enabled);
+            }
+        }
+        if let Some(connq) = kms.query_connector(conn_id) {
+            assert!(
+                conn_id >= DRM_CONNECTOR_ID_BASE
+                    && conn_id < DRM_CONNECTOR_ID_BASE + MAX_CONNECTORS as u32
+            );
+            if conn_id == DRM_CONNECTOR_ID_BASE {
+                assert_eq!(
+                    connq.connection,
+                    if active {
+                        DRM_MODE_CONNECTED
+                    } else {
+                        DRM_MODE_DISCONNECTED
+                    }
+                );
+                assert_eq!(
+                    connq.active_encoder_id,
+                    if active { DRM_ENCODER_ID_BASE } else { 0 }
+                );
+            } else {
+                assert_eq!(connq.connection, DRM_MODE_DISCONNECTED);
+                assert_eq!(connq.active_encoder_id, 0);
+            }
+        }
+        if let Some(encq) = kms.query_encoder(enc_id) {
+            assert!(
+                enc_id >= DRM_ENCODER_ID_BASE
+                    && enc_id < DRM_ENCODER_ID_BASE + MAX_CONNECTORS as u32
+            );
+            if enc_id == DRM_ENCODER_ID_BASE {
+                assert_eq!(encq.crtc_id, if active { DRM_CRTC_ID_BASE } else { 0 });
+            } else {
+                assert_eq!(encq.crtc_id, 0);
+            }
         }
     }
 }

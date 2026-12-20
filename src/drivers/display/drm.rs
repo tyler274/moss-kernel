@@ -34,6 +34,9 @@ const DRM_IOCTL_SET_CLIENT_CAP: usize = 0x4010_640D;
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C_642D;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: usize = 0xC00C_642E;
 const DRM_IOCTL_MODE_GETRESOURCES: usize = 0xC040_64A0;
+const DRM_IOCTL_MODE_GETCRTC: usize = 0xC068_64A1;
+const DRM_IOCTL_MODE_GETENCODER: usize = 0xC014_64A6;
+const DRM_IOCTL_MODE_GETCONNECTOR: usize = 0xC050_64A7;
 const DRM_IOCTL_MODE_CREATE_DUMB: usize = 0xC020_64B2;
 const DRM_IOCTL_MODE_MAP_DUMB: usize = 0xC010_64B3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: usize = 0xC004_64B4;
@@ -44,9 +47,12 @@ const DRM_PRIME_CAP_IMPORT: u64 = 1;
 const DRM_PRIME_CAP_EXPORT: u64 = 2;
 const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 6;
 
-const DEFAULT_CRTC_ID: u32 = 100;
-const DEFAULT_CONNECTOR_ID: u32 = 200;
-const DEFAULT_ENCODER_ID: u32 = 300;
+const DEFAULT_CRTC_ID: u32 = libkernel::pci::gsp_r620::kms::DRM_CRTC_ID_BASE;
+const DEFAULT_CONNECTOR_ID: u32 = libkernel::pci::gsp_r620::kms::DRM_CONNECTOR_ID_BASE;
+const DEFAULT_ENCODER_ID: u32 = libkernel::pci::gsp_r620::kms::DRM_ENCODER_ID_BASE;
+
+/// `DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER`.
+const DRM_MODE_TYPE_PREFERRED_DRIVER: u32 = (1 << 3) | (1 << 6);
 
 /// Bound per-fd dumb buffer allocations and single buffer size to prevent OOM.
 const MAX_DUMB_BUFFERS_PER_FD: usize = 256;
@@ -98,6 +104,172 @@ struct DrmModeCardRes {
     max_width: u32,
     min_height: u32,
     max_height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+struct DrmModeModeInfo {
+    clock: u32,
+    hdisplay: u16,
+    hsync_start: u16,
+    hsync_end: u16,
+    htotal: u16,
+    hskew: u16,
+    vdisplay: u16,
+    vsync_start: u16,
+    vsync_end: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    flags: u32,
+    mode_type: u32,
+    name: [u8; 32],
+}
+
+impl DrmModeModeInfo {
+    fn from_display_mode(m: &libkernel::pci::gsp_r620::kms::DisplayMode) -> Self {
+        let mut name = [0u8; 32];
+        let mut pos = write_u16_dec(&mut name, 0, m.h_active);
+        if pos < name.len() {
+            name[pos] = b'x';
+            pos += 1;
+        }
+        let _ = write_u16_dec(&mut name, pos, m.v_active);
+        Self {
+            clock: m.clock_khz,
+            hdisplay: m.h_active,
+            hsync_start: m.h_sync_start,
+            hsync_end: m.h_sync_end,
+            htotal: m.h_total,
+            hskew: 0,
+            vdisplay: m.v_active,
+            vsync_start: m.v_sync_start,
+            vsync_end: m.v_sync_end,
+            vtotal: m.v_total,
+            vscan: 0,
+            vrefresh: m.refresh_hz().unwrap_or(0),
+            flags: 0,
+            mode_type: DRM_MODE_TYPE_PREFERRED_DRIVER,
+            name,
+        }
+    }
+
+    fn from_resolution(w: usize, h: usize) -> Option<Self> {
+        let h_active = u16::try_from(w).ok()?;
+        let v_active = u16::try_from(h).ok()?;
+        if h_active == 0 || v_active == 0 {
+            return None;
+        }
+        let h_sync_start = h_active.checked_add(16)?;
+        let h_sync_end = h_sync_start.checked_add(16)?;
+        let h_total = h_sync_end.checked_add(16)?;
+        let v_sync_start = v_active.checked_add(3)?;
+        let v_sync_end = v_sync_start.checked_add(3)?;
+        let v_total = v_sync_end.checked_add(3)?;
+        let clock_khz = (u64::from(h_total) * u64::from(v_total) * 60 / 1000) as u32;
+        let mode = libkernel::pci::gsp_r620::kms::DisplayMode {
+            clock_khz: clock_khz.max(1),
+            h_active,
+            h_sync_start,
+            h_sync_end,
+            h_total,
+            v_active,
+            v_sync_start,
+            v_sync_end,
+            v_total,
+        };
+        Some(Self::from_display_mode(&mode))
+    }
+
+    const fn zero() -> Self {
+        Self {
+            clock: 0,
+            hdisplay: 0,
+            hsync_start: 0,
+            hsync_end: 0,
+            htotal: 0,
+            hskew: 0,
+            vdisplay: 0,
+            vsync_start: 0,
+            vsync_end: 0,
+            vtotal: 0,
+            vscan: 0,
+            vrefresh: 0,
+            flags: 0,
+            mode_type: 0,
+            name: [0; 32],
+        }
+    }
+}
+
+fn write_u16_dec(dst: &mut [u8], mut pos: usize, mut val: u16) -> usize {
+    let mut digits = [0u8; 5];
+    let mut len = 0usize;
+    if val == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while val > 0 && len < digits.len() {
+            digits[len] = b'0' + (val % 10) as u8;
+            val /= 10;
+            len += 1;
+        }
+    }
+    while len > 0 && pos < dst.len() {
+        len -= 1;
+        dst[pos] = digits[len];
+        pos += 1;
+    }
+    pos
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+struct DrmModeCrtc {
+    set_connectors_ptr: u64,
+    count_connectors: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    gamma_size: u32,
+    mode_valid: u32,
+    mode: DrmModeModeInfo,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+struct DrmModeGetEncoder {
+    encoder_id: u32,
+    encoder_type: u32,
+    crtc_id: u32,
+    possible_crtcs: u32,
+    possible_clones: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
+struct DrmModeGetConnector {
+    encoders_ptr: u64,
+    modes_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_modes: u32,
+    count_props: u32,
+    count_encoders: u32,
+    encoder_id: u32,
+    connector_id: u32,
+    connector_type: u32,
+    connector_type_id: u32,
+    connection: u32,
+    mm_width: u32,
+    mm_height: u32,
+    subpixel: u32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -168,6 +340,14 @@ const _: () = {
     assert!(align_of::<DrmVersion>() == 8);
     assert!(size_of::<DrmGetCap>() == 16);
     assert!(size_of::<DrmModeCardRes>() == 64);
+    assert!(size_of::<DrmModeModeInfo>() == 68);
+    assert!(align_of::<DrmModeModeInfo>() == 4);
+    assert!(size_of::<DrmModeCrtc>() == 104);
+    assert!(align_of::<DrmModeCrtc>() == 8);
+    assert!(size_of::<DrmModeGetEncoder>() == 20);
+    assert!(align_of::<DrmModeGetEncoder>() == 4);
+    assert!(size_of::<DrmModeGetConnector>() == 80);
+    assert!(align_of::<DrmModeGetConnector>() == 8);
     assert!(size_of::<DrmModeCreateDumb>() == 32);
     assert!(size_of::<DrmModeMapDumb>() == 16);
     assert!(size_of::<DrmModeDestroyDumb>() == 4);
@@ -181,6 +361,10 @@ crate::impl_user_copyable_pod!(
     DrmVersion,
     DrmGetCap,
     DrmModeCardRes,
+    DrmModeModeInfo,
+    DrmModeCrtc,
+    DrmModeGetEncoder,
+    DrmModeGetConnector,
     DrmModeCreateDumb,
     DrmModeMapDumb,
     DrmModeDestroyDumb,
@@ -523,42 +707,234 @@ impl FileOps for DrmFileOps {
                 Ok(0)
             }
             DRM_IOCTL_MODE_GETRESOURCES => {
+                use libkernel::pci::gsp_r620::kms::{MAX_CONNECTORS, MAX_CRTCS};
                 let mut res = SingleFetchGuard::from_single_copy(
                     copy_from_user(TUA::<DrmModeCardRes>::from_value(argp)).await?,
                 )
                 .validate(|_| Ok(()))
                 .map_err(|_| KernelError::InvalidValue)?
                 .consume();
-                if res.crtc_id_ptr != 0 && res.count_crtcs >= 1 {
-                    copy_to_user(
-                        TUA::<u32>::from_value(res.crtc_id_ptr as usize),
-                        DEFAULT_CRTC_ID,
+                let has_nvidia = !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty();
+                let (n_crtcs, n_conns, n_encs) = if has_nvidia {
+                    (
+                        MAX_CRTCS as u32,
+                        MAX_CONNECTORS as u32,
+                        MAX_CONNECTORS as u32,
                     )
-                    .await?;
+                } else {
+                    (1, 1, 1)
+                };
+                let copy_crtcs = res.count_crtcs.min(n_crtcs);
+                if res.crtc_id_ptr != 0 && copy_crtcs > 0 {
+                    validate_user_buf(
+                        UA::from_value(res.crtc_id_ptr as usize),
+                        (copy_crtcs as usize) * size_of::<u32>(),
+                    )?;
+                    for i in 0..copy_crtcs {
+                        let off = (res.crtc_id_ptr as usize)
+                            .checked_add((i as usize) * size_of::<u32>())
+                            .ok_or(KernelError::Fault)?;
+                        copy_to_user(TUA::<u32>::from_value(off), DEFAULT_CRTC_ID + i).await?;
+                    }
                 }
-                if res.connector_id_ptr != 0 && res.count_connectors >= 1 {
-                    copy_to_user(
-                        TUA::<u32>::from_value(res.connector_id_ptr as usize),
-                        DEFAULT_CONNECTOR_ID,
-                    )
-                    .await?;
+                let copy_conns = res.count_connectors.min(n_conns);
+                if res.connector_id_ptr != 0 && copy_conns > 0 {
+                    validate_user_buf(
+                        UA::from_value(res.connector_id_ptr as usize),
+                        (copy_conns as usize) * size_of::<u32>(),
+                    )?;
+                    for i in 0..copy_conns {
+                        let off = (res.connector_id_ptr as usize)
+                            .checked_add((i as usize) * size_of::<u32>())
+                            .ok_or(KernelError::Fault)?;
+                        copy_to_user(TUA::<u32>::from_value(off), DEFAULT_CONNECTOR_ID + i).await?;
+                    }
                 }
-                if res.encoder_id_ptr != 0 && res.count_encoders >= 1 {
-                    copy_to_user(
-                        TUA::<u32>::from_value(res.encoder_id_ptr as usize),
-                        DEFAULT_ENCODER_ID,
-                    )
-                    .await?;
+                let copy_encs = res.count_encoders.min(n_encs);
+                if res.encoder_id_ptr != 0 && copy_encs > 0 {
+                    validate_user_buf(
+                        UA::from_value(res.encoder_id_ptr as usize),
+                        (copy_encs as usize) * size_of::<u32>(),
+                    )?;
+                    for i in 0..copy_encs {
+                        let off = (res.encoder_id_ptr as usize)
+                            .checked_add((i as usize) * size_of::<u32>())
+                            .ok_or(KernelError::Fault)?;
+                        copy_to_user(TUA::<u32>::from_value(off), DEFAULT_ENCODER_ID + i).await?;
+                    }
                 }
                 res.count_fbs = 0;
-                res.count_crtcs = 1;
-                res.count_connectors = 1;
-                res.count_encoders = 1;
+                res.count_crtcs = n_crtcs;
+                res.count_connectors = n_conns;
+                res.count_encoders = n_encs;
                 res.min_width = 320;
-                res.max_width = 4096;
+                res.max_width = if has_nvidia { 7680 } else { 4096 };
                 res.min_height = 200;
-                res.max_height = 4096;
+                res.max_height = if has_nvidia { 4320 } else { 4096 };
                 copy_to_user(TUA::<DrmModeCardRes>::from_value(argp), res).await?;
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_GETCRTC => {
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeCrtc>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let zero_mode = DrmModeModeInfo::zero();
+                if !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty() {
+                    let kms = crate::drivers::gpu::nvidia::modeset_snapshot();
+                    let cq = kms.query_crtc(req.crtc_id).ok_or(FsError::NotFound)?;
+                    req.fb_id = 0;
+                    req.x = 0;
+                    req.y = 0;
+                    req.gamma_size = 0;
+                    if let Some(m) = cq.mode
+                        && cq.enabled
+                    {
+                        req.mode_valid = 1;
+                        req.mode = DrmModeModeInfo::from_display_mode(&m);
+                    } else {
+                        req.mode_valid = 0;
+                        req.mode = zero_mode;
+                    }
+                } else {
+                    if req.crtc_id != DEFAULT_CRTC_ID {
+                        return Err(FsError::NotFound.into());
+                    }
+                    req.fb_id = 0;
+                    req.x = 0;
+                    req.y = 0;
+                    req.gamma_size = 0;
+                    if let Some(disp) = system_display()
+                        && let Some(m) = {
+                            let (w, h) = disp.resolution();
+                            DrmModeModeInfo::from_resolution(w, h)
+                        }
+                    {
+                        req.mode_valid = 1;
+                        req.mode = m;
+                    } else {
+                        req.mode_valid = 0;
+                        req.mode = zero_mode;
+                    }
+                }
+                copy_to_user(TUA::<DrmModeCrtc>::from_value(argp), req).await?;
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_GETENCODER => {
+                use libkernel::pci::gsp_r620::kms::DRM_MODE_ENCODER_TMDS;
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeGetEncoder>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                if !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty() {
+                    let kms = crate::drivers::gpu::nvidia::modeset_snapshot();
+                    let eq = kms.query_encoder(req.encoder_id).ok_or(FsError::NotFound)?;
+                    req.encoder_type = eq.encoder_type;
+                    req.crtc_id = eq.crtc_id;
+                    req.possible_crtcs = eq.possible_crtcs;
+                    req.possible_clones = eq.possible_clones;
+                } else {
+                    if req.encoder_id != DEFAULT_ENCODER_ID {
+                        return Err(FsError::NotFound.into());
+                    }
+                    req.encoder_type = DRM_MODE_ENCODER_TMDS;
+                    req.crtc_id = if system_display().is_some() {
+                        DEFAULT_CRTC_ID
+                    } else {
+                        0
+                    };
+                    req.possible_crtcs = 1;
+                    req.possible_clones = 0;
+                }
+                copy_to_user(TUA::<DrmModeGetEncoder>::from_value(argp), req).await?;
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_GETCONNECTOR => {
+                use libkernel::pci::gsp_r620::kms::{
+                    DRM_MODE_CONNECTED, DRM_MODE_CONNECTOR_DISPLAYPORT, DRM_MODE_DISCONNECTED,
+                };
+                let mut req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DrmModeGetConnector>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let (conn_type, conn_type_id, connection, active_enc, enc_id, mode_opt) =
+                    if !crate::drivers::gpu::nvidia::chardev::attached_gpus().is_empty() {
+                        let kms = crate::drivers::gpu::nvidia::modeset_snapshot();
+                        let cq = kms
+                            .query_connector(req.connector_id)
+                            .ok_or(FsError::NotFound)?;
+                        (
+                            cq.connector_type,
+                            cq.connector_type_id,
+                            cq.connection,
+                            cq.active_encoder_id,
+                            cq.encoder_id,
+                            cq.preferred_mode
+                                .as_ref()
+                                .map(DrmModeModeInfo::from_display_mode),
+                        )
+                    } else {
+                        if req.connector_id != DEFAULT_CONNECTOR_ID {
+                            return Err(FsError::NotFound.into());
+                        }
+                        let disp = system_display();
+                        let (conn, active, mode) = match disp {
+                            Some(d) => {
+                                let (w, h) = d.resolution();
+                                (
+                                    DRM_MODE_CONNECTED,
+                                    DEFAULT_ENCODER_ID,
+                                    DrmModeModeInfo::from_resolution(w, h),
+                                )
+                            }
+                            None => (DRM_MODE_DISCONNECTED, 0, None),
+                        };
+                        (
+                            DRM_MODE_CONNECTOR_DISPLAYPORT,
+                            1,
+                            conn,
+                            active,
+                            DEFAULT_ENCODER_ID,
+                            mode,
+                        )
+                    };
+                if req.encoders_ptr != 0 && req.count_encoders >= 1 {
+                    validate_user_buf(UA::from_value(req.encoders_ptr as usize), size_of::<u32>())?;
+                    copy_to_user(TUA::<u32>::from_value(req.encoders_ptr as usize), enc_id).await?;
+                }
+                let n_modes = u32::from(mode_opt.is_some());
+                if let Some(m) = mode_opt
+                    && req.modes_ptr != 0
+                    && req.count_modes >= 1
+                {
+                    validate_user_buf(
+                        UA::from_value(req.modes_ptr as usize),
+                        size_of::<DrmModeModeInfo>(),
+                    )?;
+                    copy_to_user(
+                        TUA::<DrmModeModeInfo>::from_value(req.modes_ptr as usize),
+                        m,
+                    )
+                    .await?;
+                }
+                req.count_modes = n_modes;
+                req.count_props = 0;
+                req.count_encoders = 1;
+                req.encoder_id = active_enc;
+                req.connector_type = conn_type;
+                req.connector_type_id = conn_type_id;
+                req.connection = connection;
+                req.mm_width = 0;
+                req.mm_height = 0;
+                req.subpixel = 0;
+                req.pad = 0;
+                copy_to_user(TUA::<DrmModeGetConnector>::from_value(argp), req).await?;
                 Ok(0)
             }
             DRM_IOCTL_MODE_CREATE_DUMB => {

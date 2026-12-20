@@ -315,6 +315,71 @@ impl<const MAX_HANDLES: usize> RmObjectTable<MAX_HANDLES> {
         Ok(())
     }
 
+    /// Returns `true` when `(h_client, h_object)` is currently registered.
+    pub const fn has_object(&self, h_client: u32, h_object: u32) -> bool {
+        self.get(h_client, h_object).is_some()
+    }
+
+    /// Counts direct children of `(h_client, h_parent)`.
+    pub const fn child_count(&self, h_client: u32, h_parent: u32) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < MAX_HANDLES {
+            if let Some(e) = self.slots[i]
+                && e.h_client == h_client
+                && e.h_parent == h_parent
+            {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Counts all live objects owned by `h_client`.
+    pub const fn client_count(&self, h_client: u32) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < MAX_HANDLES {
+            if let Some(e) = self.slots[i]
+                && e.h_client == h_client
+            {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Frees every leaf object owned by `h_client` repeatedly until the whole
+    /// client tree is empty, returning the number of objects released.
+    /// Guarantees zero leaked handles under any finite DAG depth.
+    pub const fn free_client_subtree(&mut self, h_client: u32) -> usize {
+        let mut freed = 0;
+        let mut pass = 0;
+        while pass < MAX_HANDLES {
+            let mut progress = false;
+            let mut i = 0;
+            while i < MAX_HANDLES {
+                if let Some(e) = self.slots[i]
+                    && e.h_client == h_client
+                    && self.child_count(h_client, e.h_object) == 0
+                {
+                    self.slots[i] = None;
+                    self.count -= 1;
+                    freed += 1;
+                    progress = true;
+                }
+                i += 1;
+            }
+            if !progress {
+                break;
+            }
+            pass += 1;
+        }
+        freed
+    }
+
     /// Frees an existing RM object (`RM_FREE`), failing closed if any child
     /// object still names it as `h_parent`.
     pub const fn free(&mut self, h_client: u32, h_object: u32) -> Result<(), RmObjectError> {
@@ -401,6 +466,23 @@ mod kani_proofs {
                 assert!(tbl.free(c, c).is_ok());
                 assert!(tbl.is_empty());
             }
+        }
+    }
+
+    #[kani::proof]
+    fn rm_object_table_subtree_free_leaks_zero() {
+        let mut tbl = RmObjectTable::<3>::new();
+        let c: u32 = kani::any();
+        let d: u32 = kani::any();
+        let s: u32 = kani::any();
+        if tbl.alloc(c, 0, c, 0x0000).is_ok() {
+            let _ = tbl.alloc(c, c, d, 0x0080);
+            let _ = tbl.alloc(c, d, s, 0x2080);
+            let before = tbl.client_count(c);
+            let freed = tbl.free_client_subtree(c);
+            assert_eq!(freed, before);
+            assert_eq!(tbl.client_count(c), 0);
+            assert!(tbl.is_empty());
         }
     }
 }
