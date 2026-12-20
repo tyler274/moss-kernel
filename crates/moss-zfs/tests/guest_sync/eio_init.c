@@ -1,5 +1,5 @@
 // Static freestanding x86_64 guest init verifying /dev/zfs errno semantics.
-// argv[1] = "healthy" | "corrupt" | "corrupt-mount"
+// argv[1] = "healthy" | "corrupt" | "corrupt-mount" | "p0-ro" | "p0-rw:<pool>"
 //         | "enc-wrongkey-raw:<pool>:<child>"
 //         | "enc-wrongkey-pass:<pool>:<child>"
 
@@ -30,16 +30,31 @@ enum {
 
 enum {
     ZFS_IOCTL_MAGIC = 0x4D5A4653,
+    ZFS_IOC_POOL_DESTROY = 0x5A01,
+    ZFS_IOC_POOL_CONFIGS = 0x5A04,
     ZFS_IOC_POOL_STATS = 0x5A05,
+    ZFS_IOC_POOL_TRYIMPORT = 0x5A06,
     ZFS_IOC_POOL_SCAN = 0x5A07,
+    ZFS_IOC_SET_PROP = 0x5A16,
+    ZFS_IOC_POOL_SET_PROPS = 0x5A26,
+    ZFS_IOC_POOL_GET_PROPS = 0x5A27,
+    ZFS_IOC_INHERIT_PROP = 0x5A2B,
     ZFS_IOC_LOAD_KEY = 0x5A49,
     SCAN_SCRUB_VERIFY = 1,
     REPLY_OK = 0,
-    REPLY_INVALID_ARG = 22,
+    REPLY_NOT_FOUND = 2,
     REPLY_IO_CHECKSUM = 5,
+    REPLY_BUSY = 16,
+    REPLY_INVALID_ARG = 22,
+    REPLY_READ_ONLY = 30,
+    REPLY_NOT_SUPPORTED = 95,
     MS_RDONLY = 1,
+    ENOENT = 2,
     EIO = 5,
+    EBUSY = 16,
     EINVAL = 22,
+    EROFS = 30,
+    EOPNOTSUPP = 95,
 };
 
 static u64 slen(const char *s) {
@@ -119,6 +134,217 @@ static u32 push_str(u8 *p, const char *s) {
     for (u64 i = 0; i < n; i++)
         p[2 + i] = (u8)s[i];
     return (u32)(2 + n);
+}
+
+static void put64(u8 *p, u64 v) {
+    put32(p, (u32)v);
+    put32(p + 4, (u32)(v >> 32));
+}
+
+static long do_pool_configs(long zfd, u64 gen, u32 seq, u32 *status_out, u64 *bytes_out) {
+    static u8 frame[64];
+    put64(frame + 24, gen);
+    write_hdr(frame, ZFS_IOC_POOL_CONFIGS, 8, seq);
+    long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_POOL_CONFIGS, (long)frame, 0, 0);
+    *status_out = get32(frame + 24);
+    *bytes_out = get64(frame + 44);
+    return ret;
+}
+
+static long do_pool_tryimport(long zfd, const char *pool, u64 guid, u32 seq,
+                              u32 *status_out, u64 *bytes_out) {
+    static u8 frame[256];
+    u32 plen = push_str(frame + 24, pool);
+    put64(frame + 24 + plen, guid);
+    plen += 8;
+    write_hdr(frame, ZFS_IOC_POOL_TRYIMPORT, plen, seq);
+    long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_POOL_TRYIMPORT, (long)frame, 0, 0);
+    *status_out = get32(frame + 24);
+    *bytes_out = get64(frame + 44);
+    return ret;
+}
+
+static long do_pool_get_props(long zfd, const char *pool, const char *prop, u32 seq,
+                              u32 *status_out, u64 *bytes_out) {
+    static u8 frame[256];
+    u32 plen = push_str(frame + 24, pool);
+    plen += push_str(frame + 24 + plen, prop);
+    write_hdr(frame, ZFS_IOC_POOL_GET_PROPS, plen, seq);
+    long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_POOL_GET_PROPS, (long)frame, 0, 0);
+    *status_out = get32(frame + 24);
+    *bytes_out = get64(frame + 44);
+    return ret;
+}
+
+static long do_pool_set_props(long zfd, const char *pool, const char *prop, const char *val,
+                              u32 seq, u32 *status_out) {
+    static u8 frame[384];
+    u32 plen = push_str(frame + 24, pool);
+    plen += push_str(frame + 24 + plen, prop);
+    plen += push_str(frame + 24 + plen, val);
+    write_hdr(frame, ZFS_IOC_POOL_SET_PROPS, plen, seq);
+    long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_POOL_SET_PROPS, (long)frame, 0, 0);
+    *status_out = get32(frame + 24);
+    return ret;
+}
+
+static long do_set_prop(long zfd, const char *dataset, const char *prop, const char *val,
+                        u32 seq, u32 *status_out) {
+    static u8 frame[384];
+    u32 plen = push_str(frame + 24, dataset);
+    plen += push_str(frame + 24 + plen, prop);
+    plen += push_str(frame + 24 + plen, val);
+    write_hdr(frame, ZFS_IOC_SET_PROP, plen, seq);
+    long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_SET_PROP, (long)frame, 0, 0);
+    *status_out = get32(frame + 24);
+    return ret;
+}
+
+static long do_inherit_prop(long zfd, const char *dataset, const char *prop, u8 received,
+                            u32 seq, u32 *status_out) {
+    static u8 frame[256];
+    u32 plen = push_str(frame + 24, dataset);
+    plen += push_str(frame + 24 + plen, prop);
+    frame[24 + plen++] = received;
+    write_hdr(frame, ZFS_IOC_INHERIT_PROP, plen, seq);
+    long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_INHERIT_PROP, (long)frame, 0, 0);
+    *status_out = get32(frame + 24);
+    return ret;
+}
+
+static long do_pool_destroy(long zfd, const char *pool, u8 force, u32 seq, u32 *status_out) {
+    static u8 frame[256];
+    u32 plen = push_str(frame + 24, pool);
+    frame[24 + plen++] = force;
+    write_hdr(frame, ZFS_IOC_POOL_DESTROY, plen, seq);
+    long ret = sys(SYS_IOCTL, zfd, ZFS_IOC_POOL_DESTROY, (long)frame, 0, 0);
+    *status_out = get32(frame + 24);
+    return ret;
+}
+
+static void check_rc(const char *label, long rc, u32 status, long exp_rc, u32 exp_status) {
+    if (rc != exp_rc || status != exp_status) {
+        puts1(label);
+        puts1(" GOT_RC=");
+        put_i64(rc);
+        puts1(" STATUS=");
+        put_i64((long)status);
+        puts1(" EXP_RC=");
+        put_i64(exp_rc);
+        puts1(" EXP_STATUS=");
+        put_i64((long)exp_status);
+        puts1("\n");
+        done(0, "ZFS_P0_CHECK_FAILED");
+    }
+}
+
+static __attribute__((noreturn)) void run_p0_ioctls(int rw, const char *dev, const char *pool) {
+    static char pool_ds[128];
+    u64 plen_s = slen(pool);
+    if (plen_s + 5 > sizeof(pool_ds))
+        done(0, "ZFS_P0_POOL_NAME_TOO_LONG");
+    for (u64 i = 0; i < plen_s; i++)
+        pool_ds[i] = pool[i];
+    pool_ds[plen_s] = '/';
+    pool_ds[plen_s + 1] = 'f';
+    pool_ds[plen_s + 2] = 'o';
+    pool_ds[plen_s + 3] = 'o';
+    pool_ds[plen_s + 4] = 0;
+    long flags = rw ? 0 : MS_RDONLY;
+    long mounted = sys(SYS_MOUNT, (long)dev, (long)"/pool", (long)"zfs", flags, 0);
+    if (mounted != 0) {
+        puts1("ZFS_P0_MOUNT_RC=");
+        put_i64(mounted);
+        puts1("\n");
+        done(0, "ZFS_P0_MOUNT_FAILED");
+    }
+
+    long zfd = sys(SYS_OPEN, (long)"/dev/zfs", 2, 0, 0, 0);
+    if (zfd < 0)
+        done(0, "ZFS_EIO_OPEN_DEV_ZFS_FAILED");
+
+    u32 st = 0;
+    u64 bytes = 0;
+    long rc;
+
+    rc = do_pool_configs(zfd, 1, 1, &st, &bytes);
+    check_rc("POOL_CONFIGS", rc, st, 0, REPLY_OK);
+    if (bytes != 1)
+        done(0, "ZFS_P0_CONFIGS_COUNT_UNEXPECTED");
+    puts1("ZFS_P0_CONFIGS=1\n");
+
+    rc = do_pool_tryimport(zfd, "", 0, 2, &st, &bytes);
+    check_rc("TRYIMPORT_EMPTY", rc, st, 0, REPLY_OK);
+    if (bytes != 1)
+        done(0, "ZFS_P0_TRYIMPORT_EMPTY_COUNT_UNEXPECTED");
+
+    rc = do_pool_get_props(zfd, pool, "guid", 3, &st, &bytes);
+    check_rc("GET_PROPS_GUID", rc, st, 0, REPLY_OK);
+    if (bytes == 0)
+        done(0, "ZFS_P0_GUID_ZERO");
+    u64 guid = bytes;
+
+    rc = do_pool_tryimport(zfd, pool, guid, 4, &st, &bytes);
+    check_rc("TRYIMPORT_GUID_MATCH", rc, st, 0, REPLY_OK);
+    if (bytes == 0)
+        done(0, "ZFS_P0_TRYIMPORT_SIZE_ZERO");
+
+    rc = do_pool_tryimport(zfd, pool, guid ^ 1ULL, 5, &st, &bytes);
+    check_rc("TRYIMPORT_GUID_MISMATCH", rc, st, -ENOENT, REPLY_NOT_FOUND);
+
+    // Exact pool-name matching: dataset paths must not match pool-level ioctls.
+    rc = do_pool_tryimport(zfd, pool_ds, 0, 6, &st, &bytes);
+    check_rc("TRYIMPORT_DS_REJECT", rc, st, -ENOENT, REPLY_NOT_FOUND);
+    rc = do_pool_get_props(zfd, pool_ds, "guid", 7, &st, &bytes);
+    check_rc("GET_PROPS_DS_REJECT", rc, st, -ENOENT, REPLY_NOT_FOUND);
+    rc = do_pool_set_props(zfd, pool_ds, "comment", "x", 8, &st);
+    check_rc("SET_PROPS_DS_REJECT", rc, st, -ENOENT, REPLY_NOT_FOUND);
+    rc = do_pool_destroy(zfd, pool_ds, 0, 9, &st);
+    check_rc("DESTROY_DS_REJECT", rc, st, -ENOENT, REPLY_NOT_FOUND);
+    puts1("ZFS_P0_EXACT_POOL_MATCH=OK\n");
+
+    rc = do_pool_get_props(zfd, pool, "readonly", 10, &st, &bytes);
+    check_rc("GET_PROPS_RO", rc, st, 0, REPLY_OK);
+    if (bytes != (u64)(rw ? 0 : 1))
+        done(0, "ZFS_P0_READONLY_PROP_MISMATCH");
+
+    if (!rw) {
+        rc = do_pool_set_props(zfd, pool, "comment", "x", 11, &st);
+        check_rc("RO_POOL_SET_PROPS", rc, st, -EROFS, REPLY_READ_ONLY);
+        rc = do_set_prop(zfd, pool, "compression", "lz4", 12, &st);
+        check_rc("RO_SET_PROP", rc, st, -EROFS, REPLY_READ_ONLY);
+        rc = do_inherit_prop(zfd, pool, "compression", 0, 13, &st);
+        check_rc("RO_INHERIT_PROP", rc, st, -EROFS, REPLY_READ_ONLY);
+        rc = do_pool_destroy(zfd, pool, 0, 14, &st);
+        check_rc("RO_POOL_DESTROY", rc, st, -EROFS, REPLY_READ_ONLY);
+        sys(SYS_CLOSE, zfd, 0, 0, 0, 0);
+        puts1("ZFS_P0_RO_EROFS=-30\n");
+        done(1, "ZFS_P0_RO_OK");
+    }
+
+    rc = do_set_prop(zfd, pool, "used", "1", 11, &st);
+    check_rc("RW_SET_PROP_READONLY", rc, st, -EINVAL, REPLY_INVALID_ARG);
+    rc = do_pool_set_props(zfd, pool, "available", "1", 12, &st);
+    check_rc("RW_POOL_SET_PROPS_READONLY", rc, st, -EINVAL, REPLY_INVALID_ARG);
+    puts1("ZFS_P0_RW_EINVAL=-22\n");
+
+    rc = do_pool_destroy(zfd, pool, 0, 13, &st);
+    check_rc("RW_POOL_DESTROY_LIVE", rc, st, -EBUSY, REPLY_BUSY);
+    puts1("ZFS_P0_RW_EBUSY=-16\n");
+
+    rc = do_set_prop(zfd, pool, "compression", "lz4", 14, &st);
+    check_rc("RW_SET_PROP_UNIMPL", rc, st, -EOPNOTSUPP, REPLY_NOT_SUPPORTED);
+    rc = do_inherit_prop(zfd, pool, "compression", 0, 15, &st);
+    check_rc("RW_INHERIT_PROP_UNIMPL", rc, st, -EOPNOTSUPP, REPLY_NOT_SUPPORTED);
+    rc = do_pool_set_props(zfd, pool, "comment", "x", 16, &st);
+    check_rc("RW_POOL_SET_PROPS_UNIMPL", rc, st, -EOPNOTSUPP, REPLY_NOT_SUPPORTED);
+    rc = do_pool_destroy(zfd, pool, 1, 17, &st);
+    check_rc("RW_POOL_DESTROY_FORCE_UNIMPL", rc, st, -EOPNOTSUPP, REPLY_NOT_SUPPORTED);
+    rc = do_set_prop(zfd, pool_ds, "compression", "lz4", 18, &st);
+    check_rc("RW_SET_PROP_MISSING_DS", rc, st, -ENOENT, REPLY_NOT_FOUND);
+    sys(SYS_CLOSE, zfd, 0, 0, 0, 0);
+    puts1("ZFS_P0_RW_EOPNOTSUPP=-95\n");
+    done(1, "ZFS_P0_RW_OK");
 }
 
 static long do_pool_stats(long zfd, const char *pool, u32 *status_out) {
@@ -289,6 +515,10 @@ __attribute__((noreturn)) void cstart(long *sp) {
         run_enc_wrongkey(phase + slen("enc-wrongkey-raw:"), 0);
     if (starts(phase, "enc-wrongkey-pass:"))
         run_enc_wrongkey(phase + slen("enc-wrongkey-pass:"), 1);
+    if (streq(phase, "p0-ro"))
+        run_p0_ioctls(0, "raidz:vdb:vdc:vdd", "m5b_raidz1");
+    if (starts(phase, "p0-rw:"))
+        run_p0_ioctls(1, "/dev/vdb", phase + slen("p0-rw:"));
 
     const char *pool = "m5b_raidz1";
 

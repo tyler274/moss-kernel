@@ -235,6 +235,19 @@ fn active_zfs_mounts() -> Vec<Arc<ZfsMountState>> {
     mounts.iter().filter_map(Weak::upgrade).collect()
 }
 
+fn exact_pool_name_matches(mount_pool: &str, pool_name: &str) -> bool {
+    !pool_name.is_empty() && !pool_name.contains(['/', '@']) && mount_pool == pool_name
+}
+
+fn find_mount_for_pool<'a>(
+    mounts: &'a [Arc<ZfsMountState>],
+    pool_name: &str,
+) -> Option<&'a Arc<ZfsMountState>> {
+    mounts
+        .iter()
+        .find(|m| exact_pool_name_matches(&m.pool_name, pool_name))
+}
+
 fn find_mount_for_name<'a>(
     mounts: &'a [Arc<ZfsMountState>],
     target: &str,
@@ -358,7 +371,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
                         .unwrap_or(0);
                     (ReplyStatus::Ok, max_txg, 0, mounts.len() as u64)
                 }
-            } else if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+            } else if let Some(m) = find_mount_for_pool(&mounts, &r.pool_name) {
                 match m.dev.open_pool() {
                     Ok(pool) => {
                         if r.pool_guid != 0 && pool.pool_guid() != r.pool_guid {
@@ -374,7 +387,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
             }
         }
         ZfsIoctlRequest::PoolGetProps(r) => {
-            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+            if let Some(m) = find_mount_for_pool(&mounts, &r.pool_name) {
                 m.flush_if_dirty()?;
                 let is_ro = m.rw.lock_save_irq().writer.is_none();
                 match m.dev.open_pool() {
@@ -386,7 +399,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
             }
         }
         ZfsIoctlRequest::PoolSetProps(r) => {
-            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+            if let Some(m) = find_mount_for_pool(&mounts, &r.pool_name) {
                 let is_ro = m.rw.lock_save_irq().writer.is_none();
                 let st = classify_mutating_prop_status(
                     is_ro,
@@ -404,7 +417,7 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
             handle_dataset_prop_mutation(&mounts, &r.dataset_name, &r.prop_name)
         }
         ZfsIoctlRequest::PoolDestroy(r) => {
-            if let Some(m) = find_mount_for_name(&mounts, &r.pool_name) {
+            if let Some(m) = find_mount_for_pool(&mounts, &r.pool_name) {
                 let is_ro = m.rw.lock_save_irq().writer.is_none();
                 (classify_pool_destroy_status(is_ro, r.force), 0, 0, 0)
             } else {
@@ -1699,5 +1712,10 @@ mod tests {
             classify_pool_destroy_status(false, true),
             ReplyStatus::NotSupported
         );
+        assert!(super::exact_pool_name_matches("tank", "tank"));
+        assert!(!super::exact_pool_name_matches("tank", ""));
+        assert!(!super::exact_pool_name_matches("tank", "tank/foo"));
+        assert!(!super::exact_pool_name_matches("tank", "tank@snap"));
+        assert!(!super::exact_pool_name_matches("tank", "tank2"));
     }
 }

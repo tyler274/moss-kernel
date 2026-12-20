@@ -37,7 +37,7 @@ def firecracker_cmd():
     return ["nix", "shell", "nixpkgs#firecracker", "-c", "firecracker"]
 
 
-def boot(tmp, phase, rootfs, disks, expect, kernel=DEFAULT_KERNEL):
+def boot(tmp, phase, rootfs, disks, expect, kernel=DEFAULT_KERNEL, read_only=True):
     print(f"Booting {phase}", flush=True)
     drives = [
         {
@@ -55,7 +55,7 @@ def boot(tmp, phase, rootfs, disks, expect, kernel=DEFAULT_KERNEL):
                 "drive_id": name,
                 "path_on_host": str(path),
                 "is_root_device": False,
-                "is_read_only": True,
+                "is_read_only": read_only,
                 "cache_type": "Writeback",
             }
         )
@@ -187,6 +187,20 @@ def run(tmp, kernel, enc_fixtures=None, require_enc=False):
         kernel=kernel,
     )
 
+    boot(
+        tmp,
+        "p0-ro",
+        rootfs,
+        healthy,
+        (
+            "ZFS_P0_CONFIGS=1",
+            "ZFS_P0_EXACT_POOL_MATCH=OK",
+            "ZFS_P0_RO_EROFS=-30",
+            "ZFS_P0_RO_OK",
+        ),
+        kernel=kernel,
+    )
+
     corrupt_dir = tmp / "corrupt"
     shutil.copytree(healthy_dir, corrupt_dir)
     corrupt_data_region(corrupt_dir / "raidz1-d1.img")
@@ -222,6 +236,31 @@ def run(tmp, kernel, enc_fixtures=None, require_enc=False):
                 raise FileNotFoundError(f"encrypted fixture directory not found: {enc_dir}")
             print(f"Skipping encrypted wrong-key checks ({enc_dir} not present)", flush=True)
             return
+        plain_src = enc_dir / "plain.img"
+        if plain_src.is_file():
+            plain_copy = tmp / "plain-p0-rw.img"
+            shutil.copyfile(plain_src, plain_copy)
+            boot(
+                tmp,
+                "p0-rw:plain",
+                rootfs,
+                [plain_copy],
+                (
+                    "ZFS_P0_CONFIGS=1",
+                    "ZFS_P0_EXACT_POOL_MATCH=OK",
+                    "ZFS_P0_RW_EINVAL=-22",
+                    "ZFS_P0_RW_EBUSY=-16",
+                    "ZFS_P0_RW_EOPNOTSUPP=-95",
+                    "ZFS_P0_RW_OK",
+                ),
+                kernel=kernel,
+                read_only=False,
+            )
+        elif require_enc:
+            raise FileNotFoundError(f"missing {plain_src}")
+        else:
+            print(f"Skipping p0-rw:plain check ({plain_src} missing)", flush=True)
+
         for pool, mode, key_name in (
             ("encraw", "raw", "encrypted-raw.key"),
             ("encpass", "pass", "encrypted-passphrase.txt"),
