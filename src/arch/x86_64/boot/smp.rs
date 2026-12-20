@@ -91,6 +91,8 @@ extern "C" fn ap_rust_entry(cpu_id: usize, apic_id: u64, stack_top: u64) -> ! {
     // 1. Install this AP's private GDT + TSS (non-busy TSS descriptor + IST1 #DF stack),
     //    then program `IA32_GS_BASE` (must happen AFTER `gdt::init_for_cpu` reloads `gs`),
     //    configure TSS.rsp0 + SYSCALL kernel_rsp + SYSCALL/SYSRET MSRs, and load IDT.
+    // SAFETY: Secondary AP runs once with unique `cpu_id` before enabling IRQs;
+    // `gdt::init_for_cpu` reloads `gs` strictly before `percpu::init_for_cpu`.
     unsafe {
         gdt::init_for_cpu(cpu_id);
         percpu::init_for_cpu(cpu_id, apic_id_u32);
@@ -141,6 +143,8 @@ extern "C" fn ap_rust_entry(cpu_id: usize, apic_id: u64, stack_top: u64) -> ! {
                     let mut ap_frame =
                         crate::arch::x86_64::exceptions::X86_64ExceptionState::default();
                     crate::sched::uspc_ret::dispatch_userspace_task(&raw mut ap_frame);
+                    // SAFETY: `ap_frame` was populated by `dispatch_userspace_task`
+                    // with a valid Ring-3 context on this AP's kernel stack.
                     unsafe { crate::arch::x86_64::exceptions::enter_userspace(&raw mut ap_frame) }
                 }
                 _ => {}
@@ -168,21 +172,11 @@ pub fn boot_secondaries(kernel_pml4_pa: usize) -> usize {
 
     // Copy the relocatable trampoline into physical 0x8000 via `PAGE_OFFSET`.
     let tramp_dst_va = PAGE_OFFSET + AP_TRAMPOLINE_PA;
-    unsafe {
-        ptr::copy_nonoverlapping(
-            (&raw const __ap_trampoline_start),
-            ptr::with_exposed_provenance_mut::<u8>(tramp_dst_va),
-            tramp_len,
-        );
-    }
-
-    let params_offset = unsafe { (&raw const __ap_trampoline_params_offset).read() };
-    let params_va = tramp_dst_va + params_offset;
     let boot_pml4_pa = (&raw const __boot_pml4).addr();
-    // On UEFI boot, `_start32` was bypassed so `.bss.boot.pgtables` may still be zeroed;
-    // ensure `__boot_pml4` holds a valid identity + higher-half 2 MiB bootstrap mapping
-    // before releasing secondary APs via INIT-SIPI-SIPI.
-    unsafe { ensure_ap_boot_pgtables(boot_pml4_pa) };
+    // SAFETY: `tramp_len <= PAGE_SIZE`, `AP_TRAMPOLINE_PA` is mapped via
+    // `PAGE_OFFSET`, and `__ap_trampoline_params_offset` is emitted by
+    // `ap_trampoline.S` within the trampoline page.
+    let params_va = unsafe { install_ap_trampoline(tramp_dst_va, tramp_len, boot_pml4_pa) };
     let boot_pml4_pa = boot_pml4_pa as u64;
     let entry_va = (__ap_entry64_high as *const ()).addr() as u64;
 
@@ -202,18 +196,17 @@ pub fn boot_secondaries(kernel_pml4_pa: usize) -> usize {
         debug_assert!(stack_top.is_multiple_of(16));
 
         AP_ONLINE_ACK.store(false, Ordering::Release);
-        unsafe {
-            ptr::with_exposed_provenance_mut::<ApBootParams>(params_va).write_volatile(
-                ApBootParams {
-                    boot_pml4_pa,
-                    kernel_pml4_pa: kernel_pml4_pa as u64,
-                    stack_top,
-                    entry_va,
-                    cpu_id: cpu_id as u64,
-                    apic_id: apic_id as u64,
-                },
-            );
-        }
+        let params = ApBootParams {
+            boot_pml4_pa,
+            kernel_pml4_pa: kernel_pml4_pa as u64,
+            stack_top,
+            entry_va,
+            cpu_id: cpu_id as u64,
+            apic_id: apic_id as u64,
+        };
+        // SAFETY: Single-writer BSP patches the quiescent trampoline parameter
+        // block before issuing INIT-SIPI-SIPI to this AP.
+        unsafe { write_ap_boot_params(params_va, params) };
         fence(Ordering::SeqCst);
 
         // Intel SDM INIT-SIPI-SIPI sequence.
@@ -237,16 +230,60 @@ pub fn boot_secondaries(kernel_pml4_pa: usize) -> usize {
     online_cpus()
 }
 
+/// Copies the 16-bit AP trampoline into `tramp_dst_va`, ensures `__boot_pml4`
+/// holds valid bootstrap page tables (needed on UEFI boot where `_start32` is
+/// bypassed), and returns the virtual address of the `ApBootParams` slot.
+///
+/// # Safety
+/// Must run once on the BSP before any AP SIPI is issued, with `tramp_len <= PAGE_SIZE`.
+unsafe fn install_ap_trampoline(
+    tramp_dst_va: usize,
+    tramp_len: usize,
+    boot_pml4_pa: usize,
+) -> usize {
+    // SAFETY: Caller guarantees `tramp_dst_va..tramp_dst_va + tramp_len` is writable low RAM.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            &raw const __ap_trampoline_start,
+            ptr::with_exposed_provenance_mut::<u8>(tramp_dst_va),
+            tramp_len,
+        );
+    }
+    // SAFETY: Linker symbol emitted inside `ap_trampoline.S`.
+    let params_offset = unsafe { (&raw const __ap_trampoline_params_offset).read() };
+    // SAFETY: Caller guarantees single-core BSP bootstrap before SIPI.
+    unsafe { ensure_ap_boot_pgtables(boot_pml4_pa) };
+    tramp_dst_va + params_offset
+}
+
+/// Writes the per-AP parameter block into the trampoline page with volatile semantics.
+///
+/// # Safety
+/// `params_va` must point to the aligned, writable `ApBootParams` slot inside
+/// the AP trampoline page while no AP is concurrently reading it.
+unsafe fn write_ap_boot_params(params_va: usize, params: ApBootParams) {
+    // SAFETY: Caller guarantees exclusive access to the mapped `ApBootParams` slot.
+    unsafe {
+        ptr::with_exposed_provenance_mut::<ApBootParams>(params_va).write_volatile(params);
+    }
+}
+
 /// Populates the 4 low-memory bootstrap page-table pages rooted at `__boot_pml4`
 /// (layout from `start.S`: `pml4`, `pdpt_low`, `pdpt_high`, `pd[0]`) if they were
 /// not already initialized by `_start32` (e.g. direct 64-bit UEFI EFI-stub handoff).
+///
+/// # Safety
+/// Must run on the BSP before releasing secondary APs while `[boot_pml4_pa, +16 KiB)`
+/// is mapped via `PAGE_OFFSET`.
 unsafe fn ensure_ap_boot_pgtables(boot_pml4_pa: usize) {
     const PTE_PRESENT_RW: u64 = 0x003;
     const PTE_HUGE_2M_RW: u64 = 0x083;
 
     let pml4_va = PAGE_OFFSET + boot_pml4_pa;
-    let pml4 = ptr::with_exposed_provenance_mut::<u64>(pml4_va);
-    if unsafe { pml4.read_volatile() } != 0 {
+    let base_ptr = ptr::with_exposed_provenance_mut::<u64>(pml4_va);
+    // SAFETY: Caller guarantees the 4 contiguous 4 KiB bootstrap page-table pages are mapped.
+    let tables = unsafe { core::slice::from_raw_parts_mut(base_ptr, 4 * 512) };
+    if tables[0] != 0 {
         return;
     }
 
@@ -254,27 +291,13 @@ unsafe fn ensure_ap_boot_pgtables(boot_pml4_pa: usize) {
     let pdpt_high_pa = (boot_pml4_pa + 2 * PAGE_SIZE) as u64;
     let pd0_pa = (boot_pml4_pa + 3 * PAGE_SIZE) as u64;
 
-    unsafe {
-        ptr::write_bytes(
-            ptr::with_exposed_provenance_mut::<u8>(pml4_va),
-            0,
-            4 * PAGE_SIZE,
-        );
-        pml4.write(pdpt_low_pa | PTE_PRESENT_RW);
-        pml4.add(511).write(pdpt_high_pa | PTE_PRESENT_RW);
-
-        let pdpt_low = ptr::with_exposed_provenance_mut::<u64>(PAGE_OFFSET + pdpt_low_pa as usize);
-        pdpt_low.write(pd0_pa | PTE_PRESENT_RW);
-
-        let pdpt_high =
-            ptr::with_exposed_provenance_mut::<u64>(PAGE_OFFSET + pdpt_high_pa as usize);
-        pdpt_high.add(510).write(pd0_pa | PTE_PRESENT_RW);
-
-        let pd0 = ptr::with_exposed_provenance_mut::<u64>(PAGE_OFFSET + pd0_pa as usize);
-        for i in 0..512usize {
-            pd0.add(i)
-                .write(((i as u64) * 0x0020_0000) | PTE_HUGE_2M_RW);
-        }
+    tables.fill(0);
+    tables[0] = pdpt_low_pa | PTE_PRESENT_RW;
+    tables[511] = pdpt_high_pa | PTE_PRESENT_RW;
+    tables[512] = pd0_pa | PTE_PRESENT_RW; // pdpt_low[0]
+    tables[1024 + 510] = pd0_pa | PTE_PRESENT_RW; // pdpt_high[510]
+    for (i, entry) in tables[1536..2048].iter_mut().enumerate() {
+        *entry = ((i as u64) * 0x0020_0000) | PTE_HUGE_2M_RW;
     }
     fence(Ordering::SeqCst);
 }
@@ -299,6 +322,11 @@ fn wait_for_ap_ack(timeout_us: u64) -> bool {
 static IPI_PING_WOKEN: AtomicBool = AtomicBool::new(false);
 static IPI_PING_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+fn make_static_waker(vtable: &'static RawWakerVTable) -> Waker {
+    // SAFETY: Caller supplies a stateless `'static` vtable that never dereferences `data`.
+    unsafe { Waker::from_raw(RawWaker::new(ptr::null(), vtable)) }
+}
+
 fn make_ipi_ping_waker() -> Waker {
     unsafe fn clone_fn(data: *const ()) -> RawWaker {
         RawWaker::new(data, &VTABLE)
@@ -310,7 +338,7 @@ fn make_ipi_ping_waker() -> Waker {
     unsafe fn drop_fn(_data: *const ()) {}
 
     static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
-    unsafe { Waker::from_raw(RawWaker::new(ptr::null(), &VTABLE)) }
+    make_static_waker(&VTABLE)
 }
 
 fn make_noop_waker() -> Waker {
@@ -321,7 +349,7 @@ fn make_noop_waker() -> Waker {
     unsafe fn drop_fn(_data: *const ()) {}
 
     static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
-    unsafe { Waker::from_raw(RawWaker::new(ptr::null(), &VTABLE)) }
+    make_static_waker(&VTABLE)
 }
 
 /// Verifies live SMP bring-up, per-CPU Local APIC timer interrupts, and
@@ -452,6 +480,7 @@ fn run_heap_stress_phase1(cpu_id: usize, total_cpus: usize) {
 
         for (idx, &size) in STRESS_SIZES.iter().enumerate() {
             let align = STRESS_ALIGNS[(round + idx) % STRESS_ALIGNS.len()];
+            // SAFETY: Stress test invokes initialized `ElyMalloc` C ABI allocator.
             let ptr = unsafe { elymalloc_core::malloc_aligned(size, align) };
             assert!(
                 !ptr.is_null(),
@@ -473,6 +502,7 @@ fn run_heap_stress_phase1(cpu_id: usize, total_cpus: usize) {
             );
 
             let tag = fill_tag(cpu_id, round, idx);
+            // SAFETY: `ptr` is non-null, uniquely owned, and covers at least `size` bytes.
             unsafe {
                 ptr::write_bytes(ptr.cast::<u8>(), tag, size);
             }
@@ -480,11 +510,13 @@ fn run_heap_stress_phase1(cpu_id: usize, total_cpus: usize) {
 
             if (round + idx).is_multiple_of(2) {
                 // Verify pattern and free locally on this CPU's Theap (validates canary).
+                // SAFETY: `ptr` is initialized for `size` bytes and exclusively owned here.
                 let slice = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), size) };
                 assert!(
                     slice.iter().all(|&b| b == tag),
                     "Pattern mismatch before local free on CPU {cpu_id}"
                 );
+                // SAFETY: `ptr` came from `malloc_aligned` and is freed exactly once.
                 unsafe { elymalloc_core::free(ptr) };
             } else {
                 // Hand off to next CPU for cross-CPU remote `thread_free`.
@@ -518,11 +550,14 @@ fn run_heap_stress_phase2(cpu_id: usize) {
             "Remote usable_size({usable}) < {} on CPU {cpu_id}",
             item.size
         );
+        // SAFETY: Remote allocation is uniquely transferred through `REMOTE_FREE_QUEUES`
+        // and initialized for `item.size` bytes by Phase 1.
         let slice = unsafe { core::slice::from_raw_parts(ptr, item.size) };
         assert!(
             slice.iter().all(|&b| b == item.tag),
             "Cross-CPU payload corruption detected on CPU {cpu_id}"
         );
+        // SAFETY: Allocation came from `malloc_aligned` and is freed exactly once.
         unsafe { elymalloc_core::free(ptr) };
     }
 
@@ -580,6 +615,7 @@ pub fn run_elymalloc_smp_stress_test() {
     wait_for_barrier(&STRESS_PHASE2_DONE, online, "ElyMalloc stress phase 2");
 
     // Reclaim remote-freed blocks and verify counts.
+    // SAFETY: `ElyMalloc` is initialized and all remote frees completed at the barrier above.
     unsafe {
         elymalloc_core::collect(true);
     }
