@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod desc;
 pub mod enum_sm;
 pub mod hid;
 pub mod quirks;
@@ -20,6 +21,15 @@ pub mod xhci;
 
 #[cfg(kani)]
 mod kani_proofs;
+
+pub use desc::{
+    ConfigHeader, DescError, DeviceDescriptor, HidBootKeyboardInfo, USB_CLASS_HID,
+    USB_CONFIG_HEADER_LEN, USB_DESC_CONFIG, USB_DESC_DEVICE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE,
+    USB_DEVICE_DESC_LEN, USB_ENDPOINT_DESC_LEN, USB_EP_ATTR_TYPE_MASK, USB_EP_TYPE_INTERRUPT,
+    USB_INTERFACE_DESC_LEN, USB_PROTO_KEYBOARD, USB_PROTO_MOUSE, USB_REQ_GET_DESCRIPTOR,
+    USB_SUBCLASS_BOOT, find_hid_boot_keyboard, get_config_descriptor_trbs,
+    get_device_descriptor_trbs, parse_config_header, parse_device_descriptor,
+};
 
 pub use enum_sm::{
     AddressDeviceInputCtx, ConfigureInterruptInCtx, EnumError, HID_BOOT_KBD_REPORT_LEN,

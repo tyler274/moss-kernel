@@ -198,6 +198,8 @@ pub enum TrbType {
     Link = 6,
     /// Enable Slot Command TRB (type 9).
     EnableSlot = 9,
+    /// Disable Slot Command TRB (type 10).
+    DisableSlot = 10,
     /// Address Device Command TRB (type 11).
     AddressDevice = 11,
     /// Configure Endpoint Command TRB (type 12).
@@ -220,6 +222,7 @@ impl TrbType {
             4 => Some(Self::StatusStage),
             6 => Some(Self::Link),
             9 => Some(Self::EnableSlot),
+            10 => Some(Self::DisableSlot),
             11 => Some(Self::AddressDevice),
             12 => Some(Self::ConfigureEndpoint),
             32 => Some(Self::TransferEvent),
@@ -561,6 +564,11 @@ pub enum Trb {
         /// 5-bit slot type (`0..=31`).
         slot_type: u8,
     },
+    /// Disable Slot Command TRB (xHCI §6.4.3.3).
+    DisableSlot {
+        /// Target Slot ID (`1..=255`).
+        slot_id: u8,
+    },
     /// Address Device Command TRB.
     AddressDevice {
         /// Input Context physical address (16-byte aligned).
@@ -808,6 +816,17 @@ impl Trb {
                     control,
                 })
             }
+            Self::DisableSlot { slot_id } => {
+                if slot_id == 0 {
+                    return Err(XhciError::SlotOutOfRange(slot_id));
+                }
+                let control = ctrl_header(TrbType::DisableSlot, cycle) | ((slot_id as u32) << 24);
+                Ok(RawTrb {
+                    parameter: 0,
+                    status: 0,
+                    control,
+                })
+            }
             Self::AddressDevice {
                 input_ctx_ptr,
                 slot_id,
@@ -976,6 +995,9 @@ impl Trb {
             },
             TrbType::EnableSlot => Self::EnableSlot {
                 slot_type: ((raw.control >> 16) & 0x1f) as u8,
+            },
+            TrbType::DisableSlot => Self::DisableSlot {
+                slot_id: raw.slot_id(),
             },
             TrbType::AddressDevice => Self::AddressDevice {
                 input_ctx_ptr: raw.parameter & !TRB_ALIGN_MASK,

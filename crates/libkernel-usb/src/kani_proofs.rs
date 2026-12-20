@@ -462,3 +462,30 @@ fn verify_enum_state_fail_closed() {
         assert!(matches!(s, XhciEnumState::SlotEnabled { slot_id: id } if id == slot_id));
     }
 }
+
+#[kani::proof]
+#[kani::unwind(14)]
+fn verify_desc_parser_bounded_and_disable_slot_roundtrip() {
+    use crate::desc::{find_hid_boot_keyboard, parse_device_descriptor};
+
+    let dev_buf: [u8; 18] = kani::any();
+    let _ = parse_device_descriptor(&dev_buf);
+
+    let cfg_buf: [u8; 25] = kani::any();
+    if let Some(info) = find_hid_boot_keyboard(&cfg_buf) {
+        assert!((1..=15).contains(&info.ep_num));
+        assert!(info.max_packet_size > 0);
+    }
+
+    let slot_id: u8 = kani::any();
+    let cycle: bool = kani::any();
+    let ds = Trb::DisableSlot { slot_id };
+    if slot_id == 0 {
+        assert!(ds.encode(cycle).is_err());
+    } else {
+        let raw = ds.encode(cycle).unwrap();
+        let (dec, dec_cycle) = Trb::decode(&raw).unwrap();
+        assert!(dec_cycle == cycle);
+        assert!(matches!(dec, Trb::DisableSlot { slot_id: s } if s == slot_id));
+    }
+}

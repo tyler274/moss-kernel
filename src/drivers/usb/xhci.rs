@@ -18,15 +18,17 @@ use libkernel::{
     pci::{PciBar, PciBdf},
 };
 use libkernel_usb::{
-    CompletionCode, ContextSize, EventRing, HID_BOOT_KBD_REPORT_LEN, PortMmio, PortResetResult,
-    ProducerRing, RawTrb, TRB_BYTES, Trb, UsbSpeed, XHCI_PORTSC_CCS, XHCI_PORTSC_PED,
-    XHCI_USBCMD_HCRST, XHCI_USBCMD_INTE, XHCI_USBCMD_RS, XHCI_USBSTS_CNR, XHCI_USBSTS_EINT,
-    XHCI_USBSTS_HCH, XHCI_USBSTS_PCD, XhciEnumState, XhciQuirks, build_address_device_input_ctx,
+    CompletionCode, ContextSize, EventRing, HID_BOOT_KBD_REPORT_LEN, HidBootKeyboardInfo, PortMmio,
+    PortResetResult, ProducerRing, RawTrb, TRB_BYTES, Trb, USB_CONFIG_HEADER_LEN,
+    USB_DEVICE_DESC_LEN, UsbSpeed, XHCI_PORTSC_CCS, XHCI_PORTSC_PED, XHCI_USBCMD_HCRST,
+    XHCI_USBCMD_INTE, XHCI_USBCMD_RS, XHCI_USBSTS_CNR, XHCI_USBSTS_EINT, XHCI_USBSTS_HCH,
+    XHCI_USBSTS_PCD, XhciEnumState, XhciQuirks, build_address_device_input_ctx,
     build_configure_interrupt_in_ctx, device_context_bytes, encode_erst_entry, endpoint_id,
+    find_hid_boot_keyboard, get_config_descriptor_trbs, get_device_descriptor_trbs,
     hid_kbd_interrupt_in_trb, hid_set_boot_protocol_trbs, hid_set_configuration_trbs,
     hid_set_idle_trbs, is_usb4_host_router, is_xhci_pci_class, key_event_to_linux, lookup_quirks,
-    parse_hccparams1_context_size, parse_hcsparams1_max_ports, parse_hcsparams1_max_slots,
-    parse_portsc_speed, reset_root_port,
+    parse_config_header, parse_device_descriptor, parse_hccparams1_context_size,
+    parse_hcsparams1_max_ports, parse_hcsparams1_max_slots, parse_portsc_speed, reset_root_port,
 };
 use log::{info, warn};
 use moss_ostd::{
@@ -61,10 +63,8 @@ const PORT_RESET_POLL_ITERS: u32 = 500_000;
 const CMD_WAIT_POLL_ITERS: u32 = 500_000;
 /// Maximum root-hub ports clamped during enumeration.
 const MAX_PORTS_LIMIT: u8 = 127;
-/// Default HID boot-protocol keyboard Interrupt IN endpoint assumptions.
-const DEFAULT_HID_KBD_EP_NUM: u8 = 1;
-const DEFAULT_HID_KBD_MPS: u16 = 8;
-const DEFAULT_HID_KBD_INTERVAL: u8 = 10;
+/// Maximum USB Configuration descriptor blob length fetched during enumeration.
+const MAX_CONFIG_DESC_BYTES: usize = 512;
 
 // Capability registers (xHCI §5.3).
 const CAP_CAPLENGTH: Reg<u8, 0x00, Ro> = Reg::new();
@@ -197,6 +197,11 @@ impl XhciState {
         let res = dcbaa_cpu.fill_from(off, &dev_ctx_phys.to_le_bytes());
         self.dcbaa = Some(dcbaa_cpu.hand_to_device());
         res
+    }
+
+    /// Clears `DCBAA[slot_id]` back to `0` on `DisableSlot` error cleanup.
+    fn clear_dcbaa_slot(&mut self, slot_id: u8) -> Result<()> {
+        self.install_dcbaa_slot(slot_id, 0)
     }
     /// Mirrors a single `RawTrb` from `cmd_ring` into volatile DMA memory.
     fn flush_cmd_slot(&mut self, idx: usize) -> Result<()> {
@@ -722,17 +727,33 @@ impl XhciController {
                 {
                     drained = true;
                     st.events_seen = st.events_seen.saturating_add(1);
-                    if let Trb::CommandCompletionEvent {
-                        cmd_trb_ptr,
-                        completion_code,
-                        slot_id,
-                        ..
-                    } = trb
-                    {
-                        let _ = st.cmd_ring.complete_up_to(cmd_trb_ptr);
-                        if cmd_trb_ptr == expected_cmd_ptr {
-                            matched = Some((slot_id, completion_code));
+                    match trb {
+                        Trb::CommandCompletionEvent {
+                            cmd_trb_ptr,
+                            completion_code,
+                            slot_id,
+                            ..
+                        } => {
+                            let _ = st.cmd_ring.complete_up_to(cmd_trb_ptr);
+                            if cmd_trb_ptr == expected_cmd_ptr {
+                                matched = Some((slot_id, completion_code));
+                            }
                         }
+                        Trb::PortStatusChangeEvent {
+                            port_id,
+                            completion_code,
+                        } => {
+                            st.port_changes_seen = st.port_changes_seen.saturating_add(1);
+                            info!(
+                                "xhci: {:02x}:{:02x}.{} PSC (during cmd wait) port={} cc={:?}",
+                                self.bdf.bus,
+                                self.bdf.device,
+                                self.bdf.function,
+                                port_id,
+                                completion_code
+                            );
+                        }
+                        _ => {}
                     }
                 }
                 if drained {
@@ -768,17 +789,34 @@ impl XhciController {
                 {
                     drained = true;
                     st.events_seen = st.events_seen.saturating_add(1);
-                    if let Trb::TransferEvent {
-                        trb_ptr,
-                        completion_code,
-                        endpoint_id: ev_dci,
-                        slot_id: ev_slot,
-                        ..
-                    } = trb
-                        && ev_slot == expected_slot
-                        && ev_dci == expected_ep_dci
-                    {
-                        matched = Some((trb_ptr, completion_code));
+                    match trb {
+                        Trb::TransferEvent {
+                            trb_ptr,
+                            completion_code,
+                            endpoint_id: ev_dci,
+                            slot_id: ev_slot,
+                            ..
+                        } if ev_slot == expected_slot && ev_dci == expected_ep_dci => {
+                            matched = Some((trb_ptr, completion_code));
+                        }
+                        Trb::CommandCompletionEvent { cmd_trb_ptr, .. } => {
+                            let _ = st.cmd_ring.complete_up_to(cmd_trb_ptr);
+                        }
+                        Trb::PortStatusChangeEvent {
+                            port_id,
+                            completion_code,
+                        } => {
+                            st.port_changes_seen = st.port_changes_seen.saturating_add(1);
+                            info!(
+                                "xhci: {:02x}:{:02x}.{} PSC (during xfer wait) port={} cc={:?}",
+                                self.bdf.bus,
+                                self.bdf.device,
+                                self.bdf.function,
+                                port_id,
+                                completion_code
+                            );
+                        }
+                        _ => {}
                     }
                 }
                 if drained {
@@ -796,9 +834,97 @@ impl XhciController {
         Err(KernelError::TimedOut)
     }
 
-    /// Runs full port reset -> `EnableSlot` -> `AddressDevice` -> `ConfigureEndpoint`
-    /// -> `SET_CONFIGURATION`/`SET_IDLE`/`SET_PROTOCOL(boot)` -> initial HID Interrupt IN
-    /// priming for a boot-protocol keyboard on `port_1based`.
+    /// Best-effort slot teardown on enumeration failure: clears `DCBAA[slot_id]`
+    /// and submits `DisableSlot` so no dangling Device Context pointer remains.
+    fn disable_slot_cleanup(&self, slot_id: u8) {
+        if let Ok(ds_ptr) = self.submit_command(Trb::DisableSlot { slot_id }) {
+            let _ = self.wait_command_completion(ds_ptr);
+        }
+        let _ = self.state.lock_save_irq().clear_dcbaa_slot(slot_id);
+        warn!(
+            "xhci: {:02x}:{:02x}.{} disabled slot {} during enumeration error cleanup",
+            self.bdf.bus, self.bdf.device, self.bdf.function, slot_id
+        );
+    }
+
+    /// Issues `GET_DESCRIPTOR(Device)` and `GET_DESCRIPTOR(Configuration)` over EP0
+    /// to discover the device's real HID boot-protocol keyboard endpoint geometry.
+    fn fetch_hid_boot_kbd_info(
+        &self,
+        slot_id: u8,
+        ep0_ring: &mut TransferRingDma,
+    ) -> Result<HidBootKeyboardInfo> {
+        let dev_dma = DmaBuffer::alloc_zeroed(USB_DEVICE_DESC_LEN)?;
+        for trb in get_device_descriptor_trbs(dev_dma.phys_addr(), USB_DEVICE_DESC_LEN as u16, 0) {
+            ep0_ring.enqueue_and_flush(trb)?;
+        }
+        self.ring_doorbell(slot_id, 1)?;
+        let (trb_ptr, cc) = self.wait_transfer_event(slot_id, 1)?;
+        let _ = ep0_ring.ring.complete_up_to(trb_ptr);
+        if !matches!(cc, CompletionCode::Success | CompletionCode::ShortPacket) {
+            return Err(KernelError::InvalidValue);
+        }
+        let mut dev_bytes = [0u8; USB_DEVICE_DESC_LEN];
+        for (i, slot) in dev_bytes.iter_mut().enumerate() {
+            *slot = dev_dma.read_volatile::<u8>(i)?;
+        }
+        let dev_desc =
+            parse_device_descriptor(&dev_bytes).map_err(|_| KernelError::InvalidValue)?;
+        info!(
+            "xhci: {:02x}:{:02x}.{} slot {} USB {:04x}:{:04x} bcdUSB={:#06x} mps0={}",
+            self.bdf.bus,
+            self.bdf.device,
+            self.bdf.function,
+            slot_id,
+            dev_desc.vendor_id,
+            dev_desc.product_id,
+            dev_desc.bcd_usb,
+            dev_desc.max_packet_size0
+        );
+
+        let cfg_hdr_dma = DmaBuffer::alloc_zeroed(USB_CONFIG_HEADER_LEN)?;
+        for trb in
+            get_config_descriptor_trbs(cfg_hdr_dma.phys_addr(), USB_CONFIG_HEADER_LEN as u16, 0)
+        {
+            ep0_ring.enqueue_and_flush(trb)?;
+        }
+        self.ring_doorbell(slot_id, 1)?;
+        let (trb_ptr, cc) = self.wait_transfer_event(slot_id, 1)?;
+        let _ = ep0_ring.ring.complete_up_to(trb_ptr);
+        if !matches!(cc, CompletionCode::Success | CompletionCode::ShortPacket) {
+            return Err(KernelError::InvalidValue);
+        }
+        let mut hdr_bytes = [0u8; USB_CONFIG_HEADER_LEN];
+        for (i, slot) in hdr_bytes.iter_mut().enumerate() {
+            *slot = cfg_hdr_dma.read_volatile::<u8>(i)?;
+        }
+        let cfg_hdr = parse_config_header(&hdr_bytes).map_err(|_| KernelError::InvalidValue)?;
+        let fetch_len = usize::from(cfg_hdr.total_length).min(MAX_CONFIG_DESC_BYTES);
+
+        let cfg_dma = DmaBuffer::alloc_zeroed(fetch_len)?;
+        for trb in get_config_descriptor_trbs(cfg_dma.phys_addr(), fetch_len as u16, 0) {
+            ep0_ring.enqueue_and_flush(trb)?;
+        }
+        self.ring_doorbell(slot_id, 1)?;
+        let (trb_ptr, cc) = self.wait_transfer_event(slot_id, 1)?;
+        let _ = ep0_ring.ring.complete_up_to(trb_ptr);
+        if !matches!(cc, CompletionCode::Success | CompletionCode::ShortPacket) {
+            return Err(KernelError::InvalidValue);
+        }
+        let mut cfg_bytes = alloc::vec![0u8; fetch_len];
+        for (i, slot) in cfg_bytes.iter_mut().enumerate() {
+            *slot = cfg_dma.read_volatile::<u8>(i)?;
+        }
+        find_hid_boot_keyboard(&cfg_bytes)
+            .ok_or(KernelError::Fs(libkernel::error::FsError::NoDevice))
+    }
+
+    /// Runs full port reset -> `EnableSlot` -> `AddressDevice` -> `GET_DESCRIPTOR`
+    /// -> `ConfigureEndpoint` -> `SET_CONFIGURATION`/`SET_IDLE`/`SET_PROTOCOL(boot)`
+    /// -> initial HID Interrupt IN priming for a boot-protocol keyboard on `port_1based`.
+    ///
+    /// On any failure after `EnableSlot` succeeds, issues `DisableSlot` and clears
+    /// `DCBAA[slot_id]` before returning `Err`.
     fn enumerate_boot_keyboard(&self, port_1based: u8) -> Result<u8> {
         let reset = self.reset_port(port_1based)?;
         let mut enum_state = XhciEnumState::Disconnected;
@@ -816,6 +942,21 @@ impl XhciController {
             .on_command_completion(slot_id, es_cc)
             .map_err(|_| KernelError::InvalidValue)?;
 
+        match self.enumerate_slot_boot_keyboard(slot_id, reset, enum_state) {
+            Ok(()) => Ok(slot_id),
+            Err(e) => {
+                self.disable_slot_cleanup(slot_id);
+                Err(e)
+            }
+        }
+    }
+
+    fn enumerate_slot_boot_keyboard(
+        &self,
+        slot_id: u8,
+        reset: PortResetResult,
+        mut enum_state: XhciEnumState,
+    ) -> Result<()> {
         // 2. Allocate Device Context, install in DCBAA[slot_id], and build Address Device ctx.
         let cs = self.context_size as usize;
         let dev_ctx_cpu = DmaBuf::new_cpu_owned(DmaBuffer::alloc_zeroed(device_context_bytes(
@@ -855,21 +996,23 @@ impl XhciController {
             .on_command_completion(ad_slot, ad_cc)
             .map_err(|_| KernelError::InvalidValue)?;
 
-        // 3. Configure HID Interrupt IN endpoint (EP1 IN -> DCI 3).
-        let ep_dci =
-            endpoint_id(DEFAULT_HID_KBD_EP_NUM, true).map_err(|_| KernelError::InvalidValue)?;
+        // 3. Query Device and Configuration descriptors to discover boot keyboard geometry.
+        let kbd_info = self.fetch_hid_boot_kbd_info(slot_id, &mut ep0_ring)?;
+
+        // 4. Configure discovered HID Interrupt IN endpoint.
+        let ep_dci = endpoint_id(kbd_info.ep_num, true).map_err(|_| KernelError::InvalidValue)?;
         let mut irq_ring = TransferRingDma::new()?;
         let cfg_ctx = build_configure_interrupt_in_ctx(
             self.context_size,
             reset.speed,
             reset.port_id,
-            DEFAULT_HID_KBD_EP_NUM,
-            DEFAULT_HID_KBD_MPS,
-            DEFAULT_HID_KBD_INTERVAL,
+            kbd_info.ep_num,
+            kbd_info.max_packet_size,
+            kbd_info.interval,
             irq_ring.phys_addr(),
             irq_ring.pcs(),
-            1,
-            0,
+            kbd_info.config_value,
+            kbd_info.interface_num,
         )
         .map_err(|_| KernelError::InvalidValue)?;
         let mut cfg_in_cpu = DmaBuf::new_cpu_owned(DmaBuffer::alloc_zeroed(33 * cs)?);
@@ -892,11 +1035,11 @@ impl XhciController {
             .on_command_completion(ce_slot, ce_cc)
             .map_err(|_| KernelError::InvalidValue)?;
 
-        // 4. Send SET_CONFIGURATION(1), SET_IDLE(0), and SET_PROTOCOL(boot=0) over EP0.
+        // 5. Send SET_CONFIGURATION, SET_IDLE(0), and SET_PROTOCOL(boot=0) over EP0.
         for pair in [
-            hid_set_configuration_trbs(1, 0),
-            hid_set_idle_trbs(0, 0, 0),
-            hid_set_boot_protocol_trbs(0, 0),
+            hid_set_configuration_trbs(kbd_info.config_value, 0),
+            hid_set_idle_trbs(kbd_info.interface_num, 0, 0),
+            hid_set_boot_protocol_trbs(kbd_info.interface_num, 0),
         ] {
             for trb in pair {
                 ep0_ring.enqueue_and_flush(trb)?;
@@ -914,7 +1057,7 @@ impl XhciController {
             .on_transfer_event(slot_id, 1, CompletionCode::Success, &[], &mut kbd_state)
             .map_err(|_| KernelError::InvalidValue)?;
 
-        // 5. Prime initial 8-byte Interrupt IN Normal TRB and register device for polling.
+        // 6. Prime initial 8-byte Interrupt IN Normal TRB and register device for polling.
         let report_dma = DmaBuffer::alloc_zeroed(usize::from(HID_BOOT_KBD_REPORT_LEN))?;
         let in_trb = hid_kbd_interrupt_in_trb(report_dma.phys_addr(), HID_BOOT_KBD_REPORT_LEN, 0);
         irq_ring.enqueue_and_flush(in_trb)?;
@@ -930,16 +1073,20 @@ impl XhciController {
         });
         self.ring_doorbell(slot_id, u32::from(ep_dci))?;
         info!(
-            "xhci: {:02x}:{:02x}.{} enumerated boot keyboard slot={} ep_dci={} port={} speed={:?}",
+            "xhci: {:02x}:{:02x}.{} enumerated boot keyboard slot={} cfg={} iface={} ep_dci={} mps={} interval={} port={} speed={:?}",
             self.bdf.bus,
             self.bdf.device,
             self.bdf.function,
             slot_id,
+            kbd_info.config_value,
+            kbd_info.interface_num,
             ep_dci,
-            port_1based,
+            kbd_info.max_packet_size,
+            kbd_info.interval,
+            reset.port_id,
             reset.speed
         );
-        Ok(slot_id)
+        Ok(())
     }
 
     fn summary(&self) -> XhciControllerSummary {
