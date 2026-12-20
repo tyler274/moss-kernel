@@ -18,18 +18,19 @@ use libkernel::{
     pci::{PciBar, PciBdf},
 };
 use libkernel_usb::{
-    CompletionCode, ContextSize, EventRing, HID_BOOT_KBD_REPORT_LEN, HidFunctionKind,
-    HidInterfaceInfo, MouseEvent, MouseState, PortMmio, PortResetResult, ProducerRing, REL_WHEEL,
-    REL_X, REL_Y, RawTrb, TRB_BYTES, Trb, USB_CONFIG_HEADER_LEN, USB_DEVICE_DESC_LEN, UsbSpeed,
-    XHCI_PORTSC_CCS, XHCI_PORTSC_PED, XHCI_USBCMD_HCRST, XHCI_USBCMD_INTE, XHCI_USBCMD_RS,
-    XHCI_USBSTS_CNR, XHCI_USBSTS_EINT, XHCI_USBSTS_HCH, XHCI_USBSTS_PCD, XhciEnumState, XhciQuirks,
-    build_address_device_input_ctx, build_configure_interrupt_in_ctx, device_context_bytes,
-    encode_erst_entry, endpoint_id, find_hid_interface, get_config_descriptor_trbs,
-    get_device_descriptor_trbs, hid_kbd_interrupt_in_trb, hid_set_boot_protocol_trbs,
-    hid_set_configuration_trbs, hid_set_idle_trbs, is_usb4_host_router, is_xhci_pci_class,
-    key_event_to_linux, lookup_quirks, mouse_button_to_linux_btn, parse_config_header,
-    parse_device_descriptor, parse_hccparams1_context_size, parse_hcsparams1_max_ports,
-    parse_hcsparams1_max_slots, parse_portsc_speed, reset_root_port,
+    CompletionCode, ContextSize, EventRing, GamepadState, HID_BOOT_KBD_REPORT_LEN, HidFunctionKind,
+    HidInterfaceInfo, KeyboardState, MouseEvent, MouseState, PortMmio, PortResetResult,
+    ProducerRing, REL_WHEEL, REL_X, REL_Y, RawTrb, TRB_BYTES, Trb, USB_CONFIG_HEADER_LEN,
+    USB_DEVICE_DESC_LEN, UsbSpeed, XHCI_PORTSC_CCS, XHCI_PORTSC_PED, XHCI_USBCMD_HCRST,
+    XHCI_USBCMD_INTE, XHCI_USBCMD_RS, XHCI_USBSTS_CNR, XHCI_USBSTS_EINT, XHCI_USBSTS_HCH,
+    XHCI_USBSTS_PCD, XhciEnumState, XhciQuirks, build_address_device_input_ctx,
+    build_configure_interrupt_in_ctx, device_context_bytes, encode_erst_entry, endpoint_id,
+    find_hid_interface, get_config_descriptor_trbs, get_device_descriptor_trbs,
+    hid_kbd_interrupt_in_trb, hid_set_boot_protocol_trbs, hid_set_configuration_trbs,
+    hid_set_idle_trbs, is_usb4_host_router, is_xhci_pci_class, key_event_to_linux, lookup_quirks,
+    mouse_button_to_linux_btn, parse_config_header, parse_device_descriptor,
+    parse_hccparams1_context_size, parse_hcsparams1_max_ports, parse_hcsparams1_max_slots,
+    parse_portsc_speed, reset_root_port,
 };
 use log::{info, warn};
 use moss_ostd::{
@@ -183,11 +184,12 @@ struct HidSlotDevice {
     slot_id: u8,
     ep_dci: u8,
     kind: HidFunctionKind,
-    vendor_id: u16,
-    product_id: u16,
     report_len: u16,
+    hidraw_minor: Option<usize>,
     enum_state: XhciEnumState,
+    kbd_state: KeyboardState,
     mouse_state: MouseState,
+    gamepad_state: GamepadState,
     _dev_ctx: DmaBuf<DmaBuffer, DeviceOwned>,
     _ep0_ring: TransferRingDma,
     irq_ring: TransferRingDma,
@@ -606,7 +608,7 @@ impl XhciController {
         let mut drained = 0usize;
         let mut pending_keys: Vec<(u16, i32)> = Vec::new();
         let mut pending_mouse: Vec<(u16, u16, i32)> = Vec::new();
-        let mut pending_raw: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+        let mut pending_raw: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut rearm_doorbells: Vec<(u8, u32)> = Vec::new();
 
         {
@@ -662,7 +664,6 @@ impl XhciController {
                                 slot_id: ev_slot,
                                 ..
                             } => {
-                                let mut kbd_state = st.kbd_state;
                                 if let Some(dev) = st
                                     .hid_devices
                                     .iter_mut()
@@ -688,11 +689,9 @@ impl XhciController {
                                             CompletionCode::Success | CompletionCode::ShortPacket
                                         )
                                     {
-                                        pending_raw.push((
-                                            dev.vendor_id,
-                                            dev.product_id,
-                                            report.clone(),
-                                        ));
+                                        if let Some(minor) = dev.hidraw_minor {
+                                            pending_raw.push((minor, report.clone()));
+                                        }
                                         match dev.kind {
                                             HidFunctionKind::Keyboard => {
                                                 if let Ok(outcome) =
@@ -701,7 +700,7 @@ impl XhciController {
                                                         ev_dci,
                                                         completion_code,
                                                         &report,
-                                                        &mut kbd_state,
+                                                        &mut dev.kbd_state,
                                                     )
                                                 {
                                                     pending_keys
@@ -763,7 +762,7 @@ impl XhciController {
                                                 }
                                             }
                                             HidFunctionKind::Gamepad => {
-                                                // Raw gamepad reports go straight to `/dev/hidraw0`.
+                                                let _ = dev.gamepad_state.process_report(&report);
                                             }
                                         }
                                         let next_trb = hid_kbd_interrupt_in_trb(
@@ -776,7 +775,6 @@ impl XhciController {
                                         }
                                     }
                                 }
-                                st.kbd_state = kbd_state;
                             }
                             _ => {}
                         }
@@ -794,8 +792,8 @@ impl XhciController {
         for (slot_id, target) in rearm_doorbells {
             let _ = self.ring_doorbell(slot_id, target);
         }
-        for (vid, pid, raw) in pending_raw {
-            hidraw::push_raw_report(vid, pid, &raw);
+        for (minor, raw) in pending_raw {
+            hidraw::push_raw_report_for(minor, &raw);
         }
         if !pending_keys.is_empty()
             && let Some(ref handle) = self.kbd_input
@@ -1213,9 +1211,9 @@ impl XhciController {
             }
         }
 
-        let mut kbd_state = self.state.lock_save_irq().kbd_state;
+        let mut init_kbd = KeyboardState::new();
         enum_state
-            .on_transfer_event(slot_id, 1, CompletionCode::Success, &[], &mut kbd_state)
+            .on_transfer_event(slot_id, 1, CompletionCode::Success, &[], &mut init_kbd)
             .map_err(|_| KernelError::InvalidValue)?;
 
         // 6. Prime initial Interrupt IN Normal TRB and transfer DMA ownership to `hid_devices`.
@@ -1233,6 +1231,11 @@ impl XhciController {
             .as_mut()
             .ok_or(KernelError::InvalidValue)?
             .enqueue_and_flush(in_trb)?;
+
+        if self.state.lock_save_irq().hid_devices.len() >= MAX_ENUMERATED_SLOTS {
+            return Err(KernelError::NoMemory);
+        }
+        let hidraw_minor = hidraw::register_hidraw_device(dev_vid, dev_pid);
 
         // Hold `self.state` across capacity check, DMA ownership take, and push so
         // concurrent enumerations can never drop `dev_ctx`/rings before `DisableSlot`.
@@ -1253,11 +1256,12 @@ impl XhciController {
                 slot_id,
                 ep_dci,
                 kind: kbd_info.kind,
-                vendor_id: dev_vid,
-                product_id: dev_pid,
                 report_len,
+                hidraw_minor,
                 enum_state,
+                kbd_state: KeyboardState::new(),
                 mouse_state: MouseState::new(),
+                gamepad_state: GamepadState::new(),
                 _dev_ctx: dev_ctx_dev,
                 _ep0_ring: ep0_ring,
                 irq_ring,
@@ -1266,7 +1270,7 @@ impl XhciController {
         }
         self.ring_doorbell(slot_id, u32::from(ep_dci))?;
         info!(
-            "xhci: {:02x}:{:02x}.{} enumerated {:?} slot={} vid={:04x} pid={:04x} cfg={} iface={} ep_dci={} mps={} interval={} port={} speed={:?}",
+            "xhci: {:02x}:{:02x}.{} enumerated {:?} slot={} vid={:04x} pid={:04x} hidraw={:?} cfg={} iface={} ep_dci={} mps={} interval={} port={} speed={:?}",
             self.bdf.bus,
             self.bdf.device,
             self.bdf.function,
@@ -1274,6 +1278,7 @@ impl XhciController {
             slot_id,
             dev_vid,
             dev_pid,
+            hidraw_minor,
             kbd_info.config_value,
             kbd_info.interface_num,
             ep_dci,
@@ -1340,7 +1345,10 @@ pub fn probe_pci_xhci() -> usize {
 
     if attached > 0 {
         hidraw::ensure_hidraw0();
-        info!("xhci: initialized {attached} controller(s)");
+        let enumerated = enumerate_connected_ports(0);
+        info!(
+            "xhci: initialized {attached} controller(s) (boot enumerated {enumerated} HID device(s) on controller 0)"
+        );
     }
     attached
 }

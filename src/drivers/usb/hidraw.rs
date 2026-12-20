@@ -1,8 +1,11 @@
-//! Pure-safe `/dev/hidraw0` character device exposing raw USB HID reports (`M6.8c`).
+//! Pure-safe `/dev/hidraw<N>` character device exposing raw USB HID reports (`M6.8c`).
 //!
-//! Uses `dm._allocate_major()` so `ReservedMajors` in `src/drivers/mod.rs` stays untouched.
+//! Uses a single dynamic major allocated via `dm._allocate_major()` so
+//! `ReservedMajors` in `src/drivers/mod.rs` stays untouched. Each device minor
+//! (`0..MAX_HIDRAW_DEVICES`) owns its own [`HidrawRing`] and immutable
+//! `(vendor, product)` pair once claimed, preventing cross-device metadata overwrites.
 
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
 use core::pin::Pin;
 
 use async_trait::async_trait;
@@ -22,67 +25,179 @@ use crate::{
         open_file::{FileCtx, OpenFile},
     },
     memory::uaccess::copy_to_user_slice,
-    sync::{CondVar, OnceLock},
+    sync::{CondVar, OnceLock, SpinLock},
 };
 
 const HIDRAW_RING_CAP: usize = 32;
 const HIDRAW_MAX_REPORT_BYTES: usize = 64;
+/// Maximum simultaneously registered `/dev/hidraw<N>` character device nodes.
+pub const MAX_HIDRAW_DEVICES: usize = 16;
 
 struct HidrawState {
     ring: HidrawRing<HIDRAW_RING_CAP, HIDRAW_MAX_REPORT_BYTES>,
     vendor: u16,
     product: u16,
+    claimed: bool,
 }
 
-static HIDRAW0_STATE: OnceLock<Arc<CondVar<HidrawState>>> = OnceLock::new();
-static HIDRAW0_REGISTERED: OnceLock<bool> = OnceLock::new();
+struct HidrawRegistry {
+    major: u64,
+    devices: Vec<Arc<CondVar<HidrawState>>>,
+}
 
-fn hidraw0_state() -> &'static Arc<CondVar<HidrawState>> {
-    HIDRAW0_STATE.get_or_init(|| {
-        Arc::new(CondVar::new(HidrawState {
-            ring: HidrawRing::new(),
-            vendor: 0,
-            product: 0,
-        }))
-    })
+static HIDRAW_REGISTRY: OnceLock<SpinLock<Option<HidrawRegistry>>> = OnceLock::new();
+
+fn registry_lock() -> &'static SpinLock<Option<HidrawRegistry>> {
+    HIDRAW_REGISTRY.get_or_init(|| SpinLock::new(None))
+}
+
+fn new_hidraw_state(vendor: u16, product: u16, claimed: bool) -> Arc<CondVar<HidrawState>> {
+    Arc::new(CondVar::new(HidrawState {
+        ring: HidrawRing::new(),
+        vendor,
+        product,
+        claimed,
+    }))
+}
+
+/// Ensures the shared hidraw char driver and `/dev/hidraw0` node exist (idempotent).
+///
+/// Returns the allocated major number, or `None` if driver registration fails.
+fn ensure_driver_initialized() -> Option<u64> {
+    if let Some(ref reg) = *registry_lock().lock_save_irq() {
+        return Some(reg.major);
+    }
+
+    let major = {
+        let mut dm = DM.lock_save_irq();
+        let maj = dm._allocate_major();
+        if dm
+            .register_char_driver(maj, Arc::new(HidrawCharDev))
+            .is_err()
+        {
+            return None;
+        }
+        maj
+    };
+
+    {
+        let mut guard = registry_lock().lock_save_irq();
+        if let Some(ref reg) = *guard {
+            return Some(reg.major);
+        }
+        let mut devices = Vec::with_capacity(MAX_HIDRAW_DEVICES);
+        devices.push(new_hidraw_state(0, 0, false));
+        *guard = Some(HidrawRegistry { major, devices });
+    }
+
+    let _ = devfs().mknod(
+        "hidraw0".into(),
+        CharDevDescriptor { major, minor: 0 },
+        FilePermissions::from_bits_retain(0o660),
+    );
+    Some(major)
 }
 
 /// Ensures `/dev/hidraw0` is registered in `devfs` and `DM` (idempotent).
 pub fn ensure_hidraw0() {
-    HIDRAW0_REGISTERED.get_or_init(|| {
-        let state = hidraw0_state().clone();
-        let major = {
-            let mut dm = DM.lock_save_irq();
-            let maj = dm._allocate_major();
-            if dm
-                .register_char_driver(maj, Arc::new(HidrawCharDev { state }))
-                .is_err()
-            {
-                return false;
+    let _ = ensure_driver_initialized();
+}
+
+/// Registers (or claims unclaimed minor `0`) a dedicated `/dev/hidraw<N>` node
+/// with fixed `(vendor, product)` metadata for one enumerated USB HID device.
+pub fn register_hidraw_device(vendor: u16, product: u16) -> Option<usize> {
+    let major = ensure_driver_initialized()?;
+    let (minor, need_mknod) = {
+        let mut guard = registry_lock().lock_save_irq();
+        let reg = guard.as_mut()?;
+
+        if let Some(first) = reg.devices.first() {
+            let mut claimed_zero = false;
+            first.update(|st| {
+                if !st.claimed {
+                    st.vendor = vendor;
+                    st.product = product;
+                    st.claimed = true;
+                    claimed_zero = true;
+                }
+                WakeupType::None
+            });
+            if claimed_zero {
+                (0usize, false)
+            } else if reg.devices.len() >= MAX_HIDRAW_DEVICES {
+                return None;
+            } else {
+                let minor = reg.devices.len();
+                reg.devices.push(new_hidraw_state(vendor, product, true));
+                (minor, true)
             }
-            maj
-        };
-        devfs()
+        } else {
+            reg.devices.push(new_hidraw_state(vendor, product, true));
+            (0usize, true)
+        }
+    };
+
+    if need_mknod {
+        let name = format!("hidraw{minor}");
+        if devfs()
             .mknod(
-                "hidraw0".into(),
-                CharDevDescriptor { major, minor: 0 },
+                name,
+                CharDevDescriptor {
+                    major,
+                    minor: minor as u64,
+                },
                 FilePermissions::from_bits_retain(0o660),
             )
-            .is_ok()
-    });
+            .is_err()
+        {
+            return None;
+        }
+    }
+    Some(minor)
+}
+
+/// Appends one raw HID report to `/dev/hidraw<minor>` without mutating `(vendor, product)`.
+pub fn push_raw_report_for(minor: usize, report: &[u8]) {
+    if report.is_empty() {
+        return;
+    }
+    let state = {
+        let guard = registry_lock().lock_save_irq();
+        guard
+            .as_ref()
+            .and_then(|reg| reg.devices.get(minor))
+            .cloned()
+    };
+    if let Some(st_cv) = state {
+        st_cv.update(|st| {
+            let _ = st.ring.push(report);
+            WakeupType::All
+        });
+    }
 }
 
 /// Appends one raw HID report from a USB Interrupt IN endpoint into `/dev/hidraw0`.
+#[allow(dead_code)]
 pub fn push_raw_report(vendor: u16, product: u16, report: &[u8]) {
     if report.is_empty() {
         return;
     }
-    hidraw0_state().update(|st| {
-        st.vendor = vendor;
-        st.product = product;
-        let _ = st.ring.push(report);
-        WakeupType::All
-    });
+    let _ = ensure_driver_initialized();
+    let state = {
+        let guard = registry_lock().lock_save_irq();
+        guard.as_ref().and_then(|reg| reg.devices.first()).cloned()
+    };
+    if let Some(st_cv) = state {
+        st_cv.update(|st| {
+            if !st.claimed {
+                st.vendor = vendor;
+                st.product = product;
+                st.claimed = true;
+            }
+            let _ = st.ring.push(report);
+            WakeupType::All
+        });
+    }
 }
 
 struct HidrawFileOps {
@@ -163,16 +278,13 @@ impl OpenableDevice for HidrawOpenable {
     }
 }
 
-struct HidrawCharDev {
-    state: Arc<CondVar<HidrawState>>,
-}
+struct HidrawCharDev;
 
 impl CharDriver for HidrawCharDev {
     fn get_device(&self, minor: u64) -> Option<Arc<dyn OpenableDevice>> {
-        if minor == 0 {
-            Some(Arc::new(HidrawOpenable(self.state.clone())))
-        } else {
-            None
-        }
+        let idx = usize::try_from(minor).ok()?;
+        let guard = registry_lock().lock_save_irq();
+        let dev = guard.as_ref()?.devices.get(idx)?.clone();
+        Some(Arc::new(HidrawOpenable(dev)))
     }
 }

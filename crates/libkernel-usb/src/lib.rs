@@ -15,6 +15,7 @@
 
 pub mod desc;
 pub mod enum_sm;
+pub mod gamepad;
 pub mod hid;
 pub mod hidraw;
 pub mod quirks;
@@ -32,6 +33,11 @@ pub use desc::{
     XINPUT_PROTO_GAMEPAD, XINPUT_SUBCLASS, find_hid_boot_keyboard, find_hid_boot_mouse,
     find_hid_interface, get_config_descriptor_trbs, get_device_descriptor_trbs,
     parse_config_header, parse_device_descriptor,
+};
+pub use gamepad::{
+    ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, GENERIC_GAMEPAD_MIN_REPORT_LEN, GamepadEvent,
+    GamepadEventBatch, GamepadReport, GamepadReportFormat, GamepadState, MAX_GAMEPAD_EVENTS,
+    XINPUT_INPUT_REPORT_LEN, XINPUT_REPORT_TYPE_INPUT, xinput_button_to_linux_btn,
 };
 pub use hidraw::{HIDRAW_BUS_USB, HIDRAW_IOC_GRAWINFO, HidrawRing, encode_hidraw_devinfo};
 

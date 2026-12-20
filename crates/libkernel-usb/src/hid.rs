@@ -34,6 +34,8 @@ pub enum HidError {
         /// Actual provided byte length.
         actual: usize,
     },
+    /// Report header or report ID byte does not match the expected format.
+    InvalidReportId,
 }
 
 /// Device class for well-known Cyrene USB HID peripherals.

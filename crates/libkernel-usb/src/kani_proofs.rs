@@ -521,3 +521,33 @@ fn verify_hidraw_ring_bounded_and_devinfo_total() {
     let bit: u8 = kani::any();
     assert!(mouse_button_to_linux_btn(bit).is_some() == (bit < 8));
 }
+
+#[kani::proof]
+fn verify_gamepad_parser_and_detach_reset() {
+    use crate::gamepad::{
+        GENERIC_GAMEPAD_MIN_REPORT_LEN, GamepadReport, GamepadState, MAX_GAMEPAD_EVENTS,
+        XINPUT_INPUT_REPORT_LEN, xinput_button_to_linux_btn,
+    };
+
+    let mut st = GamepadState::new();
+    let generic: [u8; GENERIC_GAMEPAD_MIN_REPORT_LEN] = kani::any();
+    let rep = GamepadReport::parse_generic_hid(&generic).unwrap();
+    let batch = st.apply_report(rep);
+    assert!(batch.len() <= MAX_GAMEPAD_EVENTS);
+    assert!(st.buttons() == rep.buttons);
+
+    let reset = st.detach();
+    assert!(reset.len() <= MAX_GAMEPAD_EVENTS);
+    assert!(st.buttons() == 0);
+
+    let mut xinput: [u8; XINPUT_INPUT_REPORT_LEN] = kani::any();
+    xinput[0] = 0x00;
+    xinput[1] = 0x14;
+    let xrep = GamepadReport::parse_xinput(&xinput).unwrap();
+    let xbatch = st.apply_report(xrep);
+    assert!(xbatch.len() <= MAX_GAMEPAD_EVENTS);
+    assert!(st.buttons() == xrep.buttons);
+
+    let bit: u8 = kani::any();
+    assert!(xinput_button_to_linux_btn(bit).is_some() == (bit < 16 && bit != 11));
+}
