@@ -372,3 +372,62 @@ fn kani_work_completion_encode_exact() {
     );
     assert_eq!(enc[46], wc.port_num);
 }
+
+/// Zero-`assume` proof: QP state machine transitions reject out-of-range states, always
+/// permit `RESET`/`ERR` from valid states, allow `POST_SEND` only in `RTS`, and reject
+/// `POST_RECV` in `RESET`/`ERR`.
+#[kani::proof]
+fn kani_qp_state_machine_sound() {
+    use crate::loopback::{
+        IB_QPS_ERR, IB_QPS_INIT, IB_QPS_RESET, IB_QPS_RTS, is_valid_qp_transition,
+        qp_allows_post_recv, qp_allows_post_send,
+    };
+    let cur: u8 = kani::any();
+    let next: u8 = kani::any();
+    let valid = is_valid_qp_transition(cur, next);
+    if valid {
+        assert!(cur <= IB_QPS_ERR && next <= IB_QPS_ERR);
+    }
+    if cur <= IB_QPS_ERR {
+        assert!(is_valid_qp_transition(cur, IB_QPS_RESET));
+        assert!(is_valid_qp_transition(cur, IB_QPS_ERR));
+    }
+    if cur == IB_QPS_RESET {
+        assert!(!is_valid_qp_transition(cur, IB_QPS_RTS));
+        assert!(!qp_allows_post_recv(cur));
+    }
+    if cur == IB_QPS_INIT {
+        assert!(!is_valid_qp_transition(cur, IB_QPS_RTS));
+    }
+    if qp_allows_post_send(cur) {
+        assert_eq!(cur, IB_QPS_RTS);
+        assert!(qp_allows_post_recv(cur));
+    }
+    if cur == IB_QPS_ERR {
+        assert!(!qp_allows_post_recv(cur));
+        assert!(!qp_allows_post_send(cur));
+    }
+}
+
+/// Zero-`assume` proof: `validate_post_recv_layout` never overflows and enforces
+/// `wqe_size >= 16` plus exact byte accounting.
+#[kani::proof]
+fn kani_post_recv_layout_enforces_bounds() {
+    use crate::loopback::{MAX_QP_WR, RECV_WR_SIZE, validate_post_recv_layout};
+    use crate::sge::{MAX_SGE, UVERBS_SGE_SIZE};
+    let wr_count: u32 = kani::any();
+    let sge_count: u32 = kani::any();
+    let wqe_size: u32 = kani::any();
+    let payload_len: usize = kani::any();
+    if let Ok(total) = validate_post_recv_layout(wr_count, sge_count, wqe_size, payload_len) {
+        assert!(wqe_size >= RECV_WR_SIZE as u32);
+        assert!(wr_count <= MAX_QP_WR);
+        assert!(u64::from(sge_count) <= u64::from(wr_count) * MAX_SGE as u64);
+        assert_eq!(total, payload_len);
+        assert_eq!(
+            (wr_count as u128) * (wqe_size as u128)
+                + (sge_count as u128) * (UVERBS_SGE_SIZE as u128),
+            total as u128
+        );
+    }
+}

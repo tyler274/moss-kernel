@@ -372,4 +372,18 @@ proptest! {
             prop_assert_eq!(wrs.len(), wr_count as usize);
         }
     }
+
+    #[test]
+    fn arbitrary_post_recv_payload_never_panics(
+        wr_count in 0u32..4,
+        sge_count in 0u32..4,
+        wqe_size in any::<u32>(),
+        bytes in proptest::collection::vec(any::<u8>(), 0..160),
+    ) {
+        use crate::loopback::{RECV_WR_SIZE, decode_recv_wrs};
+        if let Ok(wrs) = decode_recv_wrs(&bytes, wr_count, sge_count, wqe_size) {
+            prop_assert!(wqe_size >= RECV_WR_SIZE as u32);
+            prop_assert_eq!(wrs.len(), wr_count as usize);
+        }
+    }
 }

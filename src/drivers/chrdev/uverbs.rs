@@ -175,6 +175,41 @@ async fn copy_remote_to_sges(
     Ok(())
 }
 
+async fn copy_sges_to_sges(
+    file: &UverbsFile,
+    local: &[Sge],
+    recv: &[Sge],
+    bounce: &mut [u8],
+) -> Result<()> {
+    let mut r_idx = 0usize;
+    let mut r_off = 0u64;
+    for sge in local {
+        let mut src_va = file.translate_mr_va(sge.lkey, sge.addr).map_err(errno)?;
+        let mut src_rem = sge.length as usize;
+        while src_rem > 0 {
+            while r_idx < recv.len() && r_off >= u64::from(recv[r_idx].length) {
+                r_idx += 1;
+                r_off = 0;
+            }
+            let r_sge = recv.get(r_idx).ok_or(KernelError::InvalidValue)?;
+            let r_avail = (u64::from(r_sge.length) - r_off) as usize;
+            let n = src_rem.min(r_avail).min(bounce.len());
+            let dst_base = file
+                .translate_mr_va(r_sge.lkey, r_sge.addr)
+                .map_err(errno)?;
+            let dst_va = dst_base.checked_add(r_off).ok_or(KernelError::Fault)?;
+            let src = user_addr(src_va, n)?;
+            let dst = user_addr(dst_va, n)?;
+            copy_from_user_slice(src, &mut bounce[..n]).await?;
+            copy_to_user_slice(&bounce[..n], dst).await?;
+            src_va = src_va.checked_add(n as u64).ok_or(KernelError::Fault)?;
+            src_rem -= n;
+            r_off = r_off.checked_add(n as u64).ok_or(KernelError::Fault)?;
+        }
+    }
+    Ok(())
+}
+
 async fn verify_send_sges_readable(
     file: &UverbsFile,
     local: &[Sge],
@@ -287,6 +322,9 @@ impl UverbsFileOps {
             match &wr.copy_op {
                 LoopbackCopyOp::SendOnly { local } => {
                     verify_send_sges_readable(&self.file, local, &mut bounce).await?;
+                }
+                LoopbackCopyOp::SendRecv { local, recv } => {
+                    copy_sges_to_sges(&self.file, local, recv, &mut bounce).await?;
                 }
                 LoopbackCopyOp::RdmaWrite {
                     local,

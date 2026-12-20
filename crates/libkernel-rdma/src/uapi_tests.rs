@@ -3,8 +3,9 @@
 extern crate alloc;
 
 use crate::uapi::{
-    AllocPdResp, CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_DEALLOC_PD, CMD_DEREG_MR,
-    CMD_DESTROY_CQ, CMD_DESTROY_QP, CMD_FLAG_EXTENDED, CMD_GET_CONTEXT, CMD_POLL_CQ, CMD_POST_SEND,
+    AllocPdResp, CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_CREATE_SRQ, CMD_DEALLOC_PD,
+    CMD_DEREG_MR, CMD_DESTROY_CQ, CMD_DESTROY_QP, CMD_DESTROY_SRQ, CMD_FLAG_EXTENDED,
+    CMD_GET_CONTEXT, CMD_MODIFY_QP, CMD_POLL_CQ, CMD_POST_RECV, CMD_POST_SEND, CMD_POST_SRQ_RECV,
     CMD_QUERY_DEVICE, CMD_QUERY_PORT, CMD_REG_MR, CmdHdr, Command, ExCmdHdr, GetContextResp,
     Lengths, QueryDeviceResp, QueryPortResp, ResponseCopy, Udata, UverbsError, decode_write,
     method, response_copy, verify_ex,
@@ -283,6 +284,76 @@ fn decodes_mr_cq_qp_post_send_poll_cq_and_rejects_cve_bounds() {
     assert_eq!(enc.len(), WC_SIZE);
     assert_eq!(&enc[0..8], &0x1122_3344_5566_7788_u64.to_le_bytes());
     assert_eq!(enc[46], 1);
+}
+
+#[test]
+fn decodes_modify_qp_post_recv_and_srq_commands() {
+    use crate::loopback::{RECV_WR_SIZE, decode_recv_wrs, validate_post_recv_layout};
+
+    let mut mqp = alloc::vec![0u8; 112];
+    mqp[64..68].copy_from_slice(&5u32.to_le_bytes());
+    mqp[68..72].copy_from_slice(&1u32.to_le_bytes());
+    mqp[84..88].copy_from_slice(&9u32.to_le_bytes());
+    mqp[96] = 3; // IB_QPS_RTS
+    mqp[104] = 1;
+    let b = write(CMD_MODIFY_QP, 0, &mqp);
+    assert!(matches!(
+        decode_write(&b).unwrap().command,
+        Command::ModifyQp { req, .. } if req.qp_handle == 5 && req.qp_state == 3 && req.dest_qp_num == 9
+    ));
+
+    // CREATE_SRQ / DESTROY_SRQ
+    let mut csrq = Vec::new();
+    csrq.extend_from_slice(&RESP.to_le_bytes());
+    csrq.extend_from_slice(&0xaa_u64.to_le_bytes());
+    csrq.extend_from_slice(&2u32.to_le_bytes());
+    csrq.extend_from_slice(&16u32.to_le_bytes());
+    csrq.extend_from_slice(&4u32.to_le_bytes());
+    csrq.extend_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        decode_write(&write(CMD_CREATE_SRQ, 4, &csrq)).unwrap().command,
+        Command::CreateSrq { req, .. } if req.pd_handle == 2 && req.max_wr == 16 && req.max_sge == 4
+    ));
+    let mut dsrq = RESP.to_le_bytes().to_vec();
+    dsrq.extend_from_slice(&7u32.to_le_bytes());
+    dsrq.extend_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        decode_write(&write(CMD_DESTROY_SRQ, 1, &dsrq))
+            .unwrap()
+            .command,
+        Command::DestroySrq { srq_handle: 7, .. }
+    ));
+
+    // POST_RECV & POST_SRQ_RECV decode + bounds rejection.
+    assert!(validate_post_recv_layout(1, 0, RECV_WR_SIZE as u32 - 1, 15).is_err());
+    assert!(validate_post_recv_layout(128, u32::MAX, u32::MAX, 0).is_err());
+    let mut pr = Vec::new();
+    pr.extend_from_slice(&RESP.to_le_bytes());
+    pr.extend_from_slice(&4u32.to_le_bytes());
+    pr.extend_from_slice(&1u32.to_le_bytes());
+    pr.extend_from_slice(&1u32.to_le_bytes());
+    pr.extend_from_slice(&(RECV_WR_SIZE as u32).to_le_bytes());
+    pr.extend_from_slice(&0x1234_5678_u64.to_le_bytes());
+    pr.extend_from_slice(&1u32.to_le_bytes());
+    pr.extend_from_slice(&0u32.to_le_bytes());
+    pr.extend_from_slice(&0x2000_u64.to_le_bytes());
+    pr.extend_from_slice(&256u32.to_le_bytes());
+    pr.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+
+    let b1 = write(CMD_POST_RECV, 1, &pr);
+    let Command::PostRecv { req, payload } = decode_write(&b1).unwrap().command else {
+        panic!("expected PostRecv");
+    };
+    let wrs = decode_recv_wrs(payload, req.wr_count, req.sge_count, req.wqe_size).unwrap();
+    assert_eq!(wrs.len(), 1);
+    assert_eq!(wrs[0].wr_id, 0x1234_5678);
+    assert_eq!(wrs[0].total_len, 256);
+
+    let b2 = write(CMD_POST_SRQ_RECV, 1, &pr);
+    assert!(matches!(
+        decode_write(&b2).unwrap().command,
+        Command::PostSrqRecv { .. }
+    ));
 }
 
 #[test]

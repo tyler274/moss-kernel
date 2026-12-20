@@ -37,10 +37,20 @@ pub const CMD_DESTROY_CQ: u32 = 20;
 pub const CMD_POLL_CQ: u32 = 21;
 /// `IB_USER_VERBS_CMD_CREATE_QP`.
 pub const CMD_CREATE_QP: u32 = 23;
+/// `IB_USER_VERBS_CMD_MODIFY_QP`.
+pub const CMD_MODIFY_QP: u32 = 25;
 /// `IB_USER_VERBS_CMD_DESTROY_QP`.
 pub const CMD_DESTROY_QP: u32 = 26;
 /// `IB_USER_VERBS_CMD_POST_SEND`.
 pub const CMD_POST_SEND: u32 = 27;
+/// `IB_USER_VERBS_CMD_POST_RECV`.
+pub const CMD_POST_RECV: u32 = 28;
+/// `IB_USER_VERBS_CMD_CREATE_SRQ`.
+pub const CMD_CREATE_SRQ: u32 = 31;
+/// `IB_USER_VERBS_CMD_DESTROY_SRQ`.
+pub const CMD_DESTROY_SRQ: u32 = 34;
+/// `IB_USER_VERBS_CMD_POST_SRQ_RECV`.
+pub const CMD_POST_SRQ_RECV: u32 = 35;
 
 /// `sizeof(struct ib_uverbs_cmd_hdr)`.
 pub const CMD_HDR_SIZE: usize = 8;
@@ -455,6 +465,127 @@ pub struct PostSendResp {
     pub bad_wr: u32,
 }
 
+/// `struct ib_uverbs_qp_dest` (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct QpDest {
+    pub dgid: [u8; 16],
+    pub flow_label: u32,
+    pub dlid: u16,
+    pub reserved: u16,
+    pub sgid_index: u8,
+    pub hop_limit: u8,
+    pub traffic_class: u8,
+    pub sl: u8,
+    pub src_path_bits: u8,
+    pub static_rate: u8,
+    pub is_global: u8,
+    pub port_num: u8,
+}
+
+/// `struct ib_uverbs_modify_qp` (112 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct ModifyQpReq {
+    pub dest: QpDest,
+    pub alt_dest: QpDest,
+    pub qp_handle: u32,
+    pub attr_mask: u32,
+    pub qkey: u32,
+    pub rq_psn: u32,
+    pub sq_psn: u32,
+    pub dest_qp_num: u32,
+    pub qp_access_flags: u32,
+    pub pkey_index: u16,
+    pub alt_pkey_index: u16,
+    pub qp_state: u8,
+    pub cur_qp_state: u8,
+    pub path_mtu: u8,
+    pub path_mig_state: u8,
+    pub en_sqd_async_notify: u8,
+    pub max_rd_atomic: u8,
+    pub max_dest_rd_atomic: u8,
+    pub min_rnr_timer: u8,
+    pub port_num: u8,
+    pub timeout: u8,
+    pub retry_cnt: u8,
+    pub rnr_retry: u8,
+    pub alt_port_num: u8,
+    pub alt_timeout: u8,
+    pub reserved: [u8; 2],
+}
+
+/// `struct ib_uverbs_post_recv` / `struct ib_uverbs_post_srq_recv` header (24 bytes),
+/// followed by interleaved `ib_uverbs_recv_wr` and `ib_uverbs_sge` entries.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostRecvReq {
+    /// User address of `struct ib_uverbs_post_recv_resp`.
+    pub response: u64,
+    /// Target QP or SRQ handle.
+    pub handle: u32,
+    /// Number of receive work requests following this header.
+    pub wr_count: u32,
+    /// Total number of SGE entries across all work requests.
+    pub sge_count: u32,
+    /// Stride in bytes of each receive work request header (must be `>= 16`).
+    pub wqe_size: u32,
+}
+
+/// `struct ib_uverbs_post_recv_resp` (4 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostRecvResp {
+    /// 1-based index of the failing work request, or 0 on success.
+    pub bad_wr: u32,
+}
+
+/// `struct ib_uverbs_create_srq` (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct CreateSrqReq {
+    pub response: u64,
+    pub user_handle: u64,
+    pub pd_handle: u32,
+    pub max_wr: u32,
+    pub max_sge: u32,
+    pub srq_limit: u32,
+}
+
+/// `struct ib_uverbs_create_srq_resp` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct CreateSrqResp {
+    pub srq_handle: u32,
+    pub max_wr: u32,
+    pub max_sge: u32,
+    pub srqn: u32,
+}
+
+/// `struct ib_uverbs_destroy_srq` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DestroySrqReq {
+    /// User address of `struct ib_uverbs_destroy_srq_resp`.
+    pub response: u64,
+    /// Handle of the shared receive queue to destroy.
+    pub srq_handle: u32,
+    /// Reserved.
+    pub reserved: u32,
+}
+
+/// `struct ib_uverbs_destroy_srq_resp` (4 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DestroySrqResp {
+    /// Events reported on this SRQ.
+    pub events_reported: u32,
+}
+
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<CmdHdr>() == CMD_HDR_SIZE);
@@ -545,6 +676,41 @@ const _: () = {
     assert!(offset_of!(PostSendReq, sge_count) == 16);
     assert!(offset_of!(PostSendReq, wqe_size) == 20);
     assert!(size_of::<PostSendResp>() == 4);
+    assert!(size_of::<QpDest>() == 32);
+    assert!(offset_of!(QpDest, flow_label) == 16);
+    assert!(offset_of!(QpDest, dlid) == 20);
+    assert!(offset_of!(QpDest, sgid_index) == 24);
+    assert!(offset_of!(QpDest, port_num) == 31);
+    assert!(size_of::<ModifyQpReq>() == 112);
+    assert!(offset_of!(ModifyQpReq, alt_dest) == 32);
+    assert!(offset_of!(ModifyQpReq, qp_handle) == 64);
+    assert!(offset_of!(ModifyQpReq, attr_mask) == 68);
+    assert!(offset_of!(ModifyQpReq, qkey) == 72);
+    assert!(offset_of!(ModifyQpReq, rq_psn) == 76);
+    assert!(offset_of!(ModifyQpReq, sq_psn) == 80);
+    assert!(offset_of!(ModifyQpReq, dest_qp_num) == 84);
+    assert!(offset_of!(ModifyQpReq, qp_access_flags) == 88);
+    assert!(offset_of!(ModifyQpReq, pkey_index) == 92);
+    assert!(offset_of!(ModifyQpReq, qp_state) == 96);
+    assert!(offset_of!(ModifyQpReq, cur_qp_state) == 97);
+    assert!(offset_of!(ModifyQpReq, port_num) == 104);
+    assert!(offset_of!(ModifyQpReq, reserved) == 110);
+    assert!(size_of::<PostRecvReq>() == 24);
+    assert!(offset_of!(PostRecvReq, handle) == 8);
+    assert!(offset_of!(PostRecvReq, wr_count) == 12);
+    assert!(offset_of!(PostRecvReq, sge_count) == 16);
+    assert!(offset_of!(PostRecvReq, wqe_size) == 20);
+    assert!(size_of::<PostRecvResp>() == 4);
+    assert!(size_of::<CreateSrqReq>() == 32);
+    assert!(offset_of!(CreateSrqReq, pd_handle) == 16);
+    assert!(offset_of!(CreateSrqReq, max_wr) == 20);
+    assert!(offset_of!(CreateSrqReq, max_sge) == 24);
+    assert!(offset_of!(CreateSrqReq, srq_limit) == 28);
+    assert!(size_of::<CreateSrqResp>() == 16);
+    assert!(offset_of!(CreateSrqResp, srqn) == 12);
+    assert!(size_of::<DestroySrqReq>() == 16);
+    assert!(offset_of!(DestroySrqReq, srq_handle) == 8);
+    assert!(size_of::<DestroySrqResp>() == 4);
 };
 
 /// Static description of one write-ABI method, mirroring Linux
@@ -594,8 +760,13 @@ pub const fn method(command: u32) -> Result<Method, UverbsError> {
         CMD_DESTROY_CQ => Ok(legacy(16, 8, false)),
         CMD_POLL_CQ => Ok(legacy(16, 8, false)),
         CMD_CREATE_QP => Ok(legacy(56, 32, true)),
+        CMD_MODIFY_QP => Ok(legacy(112, 0, true)),
         CMD_DESTROY_QP => Ok(legacy(16, 4, false)),
         CMD_POST_SEND => Ok(legacy(24, 4, false)),
+        CMD_POST_RECV => Ok(legacy(24, 4, false)),
+        CMD_CREATE_SRQ => Ok(legacy(32, 16, true)),
+        CMD_DESTROY_SRQ => Ok(legacy(16, 4, false)),
+        CMD_POST_SRQ_RECV => Ok(legacy(24, 4, false)),
         _ => Err(UverbsError::OpNotSupp),
     }
 }
@@ -795,6 +966,41 @@ pub enum Command<'a> {
         /// Interleaved `ib_uverbs_send_wr` and `ib_uverbs_sge` bytes from the snapshot.
         payload: &'a [u8],
     },
+    /// `IB_USER_VERBS_CMD_MODIFY_QP`.
+    ModifyQp {
+        /// Parsed request fields.
+        req: ModifyQpReq,
+        /// Provider data.
+        udata: Udata<'a>,
+    },
+    /// `IB_USER_VERBS_CMD_POST_RECV`.
+    PostRecv {
+        /// Parsed request header.
+        req: PostRecvReq,
+        /// Interleaved `ib_uverbs_recv_wr` and `ib_uverbs_sge` bytes from the snapshot.
+        payload: &'a [u8],
+    },
+    /// `IB_USER_VERBS_CMD_CREATE_SRQ`.
+    CreateSrq {
+        /// Parsed request fields.
+        req: CreateSrqReq,
+        /// Provider data.
+        udata: Udata<'a>,
+    },
+    /// `IB_USER_VERBS_CMD_DESTROY_SRQ`.
+    DestroySrq {
+        /// User address of the response.
+        response: u64,
+        /// SRQ handle.
+        srq_handle: u32,
+    },
+    /// `IB_USER_VERBS_CMD_POST_SRQ_RECV`.
+    PostSrqRecv {
+        /// Parsed request header.
+        req: PostRecvReq,
+        /// Interleaved `ib_uverbs_recv_wr` and `ib_uverbs_sge` bytes from the snapshot.
+        payload: &'a [u8],
+    },
 }
 
 /// A decoded command with its core response length.
@@ -970,6 +1176,110 @@ pub fn decode_write(buf: &[u8]) -> Result<WriteCmd<'_>, UverbsError> {
                 qp_handle: u32_at(&b, 8),
             }
         }
+        CMD_MODIFY_QP => {
+            let b = take_request::<112>(&mut src, len.core_in)?;
+            let udata = Udata {
+                inbuf: src.take_bytes(len.driver_in)?,
+                outlen: len.driver_out,
+            };
+            let take_dest = |slice: &[u8]| {
+                let mut dgid = [0u8; 16];
+                dgid.copy_from_slice(&slice[0..16]);
+                QpDest {
+                    dgid,
+                    flow_label: u32_at(slice, 16),
+                    dlid: u16::from_le_bytes([slice[20], slice[21]]),
+                    reserved: u16::from_le_bytes([slice[22], slice[23]]),
+                    sgid_index: slice[24],
+                    hop_limit: slice[25],
+                    traffic_class: slice[26],
+                    sl: slice[27],
+                    src_path_bits: slice[28],
+                    static_rate: slice[29],
+                    is_global: slice[30],
+                    port_num: slice[31],
+                }
+            };
+            Command::ModifyQp {
+                req: ModifyQpReq {
+                    dest: take_dest(&b[0..32]),
+                    alt_dest: take_dest(&b[32..64]),
+                    qp_handle: u32_at(&b, 64),
+                    attr_mask: u32_at(&b, 68),
+                    qkey: u32_at(&b, 72),
+                    rq_psn: u32_at(&b, 76),
+                    sq_psn: u32_at(&b, 80),
+                    dest_qp_num: u32_at(&b, 84),
+                    qp_access_flags: u32_at(&b, 88),
+                    pkey_index: u16::from_le_bytes([b[92], b[93]]),
+                    alt_pkey_index: u16::from_le_bytes([b[94], b[95]]),
+                    qp_state: b[96],
+                    cur_qp_state: b[97],
+                    path_mtu: b[98],
+                    path_mig_state: b[99],
+                    en_sqd_async_notify: b[100],
+                    max_rd_atomic: b[101],
+                    max_dest_rd_atomic: b[102],
+                    min_rnr_timer: b[103],
+                    port_num: b[104],
+                    timeout: b[105],
+                    retry_cnt: b[106],
+                    rnr_retry: b[107],
+                    alt_port_num: b[108],
+                    alt_timeout: b[109],
+                    reserved: [b[110], b[111]],
+                },
+                udata,
+            }
+        }
+        CMD_POST_RECV | CMD_POST_SRQ_RECV => {
+            let b = src.take_bytes(24)?;
+            let req = PostRecvReq {
+                response: u64_at(b, 0),
+                handle: u32_at(b, 8),
+                wr_count: u32_at(b, 12),
+                sge_count: u32_at(b, 16),
+                wqe_size: u32_at(b, 20),
+            };
+            let payload_len = len.core_in - 24;
+            let payload = src.take_bytes(payload_len)?;
+            crate::loopback::validate_post_recv_layout(
+                req.wr_count,
+                req.sge_count,
+                req.wqe_size,
+                payload.len(),
+            )?;
+            if hdr.command == CMD_POST_RECV {
+                Command::PostRecv { req, payload }
+            } else {
+                Command::PostSrqRecv { req, payload }
+            }
+        }
+        CMD_CREATE_SRQ => {
+            let b = take_request::<32>(&mut src, len.core_in)?;
+            let udata = Udata {
+                inbuf: src.take_bytes(len.driver_in)?,
+                outlen: len.driver_out,
+            };
+            Command::CreateSrq {
+                req: CreateSrqReq {
+                    response: u64_at(&b, 0),
+                    user_handle: u64_at(&b, 8),
+                    pd_handle: u32_at(&b, 16),
+                    max_wr: u32_at(&b, 20),
+                    max_sge: u32_at(&b, 24),
+                    srq_limit: u32_at(&b, 28),
+                },
+                udata,
+            }
+        }
+        CMD_DESTROY_SRQ => {
+            let b = take_request::<16>(&mut src, len.core_in)?;
+            Command::DestroySrq {
+                response: u64_at(&b, 0),
+                srq_handle: u32_at(&b, 8),
+            }
+        }
         _ => {
             // CMD_POST_SEND: 24-byte header followed by interleaved WRs and SGEs.
             let b = src.take_bytes(24)?;
@@ -1132,6 +1442,32 @@ impl PostSendResp {
     /// Wire encoding.
     pub fn encode(&self) -> [u8; 4] {
         self.bad_wr.to_le_bytes()
+    }
+}
+
+impl PostRecvResp {
+    /// Wire encoding.
+    pub fn encode(&self) -> [u8; 4] {
+        self.bad_wr.to_le_bytes()
+    }
+}
+
+impl CreateSrqResp {
+    /// Wire encoding.
+    pub fn encode(&self) -> [u8; 16] {
+        Out::<16>::new()
+            .put(&self.srq_handle.to_le_bytes())
+            .put(&self.max_wr.to_le_bytes())
+            .put(&self.max_sge.to_le_bytes())
+            .put(&self.srqn.to_le_bytes())
+            .finish()
+    }
+}
+
+impl DestroySrqResp {
+    /// Wire encoding.
+    pub fn encode(&self) -> [u8; 4] {
+        self.events_reported.to_le_bytes()
     }
 }
 

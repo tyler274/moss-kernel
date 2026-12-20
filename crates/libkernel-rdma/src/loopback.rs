@@ -18,6 +18,8 @@ use libkernel_security::toctou::CopyOnceSlice;
 
 /// Size of `struct ib_uverbs_send_wr` on Linux x86_64.
 pub const SEND_WR_SIZE: usize = 56;
+/// Size of `struct ib_uverbs_recv_wr` on Linux x86_64.
+pub const RECV_WR_SIZE: usize = 16;
 /// Size of `struct ib_uverbs_wc` on Linux x86_64.
 pub const WC_SIZE: usize = 48;
 /// Size of `struct ib_uverbs_poll_cq_resp` header (`count`, `reserved`).
@@ -42,6 +44,10 @@ pub const DEVICE_MAX_MR: u32 = 256;
 pub const DEVICE_MAX_CQ: u32 = 256;
 /// Maximum queue pairs advertised device-wide.
 pub const DEVICE_MAX_QP: u32 = 256;
+/// Maximum shared receive queues advertised device-wide.
+pub const DEVICE_MAX_SRQ: u32 = 256;
+/// Maximum work requests per shared receive queue.
+pub const MAX_SRQ_WR: u32 = 128;
 /// Maximum message length accepted by the software loopback path (1 MiB).
 pub const MAX_LOOPBACK_MSG_LEN: u32 = 1 << 20;
 /// Maximum work completions returned by a single `POLL_CQ` call.
@@ -98,6 +104,75 @@ pub const IB_WC_RECV_RDMA_WITH_IMM: u32 = (1 << 7) | 1;
 
 /// `IB_WC_WITH_IMM`.
 pub const IB_WC_WITH_IMM: u32 = 1 << 1;
+
+/// `enum ib_qp_state` (`IB_QPS_*`).
+pub const IB_QPS_RESET: u8 = 0;
+/// `IB_QPS_INIT`.
+pub const IB_QPS_INIT: u8 = 1;
+/// `IB_QPS_RTR` (Ready to Receive).
+pub const IB_QPS_RTR: u8 = 2;
+/// `IB_QPS_RTS` (Ready to Send).
+pub const IB_QPS_RTS: u8 = 3;
+/// `IB_QPS_SQD` (Send Queue Drained).
+pub const IB_QPS_SQD: u8 = 4;
+/// `IB_QPS_SQE` (Send Queue Error).
+pub const IB_QPS_SQE: u8 = 5;
+/// `IB_QPS_ERR` (Error).
+pub const IB_QPS_ERR: u8 = 6;
+
+/// `IB_QP_STATE` attribute mask bit.
+pub const IB_QP_STATE: u32 = 1 << 0;
+/// `IB_QP_CUR_STATE` attribute mask bit.
+pub const IB_QP_CUR_STATE: u32 = 1 << 1;
+/// `IB_QP_ACCESS_FLAGS` attribute mask bit.
+pub const IB_QP_ACCESS_FLAGS: u32 = 1 << 3;
+/// `IB_QP_PORT` attribute mask bit.
+pub const IB_QP_PORT: u32 = 1 << 5;
+/// `IB_QP_QKEY` attribute mask bit.
+pub const IB_QP_QKEY: u32 = 1 << 6;
+/// `IB_QP_DEST_QPN` attribute mask bit.
+pub const IB_QP_DEST_QPN: u32 = 1 << 11;
+/// `IB_QP_RQ_PSN` attribute mask bit.
+pub const IB_QP_RQ_PSN: u32 = 1 << 12;
+/// `IB_QP_SQ_PSN` attribute mask bit.
+pub const IB_QP_SQ_PSN: u32 = 1 << 15;
+
+/// Checks whether transitioning a QP from `cur` to `next` is legal under the InfiniBand
+/// QP state machine (any valid state may transition to `RESET` or `ERR`).
+pub const fn is_valid_qp_transition(cur: u8, next: u8) -> bool {
+    if cur > IB_QPS_ERR || next > IB_QPS_ERR {
+        return false;
+    }
+    if next == IB_QPS_RESET || next == IB_QPS_ERR {
+        return true;
+    }
+    matches!(
+        (cur, next),
+        (IB_QPS_RESET, IB_QPS_INIT)
+            | (IB_QPS_INIT, IB_QPS_INIT)
+            | (IB_QPS_INIT, IB_QPS_RTR)
+            | (IB_QPS_RTR, IB_QPS_RTS)
+            | (IB_QPS_RTS, IB_QPS_RTS)
+            | (IB_QPS_RTS, IB_QPS_SQD)
+            | (IB_QPS_RTS, IB_QPS_SQE)
+            | (IB_QPS_SQD, IB_QPS_SQD)
+            | (IB_QPS_SQD, IB_QPS_RTS)
+            | (IB_QPS_SQE, IB_QPS_RTS)
+    )
+}
+
+/// True if `POST_RECV` is allowed on a QP in `state`.
+pub const fn qp_allows_post_recv(state: u8) -> bool {
+    matches!(
+        state,
+        IB_QPS_INIT | IB_QPS_RTR | IB_QPS_RTS | IB_QPS_SQD | IB_QPS_SQE
+    )
+}
+
+/// True if `POST_SEND` is allowed on a QP in `state`.
+pub const fn qp_allows_post_send(state: u8) -> bool {
+    state == IB_QPS_RTS
+}
 
 /// InfiniBand transport opcode carried in a RoCEv2 `BTH`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +557,74 @@ impl CqState {
     }
 }
 
+/// One decoded receive work request posted via `POST_RECV` or `POST_SRQ_RECV`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecvWr {
+    /// User-supplied work request ID echoed in receive completions.
+    pub wr_id: u64,
+    /// Validated scatter-gather list.
+    pub sges: Vec<Sge>,
+    /// Total receive buffer capacity across `sges`.
+    pub total_len: u32,
+}
+
+/// Bounded shared receive queue (`SRQ`) state for the software loopback device.
+#[derive(Debug)]
+pub struct SrqState {
+    /// Unique non-zero SRQ number.
+    pub srqn: u32,
+    /// Owning protection domain.
+    pub pd: Handle<kind::Pd>,
+    /// Maximum queued receive work requests.
+    pub max_wr: u32,
+    /// Maximum SGEs per receive work request.
+    pub max_sge: u32,
+    /// Low-watermark limit reported by `CREATE_SRQ`.
+    pub srq_limit: u32,
+    /// Queued receive work requests in FIFO order.
+    pub recv_queue: VecDeque<RecvWr>,
+    /// Asynchronous events reported (for `DESTROY_SRQ_RESP`).
+    pub events_reported: u32,
+}
+
+impl SrqState {
+    /// Creates an SRQ bounded by `1..=MAX_SRQ_WR` and `1..=MAX_SGE`.
+    pub fn new(
+        srqn: u32,
+        pd: Handle<kind::Pd>,
+        max_wr: u32,
+        max_sge: u32,
+        srq_limit: u32,
+    ) -> Result<Self, RdmaError> {
+        if max_wr == 0 || max_wr > MAX_SRQ_WR || max_sge == 0 || max_sge as usize > MAX_SGE {
+            return Err(RdmaError::InvalidArgument);
+        }
+        Ok(Self {
+            srqn,
+            pd,
+            max_wr,
+            max_sge,
+            srq_limit,
+            recv_queue: VecDeque::new(),
+            events_reported: 0,
+        })
+    }
+
+    /// Enqueues a receive work request, failing with [`RdmaError::TableFull`] if full.
+    pub fn push_recv(&mut self, wr: RecvWr) -> Result<(), RdmaError> {
+        if self.recv_queue.len() >= self.max_wr as usize {
+            return Err(RdmaError::TableFull);
+        }
+        self.recv_queue.push_back(wr);
+        Ok(())
+    }
+
+    /// Pops the oldest receive work request.
+    pub fn pop_recv(&mut self) -> Option<RecvWr> {
+        self.recv_queue.pop_front()
+    }
+}
+
 /// Software loopback queue pair state.
 #[derive(Debug)]
 pub struct QpState {
@@ -493,8 +636,20 @@ pub struct QpState {
     pub send_cq: Handle<kind::Cq>,
     /// Receive completion queue.
     pub recv_cq: Handle<kind::Cq>,
+    /// Optional attached shared receive queue.
+    pub srq: Option<Handle<kind::Srq>>,
     /// Transport type (`IB_QPT_RC`, `IB_QPT_UC`, or `IB_QPT_UD`).
     pub qp_type: u8,
+    /// Current InfiniBand QP lifecycle state (`IB_QPS_*`).
+    pub state: u8,
+    /// Connected destination QPN (0 means self-loopback).
+    pub dest_qpn: u32,
+    /// Queue key for UD QPs.
+    pub qkey: u32,
+    /// Remote access permissions enabled on this QP.
+    pub qp_access_flags: u32,
+    /// Bound port number (1-based).
+    pub port_num: u8,
     /// Actual max send work requests.
     pub max_send_wr: u32,
     /// Actual max receive work requests.
@@ -509,6 +664,10 @@ pub struct QpState {
     pub sq_sig_all: bool,
     /// Next 24-bit send packet sequence number.
     pub sq_psn: u32,
+    /// Expected next 24-bit receive packet sequence number.
+    pub rq_psn: u32,
+    /// Dedicated receive queue (unused when `srq` is `Some`).
+    pub recv_queue: VecDeque<RecvWr>,
     /// Events reported (for `DESTROY_QP_RESP`).
     pub events_reported: u32,
 }
@@ -577,6 +736,92 @@ pub const fn validate_post_send_layout(
         return Err(RdmaError::InvalidArgument);
     }
     Ok(total)
+}
+
+/// Validates the outer `ib_uverbs_post_recv` / `ib_uverbs_post_srq_recv` framing
+/// lengths, enforcing `wqe_size >= sizeof(ib_uverbs_recv_wr)` and overflow-free bounds.
+pub const fn validate_post_recv_layout(
+    wr_count: u32,
+    sge_count: u32,
+    wqe_size: u32,
+    payload_len: usize,
+) -> Result<usize, RdmaError> {
+    if wqe_size < RECV_WR_SIZE as u32 {
+        return Err(RdmaError::InvalidArgument);
+    }
+    if wr_count > MAX_QP_WR {
+        return Err(RdmaError::InvalidArgument);
+    }
+    let Some(max_sges) = wr_count.checked_mul(MAX_SGE as u32) else {
+        return Err(RdmaError::OutOfBounds);
+    };
+    if sge_count > max_sges {
+        return Err(RdmaError::InvalidArgument);
+    }
+    let Some(wr_bytes) = (wr_count as usize).checked_mul(wqe_size as usize) else {
+        return Err(RdmaError::OutOfBounds);
+    };
+    let Some(sge_bytes) = (sge_count as usize).checked_mul(UVERBS_SGE_SIZE) else {
+        return Err(RdmaError::OutOfBounds);
+    };
+    let Some(total) = wr_bytes.checked_add(sge_bytes) else {
+        return Err(RdmaError::OutOfBounds);
+    };
+    if total != payload_len {
+        return Err(RdmaError::InvalidArgument);
+    }
+    Ok(total)
+}
+
+/// Decodes all interleaved `ib_uverbs_recv_wr` + `ib_uverbs_sge` records from a
+/// kernel-owned snapshot using single-fetch [`CopyOnceSlice`].
+pub fn decode_recv_wrs(
+    payload: &[u8],
+    wr_count: u32,
+    sge_count: u32,
+    wqe_size: u32,
+) -> Result<Vec<RecvWr>, RdmaError> {
+    validate_post_recv_layout(wr_count, sge_count, wqe_size, payload.len())?;
+    let mut src = CopyOnceSlice::from_kernel_snapshot(payload);
+    let mut out = Vec::with_capacity(wr_count as usize);
+    let mut sges_left = sge_count;
+    let extra_wr = (wqe_size as usize) - RECV_WR_SIZE;
+
+    for _ in 0..wr_count {
+        let wr_id = src.take_u64_le()?;
+        let num_sge = src.take_u32_le()?;
+        let _reserved_and_extra = src.take_bytes(4 + extra_wr)?;
+
+        if num_sge as usize > MAX_SGE || num_sge > sges_left {
+            return Err(RdmaError::InvalidArgument);
+        }
+        sges_left -= num_sge;
+
+        let mut sges = Vec::with_capacity(num_sge as usize);
+        let mut total: u64 = 0;
+        for _ in 0..num_sge {
+            let sge = Sge::take(&mut src)?;
+            sge.end()?;
+            total = total
+                .checked_add(u64::from(sge.length))
+                .ok_or(RdmaError::OutOfBounds)?;
+            if total > u64::from(MAX_LOOPBACK_MSG_LEN) {
+                return Err(RdmaError::OutOfBounds);
+            }
+            sges.push(sge);
+        }
+
+        out.push(RecvWr {
+            wr_id,
+            sges,
+            total_len: total as u32,
+        });
+    }
+
+    if sges_left != 0 {
+        return Err(RdmaError::InvalidArgument);
+    }
+    Ok(out)
 }
 
 /// Computes how many `WorkCompletion` entries fit in a `POLL_CQ` user response buffer of
@@ -659,10 +904,17 @@ pub fn decode_send_wrs(
 /// Direction of a validated software loopback DMA copy for one work request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoopbackCopyOp {
-    /// Local send only (no remote MR write).
+    /// Local send only (no receive WR matched).
     SendOnly {
         /// Local SGEs validated for read.
         local: Vec<Sge>,
+    },
+    /// Copy from sender `local` SGEs into matched receiver `recv` SGEs.
+    SendRecv {
+        /// Sender SGEs validated for read.
+        local: Vec<Sge>,
+        /// Matched receiver SGEs validated for local write.
+        recv: Vec<Sge>,
     },
     /// Copy from `local` SGEs into `remote_addr`.
     RdmaWrite {
@@ -699,7 +951,9 @@ pub struct PreparedWr {
     pub total_len: u32,
     /// Whether to emit a send completion on `send_cq`.
     pub signaled: bool,
-    /// Optional receive completion (for `SEND_WITH_IMM` / `RDMA_WRITE_WITH_IMM`).
+    /// Target receive CQ handle for `recv_wc` (peer QP's `recv_cq` or local `recv_cq`).
+    pub recv_cq: Option<Handle<kind::Cq>>,
+    /// Optional receive completion (for `SEND`/`SEND_WITH_IMM`/`RDMA_WRITE_WITH_IMM`).
     pub recv_wc: Option<WorkCompletion>,
     /// Queue pair number.
     pub qpn: u32,

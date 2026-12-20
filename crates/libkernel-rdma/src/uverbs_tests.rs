@@ -3,9 +3,10 @@
 extern crate alloc;
 
 use crate::uapi::{
-    CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_DEALLOC_PD, CMD_DEREG_MR, CMD_DESTROY_CQ,
-    CMD_DESTROY_QP, CMD_GET_CONTEXT, CMD_POLL_CQ, CMD_POST_SEND, CMD_QUERY_DEVICE, CMD_QUERY_PORT,
-    CMD_REG_MR, UverbsError, decode_write,
+    CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_CREATE_SRQ, CMD_DEALLOC_PD, CMD_DEREG_MR,
+    CMD_DESTROY_CQ, CMD_DESTROY_QP, CMD_DESTROY_SRQ, CMD_GET_CONTEXT, CMD_MODIFY_QP, CMD_POLL_CQ,
+    CMD_POST_RECV, CMD_POST_SEND, CMD_POST_SRQ_RECV, CMD_QUERY_DEVICE, CMD_QUERY_PORT, CMD_REG_MR,
+    UverbsError, decode_write,
 };
 use crate::uverbs::{
     AsyncFdSlot, FILE_MAX_PD, Outcome, PdBudget, Reply, SoftDevice, USER_MAX_PD, UndoObject,
@@ -679,6 +680,95 @@ fn destroy_qp_cmd(qp: u32) -> Vec<u8> {
     write(CMD_DESTROY_QP, 1, &body)
 }
 
+fn create_srq_cmd(pd: u32, max_wr: u32, max_sge: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&0x7777_u64.to_le_bytes());
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&max_wr.to_le_bytes());
+    body.extend_from_slice(&max_sge.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write(CMD_CREATE_SRQ, 4, &body)
+}
+
+fn destroy_srq_cmd(srq: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&srq.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write(CMD_DESTROY_SRQ, 1, &body)
+}
+
+fn create_qp_with_srq_cmd(pd: u32, send_cq: u32, recv_cq: u32, srq: u32, qp_type: u8) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&0x1234_u64.to_le_bytes());
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&send_cq.to_le_bytes());
+    body.extend_from_slice(&recv_cq.to_le_bytes());
+    body.extend_from_slice(&srq.to_le_bytes());
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&4u32.to_le_bytes());
+    body.extend_from_slice(&4u32.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.push(0); // sq_sig_all
+    body.push(qp_type);
+    body.push(1); // is_srq
+    body.push(0); // reserved
+    write(CMD_CREATE_QP, 8, &body)
+}
+
+fn modify_qp_cmd(
+    qp: u32,
+    attr_mask: u32,
+    qp_state: u8,
+    cur_qp_state: u8,
+    dest_qpn: u32,
+) -> Vec<u8> {
+    let mut body = alloc::vec![0u8; 112];
+    body[64..68].copy_from_slice(&qp.to_le_bytes());
+    body[68..72].copy_from_slice(&attr_mask.to_le_bytes());
+    body[84..88].copy_from_slice(&dest_qpn.to_le_bytes());
+    body[96] = qp_state;
+    body[97] = cur_qp_state;
+    body[104] = 1; // port_num
+    write(CMD_MODIFY_QP, 0, &body)
+}
+
+fn transition_to_rts(file: &mut UverbsFile, qp: u32, dest_qpn: u32) {
+    use crate::loopback::{
+        IB_QP_DEST_QPN, IB_QP_PORT, IB_QP_STATE, IB_QPS_INIT, IB_QPS_RTR, IB_QPS_RTS,
+    };
+    run(
+        file,
+        &modify_qp_cmd(qp, IB_QP_STATE | IB_QP_PORT, IB_QPS_INIT, 0, 0),
+    )
+    .unwrap();
+    let rtr_mask = IB_QP_STATE | if dest_qpn != 0 { IB_QP_DEST_QPN } else { 0 };
+    run(file, &modify_qp_cmd(qp, rtr_mask, IB_QPS_RTR, 0, dest_qpn)).unwrap();
+    run(file, &modify_qp_cmd(qp, IB_QP_STATE, IB_QPS_RTS, 0, 0)).unwrap();
+}
+
+fn post_recv_cmd(cmd_id: u32, handle: u32, wr_id: u64, sges: &[(u64, u32, u32)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&handle.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&(sges.len() as u32).to_le_bytes());
+    body.extend_from_slice(&(crate::loopback::RECV_WR_SIZE as u32).to_le_bytes());
+    // ib_uverbs_recv_wr (16 bytes)
+    body.extend_from_slice(&wr_id.to_le_bytes());
+    body.extend_from_slice(&(sges.len() as u32).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    for &(addr, len, lkey) in sges {
+        body.extend_from_slice(&addr.to_le_bytes());
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend_from_slice(&lkey.to_le_bytes());
+    }
+    write(cmd_id, 1, &body)
+}
+
 fn u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
@@ -755,8 +845,19 @@ fn mr_cq_qp_loopback_lifecycle_and_dag_order() {
         UverbsError::Busy
     );
 
-    // POST_SEND: signaled SEND, unsignaled RDMA_WRITE, signaled RDMA_WRITE_WITH_IMM, RDMA_READ.
+    // POST_SEND is rejected before RTS, then allowed after RESET -> INIT -> RTR -> RTS.
     let sge = &[(0x10_0000u64, 64u32, lkey)];
+    assert_eq!(
+        run(
+            &mut file,
+            &post_send_cmd(qp, 0x101, IB_WR_SEND, IB_SEND_SIGNALED, 0, (0, 0), sge),
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+    transition_to_rts(&mut file, qp, 0);
+
+    // POST_SEND: signaled SEND, unsignaled RDMA_WRITE, signaled RDMA_WRITE_WITH_IMM, RDMA_READ.
     let Outcome::PostSend(prep_send) = run(
         &mut file,
         &post_send_cmd(qp, 0x101, IB_WR_SEND, IB_SEND_SIGNALED, 0, (0, 0), sge),
@@ -954,6 +1055,7 @@ fn post_send_holds_dma_ticket_and_rejects_cross_pd_and_missing_access() {
         panic!();
     };
     let qp = u32_le(&reply.bytes, 0);
+    transition_to_rts(&mut file, qp, 0);
 
     // Cross-PD remote key rejected.
     assert_eq!(
@@ -1057,6 +1159,7 @@ fn undo_and_requeue_leave_no_leaked_resources_or_lost_completions() {
         panic!();
     };
     let qp = u32_le(&reply.bytes, 0);
+    transition_to_rts(&mut file, qp, 0);
 
     let Outcome::PostSend(prep) = run(
         &mut file,
@@ -1079,4 +1182,267 @@ fn undo_and_requeue_leave_no_leaked_resources_or_lost_completions() {
         .unwrap();
     assert_eq!(wcs2, wcs);
     assert_eq!(mr, mr); // silence unused warning if any
+}
+
+#[test]
+fn modify_qp_state_machine_and_two_qp_post_recv_loopback_e2e() {
+    use crate::access::Access;
+    use crate::loopback::{
+        IB_QP_CUR_STATE, IB_QP_PORT, IB_QP_STATE, IB_QPS_INIT, IB_QPS_RESET, IB_QPS_RTR,
+        IB_QPS_RTS, IB_QPT_RC, IB_SEND_SIGNALED, IB_WC_RECV, IB_WC_SEND, IB_WC_WITH_IMM,
+        IB_WR_SEND_WITH_IMM, LoopbackCopyOp,
+    };
+
+    let mut file = new_file();
+    get_context(&mut file).unwrap();
+    let pd = alloc_pd(&mut file);
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_cq_cmd(8, -1)).unwrap() else {
+        panic!();
+    };
+    let send_cq = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_cq_cmd(8, -1)).unwrap() else {
+        panic!();
+    };
+    let recv_cq = u32_le(&reply.bytes, 0);
+    let rw = (Access::LOCAL_WRITE | Access::REMOTE_READ | Access::REMOTE_WRITE).bits();
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &reg_mr_cmd(pd, 0x10_0000, 4096, 0, rw)).unwrap()
+    else {
+        panic!();
+    };
+    let mr_tx = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &reg_mr_cmd(pd, 0x20_0000, 4096, 0, rw)).unwrap()
+    else {
+        panic!();
+    };
+    let mr_rx = u32_le(&reply.bytes, 0);
+
+    let Outcome::Reply { reply, .. } = run(
+        &mut file,
+        &create_qp_cmd(pd, send_cq, send_cq, IB_QPT_RC, 0),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    let qp1 = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } = run(
+        &mut file,
+        &create_qp_cmd(pd, recv_cq, recv_cq, IB_QPT_RC, 0),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    let qp2 = u32_le(&reply.bytes, 0);
+    let qpn2 = u32_le(&reply.bytes, 4);
+
+    // Illegal jump RESET -> RTS rejected; POST_RECV in RESET rejected; cur_qp_state mismatch rejected.
+    assert_eq!(
+        run(
+            &mut file,
+            &modify_qp_cmd(qp1, IB_QP_STATE, IB_QPS_RTS, 0, 0)
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        run(
+            &mut file,
+            &modify_qp_cmd(
+                qp1,
+                IB_QP_STATE | IB_QP_CUR_STATE,
+                IB_QPS_INIT,
+                IB_QPS_INIT,
+                0
+            )
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+    assert_eq!(
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_RECV, qp2, 0x901, &[(0x20_0000, 128, mr_rx)])
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+    // Invalid port rejected.
+    let mut bad_port = modify_qp_cmd(qp1, IB_QP_STATE | IB_QP_PORT, IB_QPS_INIT, 0, 0);
+    bad_port[8 + 104] = 2;
+    assert_eq!(run(&mut file, &bad_port).unwrap_err(), UverbsError::Inval);
+
+    transition_to_rts(&mut file, qp1, qpn2);
+    transition_to_rts(&mut file, qp2, 0);
+
+    // Post receive on qp2, send with imm from qp1 -> qp2.
+    assert!(matches!(
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_RECV, qp2, 0x901, &[(0x20_0000, 128, mr_rx)])
+        ),
+        Ok(Outcome::Reply { .. })
+    ));
+    let Outcome::PostSend(prep) = run(
+        &mut file,
+        &post_send_cmd(
+            qp1,
+            0x501,
+            IB_WR_SEND_WITH_IMM,
+            IB_SEND_SIGNALED,
+            0xcafe_babe,
+            (0, 0),
+            &[(0x10_0000, 64, mr_tx)],
+        ),
+    )
+    .unwrap() else {
+        panic!("expected PreparedSend");
+    };
+    assert!(matches!(
+        prep.wrs[0].copy_op,
+        LoopbackCopyOp::SendRecv { .. }
+    ));
+    assert_eq!(prep.wrs[0].frame.bth.dest_qp, qpn2);
+    // Receiver MR is pinned by PreparedSend's DmaTicket until completion.
+    assert_eq!(
+        run(&mut file, &write(CMD_DEREG_MR, 0, &mr_rx.to_le_bytes())).unwrap_err(),
+        UverbsError::Busy
+    );
+    file.complete_post_send(prep).unwrap();
+
+    // Verify send CQE on qp1's send_cq and recv CQE with recv_wr.wr_id + imm on qp2's recv_cq.
+    let Outcome::Reply { reply, .. } = run(&mut file, &poll_cq_cmd(send_cq, 2)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(u32_le(&reply.bytes, 0), 1);
+    assert_eq!(u64_le(&reply.bytes, 8), 0x501);
+    assert_eq!(u32_le(&reply.bytes, 20), IB_WC_SEND);
+
+    let Outcome::Reply { reply, .. } = run(&mut file, &poll_cq_cmd(recv_cq, 2)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(u32_le(&reply.bytes, 0), 1);
+    assert_eq!(u64_le(&reply.bytes, 8), 0x901);
+    assert_eq!(u32_le(&reply.bytes, 20), IB_WC_RECV);
+    assert_eq!(u32_le(&reply.bytes, 28), 64);
+    assert_eq!(u32_le(&reply.bytes, 32), 0xcafe_babe);
+    assert_eq!(u32_le(&reply.bytes, 44), IB_WC_WITH_IMM);
+
+    // RESET flushes any queued receive WRs.
+    assert!(matches!(
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_RECV, qp2, 0x902, &[(0x20_0000, 128, mr_rx)])
+        ),
+        Ok(Outcome::Reply { .. })
+    ));
+    assert!(matches!(
+        run(
+            &mut file,
+            &modify_qp_cmd(qp2, IB_QP_STATE, IB_QPS_RESET, 0, 0)
+        ),
+        Ok(Outcome::Done)
+    ));
+    assert_eq!(
+        run(
+            &mut file,
+            &modify_qp_cmd(qp2, IB_QP_STATE, IB_QPS_RTR, 0, 0)
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+    assert!(file.check_invariants());
+}
+
+#[test]
+fn srq_create_post_shared_loopback_and_teardown() {
+    use crate::access::Access;
+    use crate::loopback::{IB_QPT_RC, IB_SEND_SIGNALED, IB_WC_RECV, IB_WR_SEND};
+
+    let mut file = new_file();
+    get_context(&mut file).unwrap();
+    let pd = alloc_pd(&mut file);
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_cq_cmd(8, -1)).unwrap() else {
+        panic!()
+    };
+    let cq = u32_le(&reply.bytes, 0);
+    let rw = Access::LOCAL_WRITE.bits();
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &reg_mr_cmd(pd, 0x10_0000, 4096, 0, rw)).unwrap()
+    else {
+        panic!()
+    };
+    let mr = u32_le(&reply.bytes, 0);
+
+    let Outcome::Reply { reply, undo } = run(&mut file, &create_srq_cmd(pd, 8, 2)).unwrap() else {
+        panic!()
+    };
+    let srq = u32_le(&reply.bytes, 0);
+    assert_eq!(u32_le(&reply.bytes, 12), 1); // srqn
+    assert_eq!(undo, Some(UndoObject::Srq(srq)));
+    assert_eq!(file.srq_count(), 1);
+
+    let Outcome::Reply { reply, .. } = run(
+        &mut file,
+        &create_qp_with_srq_cmd(pd, cq, cq, srq, IB_QPT_RC),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let qp = u32_le(&reply.bytes, 0);
+    transition_to_rts(&mut file, qp, 0);
+
+    // SRQ cannot be destroyed while QP is attached; direct POST_RECV on SRQ-QP is rejected.
+    assert_eq!(
+        run(&mut file, &destroy_srq_cmd(srq)).unwrap_err(),
+        UverbsError::Busy
+    );
+    assert_eq!(
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_RECV, qp, 0x1, &[(0x10_0000, 64, mr)])
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+
+    // Post on SRQ and verify SEND consumes the SRQ WR and completes with its wr_id.
+    assert!(matches!(
+        run(
+            &mut file,
+            &post_recv_cmd(CMD_POST_SRQ_RECV, srq, 0xabc_123, &[(0x10_0000, 64, mr)])
+        ),
+        Ok(Outcome::Reply { .. })
+    ));
+    let Outcome::PostSend(prep) = run(
+        &mut file,
+        &post_send_cmd(
+            qp,
+            0xdef,
+            IB_WR_SEND,
+            IB_SEND_SIGNALED,
+            0,
+            (0, 0),
+            &[(0x10_0000, 32, mr)],
+        ),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    file.complete_post_send(prep).unwrap();
+
+    let Outcome::Reply { reply, .. } = run(&mut file, &poll_cq_cmd(cq, 4)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(u32_le(&reply.bytes, 0), 2);
+    assert_eq!(u32_le(&reply.bytes, 20 + 48), IB_WC_RECV);
+    assert_eq!(u64_le(&reply.bytes, 8 + 48), 0xabc_123);
+
+    // Teardown destroys QP -> SRQ -> CQ -> MR -> PD -> context cleanly.
+    assert_eq!(file.teardown(), 1);
+    assert_eq!(file.srq_count(), 0);
+    assert_eq!(file.qp_count(), 0);
+    assert_eq!(file.memlock_pinned_pages(), 0);
+    assert_eq!(file.live_objects(), 1);
+    assert!(file.check_invariants());
 }
