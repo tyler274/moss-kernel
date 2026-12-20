@@ -16,7 +16,7 @@ use super::wait::{ParsedWaiter, futex_wait_multi};
 use super::{futex_wait_single, requeue_key, wake_key};
 use crate::clock::Deadline;
 use crate::clock::timespec::TimeSpec;
-use crate::memory::uaccess::{UserCopyable, copy_from_user, copy_obj_array_from_user};
+use crate::memory::uaccess::{copy_from_user, copy_obj_array_from_user};
 use crate::sched::syscall_ctx::ProcessCtx;
 
 const FUTEX2_SIZE_U32: u32 = 0x02;
@@ -32,7 +32,8 @@ const CLOCK_MONOTONIC: u32 = 1;
 
 /// Userspace `struct futex_waitv`.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct FutexWaitvUser {
     val: u64,
     uaddr: u64,
@@ -40,9 +41,7 @@ pub struct FutexWaitvUser {
     reserved: u32,
 }
 
-// SAFETY: `FutexWaitvUser` is a plain-old-data `repr(C)` struct; any bit
-// pattern is a valid value (validation happens after the copy).
-unsafe impl UserCopyable for FutexWaitvUser {}
+crate::impl_user_copyable_pod!(FutexWaitvUser);
 
 /// Validates a futex2 flags word, returning whether `FUTEX2_PRIVATE` is set.
 ///

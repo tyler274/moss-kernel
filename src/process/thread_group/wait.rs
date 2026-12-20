@@ -3,7 +3,7 @@ use super::{
     pid::PidT,
     signal::{InterruptResult, Interruptable, SigId},
 };
-use crate::memory::uaccess::{UserCopyable, copy_to_user};
+use crate::memory::uaccess::copy_to_user;
 use crate::sched::syscall_ctx::ProcessCtx;
 use crate::sync::CondVar;
 use crate::{clock::timespec::TimeSpec, process::Tid};
@@ -16,7 +16,8 @@ use libkernel::{
 };
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct RUsage {
     pub ru_utime: TimeSpec, // user time used
     pub ru_stime: TimeSpec, // system time used
@@ -36,7 +37,7 @@ pub struct RUsage {
     pub ru_nivcsw: i64,     // involuntary context switches
 }
 
-unsafe impl UserCopyable for RUsage {}
+crate::impl_user_copyable_pod!(RUsage);
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Debug)]
@@ -54,7 +55,8 @@ bitflags::bitflags! {
 
 /// Linux 64-bit `siginfo_t` layout (128 bytes) for `waitid(2)` / `SIGCHLD`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct SigInfo {
     pub si_signo: i32,
     pub si_errno: i32,
@@ -87,7 +89,7 @@ impl SigInfo {
     }
 }
 
-unsafe impl UserCopyable for SigInfo {}
+crate::impl_user_copyable_pod!(SigInfo);
 
 // si_code values for SIGCHLD
 const CLD_EXITED: i32 = 1;

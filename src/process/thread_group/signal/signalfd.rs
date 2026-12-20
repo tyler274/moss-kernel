@@ -15,7 +15,8 @@ use libkernel::memory::address::{TUA, UA};
 
 // Structure returned by read(2) on a signalfd
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct SignalfdSiginfo {
     pub ssi_signo: u32,
     pub ssi_errno: i32,
@@ -60,7 +61,7 @@ impl Default for SignalfdSiginfo {
     }
 }
 
-unsafe impl crate::memory::uaccess::UserCopyable for SignalfdSiginfo {}
+crate::impl_user_copyable_pod!(SignalfdSiginfo);
 
 pub struct SignalFd {
     mask: SigSet,

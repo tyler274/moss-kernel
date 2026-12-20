@@ -14,7 +14,7 @@ use crate::{
     clock::timespec::TimeSpec,
     drivers::timer::sleep,
     fs::{fops::FileOps, open_file::OpenFile},
-    memory::uaccess::{UserCopyable, copy_from_user, copy_objs_to_user},
+    memory::uaccess::{copy_from_user, copy_objs_to_user},
     process::{
         fd_table::Fd,
         fd_table::select::PollFlags,
@@ -31,9 +31,12 @@ pub const EPOLL_CTL_MOD: i32 = 3;
 
 #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
 #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct EpollEvent {
     pub events: u32,
+    #[cfg(not(target_arch = "x86_64"))]
+    pub _pad: u32,
     pub data: u64,
 }
 
@@ -44,7 +47,7 @@ const _: () = {
     assert!(core::mem::size_of::<EpollEvent>() == 16);
 };
 
-unsafe impl UserCopyable for EpollEvent {}
+crate::impl_user_copyable_pod!(EpollEvent);
 
 pub trait EpollOps: Send + Sync {
     fn get_epoll(&mut self) -> &mut Epoll;

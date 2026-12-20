@@ -4,7 +4,7 @@ use libkernel::{
 };
 
 use crate::{
-    memory::uaccess::{UserCopyable, copy_from_user, copy_to_user},
+    memory::uaccess::{copy_from_user, copy_to_user},
     process::{Tid, find_task_by_tid},
     sched::syscall_ctx::ProcessCtx,
 };
@@ -57,13 +57,14 @@ impl TryFrom<u32> for RlimitId {
 pub const RLIM_INFINITY: u64 = u64::MAX;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct RLimit {
     pub rlim_cur: u64, // The current (soft) limit
     pub rlim_max: u64, // The hard limit
 }
 
-unsafe impl UserCopyable for RLimit {}
+crate::impl_user_copyable_pod!(RLimit);
 
 impl Default for RLimit {
     /// A sensible default for a limit: 0 for both soft and hard.

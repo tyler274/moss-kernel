@@ -5,16 +5,17 @@ use libkernel::{
     memory::address::TUA,
 };
 
-use crate::memory::uaccess::{UserCopyable, copy_from_user};
+use crate::memory::uaccess::copy_from_user;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct TimeSpec {
     pub tv_sec: i64,
     pub tv_nsec: u64,
 }
 
-unsafe impl UserCopyable for TimeSpec {}
+crate::impl_user_copyable_pod!(TimeSpec);
 
 impl From<TimeSpec> for Duration {
     fn from(value: TimeSpec) -> Self {

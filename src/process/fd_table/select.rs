@@ -3,6 +3,7 @@ use core::{future::poll_fn, iter, pin::pin, task::Poll};
 use libkernel::{
     error::{KernelError, Result},
     memory::address::TUA,
+    pod::Pod,
 };
 
 use super::Fd;
@@ -18,7 +19,9 @@ use crate::{
 
 const SET_SIZE: usize = 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Pod)]
+#[pod(crate = libkernel)]
 pub struct FdSet {
     set: [u64; SET_SIZE / (8 * core::mem::size_of::<u64>())],
 }
@@ -56,7 +59,7 @@ impl FdSet {
     }
 }
 
-unsafe impl UserCopyable for FdSet {}
+crate::impl_user_copyable_pod!(FdSet);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

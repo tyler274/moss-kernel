@@ -1,7 +1,6 @@
 use super::Tid;
 use crate::{
     drivers::fs::cgroup,
-    memory::uaccess::UserCopyable,
     sched::{
         sched_task::{Work, state::TaskState},
         waker::create_waker,
@@ -71,7 +70,8 @@ impl Display for Tgid {
 
 /// Process Group ID.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct Pgid(pub u32);
 
 impl Pgid {
@@ -80,7 +80,7 @@ impl Pgid {
     }
 }
 
-unsafe impl UserCopyable for Pgid {}
+crate::impl_user_copyable_pod!(Pgid);
 
 /// Session ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -79,7 +79,8 @@ fn registry() -> &'static Mutex<InotifyRegistry> {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, libkernel::pod::Pod)]
+#[pod(crate = libkernel)]
 pub struct InotifyEvent {
     pub wd: i32,
     pub mask: u32,
@@ -87,7 +88,7 @@ pub struct InotifyEvent {
     pub len: u32,
 }
 
-unsafe impl crate::memory::uaccess::UserCopyable for InotifyEvent {}
+crate::impl_user_copyable_pod!(InotifyEvent);
 
 #[derive(Clone)]
 struct QueuedEvent {

@@ -1,12 +1,11 @@
 use crate::{
-    memory::uaccess::{
-        UserCopyable, copy_from_user, copy_obj_array_from_user, copy_objs_to_user, copy_to_user,
-    },
+    memory::uaccess::{copy_from_user, copy_obj_array_from_user, copy_objs_to_user, copy_to_user},
     sched::syscall_ctx::ProcessCtx,
 };
 use libkernel::{
     error::{KernelError, Result},
     memory::address::TUA,
+    pod::Pod,
     proc::caps::{Capabilities, CapabilitiesFlags},
 };
 
@@ -16,14 +15,16 @@ const LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
 
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 pub struct CapUserHeader {
     version: u32,
     pid: PidT,
 }
 
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, Pod)]
+#[pod(crate = libkernel)]
 pub struct CapUserData {
     effective: u32,
     permitted: u32,
@@ -47,8 +48,7 @@ impl CapUserData {
     }
 }
 
-unsafe impl UserCopyable for CapUserHeader {}
-unsafe impl UserCopyable for CapUserData {}
+crate::impl_user_copyable_pod!(CapUserHeader, CapUserData);
 
 pub async fn sys_capget(
     ctx: &ProcessCtx,

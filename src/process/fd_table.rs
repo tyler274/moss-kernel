@@ -1,6 +1,9 @@
-use crate::{fs::open_file::OpenFile, memory::uaccess::UserCopyable, sync::SpinLock};
+use crate::{fs::open_file::OpenFile, sync::SpinLock};
 use alloc::{sync::Arc, vec::Vec};
-use libkernel::error::{FsError, KernelError, Result};
+use libkernel::{
+    error::{FsError, KernelError, Result},
+    pod::Pod,
+};
 use libkernel_security::capsicum::{FdRights, Rights};
 
 pub mod dup;
@@ -11,10 +14,11 @@ pub mod select;
 use reservation::{ReservationStore, ReservationToken, Reservations, ReservedGuard};
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Pod)]
+#[pod(crate = libkernel)]
 pub struct Fd(pub i32);
 
-unsafe impl UserCopyable for Fd {}
+crate::impl_user_copyable_pod!(Fd);
 
 pub const AT_FDCWD: i32 = -100; // Standard value for "current working directory"
 
