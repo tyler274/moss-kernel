@@ -118,6 +118,9 @@ pub struct NvidiaGpuSummary {
     pub bar1_size: u64,
     pub wpr2_present: bool,
     pub gsp_rm_supported: bool,
+    pub gsp_boot_token: &'static str,
+    pub gsp_boot_phase: &'static str,
+    pub gsp_nocat_count: u32,
 }
 
 static ATTACHED_GPUS: SpinLock<Vec<NvidiaGpuSummary>> = SpinLock::new(Vec::new());
@@ -144,10 +147,11 @@ fn format_ctl_status() -> String {
     if gpus.is_empty() {
         return String::from("nvidia: dormant (gpus=0)\n");
     }
+    let prime_exports = crate::drivers::display::dma_buf::exported_count();
     let mut out = format!("nvidia: active (gpus={})\n", gpus.len());
     for (idx, g) in gpus.iter().enumerate() {
         out.push_str(&format!(
-            "nvidia{idx}: {:04x}:{:04x} bdf={:02x}:{:02x}.{} arch={} chip={} (0x{:x} rev {}.{}) name=\"{}\" bar0={}MiB bar1={}MiB wpr2={} gsp_rm={} gsp_queue=checked gsp_boot=not_started\n",
+            "nvidia{idx}: {:04x}:{:04x} bdf={:02x}:{:02x}.{} arch={} chip={} (0x{:x} rev {}.{}) name=\"{}\" bar0={}MiB bar1={}MiB wpr2={} gsp_rm={} gsp_queue=checked gsp_boot={} gsp_phase={} nocat={} prime_exports={prime_exports}\n",
             g.vendor_id,
             g.device_id,
             g.bus,
@@ -163,6 +167,9 @@ fn format_ctl_status() -> String {
             g.bar1_size >> 20,
             g.wpr2_present,
             g.gsp_rm_supported,
+            g.gsp_boot_token,
+            g.gsp_boot_phase,
+            g.gsp_nocat_count,
         ));
     }
     out

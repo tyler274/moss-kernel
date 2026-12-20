@@ -760,3 +760,337 @@ fn element_framing_is_checked() {
     e[13..15].copy_from_slice(&[0, 0]);
     assert_eq!(decode_element(&e), Err(MsgqError::BadElement));
 }
+
+fn ada_fw_fixture(with_bootloader: bool) -> Vec<u8> {
+    let mut f = vec![0u8; if with_bootloader { 504 } else { 480 }];
+    f[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    f[20] = 1;
+    f[40] = 64;
+    f[52] = 64;
+    f[58] = 64;
+    f[60] = if with_bootloader { 5 } else { 4 };
+    f[62] = 1;
+    let names = b"\0.fwimage\0.fwsignature_ad10x\0.fwbootloader\0";
+    f[384..384 + names.len()].copy_from_slice(names);
+    let sections: &[(usize, u8, u8, u64, u8)] = if with_bootloader {
+        &[
+            (128, 0, 3, 384, names.len() as u8),
+            (192, 1, 1, 432, 32),
+            (256, 10, 1, 464, 16),
+            (320, 29, 1, 480, 24),
+        ]
+    } else {
+        &[
+            (128, 0, 3, 384, names.len() as u8),
+            (192, 1, 1, 432, 32),
+            (256, 10, 1, 464, 16),
+        ]
+    };
+    for &(base, name, kind, offset, len) in sections {
+        f[base] = name;
+        f[base + 4] = kind;
+        f[base + 24..base + 32].copy_from_slice(&offset.to_le_bytes());
+        f[base + 32] = len;
+    }
+    f
+}
+
+#[test]
+fn boot_seq_wpr2_layout_and_reg_roundtrip() {
+    use crate::nvidia::Wpr2Bounds;
+    use boot_seq::{
+        WPR2_PA_LIMIT, Wpr2ConfigError, encode_wpr2_regs, plan_wpr2_layout, validate_wpr2_slot,
+    };
+
+    // Standard 24 GiB RTX 4090 VRAM layout.
+    let vram = 24u64 << 30;
+    let layout = plan_wpr2_layout(vram, 128 << 20, 64 << 20, 1 << 20).unwrap();
+    assert_eq!(layout.bounds.end, vram - 1);
+    assert_eq!(layout.bounds.start & 0x1_ffff, 0);
+    assert_eq!(layout.image_addr & 0xffff, 0);
+    assert!(layout.heap_addr + layout.heap_size <= layout.image_addr);
+    assert!(layout.image_addr + layout.image_size <= layout.boot_addr);
+    assert!(layout.boot_addr + layout.boot_size <= layout.bounds.end + 1);
+
+    let (lo, hi) = encode_wpr2_regs(layout.bounds).unwrap();
+    assert_eq!(Wpr2Bounds::from_regs(lo, hi), Some(layout.bounds));
+
+    // Rejects invalid bounds and overflowing sizes.
+    assert_eq!(
+        validate_wpr2_slot(
+            Wpr2Bounds {
+                start: 0x1000,
+                end: 0x3_ffff
+            },
+            0x3_0000,
+            64
+        ),
+        Err(Wpr2ConfigError::InvalidStart)
+    );
+    assert_eq!(
+        validate_wpr2_slot(
+            Wpr2Bounds {
+                start: 0x2_0000,
+                end: WPR2_PA_LIMIT | 0xfff
+            },
+            0x3_0000,
+            64
+        ),
+        Err(Wpr2ConfigError::InvalidEnd)
+    );
+    assert_eq!(
+        plan_wpr2_layout(128 << 10, 64 << 10, 64 << 10, 64 << 10),
+        Err(Wpr2ConfigError::InsufficientSpace)
+    );
+    assert_eq!(
+        encode_wpr2_regs(Wpr2Bounds {
+            start: 0,
+            end: 0xffff
+        }),
+        None
+    );
+    // Clamps VRAM above 40-bit addressable limit.
+    let clamped = plan_wpr2_layout(WPR2_PA_LIMIT + (1 << 30), 1 << 20, 1 << 20, 4096).unwrap();
+    assert_eq!(clamped.bounds.end, WPR2_PA_LIMIT - 1);
+}
+
+#[test]
+fn boot_seq_libos_args_validation_and_encoding() {
+    use crate::nvidia::{LibosMemRegionKind, LibosMemRegionLoc, LibosMemoryRegion};
+    use boot_seq::{
+        LIBOS_ARGS_BYTES, LIBOS_ID_CMDQ, LIBOS_ID_LOG, LIBOS_ID_MSGQ, LIBOS_MAX_REGIONS,
+        LibosArgsError, LibosBootArgs,
+    };
+
+    let mut args = LibosBootArgs::new();
+    assert!(args.is_empty());
+    assert_eq!(
+        args.push_sysmem(0, 0x1000, 0x1000),
+        Err(LibosArgsError::EmptyTag)
+    );
+    assert_eq!(
+        args.push_sysmem(LIBOS_ID_CMDQ, 0x1001, 0x1000),
+        Err(LibosArgsError::InvalidRegion)
+    );
+    assert_eq!(
+        args.push_sysmem(LIBOS_ID_CMDQ, u64::MAX - 0xfff, 0x2000),
+        Err(LibosArgsError::InvalidRegion)
+    );
+
+    args.push_sysmem(LIBOS_ID_CMDQ, 0x10_0000, 0x1_0000)
+        .unwrap();
+    // Overlapping SYSMEM range rejected.
+    assert_eq!(
+        args.push_sysmem(LIBOS_ID_MSGQ, 0x10_8000, 0x1_0000),
+        Err(LibosArgsError::OverlapsExisting)
+    );
+    // Same numeric PA in FB aperture does not overlap SYSMEM.
+    args.push_fb(LIBOS_ID_LOG, 0x10_0000, 0x4000).unwrap();
+    args.push_sysmem(LIBOS_ID_MSGQ, 0x11_0000, 0x1_0000)
+        .unwrap();
+    assert_eq!(args.len(), 3);
+
+    // Wire encoding preserves exact 32-byte layout.
+    let mut wire = [0xAAu8; LIBOS_ARGS_BYTES];
+    let n = args.encode_table(&mut wire).unwrap();
+    assert_eq!(n, 3 * LibosMemoryRegion::ABI_SIZE);
+    assert_eq!(get64(&wire, 0), LIBOS_ID_CMDQ);
+    assert_eq!(get64(&wire, 8), 0x10_0000);
+    assert_eq!(get64(&wire, 16), 0x1_0000);
+    assert_eq!(wire[24], LibosMemRegionKind::Contiguous as u8);
+    assert_eq!(wire[25], LibosMemRegionLoc::Sysmem as u8);
+    assert!(wire[26..32].iter().all(|&b| b == 0));
+
+    let mut tiny = [0u8; 32];
+    assert_eq!(
+        args.encode_table(&mut tiny),
+        Err(LibosArgsError::BufferTooSmall)
+    );
+
+    // Capacity bound enforced.
+    for i in 0..(LIBOS_MAX_REGIONS - 3) {
+        args.push_sysmem(0x41 + i as u64, 0x20_0000 + (i as u64) * 0x1000, 0x1000)
+            .unwrap();
+    }
+    assert_eq!(
+        args.push_sysmem(0x99, 0x80_0000, 0x1000),
+        Err(LibosArgsError::Full)
+    );
+}
+
+#[test]
+fn boot_seq_event_decoding_and_nocat_bounds() {
+    use boot_seq::{
+        EVENT_GSP_INIT_DONE, EVENT_GSP_LOCKDOWN_NOTICE_R535, EVENT_OS_ERROR_LOG,
+        EVENT_POST_NOCAT_RECORD, EVENT_UCODE_LIBOS_PRINT_R535, GspBootEvent, GspEventError,
+        NOCAT_HEADER_SIZE, decode_nocat_record, decode_rpc_event_raw,
+    };
+
+    assert!(matches!(
+        decode_rpc_event_raw(EVENT_GSP_INIT_DONE, NV_OK, &[1, 2, 3]),
+        Ok(GspBootEvent::InitDone {
+            payload: &[1, 2, 3]
+        })
+    ));
+    assert_eq!(
+        decode_rpc_event_raw(EVENT_GSP_INIT_DONE, 0x56, &[]),
+        Err(GspEventError::InitFailed { status: 0x56 })
+    );
+
+    let mut nocat = vec![0u8; NOCAT_HEADER_SIZE + 5];
+    nocat[0..4].copy_from_slice(&2u32.to_le_bytes()); // version
+    nocat[4..8].copy_from_slice(&0x42u32.to_le_bytes()); // record_type
+    nocat[8..16].copy_from_slice(&123_456_789u64.to_le_bytes()); // timestamp_ns
+    nocat[16..20].copy_from_slice(&5u32.to_le_bytes()); // detail_len
+    nocat[20..24].copy_from_slice(&0x7u32.to_le_bytes()); // flags
+    nocat[24..29].copy_from_slice(b"fault");
+
+    let rec = match decode_rpc_event_raw(EVENT_POST_NOCAT_RECORD, NV_OK, &nocat).unwrap() {
+        GspBootEvent::PostNocatRecord(r) => r,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(rec.version, 2);
+    assert_eq!(rec.record_type, 0x42);
+    assert_eq!(rec.timestamp_ns, 123_456_789);
+    assert_eq!(rec.flags, 7);
+    assert_eq!(rec.detail, b"fault");
+
+    assert_eq!(
+        decode_nocat_record(&nocat[..NOCAT_HEADER_SIZE - 1]),
+        Err(GspEventError::MalformedNocat)
+    );
+    assert_eq!(
+        decode_nocat_record(&nocat[..NOCAT_HEADER_SIZE + 4]),
+        Err(GspEventError::MalformedNocat)
+    );
+    let mut bad_len = nocat.clone();
+    bad_len[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        decode_nocat_record(&bad_len),
+        Err(GspEventError::MalformedNocat)
+    );
+
+    assert!(matches!(
+        decode_rpc_event_raw(EVENT_UCODE_LIBOS_PRINT_R535, NV_OK, b"boot\n"),
+        Ok(GspBootEvent::LibosPrint { payload: b"boot\n" })
+    ));
+    assert!(matches!(
+        decode_rpc_event_raw(EVENT_GSP_LOCKDOWN_NOTICE_R535, NV_OK, &[1]),
+        Ok(GspBootEvent::LockdownNotice { .. })
+    ));
+    assert!(matches!(
+        decode_rpc_event_raw(EVENT_OS_ERROR_LOG, NV_OK, b"err"),
+        Ok(GspBootEvent::OsErrorLog { payload: b"err" })
+    ));
+
+    // Also decode through full MCTP/NVDM status-queue element framing.
+    let ring = Ring {
+        size: QUEUE as u32,
+        entry_off: ENTRY_OFF as u32,
+        msg_count: 64,
+    };
+    let mut buf = vec![0u8; QUEUE];
+    let hdr = rpc_header(EVENT_POST_NOCAT_RECORD, 9, nocat.len());
+    let mut ok_hdr = hdr;
+    ok_hdr[16..20].copy_from_slice(&NV_OK.to_le_bytes());
+    ring.write_element(&mut buf, 0, NVDM_TYPE_RM_RPC, &[&ok_hdr, &nocat])
+        .unwrap();
+    let elem = &buf[ENTRY_OFF..ENTRY_OFF + ELEMENT_HDR_SIZE + RPC_HEADER_SIZE + nocat.len()];
+    let Inbound::Rpc(msg) = Inbound::parse(elem).unwrap() else {
+        panic!("expected RPC");
+    };
+    assert!(matches!(
+        decode_rpc_event_raw(msg.function, msg.result, msg.payload),
+        Ok(GspBootEvent::PostNocatRecord(r)) if r.detail == b"fault"
+    ));
+}
+
+#[test]
+fn boot_seq_elf_staging_and_state_machine() {
+    use crate::nvidia::Wpr2Bounds;
+    use boot_seq::{
+        BootSeqError, EVENT_GSP_INIT_DONE, EVENT_POST_NOCAT_RECORD, GspBootPhase, GspBootSequencer,
+        LIBOS_ID_CMDQ, LibosBootArgs, NOCAT_HEADER_SIZE, StageError, parse_ada_fw_elf,
+    };
+
+    let elf = ada_fw_fixture(true);
+    let fw = parse_ada_fw_elf(&elf).unwrap();
+    assert_eq!(fw.image.len(), 32);
+    assert_eq!(fw.signature.len(), 16);
+    assert_eq!(fw.bootloader.unwrap().len(), 24);
+    assert!(core::ptr::eq(fw.image, &elf[432..464]));
+    assert!(core::ptr::eq(fw.signature, &elf[464..480]));
+
+    // Truncation at every byte prefix is rejected cleanly.
+    for end in 0..elf.len() {
+        assert!(parse_ada_fw_elf(&elf[..end]).is_err(), "len={end}");
+    }
+    // Overlapping .fwbootloader and .fwsignature_ad10x rejected.
+    let mut overlap = elf.clone();
+    overlap[320 + 24..320 + 32].copy_from_slice(&464u64.to_le_bytes());
+    assert_eq!(parse_ada_fw_elf(&overlap), Err(StageError::Section));
+
+    // Full monotonic sequencer lifecycle.
+    let mut seq = GspBootSequencer::new();
+    assert_eq!(seq.phase(), GspBootPhase::Dormant);
+    assert_eq!(seq.phase().legacy_boot_token(), "not_started");
+    assert!(matches!(
+        seq.stage_firmware(&elf),
+        Err(BootSeqError::InvalidPhase { .. })
+    ));
+    assert!(matches!(
+        seq.observe_rpc_raw(EVENT_GSP_INIT_DONE, NV_OK, &[]),
+        Err(BootSeqError::InvalidPhase { .. })
+    ));
+
+    seq.mark_bars_validated().unwrap();
+    seq.mark_queues_allocated().unwrap();
+    assert_eq!(seq.phase().legacy_boot_token(), "not_started");
+    let staged = seq.stage_firmware(&elf).unwrap();
+    assert_eq!(staged.image.len(), 32);
+    assert_eq!(seq.phase().legacy_boot_token(), "staged");
+
+    let wpr = Wpr2Bounds {
+        start: 0x2_0000,
+        end: 0x5_ffff,
+    };
+    assert_eq!(seq.validate_wpr2(wpr, 0x3_0000).unwrap(), 0x2_0000);
+    let mut args = LibosBootArgs::new();
+    args.push_sysmem(LIBOS_ID_CMDQ, 0x10_0000, 0x1_0000)
+        .unwrap();
+    seq.commit_libos_args(&args).unwrap();
+    seq.mark_boot_launched().unwrap();
+    assert_eq!(seq.phase().legacy_boot_token(), "launched");
+
+    let mut nocat = [0u8; NOCAT_HEADER_SIZE];
+    nocat[4..8].copy_from_slice(&9u32.to_le_bytes());
+    seq.observe_rpc_raw(EVENT_POST_NOCAT_RECORD, NV_OK, &nocat)
+        .unwrap();
+    assert_eq!(seq.snapshot().nocat_count, 1);
+    assert_eq!(seq.snapshot().last_nocat_type, 9);
+
+    seq.observe_rpc_raw(EVENT_GSP_INIT_DONE, NV_OK, &[])
+        .unwrap();
+    assert_eq!(seq.phase(), GspBootPhase::InitDone);
+    assert_eq!(seq.phase().legacy_boot_token(), "init_done");
+    assert_eq!(seq.snapshot().init_status, Some(NV_OK));
+
+    // Failed InitDone latches Failed state and records status.
+    seq.reset();
+    seq.mark_bars_validated().unwrap();
+    seq.mark_queues_allocated().unwrap();
+    seq.stage_firmware(&elf).unwrap();
+    seq.validate_wpr2(wpr, 0x3_0000).unwrap();
+    seq.commit_libos_args(&args).unwrap();
+    seq.mark_boot_launched().unwrap();
+    assert!(matches!(
+        seq.observe_rpc_raw(EVENT_GSP_INIT_DONE, 0x33, &[]),
+        Err(BootSeqError::Event(boot_seq::GspEventError::InitFailed {
+            status: 0x33
+        }))
+    ));
+    assert_eq!(seq.phase(), GspBootPhase::Failed);
+    assert_eq!(seq.snapshot().init_status, Some(0x33));
+    seq.reset();
+    assert_eq!(seq.phase(), GspBootPhase::Dormant);
+}

@@ -10,10 +10,7 @@
 //! image.
 
 use alloc::vec;
-use core::{
-    mem::size_of,
-    sync::atomic::{Ordering, fence},
-};
+use core::sync::atomic::{Ordering, fence};
 
 use libkernel::{
     error::{KernelError, Result},
@@ -27,10 +24,14 @@ use libkernel::{
         gsp_r620::{
             self, CallError, Channel, ELEMENT_MAX, GMCAPI_CMD_GSP_INIT, Host, Inbound,
             NVDM_TYPE_GMCAPI, Ring,
+            boot_seq::{
+                BootSeqSnapshot, GspBootEvent, GspBootPhase, GspBootSequencer, LIBOS_ID_CMDQ,
+                LIBOS_ID_MSGQ, LibosBootArgs, decode_rpc_event_raw,
+            },
             lifecycle::{self, GspRmObjects, SystemInfo},
         },
         gsp_rm::{self, MsgqTransport, R535_REGISTRY, SeqBackend, execute_sequencer},
-        nvidia::LibosMemoryRegion,
+        nvidia::Wpr2Bounds,
     },
 };
 use log::{debug, info, warn};
@@ -39,8 +40,6 @@ use super::regs::{GspQueueRegs, NvidiaMmio};
 use crate::drivers::{dma::DmaBuffer, timer::x86_64_apic};
 
 const QUEUE_PAGES: usize = 16;
-const CMDQ_ID8: u64 = u64::from_le_bytes(*b"GSP_CMDQ");
-const MSGQ_ID8: u64 = u64::from_le_bytes(*b"GSP_MSGQ");
 /// Status-queue elements one command may drain before giving up.
 const MAX_MESSAGES: u32 = 256;
 /// Empty-queue polls of [`POLL_US`] before a wait gives up (about 4 s).
@@ -59,23 +58,14 @@ const MAX_SEQ_POLL_US: u32 = 2_000_000;
 /// Upper bound on any single sequencer `DELAY_US` wait (100 ms).
 const MAX_SEQ_DELAY_US: u32 = 100_000;
 
-/// `LibosMemoryRegionInitArgument` wire bytes.
-fn libos_region_bytes(r: &LibosMemoryRegion) -> [u8; LibosMemoryRegion::ABI_SIZE] {
-    let mut out = [0u8; LibosMemoryRegion::ABI_SIZE];
-    out[0..8].copy_from_slice(&r.id8.to_le_bytes());
-    out[8..16].copy_from_slice(&r.pa.to_le_bytes());
-    out[16..24].copy_from_slice(&r.size.to_le_bytes());
-    out[24] = r.kind;
-    out[25] = r.loc;
-    out
-}
-
-/// Polls with a delay while the status queue is empty and logs events.
-struct KernelHost {
+/// Polls with a delay while the status queue is empty and feeds decoded events
+/// into [`GspBootSequencer`].
+struct KernelHost<'a> {
     polls: u32,
+    boot_seq: &'a mut GspBootSequencer,
 }
 
-impl<R> Host<R> for KernelHost {
+impl<R> Host<R> for KernelHost<'_> {
     fn wait(&mut self, _cmd: &mut [u8], _stat: &mut [u8], _regs: &mut R) -> bool {
         self.polls += 1;
         x86_64_apic::delay_us(POLL_US);
@@ -94,11 +84,32 @@ impl<R> Host<R> for KernelHost {
                 })
             }
             Inbound::Rpc(r) => {
-                debug!(
-                    "nvidia: GSP event 0x{:x} ({} bytes)",
-                    r.function,
-                    r.payload.len()
-                );
+                match decode_rpc_event_raw(r.function, r.result, r.payload) {
+                    Ok(ev @ GspBootEvent::PostNocatRecord(rec)) => {
+                        let _ = self.boot_seq.observe_event(&ev);
+                        debug!(
+                            "nvidia: GSP POST_NOCAT_RECORD v{} type=0x{:x} ts={} ({} bytes)",
+                            rec.version,
+                            rec.record_type,
+                            rec.timestamp_ns,
+                            rec.detail.len()
+                        );
+                    }
+                    Ok(ev @ GspBootEvent::InitDone { .. }) => {
+                        let _ = self.boot_seq.observe_event(&ev);
+                        debug!("nvidia: GSP_INIT_DONE event observed");
+                    }
+                    Ok(_) => {
+                        debug!(
+                            "nvidia: GSP event 0x{:x} ({} bytes)",
+                            r.function,
+                            r.payload.len()
+                        );
+                    }
+                    Err(e) => {
+                        warn!("nvidia: malformed GSP event 0x{:x}: {e:?}", r.function);
+                    }
+                }
                 Ok(())
             }
             Inbound::Gmcapi(g) => {
@@ -113,11 +124,14 @@ impl<R> Host<R> for KernelHost {
     }
 }
 
-/// DMA-backed GSP-RM command queue, status queue, and LIBOS region table.
+/// DMA-backed GSP-RM command queue, status queue, LIBOS region table, and
+/// pure-safe boot lifecycle sequencer.
 pub struct GspRpcChannel {
     cmdq_buf: DmaBuffer,
     statq_buf: DmaBuffer,
     libos_args_buf: DmaBuffer,
+    libos_args: LibosBootArgs,
+    boot_seq: GspBootSequencer,
     /// Set once the GSP RISC-V core runs GSP-RM. No launch is wired, so
     /// this stays false and [`Self::bring_up`] touches no registers.
     firmware_started: bool,
@@ -126,46 +140,78 @@ pub struct GspRpcChannel {
 impl GspRpcChannel {
     /// Allocates zeroed page-aligned `SYSMEM` DMA buffers for the GSP-RM
     /// command queue (`64 KiB`), status queue (`64 KiB`), and `LIBOS` region
-    /// descriptor page (`4 KiB`), and lays out the CPU-owned `msgqTxHeader`.
+    /// descriptor page (`4 KiB`), validates and encodes the `LIBOS` boot args,
+    /// and lays out the CPU-owned `msgqTxHeader`.
     pub fn allocate() -> Result<Self> {
         let queue_bytes = QUEUE_PAGES * PAGE_SIZE;
         let mut cmdq_buf = DmaBuffer::alloc_zeroed(queue_bytes)?;
         let statq_buf = DmaBuffer::alloc_zeroed(queue_bytes)?;
         let mut libos_args_buf = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
 
-        let cmdq_region = LibosMemoryRegion::sysmem_contiguous(
-            CMDQ_ID8,
-            cmdq_buf.phys_addr(),
-            queue_bytes as u64,
-        )
-        .ok_or(KernelError::InvalidValue)?;
-        let msgq_region = LibosMemoryRegion::sysmem_contiguous(
-            MSGQ_ID8,
-            statq_buf.phys_addr(),
-            queue_bytes as u64,
-        )
-        .ok_or(KernelError::InvalidValue)?;
-
-        const {
-            assert!(size_of::<LibosMemoryRegion>() == LibosMemoryRegion::ABI_SIZE);
-            assert!(LibosMemoryRegion::ABI_SIZE * 2 <= PAGE_SIZE);
-        }
-        let (slots, _) = libos_args_buf
-            .as_mut_slice()
-            .as_chunks_mut::<{ LibosMemoryRegion::ABI_SIZE }>();
-        for (slot, region) in slots.iter_mut().zip([cmdq_region, msgq_region]) {
-            *slot = libos_region_bytes(&region);
-        }
+        let mut libos_args = LibosBootArgs::new();
+        libos_args
+            .push_sysmem(LIBOS_ID_CMDQ, cmdq_buf.phys_addr(), queue_bytes as u64)
+            .map_err(|_| KernelError::InvalidValue)?;
+        libos_args
+            .push_sysmem(LIBOS_ID_MSGQ, statq_buf.phys_addr(), queue_bytes as u64)
+            .map_err(|_| KernelError::InvalidValue)?;
+        libos_args
+            .encode_table(libos_args_buf.as_mut_slice())
+            .map_err(|_| KernelError::InvalidValue)?;
 
         Ring::init_tx(cmdq_buf.as_mut_slice()).map_err(|_| KernelError::InvalidValue)?;
         fence(Ordering::SeqCst);
+
+        let mut boot_seq = GspBootSequencer::new();
+        boot_seq
+            .mark_bars_validated()
+            .map_err(|_| KernelError::InvalidValue)?;
+        boot_seq
+            .mark_queues_allocated()
+            .map_err(|_| KernelError::InvalidValue)?;
 
         Ok(Self {
             cmdq_buf,
             statq_buf,
             libos_args_buf,
+            libos_args,
+            boot_seq,
             firmware_started: false,
         })
+    }
+
+    /// Validates an Ada firmware ELF64 image and `WPR2` slot placement without
+    /// writing GPU registers or launching the RISC-V GSP core.
+    pub fn stage_firmware(
+        &mut self,
+        fw_elf: &[u8],
+        wpr: Wpr2Bounds,
+        boot_addr: u64,
+    ) -> Result<u64> {
+        let _fw = self
+            .boot_seq
+            .stage_firmware(fw_elf)
+            .map_err(|_| KernelError::InvalidValue)?;
+        let image_addr = self
+            .boot_seq
+            .validate_wpr2(wpr, boot_addr)
+            .map_err(|_| KernelError::InvalidValue)?;
+        self.boot_seq
+            .commit_libos_args(&self.libos_args)
+            .map_err(|_| KernelError::InvalidValue)?;
+        Ok(image_addr)
+    }
+
+    /// Current boot sequencer phase.
+    #[inline]
+    pub fn boot_phase(&self) -> GspBootPhase {
+        self.boot_seq.phase()
+    }
+
+    /// Compact boot sequencer telemetry snapshot.
+    #[inline]
+    pub fn boot_snapshot(&self) -> BootSeqSnapshot {
+        self.boot_seq.snapshot()
     }
 
     #[inline]
@@ -244,20 +290,24 @@ impl GspRpcChannel {
             MAX_MESSAGES,
         )
         .map_err(|_| KernelError::InvalidValue)?;
-        let mut host = KernelHost { polls: 0 };
+        let mut host = KernelHost {
+            polls: 0,
+            boot_seq: &mut self.boot_seq,
+        };
         info!("nvidia: GSP-RM r620 bring-up starting (GSP_INIT)");
-        lifecycle::post_init(&mut ch, &mut host, sys, &mut scratch)
-            .map(|objs| {
-                info!(
-                    "nvidia: GSP-RM r620 bring-up complete: client=0x{:x} device=0x{:x} subdevice=0x{:x}",
-                    objs.client, objs.device, objs.subdevice
-                );
-                Some(objs)
-            })
-            .map_err(|e| {
-                warn!("nvidia: GSP-RM lifecycle failed: {e:?}");
-                KernelError::InvalidValue
-            })
+        let res = lifecycle::post_init(&mut ch, &mut host, sys, &mut scratch);
+        res.map(|objs| {
+            info!(
+                "nvidia: GSP-RM r620 bring-up complete: client=0x{:x} device=0x{:x} subdevice=0x{:x}",
+                objs.client, objs.device, objs.subdevice
+            );
+            Some(objs)
+        })
+        .map_err(|e| {
+            warn!("nvidia: GSP-RM lifecycle failed: {e:?}");
+            self.boot_seq.mark_failed();
+            KernelError::InvalidValue
+        })
     }
 
     /// Runs the bounded r535 swapped-RX GSP-RM boot handshake:
@@ -305,6 +355,17 @@ impl GspRpcChannel {
                 if m.function == MSGQ_EVENT_RUN_CPU_SEQUENCER {
                     let count = execute_sequencer(m.payload, &mut seq_backend)?;
                     debug!("nvidia: executed {count} GSP CPU sequencer ops");
+                } else if let Ok(ev @ GspBootEvent::PostNocatRecord(rec)) =
+                    decode_rpc_event_raw(m.function, m.rpc_result, m.payload)
+                {
+                    let _ = self.boot_seq.observe_event(&ev);
+                    debug!(
+                        "nvidia: GSP r535 POST_NOCAT_RECORD v{} type=0x{:x} ts={} ({} bytes)",
+                        rec.version,
+                        rec.record_type,
+                        rec.timestamp_ns,
+                        rec.detail.len()
+                    );
                 } else {
                     debug!(
                         "nvidia: GSP r535 event 0x{:x} ({} bytes)",

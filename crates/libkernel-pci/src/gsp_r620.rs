@@ -24,6 +24,7 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
+pub mod boot_seq;
 pub mod lifecycle;
 pub mod nvkv;
 

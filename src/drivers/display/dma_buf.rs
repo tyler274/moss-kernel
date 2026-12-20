@@ -1,9 +1,11 @@
-//! DMA-BUF file descriptors for DRM PRIME buffer sharing.
+//! DMA-BUF file descriptors for DRM PRIME buffer sharing (`virtio-gpu` and
+//! `nvidia-drm` GEM object export/import).
 //!
 //! `DRM_IOCTL_PRIME_HANDLE_TO_FD` wraps a GEM object's pages in a dma-buf fd
-//! that other processes and devices can `mmap` or import. The fd holds a
-//! reference to the pages, so they outlive the exporting GEM handle and DRM
-//! file until every dma-buf fd, import and mapping is gone.
+//! that other processes and devices can `mmap`, `DMA_BUF_IOCTL_SYNC`, or
+//! import. The fd holds a reference to the pages, so they outlive the
+//! exporting GEM handle and DRM file until every dma-buf fd, import and
+//! mapping is gone.
 
 use alloc::{
     boxed::Box,
@@ -11,21 +13,78 @@ use alloc::{
     sync::{Arc, Weak},
 };
 use async_trait::async_trait;
+use core::mem::{align_of, size_of};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
-use libkernel::error::{KernelError, Result};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
+use libkernel::error::{FsError, KernelError, Result};
 use libkernel::fs::{OpenFlags, SeekFrom};
-use libkernel::memory::address::UA;
+use libkernel::memory::PAGE_SIZE;
+use libkernel::memory::address::{TUA, UA};
+use libkernel_security::{SecurityError, toctou::SingleFetchGuard};
 
 use crate::fs::fops::FileOps;
 use crate::fs::open_file::{FileCtx, OpenFile};
 use crate::memory::shared_anon::SharedAnon;
+use crate::memory::uaccess::{UserCopyable, copy_from_user};
 use crate::sync::SpinLock;
+
+/// Linux `DMA_BUF_IOCTL_SYNC`: `_IOW('b', 0, struct dma_buf_sync)`.
+pub const DMA_BUF_IOCTL_SYNC: usize = 0x4008_6200;
+/// `DMA_BUF_SYNC_READ`.
+pub const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+/// `DMA_BUF_SYNC_WRITE`.
+pub const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
+/// `DMA_BUF_SYNC_END`.
+pub const DMA_BUF_SYNC_END: u64 = 1 << 2;
+/// Mask of valid `dma_buf_sync::flags` bits.
+pub const DMA_BUF_SYNC_VALID_FLAGS_MASK: u64 =
+    DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+const _: () = {
+    assert!(size_of::<DmaBufSync>() == 8);
+    assert!(align_of::<DmaBufSync>() == 8);
+};
+
+// SAFETY: `DmaBufSync` is a plain `#[repr(C)]` `u64` Linux UAPI struct.
+unsafe impl UserCopyable for DmaBufSync {}
+
+/// Provenance metadata describing which DRM driver exported a [`DmaBuf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaBufOrigin {
+    /// Generic dumb/GEM buffer exported via `drm.rs`.
+    GenericGem,
+    /// `nvidia-drm` GEM buffer exported for an attached `0x10DE` GPU.
+    #[allow(dead_code)] // Constructed by `export_nvidia_gem` for `nvidia-drm` PRIME callers.
+    NvidiaGem(NvidiaGemMeta),
+}
+
+/// Geometry and device identity attached to an exported `nvidia-drm` GEM buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvidiaGemMeta {
+    /// Index into attached NVIDIA GPUs (`0` for `/dev/nvidia0`).
+    pub gpu_index: u32,
+    /// Framebuffer width in pixels.
+    pub width: u32,
+    /// Framebuffer height in pixels.
+    pub height: u32,
+    /// Row stride in bytes.
+    pub pitch: u32,
+    /// DRM fourcc format code (e.g. `DRM_FORMAT_XRGB8888`).
+    pub fourcc: u32,
+}
 
 /// Pages shared through one exported dma-buf.
 pub struct DmaBuf {
     backing: Arc<SharedAnon>,
     size: u64,
+    #[allow(dead_code)] // Read via `DmaBuf::origin` by `nvidia-drm` PRIME importers.
+    origin: DmaBufOrigin,
     file_id: AtomicU64,
 }
 
@@ -36,6 +95,11 @@ impl DmaBuf {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    #[allow(dead_code)] // Public metadata accessor for `nvidia-drm` PRIME importers.
+    pub fn origin(&self) -> DmaBufOrigin {
+        self.origin
     }
 }
 
@@ -75,6 +139,30 @@ impl FileOps for DmaBufFileOps {
         Box::pin(async { Ok(()) })
     }
 
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        match request {
+            DMA_BUF_IOCTL_SYNC => {
+                let sync = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<DmaBufSync>::from_value(argp)).await?,
+                )
+                .validate(|s| {
+                    if (s.flags & !DMA_BUF_SYNC_VALID_FLAGS_MASK) != 0 {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let _ = sync.flags;
+                // Establish CPU/device visibility ordering across sync boundaries.
+                fence(Ordering::AcqRel);
+                Ok(0)
+            }
+            _ => Err(KernelError::NotATty),
+        }
+    }
+
     /// Like Linux, only `SEEK_SET` and `SEEK_END` with a zero offset are
     /// supported, so userspace can query the buffer size.
     async fn seek(&mut self, ctx: &mut FileCtx, pos: SeekFrom) -> Result<u64> {
@@ -100,13 +188,18 @@ impl FileOps for DmaBufFileOps {
     }
 }
 
-/// Creates a dma-buf file sharing `size` bytes of `backing`. `flags` carries
-/// the access mode and `O_CLOEXEC`; a read-only dma-buf refuses writable
-/// shared mappings.
-pub fn export(backing: Arc<SharedAnon>, size: u64, flags: OpenFlags) -> Arc<OpenFile> {
+/// Creates a dma-buf file sharing `size` bytes of `backing` with explicit
+/// [`DmaBufOrigin`] metadata.
+pub fn export_with_origin(
+    backing: Arc<SharedAnon>,
+    size: u64,
+    flags: OpenFlags,
+    origin: DmaBufOrigin,
+) -> Arc<OpenFile> {
     let buf = Arc::new(DmaBuf {
         backing,
         size,
+        origin,
         file_id: AtomicU64::new(0),
     });
     let weak = Arc::downgrade(&buf);
@@ -117,6 +210,60 @@ pub fn export(backing: Arc<SharedAnon>, size: u64, flags: OpenFlags) -> Arc<Open
     buf.file_id.store(file.id(), Ordering::Relaxed);
     EXPORTED.lock_save_irq().insert(file.id(), weak);
     file
+}
+
+/// Creates a dma-buf file sharing `size` bytes of `backing`. `flags` carries
+/// the access mode and `O_CLOEXEC`; a read-only dma-buf refuses writable
+/// shared mappings.
+pub fn export(backing: Arc<SharedAnon>, size: u64, flags: OpenFlags) -> Arc<OpenFile> {
+    export_with_origin(backing, size, flags, DmaBufOrigin::GenericGem)
+}
+
+/// Exports an `nvidia-drm` GEM object as a PRIME `dma-buf`.
+///
+/// Gracefully returns `FsError::NoDevice` when no PCI `0x10DE` GPU is attached
+/// (or `meta.gpu_index` is out of range). Validates non-zero, page-aligned
+/// `size` and non-zero scanout geometry when provided.
+#[allow(dead_code)] // Consumed by `nvidia-drm` PRIME export outside this track's file scope.
+pub fn export_nvidia_gem(
+    backing: Arc<SharedAnon>,
+    size: u64,
+    flags: OpenFlags,
+    meta: NvidiaGemMeta,
+) -> Result<Arc<OpenFile>> {
+    let gpu_count = crate::drivers::gpu::nvidia::chardev::attached_gpus().len();
+    if (meta.gpu_index as usize) >= gpu_count {
+        return Err(FsError::NoDevice.into());
+    }
+    if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(KernelError::InvalidValue);
+    }
+    if (meta.width == 0) != (meta.height == 0) {
+        return Err(KernelError::InvalidValue);
+    }
+    if meta.width != 0
+        && (meta.pitch == 0
+            || (meta.pitch as u64)
+                .checked_mul(meta.height as u64)
+                .is_none_or(|b| b > size))
+    {
+        return Err(KernelError::InvalidValue);
+    }
+    Ok(export_with_origin(
+        backing,
+        size,
+        flags,
+        DmaBufOrigin::NvidiaGem(meta),
+    ))
+}
+
+/// Returns the number of live exported dma-buf objects currently tracked.
+pub fn exported_count() -> usize {
+    EXPORTED
+        .lock_save_irq()
+        .values()
+        .filter(|w| w.strong_count() > 0)
+        .count()
 }
 
 /// Returns the dma-buf behind `file`, or `None` if it is not a dma-buf.

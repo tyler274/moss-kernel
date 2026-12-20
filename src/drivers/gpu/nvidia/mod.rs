@@ -122,6 +122,7 @@ pub fn probe_pci_nvidia() -> usize {
         let chip_name = table_entry.map_or("GPU", |e| e.chip_name);
         let marketing_name = table_entry.map_or("NVIDIA PCIe GPU", |e| e.marketing_name);
 
+        let boot_snap = gsp.boot_snapshot();
         let summary = chardev::NvidiaGpuSummary {
             vendor_id: dev.vendor_id,
             device_id: dev.device_id,
@@ -138,6 +139,9 @@ pub fn probe_pci_nvidia() -> usize {
             bar1_size: layout.bar1_size,
             wpr2_present: wpr2.is_some(),
             gsp_rm_supported: arch.supports_gsp_rm(),
+            gsp_boot_token: boot_snap.phase.legacy_boot_token(),
+            gsp_boot_phase: boot_snap.phase.as_str(),
+            gsp_nocat_count: boot_snap.nocat_count,
         };
 
         info!(
@@ -195,6 +199,11 @@ pub fn probe_pci_nvidia() -> usize {
                 }
             }
         }
+        let mut summary = summary;
+        let final_snap = gsp.boot_snapshot();
+        summary.gsp_boot_token = final_snap.phase.legacy_boot_token();
+        summary.gsp_boot_phase = final_snap.phase.as_str();
+        summary.gsp_nocat_count = final_snap.nocat_count;
         summaries.push(summary.clone());
         attached.push(AttachedNvidiaGpu { summary, mmio, gsp });
     }
@@ -208,6 +217,19 @@ pub fn probe_pci_nvidia() -> usize {
     *NVIDIA_GPUS.lock_save_irq() = attached;
     chardev::set_attached_gpus(summaries);
     count
+}
+
+/// Exports an `nvidia-drm` GEM buffer backed by `backing` as a PRIME
+/// `dma-buf` file descriptor. Returns `FsError::NoDevice` when no `0x10DE`
+/// GPU is attached (gracefully dormant).
+#[allow(dead_code)] // Consumed by `nvidia-drm` PRIME export (`drm.rs` outside this track's scope).
+pub fn export_prime_gem(
+    backing: alloc::sync::Arc<crate::memory::shared_anon::SharedAnon>,
+    size: u64,
+    flags: libkernel::fs::OpenFlags,
+    meta: crate::drivers::display::dma_buf::NvidiaGemMeta,
+) -> libkernel::error::Result<alloc::sync::Arc<crate::fs::open_file::OpenFile>> {
+    crate::drivers::display::dma_buf::export_nvidia_gem(backing, size, flags, meta)
 }
 
 /// A local queue write is not an RM completion. Until authenticated firmware

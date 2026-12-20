@@ -1,126 +1,40 @@
-//! Host-only Ada boot preflight. No signature verification, WPR programming or firmware launch.
+//! Ada (`AD102`) firmware staging preflight, delegating ELF64/signature and
+//! `WPR2` slot validation to the `#![forbid(unsafe_code)]`
+//! `libkernel::pci::gsp_r620::boot_seq` module.
+//!
+//! No signature verification, WPR programming, or firmware launch occurs here.
 //! Run standalone with `rustc --edition 2024 --test src/drivers/gpu/nvidia/boot.rs`.
 
 #[cfg(target_os = "none")]
-use libkernel::pci::nvidia;
+use libkernel::pci::{gsp_r620::boot_seq, nvidia::Wpr2Bounds};
+
 #[cfg(not(target_os = "none"))]
 #[allow(dead_code)]
 #[path = "../../../../crates/libkernel-pci/src/nvidia.rs"]
 mod nvidia;
+
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code)]
+#[path = "../../../../crates/libkernel-pci/src/gsp_r620/boot_seq.rs"]
+mod boot_seq;
+
+#[cfg(not(target_os = "none"))]
 use nvidia::Wpr2Bounds;
 
-/// Borrow both payloads from the same immutable file snapshot. `image_addr` is
-/// a VRAM address, not a BAR1 offset or permission to write protected memory.
-#[derive(Debug)]
-pub struct AdaStage<'a> {
-    pub image: &'a [u8],
-    pub signature: &'a [u8],
-    pub image_addr: u64,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum StageError {
-    Elf,
-    Section,
-    Wpr,
-}
-
-use StageError::*;
-
-fn field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], StageError> {
-    data.get(offset..)
-        .and_then(|s| s.first_chunk())
-        .copied()
-        .ok_or(Elf)
-}
-
-fn extent(header: &[u8], file_len: usize) -> Result<core::ops::Range<usize>, StageError> {
-    let start = u64::from_le_bytes(field(header, 24)?);
-    let len = u64::from_le_bytes(field(header, 32)?);
-    let end = start.checked_add(len).ok_or(Section)?;
-    if start < 64 || len == 0 || end > file_len as u64 {
-        return Err(Section);
-    }
-    Ok(start as usize..end as usize)
-}
+pub use boot_seq::{AdaStage, StageError};
 
 /// `boot_addr` is the exclusive image ceiling after the caller reserves the
-/// bootloader. This checks only the image slot, not the heap or bootloader.
-/// Section names and 64 KiB placement follow Nouveau v6.13 gsp/{ad102,r535}.c.
+/// bootloader. Checks only the image slot, not the heap or bootloader.
+/// Section names and 64 KiB placement follow Nouveau v6.13 `gsp/{ad102,r535}.c`.
 pub fn plan_ada(file: &[u8], wpr: Wpr2Bounds, boot_addr: u64) -> Result<AdaStage<'_>, StageError> {
-    if !file.starts_with(b"\x7fELF\x02\x01\x01")
-        || u32::from_le_bytes(field(file, 20)?) != 1
-        || u16::from_le_bytes(field(file, 52)?) != 64
-        || u16::from_le_bytes(field(file, 58)?) != 64
-    {
-        return Err(Elf);
-    }
-    let offset = usize::try_from(u64::from_le_bytes(field(file, 40)?)).map_err(|_| Elf)?;
-    let count = usize::from(u16::from_le_bytes(field(file, 60)?));
-    let names_idx = usize::from(u16::from_le_bytes(field(file, 62)?));
-    if offset < 64 || count > 4096 || names_idx == 0 || names_idx >= count {
-        return Err(Elf);
-    }
-    let table = offset..offset.checked_add(count * 64).ok_or(Elf)?;
-    let (headers, remainder) = file.get(table.clone()).ok_or(Elf)?.as_chunks::<64>();
-    if !remainder.is_empty() {
-        return Err(Elf);
-    }
-    let names_hdr = &headers[names_idx];
-    if u32::from_le_bytes(field(names_hdr, 4)?) != 3 {
-        return Err(Elf);
-    }
-    let names = extent(names_hdr, file.len())?;
-    let strings = &file[names.clone()];
-    let mut image = None;
-    let mut signature = None;
-    for hdr in headers.iter().skip(1) {
-        let index = u32::from_le_bytes(field(hdr, 0)?) as usize;
-        let name = strings.get(index..).ok_or(Section)?;
-        let slot = if name.starts_with(b".fwimage\0") {
-            &mut image
-        } else if name.starts_with(b".fwsignature_ad10x\0") {
-            &mut signature
-        } else {
-            continue;
-        };
-        if slot.is_some() || u32::from_le_bytes(field(hdr, 4)?) != 1 {
-            return Err(Section);
-        }
-        *slot = Some(extent(hdr, file.len())?);
-    }
-    let image = image.ok_or(Section)?;
-    let signature = signature.ok_or(Section)?;
-    let ranges = [&table, &names, &image, &signature];
-    for (i, a) in ranges.iter().enumerate() {
-        if ranges[..i]
-            .iter()
-            .any(|b| a.start < b.end && b.start < a.end)
-        {
-            return Err(Section);
-        }
-    }
-    let image = &file[image];
-    let image_addr = boot_addr.checked_sub(image.len() as u64).ok_or(Wpr)? & !0xffff;
-    if wpr.start == 0
-        || wpr.start & 0x1ffff != 0
-        || wpr.end >= 1 << 40
-        || wpr.end & 0xfff != 0xfff
-        || boot_addr > wpr.end
-        || image_addr < wpr.start
-    {
-        return Err(Wpr);
-    }
-    Ok(AdaStage {
-        image,
-        signature: &file[signature],
-        image_addr,
-    })
+    boot_seq::plan_ada_stage(file, wpr, boot_addr)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use StageError::*;
+
     const WPR: Wpr2Bounds = Wpr2Bounds {
         start: 0x20000,
         end: 0x5ffff,
