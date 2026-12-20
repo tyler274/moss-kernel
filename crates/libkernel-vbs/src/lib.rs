@@ -20,12 +20,16 @@
 //!   runtime managing opaque generation-stamped key handles across secret classes (`M8.6c`).
 //! - [`lsa_guard`]: [`LsaDaemonGuard`] pure-safe policy guard for LSA-style protected auth/key
 //!   daemons enforcing signed loads, introspection denial, and monotonic `mseal(2)` (`M8.6c`).
+//! - [`dma_drtm`]: [`IommuDmaGuard`], [`SbatDriverBlocklist`], [`KernelCetGuard`], and
+//!   [`AmdSkinitDrtm`] covering `Sprout` + `AMD-Vi` DMA isolation, SBAT revocation, CET/shadow-stack
+//!   pinning, and `AMD SKINIT` TPM2 PCR 17–19 DRTM (`M8.6d`).
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod backend;
+pub mod dma_drtm;
 pub mod enclave;
 pub mod hvci;
 pub mod lsa_guard;
@@ -38,6 +42,14 @@ pub mod zfs_vault;
 mod kani_proofs;
 
 pub use backend::{TrapReason, VbsError, VsmArch, VsmBackend, VtlId};
+pub use dma_drtm::{
+    AmdSkinitDrtm, CetGuardError, DEFAULT_DMA_AUDIT_CAPACITY, DEFAULT_MAX_DMA_PROTECTED,
+    DEFAULT_MAX_REVOKED_BUILDS, DEFAULT_MAX_REVOKED_SERIALS, DEFAULT_MAX_SHADOW_STACKS,
+    DmaDeviceClass, DmaFaultEvent, DmaFaultReason, DmaGuardError, DrtmError, DrtmHash, DrtmPcr,
+    IommuDmaGuard, IommuLockState, KernelCetGuard, MSR_S_CET, ProtectedFrameKind,
+    REQUIRED_S_CET_BITS, S_CET_ENDBR_EN, S_CET_SH_STK_EN, S_CET_WR_SHSTK_EN, SbatDriverBlocklist,
+    SbatDriverMetadata, SbatRevocationReason, Sha256DrtmHash, SkinitPcrBank,
+};
 pub use enclave::{
     DEFAULT_MAX_ENCLAVE_PAYLOAD, DEFAULT_MAX_ENCLAVE_SLOTS, DEFAULT_MAX_ENCLAVES,
     ENCLAVE_HANDLE_WIRE_LEN, ENCLAVE_KEY_LEN, ENCLAVE_NONCE_LEN, ENCLAVE_REVOKED_WIRE_LEN,

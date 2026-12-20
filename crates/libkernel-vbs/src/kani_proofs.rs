@@ -3,6 +3,12 @@
 //! Zero `kani::assume` calls: every proof uses total domains or explicit early returns.
 
 use crate::backend::{TrapReason, VbsError, VsmArch, VtlId};
+use crate::dma_drtm::{
+    AmdSkinitDrtm, CetGuardError, DmaDeviceClass, DmaFaultReason, DmaGuardError, DrtmError,
+    DrtmHash, DrtmPcr, IommuDmaGuard, IommuLockState, KernelCetGuard, ProtectedFrameKind,
+    REQUIRED_S_CET_BITS, S_CET_ENDBR_EN, S_CET_SH_STK_EN, S_CET_WR_SHSTK_EN, SbatDriverBlocklist,
+    SbatDriverMetadata, SbatRevocationReason,
+};
 use crate::enclave::{
     ENCLAVE_HANDLE_WIRE_LEN, ENCLAVE_KEY_LEN, ENCLAVE_NONCE_LEN, ENCLAVE_TAG_LEN, EnclaveCrypto,
     EnclaveError, EnclaveId, EnclaveKeyHandle, EnclaveResponse, EnclaveRpc, KeyOpMask,
@@ -1416,4 +1422,296 @@ fn kani_lsa_guard_mseal_monotonic_and_denies_mutations() {
         assert_eq!(mp, Ok(()));
     }
     assert!(guard.invariants_hold());
+}
+
+// ---------------------------------------------------------------------------
+// M8.6d: DMA protection, SBAT blocklist, Kernel CET & AMD SKINIT DRTM proofs
+// ---------------------------------------------------------------------------
+
+/// Lightweight injective-byte `DrtmHash` strictly for bounded Kani state-machine proofs,
+/// avoiding bit-blasting 64 SHA-256 compression rounds per extend (NIST vectors are verified
+/// in unit tests).
+struct KaniDrtmHash;
+
+impl DrtmHash for KaniDrtmHash {
+    fn hash_bytes(input: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        if !input.is_empty() {
+            out[0] = input[0];
+        }
+        if input.len() > 1 {
+            out[1] = input[1];
+        }
+        if input.len() > 2 {
+            out[2] = input[2];
+        }
+        if input.len() > 3 {
+            out[3] = input[3];
+        }
+        out[31] = input.len() as u8;
+        out
+    }
+
+    fn extend(current: &[u8; 32], measurement: &[u8; 32]) -> [u8; 32] {
+        [
+            current[0] ^ measurement[0] ^ 0x5A,
+            current[1] ^ measurement[1] ^ 0xA5,
+            current[2] ^ measurement[2] ^ 0x3C,
+            current[3] ^ measurement[3] ^ 0xC3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            current[31] ^ measurement[31],
+        ]
+    }
+}
+
+fn any_dma_device() -> DmaDeviceClass {
+    match kani::any::<u8>() & 3 {
+        0 => DmaDeviceClass::Pcie,
+        1 => DmaDeviceClass::Thunderbolt,
+        2 => DmaDeviceClass::Usb4,
+        _ => DmaDeviceClass::ProprietaryGpu,
+    }
+}
+
+fn any_protected_kind() -> ProtectedFrameKind {
+    match kani::any::<u8>() & 3 {
+        0 => ProtectedFrameKind::L0Hypervisor,
+        1 => ProtectedFrameKind::Vtl1Private,
+        2 => ProtectedFrameKind::KernelText,
+        _ => ProtectedFrameKind::KernelShadowStack,
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_dma_guard_monotonic_lock_and_blocks_protected() {
+    let mut map = VsmMemoryMap::<2>::new();
+    let priv_hpa: u64 = 0x1000_0000;
+    let ram_hpa: u64 = 0x1000_1000;
+    assert!(map.register_frame(priv_hpa, PageOwner::Vtl1Private).is_ok());
+    assert!(map.register_frame(ram_hpa, PageOwner::Vtl0Ram).is_ok());
+
+    let mut guard = IommuDmaGuard::<2, 2>::new();
+    let kind = any_protected_kind();
+    let prot_hpa: u64 = 0x2000_0000;
+    assert!(guard.protect_range(prot_hpa, PAGE_SIZE, kind).is_ok());
+
+    // Cannot skip Sprout pre-boot lock.
+    assert_eq!(
+        guard.transition_to_amd_vi(),
+        Err(DmaGuardError::InvalidTransition)
+    );
+    assert!(guard.lock_sprout_preboot().is_ok());
+    assert_eq!(guard.lock_state(), IommuLockState::SproutPreBootLocked);
+    assert_eq!(guard.unlock(), Err(DmaGuardError::UnlockForbidden));
+
+    assert!(guard.transition_to_amd_vi().is_ok());
+    assert_eq!(guard.lock_state(), IommuLockState::RuntimeAmdViLocked);
+    assert_eq!(guard.unlock(), Err(DmaGuardError::UnlockForbidden));
+    assert_eq!(
+        guard.lock_sprout_preboot(),
+        Err(DmaGuardError::UnlockForbidden)
+    );
+
+    let dev = any_dma_device();
+    let is_write: bool = kani::any();
+    let target_sel = kani::any::<u8>() & 3;
+    let target_hpa = match target_sel {
+        0 => prot_hpa,
+        1 => priv_hpa,
+        _ => ram_hpa,
+    };
+
+    let res = guard.check_dma(0x0100, dev, target_hpa, 64, is_write, &map);
+    if target_sel == 0 {
+        let ev = res.unwrap_err();
+        assert_eq!(ev.device_class, dev);
+        assert_eq!(ev.reason, DmaFaultReason::ProtectedRegion(kind));
+        assert_eq!(guard.total_faults(), 1);
+        assert_eq!(guard.audit_len(), 1);
+    } else if target_sel == 1 {
+        let ev = res.unwrap_err();
+        assert_eq!(ev.reason, DmaFaultReason::VsmPrivateFrame);
+        assert_eq!(guard.total_faults(), 1);
+    } else {
+        assert!(res.is_ok());
+        assert_eq!(guard.total_faults(), 0);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(34)]
+fn kani_dma_sbat_blocklist_revokes_all_dimensions() {
+    let bad_hash = [0xDE; 32];
+    let bad_serial: u64 = 0x99;
+    let bad_build = [0xFE; 16];
+    let min_epoch: u32 = 5;
+
+    let mut sbat = SbatDriverBlocklist::<1, 1, 1>::new(min_epoch);
+    assert!(sbat.revoke_sha256(bad_hash).is_ok());
+    assert!(sbat.revoke_serial(bad_serial).is_ok());
+    assert!(sbat.revoke_build_id(bad_build).is_ok());
+    assert!(sbat.raise_min_epoch(4).is_err());
+
+    let hash_bad: bool = kani::any();
+    let serial: u64 = if kani::any() { bad_serial } else { 0x11 };
+    let epoch: u32 = kani::any::<u8>() as u32;
+    let build_bad: bool = kani::any();
+
+    let meta = SbatDriverMetadata {
+        sha256: if hash_bad { bad_hash } else { [0x11; 32] },
+        signer_serial: serial,
+        version_epoch: epoch,
+        build_id: if build_bad { bad_build } else { [0x22; 16] },
+    };
+
+    let res = sbat.check_driver(&meta);
+    if hash_bad {
+        assert_eq!(res, Err(SbatRevocationReason::Sha256Blocklisted));
+    } else if serial == bad_serial {
+        assert_eq!(res, Err(SbatRevocationReason::SignerSerialRevoked));
+    } else if epoch < min_epoch {
+        assert_eq!(
+            res,
+            Err(SbatRevocationReason::EpochTooOld {
+                driver_epoch: epoch,
+                min_epoch,
+            })
+        );
+    } else if build_bad {
+        assert_eq!(res, Err(SbatRevocationReason::BuildIdRevoked));
+    } else {
+        assert_eq!(res, Ok(()));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_dma_kernel_cet_pin_and_shadow_stack_wp() {
+    let base_cr4: u64 = kani::any::<u64>() | CR4_CET;
+    let base_s_cet: u64 = (kani::any::<u64>() | REQUIRED_S_CET_BITS) & !S_CET_WR_SHSTK_EN;
+    let mut cet = KernelCetGuard::<1>::new();
+
+    let new_cr4: u64 = kani::any();
+    let new_s_cet: u64 = kani::any();
+    let vtl = any_vtl();
+
+    // Unlocked writes fail closed.
+    assert_eq!(cet.write_cr4(vtl, new_cr4), Err(TrapReason::PinnedCrWrite));
+    assert_eq!(
+        cet.write_s_cet(vtl, new_s_cet),
+        Err(TrapReason::PinnedMsrWrite)
+    );
+
+    assert!(cet.lock_from_l0(base_cr4, base_s_cet).is_ok());
+    assert!(cet.cet_bits_intact());
+    assert_eq!(
+        cet.lock_from_l0(base_cr4, base_s_cet),
+        Err(CetGuardError::AlreadyLocked)
+    );
+
+    let cr_res = cet.write_cr4(vtl, new_cr4);
+    if (new_cr4 & CR4_CET) != CR4_CET {
+        assert_eq!(cr_res, Err(TrapReason::PinnedCrWrite));
+        assert_eq!(cet.cr4(), base_cr4);
+    } else {
+        assert_eq!(cr_res, Ok(new_cr4));
+        assert_eq!(cet.cr4(), new_cr4);
+    }
+
+    let msr_res = cet.write_s_cet(vtl, new_s_cet);
+    if new_s_cet != base_s_cet {
+        assert_eq!(msr_res, Err(TrapReason::PinnedMsrWrite));
+    } else {
+        assert_eq!(msr_res, Ok(base_s_cet));
+    }
+    assert_eq!(cet.s_cet(), base_s_cet);
+
+    let ss_gpa: u64 = 0x5000_0000;
+    let ss_hpa: u64 = 0x6000_0000;
+    assert!(
+        cet.register_shadow_stack(VtlId::Vtl1, ss_gpa, ss_hpa, PAGE_SIZE)
+            .is_ok()
+    );
+    let access = any_access_kind();
+    let acc_res = cet.check_shadow_stack_access(vtl, ss_gpa + 8, 8, access);
+    if access == AccessKind::Execute || (access == AccessKind::Write && vtl == VtlId::Vtl0) {
+        assert_eq!(acc_res, Err(TrapReason::Npf));
+    } else {
+        assert_eq!(acc_res, Ok(()));
+    }
+    let _ = S_CET_SH_STK_EN | S_CET_ENDBR_EN;
+}
+
+#[kani::proof]
+fn kani_dma_skinit_drtm_deterministic_and_sensitive() {
+    let mut a = AmdSkinitDrtm::<KaniDrtmHash>::new();
+    let mut b = AmdSkinitDrtm::<KaniDrtmHash>::new();
+    assert!(matches!(a.bank(), Err(DrtmError::NotLaunched)));
+
+    let l0: [u8; 4] = kani::any();
+    let vtl1: [u8; 4] = kani::any();
+    let bank_a = a.skinit_launch(&l0, &vtl1);
+    let bank_b = b.skinit_launch(&l0, &vtl1);
+    assert_eq!(bank_a.pcr17[0], bank_b.pcr17[0]);
+    assert_eq!(bank_a.pcr17[1], bank_b.pcr17[1]);
+    assert_eq!(bank_a.pcr17[2], bank_b.pcr17[2]);
+    assert_eq!(bank_a.pcr17[3], bank_b.pcr17[3]);
+    assert_eq!(bank_a.pcr17[31], bank_b.pcr17[31]);
+    assert_eq!(bank_a.pcr18[0], bank_b.pcr18[0]);
+    assert_eq!(bank_a.pcr18[1], bank_b.pcr18[1]);
+    assert_eq!(bank_a.pcr18[2], bank_b.pcr18[2]);
+    assert_eq!(bank_a.pcr18[3], bank_b.pcr18[3]);
+    assert_eq!(bank_a.pcr18[31], bank_b.pcr18[31]);
+    assert_eq!(bank_a.pcr19[0], 0);
+    assert_eq!(a.extension_count(DrtmPcr::Pcr17), 1);
+    assert_eq!(a.extension_count(DrtmPcr::Pcr18), 1);
+    assert_eq!(a.extension_count(DrtmPcr::Pcr19), 0);
+
+    // Flipping any byte in L0 changes PCR 17 and leaves PCR 18 untouched.
+    let mut l0_mod = l0;
+    let flip_idx = (kani::any::<u8>() & 3) as usize;
+    let mask = kani::any::<u8>() | 1;
+    l0_mod[flip_idx] ^= mask;
+    let bank_mod = b.skinit_launch(&l0_mod, &vtl1);
+    assert_ne!(bank_mod.pcr17[flip_idx], bank_a.pcr17[flip_idx]);
+    assert_eq!(bank_mod.pcr18[0], bank_a.pcr18[0]);
+    assert_eq!(bank_mod.pcr18[1], bank_a.pcr18[1]);
+    assert_eq!(bank_mod.pcr18[2], bank_a.pcr18[2]);
+    assert_eq!(bank_mod.pcr18[3], bank_a.pcr18[3]);
+    assert_eq!(bank_mod.pcr18[31], bank_a.pcr18[31]);
+
+    // Extend on PCR 19 increments counter monotonically without altering PCR 17/18.
+    let ext = [kani::any::<u8>(); 32];
+    assert!(a.extend_pcr(DrtmPcr::Pcr19, &ext).is_ok());
+    assert_eq!(a.extension_count(DrtmPcr::Pcr19), 1);
+    assert_eq!(a.pcr_value(DrtmPcr::Pcr17).unwrap()[0], bank_a.pcr17[0]);
+    assert_eq!(a.pcr_value(DrtmPcr::Pcr18).unwrap()[0], bank_a.pcr18[0]);
+    assert_eq!(b.launch_epoch(), 2);
 }
