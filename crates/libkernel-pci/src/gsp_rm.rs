@@ -22,8 +22,9 @@ use core::mem::{offset_of, size_of};
 
 use crate::gsp_msgq::{
     self, BootHandshake, BootPhase, GSP_MSG_ELEMENT_HDR_SIZE, HandshakeAction, HandshakeFailure,
-    InboundRpc, MsgqCursor, NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
+    InboundRpc, MsgqCursor, MsgqError, MsgqPair, NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
     NV_VGPU_MSG_FUNCTION_SET_REGISTRY, QueueView, RPC_HEADER_SIZE, RpcError, RpcExpect,
+    SEQ_SAVE_SLOTS, SeqOp, Sequencer,
 };
 
 /// `NV_VGPU_MSG_FUNCTION_FREE`.
@@ -833,6 +834,73 @@ pub trait RmTransport {
     fn call(&mut self, function: u32, payload: &[u8], wait_reply: bool) -> Result<&[u8], RpcError>;
 }
 
+/// Hardware (or fake-MMIO) backend for [`execute_sequencer`].
+pub trait SeqBackend {
+    /// Writes `val` to register offset `addr`.
+    fn reg_write(&mut self, addr: u32, val: u32) -> Result<(), RpcError>;
+    /// Reads register offset `addr`.
+    fn reg_read(&mut self, addr: u32) -> Result<u32, RpcError>;
+    /// Delays for `us` microseconds (caller bounds extreme durations).
+    fn delay_us(&mut self, us: u32) -> Result<(), RpcError>;
+    /// Polls register `addr` until `(reg & mask) == (val & mask)` or
+    /// `timeout_us` expires (`0` selects the backend default timeout).
+    fn reg_poll(&mut self, addr: u32, mask: u32, val: u32, timeout_us: u32)
+    -> Result<(), RpcError>;
+    /// Executes `CORE_RESET`.
+    fn core_reset(&mut self) -> Result<(), RpcError>;
+    /// Executes `CORE_START`.
+    fn core_start(&mut self) -> Result<(), RpcError>;
+    /// Executes `CORE_WAIT_FOR_HALT`.
+    fn core_wait_for_halt(&mut self) -> Result<(), RpcError>;
+    /// Executes `CORE_RESUME`.
+    fn core_resume(&mut self) -> Result<(), RpcError>;
+}
+
+/// Validates and executes a `GSP_RUN_CPU_SEQUENCER` payload through `backend`.
+///
+/// The save area is seeded from the 8 `regSaveArea` words in the payload prefix
+/// and updated by `REG_STORE`. Returns the number of opcodes executed.
+pub fn execute_sequencer<B: SeqBackend>(
+    payload: &[u8],
+    backend: &mut B,
+) -> Result<usize, RpcError> {
+    let seq = Sequencer::parse(payload).map_err(RpcError::Queue)?;
+    let mut save_area = [0u32; SEQ_SAVE_SLOTS as usize];
+    for (i, slot) in save_area.iter_mut().enumerate() {
+        *slot = get32(payload, 8 + i * 4);
+    }
+    let mut executed = 0usize;
+    for item in seq.ops() {
+        let op = item.map_err(RpcError::Queue)?;
+        match op {
+            SeqOp::RegWrite { addr, val } => backend.reg_write(addr, val)?,
+            SeqOp::RegModify { addr, mask, val } => {
+                let old = backend.reg_read(addr)?;
+                backend.reg_write(addr, (old & !mask) | (val & mask))?;
+            }
+            SeqOp::RegPoll {
+                addr,
+                mask,
+                val,
+                timeout_us,
+            } => backend.reg_poll(addr, mask, val, timeout_us)?,
+            SeqOp::DelayUs(us) => backend.delay_us(us)?,
+            SeqOp::RegStore { addr, index } => {
+                let slot = save_area
+                    .get_mut(index as usize)
+                    .ok_or(RpcError::Queue(MsgqError::SeqSaveSlot(index)))?;
+                *slot = backend.reg_read(addr)?;
+            }
+            SeqOp::CoreReset => backend.core_reset()?,
+            SeqOp::CoreStart => backend.core_start()?,
+            SeqOp::CoreWaitForHalt => backend.core_wait_for_halt()?,
+            SeqOp::CoreResume => backend.core_resume()?,
+        }
+        executed += 1;
+    }
+    Ok(executed)
+}
+
 /// [`RmTransport`] over the two shared `msgq` backing stores.
 ///
 /// `wait` runs whenever the status queue is empty before a reply arrived;
@@ -874,9 +942,17 @@ where
                 return Err(hs.timed_out());
             }
             // Until GSP lays out the status queue its header does not parse;
-            // that is the same as an empty queue.
+            // that is the same as an empty queue. Once it parses, it must
+            // advertise `MSGQ_FLAGS_SWAP_RX`.
             let ready = match QueueView::attach(&mut *self.stat) {
-                Ok(statq) => statq.write_ptr().ok().map(|wp| (statq, wp)),
+                Ok(statq) => {
+                    if !statq.hdr().has_swap_rx() {
+                        return Err(
+                            hs.fail_with(HandshakeFailure::Malformed(MsgqError::BadQueueHeader))
+                        );
+                    }
+                    statq.write_ptr().ok().map(|wp| (statq, wp))
+                }
                 Err(_) => None,
             };
             let Some((statq, wp)) = ready else {
@@ -899,14 +975,22 @@ where
             let action = hs.on_message(msg)?;
             if let Ok(m) = msg
                 && matches!(action, HandshakeAction::RunSequencer | HandshakeAction::Log)
-                && (self.on_event)(m).is_err()
+                && let Err(err) = (self.on_event)(m)
             {
-                return Err(hs.timed_out());
+                let failure = match err {
+                    RpcError::Queue(e) => HandshakeFailure::Malformed(e),
+                    RpcError::Status { function, status } => {
+                        HandshakeFailure::RpcStatus { function, status }
+                    }
+                    RpcError::Timeout { .. } => HandshakeFailure::Timeout,
+                    RpcError::Phase(_) => HandshakeFailure::UnexpectedEvent(m.function),
+                };
+                return Err(hs.fail_with(failure));
             }
-            let acked = QueueView::attach(&mut *self.cmd)
-                .and_then(|mut cmdq| cmdq.set_rx_read_ptr(self.rx.read_ptr()));
+            let acked = MsgqPair::attach(&mut *self.cmd, &mut *self.stat)
+                .and_then(|mut pair| pair.ack_stat(&self.rx));
             if let Err(e) = acked {
-                return Err(hs.on_message(Err(e)).unwrap_err());
+                return Err(hs.fail_with(HandshakeFailure::Malformed(e)));
             }
             if action == HandshakeAction::Done {
                 return Ok(());
@@ -923,10 +1007,18 @@ where
     fn call(&mut self, function: u32, payload: &[u8], wait_reply: bool) -> Result<&[u8], RpcError> {
         let seq = {
             let mut cmdq = QueueView::attach(&mut *self.cmd).map_err(RpcError::Queue)?;
+            if !cmdq.hdr().has_swap_rx() {
+                return Err(RpcError::Queue(MsgqError::BadQueueHeader));
+            }
             // Before boot GSP has not laid out the status queue, so there is
             // no consumer pointer to observe yet.
             let statq = match QueueView::attach(&mut *self.stat) {
-                Ok(q) => Some(q),
+                Ok(q) => {
+                    if !q.hdr().has_swap_rx() {
+                        return Err(RpcError::Queue(MsgqError::BadQueueHeader));
+                    }
+                    Some(q)
+                }
                 Err(_) if !wait_reply => None,
                 Err(e) => return Err(RpcError::Queue(e)),
             };
@@ -948,6 +1040,10 @@ where
             let outcome = {
                 let statq = QueueView::attach(&mut *self.stat).map_err(RpcError::Queue)?;
                 let mut cmdq = QueueView::attach(&mut *self.cmd).map_err(RpcError::Queue)?;
+                if !cmdq.hdr().has_swap_rx() || !statq.hdr().has_swap_rx() {
+                    return Err(RpcError::Queue(MsgqError::BadQueueHeader));
+                }
+                let stat_count = statq.hdr().msg_count;
                 gsp_msgq::await_reply(
                     &statq,
                     &mut self.rx,
@@ -957,7 +1053,12 @@ where
                         function,
                         max_messages: budget,
                     },
-                    |read_ptr| cmdq.set_rx_read_ptr(read_ptr),
+                    |read_ptr| {
+                        if read_ptr >= stat_count {
+                            return Err(MsgqError::PointerOutOfRange);
+                        }
+                        cmdq.set_rx_read_ptr(read_ptr)
+                    },
                     &mut self.on_event,
                 )
                 .map(|r| r.payload.len())

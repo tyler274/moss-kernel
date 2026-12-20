@@ -1,6 +1,7 @@
 use crate::register_test;
 use std::ffi::CString;
 
+const DRM_IOCTL_VERSION: libc::Ioctl = 0xC040_6400u32 as libc::Ioctl;
 const DRM_IOCTL_GET_CAP: libc::Ioctl = 0xC010_640Cu32 as libc::Ioctl;
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::Ioctl = 0xC00C_642Du32 as libc::Ioctl;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: libc::Ioctl = 0xC00C_642Eu32 as libc::Ioctl;
@@ -12,6 +13,21 @@ const DRM_IOCTL_GEM_CLOSE: libc::Ioctl = 0x4008_6409u32 as libc::Ioctl;
 const DRM_CAP_PRIME: u64 = 5;
 const DRM_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
 const DRM_RDWR: u32 = libc::O_RDWR as u32;
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmVersion {
+    version_major: i32,
+    version_minor: i32,
+    version_patchlevel: i32,
+    _pad0: u32,
+    name_len: usize,
+    name: usize,
+    date_len: usize,
+    date: usize,
+    desc_len: usize,
+    desc: usize,
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -123,6 +139,21 @@ fn test_drm_prime_dma_buf_export_import() {
     }
     unsafe {
         let card = open_card();
+        let mut name_buf = [0u8; 32];
+        let mut date_buf = [0u8; 32];
+        let mut desc_buf = [0u8; 64];
+        let mut ver = DrmVersion {
+            name_len: name_buf.len(),
+            name: name_buf.as_mut_ptr() as usize,
+            date_len: date_buf.len(),
+            date: date_buf.as_mut_ptr() as usize,
+            desc_len: desc_buf.len(),
+            desc: desc_buf.as_mut_ptr() as usize,
+            ..Default::default()
+        };
+        assert_eq!(libc::ioctl(card, DRM_IOCTL_VERSION, &raw mut ver), 0);
+        assert!(ver.name_len > 0 && ver.desc_len > 0);
+
         let mut cap = DrmGetCap {
             capability: DRM_CAP_PRIME,
             value: 0,
@@ -168,6 +199,16 @@ fn test_drm_prime_dma_buf_export_import() {
             -1
         );
         assert_eq!(errno(), libc::ENOENT);
+        bad = DrmPrimeHandle {
+            handle: 0,
+            flags: DRM_CLOEXEC,
+            fd: -1,
+        };
+        assert_eq!(
+            libc::ioctl(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &raw mut bad),
+            -1
+        );
+        assert_eq!(errno(), libc::EINVAL);
 
         let dmabuf = export(card, dumb.handle, DRM_CLOEXEC | DRM_RDWR);
         assert_eq!(
@@ -214,10 +255,29 @@ fn test_drm_prime_dma_buf_export_import() {
         libc::munmap(ro_map.cast(), len);
         libc::close(ro);
 
-        // Importing into the exporting file returns the existing handle.
+        // Importing into the exporting file returns the existing handle,
+        // including across a second export of the same GEM object.
         assert_eq!(import(card, dmabuf), Ok(dumb.handle));
+        let dmabuf2 = export(card, dumb.handle, DRM_CLOEXEC | DRM_RDWR);
+        assert_ne!(dmabuf2, dmabuf);
+        assert_eq!(import(card, dmabuf2), Ok(dumb.handle));
+        assert_eq!(libc::close(dmabuf2), 0);
+
+        // Foreign / non-dmabuf fds and invalid fds are rejected.
         assert_eq!(import(card, card), Err(libc::EINVAL));
+        assert_eq!(import(card, -1), Err(libc::EBADF));
         assert_eq!(import(card, 9999), Err(libc::EBADF));
+        let devnull_path = CString::new("/dev/null").unwrap();
+        let devnull = libc::open(devnull_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        assert!(devnull >= 0);
+        assert_eq!(import(card, devnull), Err(libc::EINVAL));
+        assert_eq!(libc::close(devnull), 0);
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(libc::pipe(pipe_fds.as_mut_ptr()), 0);
+        assert_eq!(import(card, pipe_fds[0]), Err(libc::EINVAL));
+        assert_eq!(import(card, pipe_fds[1]), Err(libc::EINVAL));
+        assert_eq!(libc::close(pipe_fds[0]), 0);
+        assert_eq!(libc::close(pipe_fds[1]), 0);
 
         // The pages outlive the GEM handle and the exporting DRM file.
         libc::munmap(gem.cast(), len);
@@ -228,7 +288,9 @@ fn test_drm_prime_dma_buf_export_import() {
         libc::close(card);
         assert_eq!(*shared.add(7), 0x1234_5678);
 
-        // Another process imports the dma-buf through its own DRM file.
+        // Another process imports the dma-buf through its own DRM file, closes
+        // the exported fd, and confirms the imported handle stays alive until
+        // explicitly closed.
         let pid = libc::fork();
         assert!(pid >= 0);
         if pid == 0 {
@@ -239,11 +301,24 @@ fn test_drm_prime_dma_buf_export_import() {
             if import(card, dmabuf) != Ok(handle) {
                 libc::_exit(3);
             }
+            if libc::close(dmabuf) != 0 || import(card, dmabuf) != Err(libc::EBADF) {
+                libc::_exit(5);
+            }
             let view = map_handle(card, handle, len);
             if *view.add(7) != 0x1234_5678 || *view.add(8) != 0xD0D0_0008 {
                 libc::_exit(4);
             }
             *view.add(9) = 0xCAFE_F00D;
+            libc::munmap(view.cast(), len);
+            let mut close = DrmGemClose { handle, pad: 0 };
+            if libc::ioctl(card, DRM_IOCTL_GEM_CLOSE, &raw mut close) != 0 {
+                libc::_exit(6);
+            }
+            if libc::ioctl(card, DRM_IOCTL_GEM_CLOSE, &raw mut close) != -1
+                || errno() != libc::EINVAL
+            {
+                libc::_exit(7);
+            }
             libc::_exit(0);
         }
         let mut status = 0;
@@ -279,22 +354,54 @@ fn test_drm_prime_close_fd_before_handle() {
         let gem = map_handle(card, dumb.handle, len);
         *gem.add(3) = 0xA5A5_0003;
 
-        // Closing the dma-buf first leaves the GEM handle usable.
+        // Closing the dma-buf first leaves the GEM handle usable, and reusing
+        // the closed fd slot with a non-dmabuf file must still fail import.
         let dmabuf = export(card, dumb.handle, DRM_CLOEXEC | DRM_RDWR);
         assert_eq!(libc::close(dmabuf), 0);
         assert_eq!(import(card, dmabuf), Err(libc::EBADF));
+        let devnull_path = CString::new("/dev/null").unwrap();
+        let reused = libc::open(devnull_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        assert!(reused >= 0);
+        assert_eq!(import(card, reused), Err(libc::EINVAL));
+        assert_eq!(libc::close(reused), 0);
         assert_eq!(*gem.add(3), 0xA5A5_0003);
         let again = map_handle(card, dumb.handle, len);
         assert_eq!(*again.add(3), 0xA5A5_0003);
         libc::munmap(again.cast(), len);
 
-        // A closed handle cannot be exported or closed again.
+        // Two exported fds stay valid after GEM_CLOSE until both are closed.
+        let keep_a = export(card, dumb.handle, DRM_CLOEXEC | DRM_RDWR);
+        let keep_b = export(card, dumb.handle, DRM_CLOEXEC | DRM_RDWR);
+
+        // Handle 0 is rejected by GEM_CLOSE.
+        let mut zero_close = DrmGemClose { handle: 0, pad: 0 };
+        assert_eq!(
+            libc::ioctl(card, DRM_IOCTL_GEM_CLOSE, &raw mut zero_close),
+            -1
+        );
+        assert_eq!(errno(), libc::EINVAL);
+
+        // A closed handle cannot be mapped, exported, destroyed, or closed again.
         libc::munmap(gem.cast(), len);
         let mut close = DrmGemClose {
             handle: dumb.handle,
             pad: 0,
         };
         assert_eq!(libc::ioctl(card, DRM_IOCTL_GEM_CLOSE, &raw mut close), 0);
+        let mut map_closed = DrmModeMapDumb {
+            handle: dumb.handle,
+            ..Default::default()
+        };
+        assert_eq!(
+            libc::ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &raw mut map_closed),
+            -1
+        );
+        assert_eq!(errno(), libc::EINVAL);
+        assert_eq!(
+            libc::ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &raw const dumb.handle),
+            -1
+        );
+        assert_eq!(errno(), libc::EINVAL);
         let mut stale = DrmPrimeHandle {
             handle: dumb.handle,
             flags: DRM_CLOEXEC,
@@ -307,6 +414,17 @@ fn test_drm_prime_close_fd_before_handle() {
         assert_eq!(errno(), libc::ENOENT);
         assert_eq!(libc::ioctl(card, DRM_IOCTL_GEM_CLOSE, &raw mut close), -1);
         assert_eq!(errno(), libc::EINVAL);
+
+        // Both exported fds still map the original buffer after GEM_CLOSE.
+        let view_a = map(keep_a, len, libc::PROT_READ | libc::PROT_WRITE, 0);
+        assert_eq!(*view_a.add(3), 0xA5A5_0003);
+        *view_a.add(4) = 0x5A5A_0004;
+        libc::munmap(view_a.cast(), len);
+        assert_eq!(libc::close(keep_a), 0);
+        let view_b = map(keep_b, len, libc::PROT_READ, 0);
+        assert_eq!(*view_b.add(4), 0x5A5A_0004);
+        libc::munmap(view_b.cast(), len);
+        assert_eq!(libc::close(keep_b), 0);
 
         libc::close(card);
     }

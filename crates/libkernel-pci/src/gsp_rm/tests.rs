@@ -7,9 +7,10 @@ use std::{collections::BTreeMap, vec, vec::Vec};
 
 use super::*;
 use crate::gsp_msgq::{
-    GSP_MSG_ELEMENT_MAX, GSP_MSG_ENTRY_SIZE, NV_STATUS_OK, NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+    GSP_MSG_ELEMENT_MAX, GSP_MSG_ENTRY_SIZE, MSGQ_RX_HEADER_OFFSET, NV_STATUS_OK,
+    NV_VGPU_MSG_EVENT_GSP_INIT_DONE, NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE,
     NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER, NV_VGPU_MSG_EVENT_OS_ERROR_LOG,
-    NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT, recv_rpc, send_with_status,
+    NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT, SEQ_PREFIX_SIZE, recv_rpc, send_with_status,
 };
 
 const QSIZE: usize = 16 * GSP_MSG_ENTRY_SIZE;
@@ -602,4 +603,415 @@ fn steps_refuse_the_wrong_phase() {
         queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY),
         Err(LifecycleError::Phase(BootPhase::PreBootRpcsQueued))
     );
+}
+
+#[derive(Default)]
+struct FakeAd102Regs {
+    regs: BTreeMap<u32, u32>,
+    writes: Vec<(u32, u32)>,
+    delays: Vec<u32>,
+    core_ops: Vec<&'static str>,
+    fail_poll: bool,
+}
+
+impl SeqBackend for FakeAd102Regs {
+    fn reg_write(&mut self, addr: u32, val: u32) -> Result<(), RpcError> {
+        self.regs.insert(addr, val);
+        self.writes.push((addr, val));
+        Ok(())
+    }
+
+    fn reg_read(&mut self, addr: u32) -> Result<u32, RpcError> {
+        Ok(*self.regs.get(&addr).unwrap_or(&0))
+    }
+
+    fn delay_us(&mut self, us: u32) -> Result<(), RpcError> {
+        self.delays.push(us);
+        Ok(())
+    }
+
+    fn reg_poll(
+        &mut self,
+        addr: u32,
+        mask: u32,
+        val: u32,
+        timeout_us: u32,
+    ) -> Result<(), RpcError> {
+        if self.fail_poll {
+            return Err(RpcError::Timeout {
+                function: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+                polled: timeout_us,
+            });
+        }
+        let cur = self.reg_read(addr)?;
+        if (cur & mask) == (val & mask) {
+            Ok(())
+        } else {
+            Err(RpcError::Timeout {
+                function: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+                polled: timeout_us,
+            })
+        }
+    }
+
+    fn core_reset(&mut self) -> Result<(), RpcError> {
+        self.core_ops.push("reset");
+        Ok(())
+    }
+
+    fn core_start(&mut self) -> Result<(), RpcError> {
+        self.core_ops.push("start");
+        Ok(())
+    }
+
+    fn core_wait_for_halt(&mut self) -> Result<(), RpcError> {
+        self.core_ops.push("wait_halt");
+        Ok(())
+    }
+
+    fn core_resume(&mut self) -> Result<(), RpcError> {
+        self.core_ops.push("resume");
+        Ok(())
+    }
+}
+
+fn seq_payload(words: &[u32]) -> Vec<u8> {
+    let mut p = vec![0u8; SEQ_PREFIX_SIZE];
+    p[0..4].copy_from_slice(&(words.len() as u32).to_le_bytes());
+    p[4..8].copy_from_slice(&(words.len() as u32).to_le_bytes());
+    for w in words {
+        p.extend_from_slice(&w.to_le_bytes());
+    }
+    p
+}
+
+#[test]
+fn full_swapped_rx_ad102_handshake_with_sequencer_to_init_done() {
+    // Seed register 0x110004 = 0xAA00 so REG_MODIFY flips only masked bits.
+    let mut backend = FakeAd102Regs::default();
+    backend.regs.insert(0x110004, 0xAA00);
+    backend.regs.insert(0x110008, 0x0011);
+
+    let seq_words = [
+        0, 0x110000, 0x1234, // REG_WRITE
+        1, 0x110004, 0x00FF, 0xFF55, // REG_MODIFY (val outside mask must be masked off)
+        2, 0x110008, 0x00FF, 0x0011, 500, 0, // REG_POLL
+        3, 25, // DELAY_US
+        4, 0x110000, 2, // REG_STORE slot 2
+        5, // CORE_RESET
+        6, // CORE_START
+        7, // CORE_WAIT_FOR_HALT
+        8, // CORE_RESUME
+    ];
+    let mut fake = FakeGsp {
+        boot_events: vec![
+            Msg {
+                function: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+                status: NV_STATUS_OK,
+                payload: seq_payload(&seq_words),
+            },
+            event(NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT, NV_STATUS_OK),
+        ],
+        ..FakeGsp::default()
+    };
+
+    let mut cmd = vec![0u8; QSIZE];
+    let mut stat = vec![0u8; QSIZE];
+    let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+    let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+    let mut reply = vec![0; GSP_MSG_ELEMENT_MAX];
+    let mut hs = BootHandshake::new();
+    let mut seq_executed = 0usize;
+    let mut events = Vec::new();
+
+    let objs = {
+        let mut t = MsgqTransport {
+            cmd: &mut cmd,
+            stat: &mut stat,
+            tx,
+            rx: tx,
+            scratch: &mut scratch,
+            reply: &mut reply,
+            max_messages: 16,
+            wait: |c: &mut [u8], s: &mut [u8]| fake.step(c, s),
+            on_event: |m: InboundRpc<'_>| {
+                events.push(m.function);
+                if m.function == NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER {
+                    seq_executed = execute_sequencer(m.payload, &mut backend)?;
+                }
+                Ok(())
+            },
+        };
+        queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY).unwrap();
+        assert_eq!(hs.phase(), BootPhase::PreBootRpcsQueued);
+        hs.booter_started().unwrap();
+        assert_eq!(hs.phase(), BootPhase::WaitingInitDone);
+        t.wait_init_done(&mut hs).unwrap();
+        assert_eq!(hs.phase(), BootPhase::Running);
+        post_init(&mut t, &hs).unwrap()
+    };
+
+    assert_eq!(seq_executed, 9);
+    assert_eq!(backend.regs.get(&0x110000), Some(&0x1234));
+    assert_eq!(backend.regs.get(&0x110004), Some(&0xAA55));
+    assert_eq!(backend.delays, [25]);
+    assert_eq!(backend.core_ops, ["reset", "start", "wait_halt", "resume"]);
+    assert_eq!(objs.client, ROOT_CLIENT_HANDLE);
+    assert_eq!(objs.device, DEVICE_HANDLE);
+    assert_eq!(objs.subdevice, SUBDEVICE_HANDLE);
+    assert_eq!(
+        events,
+        [
+            NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+            NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT,
+        ]
+    );
+
+    // Verify swapped-RX read pointers in the raw backing stores:
+    // cmd[0x20..0x24] holds host's status readPtr; stat[0x20..0x24] holds GSP's cmd readPtr.
+    let rx_off = MSGQ_RX_HEADER_OFFSET as usize;
+    let host_stat_rx = rd32(&cmd, rx_off);
+    let gsp_cmd_rx = rd32(&stat, rx_off);
+    assert_eq!(
+        host_stat_rx, 9,
+        "2 pre-boot replies + 2 boot events + INIT_DONE + 4 post-init replies"
+    );
+    assert_eq!(
+        gsp_cmd_rx, 6,
+        "2 pre-boot RPCs + static info + 3 RM alloc commands"
+    );
+}
+
+#[test]
+fn wait_init_done_rejects_malformed_sequencer_payloads() {
+    let cases = [
+        (vec![0u8; SEQ_PREFIX_SIZE - 1], MsgqError::Truncated),
+        (seq_payload(&[99, 0]), MsgqError::SeqOpcode(99)),
+        (seq_payload(&[4, 0x110000, 8]), MsgqError::SeqSaveSlot(8)),
+    ];
+    for (payload, expected_err) in cases {
+        let mut fake = FakeGsp {
+            boot_events: vec![Msg {
+                function: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+                status: NV_STATUS_OK,
+                payload,
+            }],
+            ..FakeGsp::default()
+        };
+        let mut backend = FakeAd102Regs::default();
+        let mut cmd = vec![0u8; QSIZE];
+        let mut stat = vec![0u8; QSIZE];
+        let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        let mut reply = vec![0; GSP_MSG_ELEMENT_MAX];
+        let mut hs = BootHandshake::new();
+        let mut t = MsgqTransport {
+            cmd: &mut cmd,
+            stat: &mut stat,
+            tx,
+            rx: tx,
+            scratch: &mut scratch,
+            reply: &mut reply,
+            max_messages: 8,
+            wait: |c: &mut [u8], s: &mut [u8]| fake.step(c, s),
+            on_event: |m: InboundRpc<'_>| {
+                if m.function == NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER {
+                    execute_sequencer(m.payload, &mut backend).map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+        };
+        queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY).unwrap();
+        hs.booter_started().unwrap();
+        let expected = HandshakeFailure::Malformed(expected_err);
+        assert_eq!(t.wait_init_done(&mut hs), Err(expected));
+        assert_eq!(hs.phase(), BootPhase::Failed(expected));
+    }
+}
+
+#[test]
+fn wait_init_done_propagates_sequencer_poll_timeout_and_status() {
+    let mut backend = FakeAd102Regs {
+        fail_poll: true,
+        ..FakeAd102Regs::default()
+    };
+    let mut fake = FakeGsp {
+        boot_events: vec![Msg {
+            function: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+            status: NV_STATUS_OK,
+            payload: seq_payload(&[2, 0x110008, 1, 1, 50, 0]),
+        }],
+        ..FakeGsp::default()
+    };
+    let mut cmd = vec![0u8; QSIZE];
+    let mut stat = vec![0u8; QSIZE];
+    let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+    let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+    let mut reply = vec![0; GSP_MSG_ELEMENT_MAX];
+    let mut hs = BootHandshake::new();
+    let mut t = MsgqTransport {
+        cmd: &mut cmd,
+        stat: &mut stat,
+        tx,
+        rx: tx,
+        scratch: &mut scratch,
+        reply: &mut reply,
+        max_messages: 8,
+        wait: |c: &mut [u8], s: &mut [u8]| fake.step(c, s),
+        on_event: |m: InboundRpc<'_>| {
+            if m.function == NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER {
+                execute_sequencer(m.payload, &mut backend).map(|_| ())
+            } else {
+                Ok(())
+            }
+        },
+    };
+    queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY).unwrap();
+    hs.booter_started().unwrap();
+    assert_eq!(t.wait_init_done(&mut hs), Err(HandshakeFailure::Timeout));
+    assert_eq!(hs.phase(), BootPhase::Failed(HandshakeFailure::Timeout));
+
+    // Non-NV_OK on the sequencer event itself fails immediately.
+    let mut fake_err = FakeGsp {
+        boot_events: vec![Msg {
+            function: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+            status: NV_ERR_GENERIC,
+            payload: seq_payload(&[5]),
+        }],
+        ..FakeGsp::default()
+    };
+    let mut cmd = vec![0u8; QSIZE];
+    let mut stat = vec![0u8; QSIZE];
+    let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+    let mut hs = BootHandshake::new();
+    let mut t = MsgqTransport {
+        cmd: &mut cmd,
+        stat: &mut stat,
+        tx,
+        rx: tx,
+        scratch: &mut scratch,
+        reply: &mut reply,
+        max_messages: 8,
+        wait: |c: &mut [u8], s: &mut [u8]| fake_err.step(c, s),
+        on_event: |_: InboundRpc<'_>| Ok(()),
+    };
+    queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY).unwrap();
+    hs.booter_started().unwrap();
+    let expected = HandshakeFailure::RpcStatus {
+        function: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+        status: NV_ERR_GENERIC,
+    };
+    assert_eq!(t.wait_init_done(&mut hs), Err(expected));
+    assert_eq!(hs.phase(), BootPhase::Failed(expected));
+}
+
+#[test]
+fn wait_init_done_enforces_swap_rx_budget_and_lockdown() {
+    // Non-swapped status queue rejected in both wait_init_done and call.
+    let mut cmd = vec![0u8; QSIZE];
+    let mut stat = vec![0u8; QSIZE];
+    let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+    QueueView::init_tx(&mut stat).unwrap();
+    stat[20..24].copy_from_slice(&0u32.to_le_bytes());
+    let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+    let mut reply = vec![0; GSP_MSG_ELEMENT_MAX];
+    let mut hs = BootHandshake::new();
+    hs.pre_boot_rpcs_queued().unwrap();
+    hs.booter_started().unwrap();
+    let mut t = MsgqTransport {
+        cmd: &mut cmd,
+        stat: &mut stat,
+        tx,
+        rx: tx,
+        scratch: &mut scratch,
+        reply: &mut reply,
+        max_messages: 8,
+        wait: |_: &mut [u8], _: &mut [u8]| false,
+        on_event: |_: InboundRpc<'_>| Ok(()),
+    };
+    assert_eq!(
+        t.wait_init_done(&mut hs),
+        Err(HandshakeFailure::Malformed(MsgqError::BadQueueHeader))
+    );
+    assert_eq!(
+        t.call(NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO, &[], true),
+        Err(RpcError::Queue(MsgqError::BadQueueHeader))
+    );
+
+    // Message budget exhausted before GSP_INIT_DONE times out cleanly.
+    let mut fake = FakeGsp {
+        boot_events: vec![
+            event(NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT, NV_STATUS_OK),
+            event(NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT, NV_STATUS_OK),
+        ],
+        ..FakeGsp::default()
+    };
+    let mut cmd = vec![0u8; QSIZE];
+    let mut stat = vec![0u8; QSIZE];
+    let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+    let mut hs = BootHandshake::new();
+    let mut t = MsgqTransport {
+        cmd: &mut cmd,
+        stat: &mut stat,
+        tx,
+        rx: tx,
+        scratch: &mut scratch,
+        reply: &mut reply,
+        max_messages: 2,
+        wait: |c: &mut [u8], s: &mut [u8]| fake.step(c, s),
+        on_event: |_: InboundRpc<'_>| Ok(()),
+    };
+    queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY).unwrap();
+    hs.booter_started().unwrap();
+    assert_eq!(t.wait_init_done(&mut hs), Err(HandshakeFailure::Timeout));
+
+    // Poll deadline reached when status queue never arrives.
+    let mut cmd = vec![0u8; QSIZE];
+    let mut stat = vec![0u8; QSIZE];
+    let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+    let mut hs = BootHandshake::new();
+    let mut polls = 0u32;
+    let mut t = MsgqTransport {
+        cmd: &mut cmd,
+        stat: &mut stat,
+        tx,
+        rx: tx,
+        scratch: &mut scratch,
+        reply: &mut reply,
+        max_messages: 16,
+        wait: |_: &mut [u8], _: &mut [u8]| {
+            polls += 1;
+            polls < 3
+        },
+        on_event: |_: InboundRpc<'_>| Ok(()),
+    };
+    queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY).unwrap();
+    hs.booter_started().unwrap();
+    assert_eq!(t.wait_init_done(&mut hs), Err(HandshakeFailure::Timeout));
+    assert_eq!(polls, 3);
+
+    // Lockdown notice before INIT_DONE fails with HandshakeFailure::Lockdown.
+    let mut fake_lock = FakeGsp {
+        boot_events: vec![event(NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE, NV_STATUS_OK)],
+        ..FakeGsp::default()
+    };
+    let mut cmd = vec![0u8; QSIZE];
+    let mut stat = vec![0u8; QSIZE];
+    let tx = QueueView::init_tx(&mut cmd).unwrap().cursor().unwrap();
+    let mut hs = BootHandshake::new();
+    let mut t = MsgqTransport {
+        cmd: &mut cmd,
+        stat: &mut stat,
+        tx,
+        rx: tx,
+        scratch: &mut scratch,
+        reply: &mut reply,
+        max_messages: 8,
+        wait: |c: &mut [u8], s: &mut [u8]| fake_lock.step(c, s),
+        on_event: |_: InboundRpc<'_>| Ok(()),
+    };
+    queue_pre_boot_rpcs(&mut t, &mut hs, &sys(), &R535_REGISTRY).unwrap();
+    hs.booter_started().unwrap();
+    assert_eq!(t.wait_init_done(&mut hs), Err(HandshakeFailure::Lockdown));
 }

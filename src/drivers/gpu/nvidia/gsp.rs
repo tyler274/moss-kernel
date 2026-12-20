@@ -19,15 +19,21 @@ use libkernel::{
     error::{KernelError, Result},
     memory::PAGE_SIZE,
     pci::{
+        gsp_msgq::{
+            BootHandshake, GSP_MSG_ELEMENT_MAX, InboundRpc,
+            NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER as MSGQ_EVENT_RUN_CPU_SEQUENCER, QueueView,
+            RpcError,
+        },
         gsp_r620::{
             self, CallError, Channel, ELEMENT_MAX, GMCAPI_CMD_GSP_INIT, Host, Inbound,
             NVDM_TYPE_GMCAPI, Ring,
             lifecycle::{self, GspRmObjects, SystemInfo},
         },
+        gsp_rm::{self, MsgqTransport, R535_REGISTRY, SeqBackend, execute_sequencer},
         nvidia::LibosMemoryRegion,
     },
 };
-use log::{debug, warn};
+use log::{debug, info, warn};
 
 use super::regs::{GspQueueRegs, NvidiaMmio};
 use crate::drivers::{dma::DmaBuffer, timer::x86_64_apic};
@@ -44,6 +50,14 @@ const POLL_US: u64 = 100;
 const NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
 /// `NV_ERR_NOT_SUPPORTED`.
 const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
+/// `NV_ERR_GENERIC`.
+const NV_ERR_GENERIC: u32 = 0xffff;
+/// Default CPU sequencer `REG_POLL` timeout when the command specifies `0` (1 s).
+const DEFAULT_SEQ_POLL_US: u32 = 1_000_000;
+/// Upper bound on any single sequencer `REG_POLL` timeout (2 s).
+const MAX_SEQ_POLL_US: u32 = 2_000_000;
+/// Upper bound on any single sequencer `DELAY_US` wait (100 ms).
+const MAX_SEQ_DELAY_US: u32 = 100_000;
 
 /// `LibosMemoryRegionInitArgument` wire bytes.
 fn libos_region_bytes(r: &LibosMemoryRegion) -> [u8; LibosMemoryRegion::ABI_SIZE] {
@@ -231,11 +245,194 @@ impl GspRpcChannel {
         )
         .map_err(|_| KernelError::InvalidValue)?;
         let mut host = KernelHost { polls: 0 };
+        info!("nvidia: GSP-RM r620 bring-up starting (GSP_INIT)");
         lifecycle::post_init(&mut ch, &mut host, sys, &mut scratch)
-            .map(Some)
+            .map(|objs| {
+                info!(
+                    "nvidia: GSP-RM r620 bring-up complete: client=0x{:x} device=0x{:x} subdevice=0x{:x}",
+                    objs.client, objs.device, objs.subdevice
+                );
+                Some(objs)
+            })
             .map_err(|e| {
                 warn!("nvidia: GSP-RM lifecycle failed: {e:?}");
                 KernelError::InvalidValue
             })
+    }
+
+    /// Runs the bounded r535 swapped-RX GSP-RM boot handshake:
+    /// `GSP_SET_SYSTEM_INFO`, `SET_REGISTRY`, CPU sequencer opcode loop,
+    /// `GSP_INIT_DONE` (`NV_OK`), then `GET_GSP_STATIC_INFO` and RM object
+    /// allocations.
+    ///
+    /// No firmware launch is wired yet, so while `firmware_started` is false
+    /// this returns `Ok(None)` without touching registers or queues.
+    pub fn bring_up_r535(
+        &mut self,
+        mmio: &NvidiaMmio,
+        sys: &gsp_rm::SystemInfo,
+    ) -> Result<Option<gsp_rm::GspRmObjects>> {
+        if !self.firmware_started {
+            return Ok(None);
+        }
+        let tx = QueueView::init_tx(self.cmdq_buf.as_mut_slice())
+            .and_then(|q| q.cursor())
+            .map_err(|_| KernelError::InvalidValue)?;
+        fence(Ordering::SeqCst);
+        info!("nvidia: GSP-RM r535 phase 1/4: swapped-RX queues ready");
+
+        let mut scratch = vec![0u8; GSP_MSG_ELEMENT_MAX];
+        let mut reply = vec![0u8; GSP_MSG_ELEMENT_MAX];
+        let mut polls = 0u32;
+        let mut seq_backend = MmioSeqBackend { mmio };
+        let mut hs = BootHandshake::new();
+
+        let mut t = MsgqTransport {
+            cmd: self.cmdq_buf.as_mut_slice(),
+            stat: self.statq_buf.as_mut_slice(),
+            tx,
+            rx: tx,
+            scratch: &mut scratch,
+            reply: &mut reply,
+            max_messages: MAX_MESSAGES,
+            wait: |_cmd: &mut [u8], _stat: &mut [u8]| {
+                polls += 1;
+                x86_64_apic::delay_us(POLL_US);
+                fence(Ordering::SeqCst);
+                polls < MAX_POLLS
+            },
+            on_event: |m: InboundRpc<'_>| {
+                if m.function == MSGQ_EVENT_RUN_CPU_SEQUENCER {
+                    let count = execute_sequencer(m.payload, &mut seq_backend)?;
+                    debug!("nvidia: executed {count} GSP CPU sequencer ops");
+                } else {
+                    debug!(
+                        "nvidia: GSP r535 event 0x{:x} ({} bytes)",
+                        m.function,
+                        m.payload.len()
+                    );
+                }
+                Ok(())
+            },
+        };
+
+        gsp_rm::queue_pre_boot_rpcs(&mut t, &mut hs, sys, &R535_REGISTRY).map_err(|e| {
+            warn!("nvidia: GSP-RM r535 pre-boot RPC enqueue failed: {e:?}");
+            KernelError::InvalidValue
+        })?;
+        fence(Ordering::SeqCst);
+        info!(
+            "nvidia: GSP-RM r535 phase 2/4: pre-boot RPCs queued (SET_SYSTEM_INFO, SET_REGISTRY)"
+        );
+
+        hs.booter_started().map_err(|_| KernelError::InvalidValue)?;
+        t.wait_init_done(&mut hs).map_err(|e| {
+            warn!("nvidia: GSP-RM r535 handshake failed before GSP_INIT_DONE: {e:?}");
+            KernelError::InvalidValue
+        })?;
+        info!("nvidia: GSP-RM r535 phase 3/4: GSP_INIT_DONE received (NV_OK)");
+
+        let objs = gsp_rm::post_init(&mut t, &hs).map_err(|e| {
+            warn!("nvidia: GSP-RM r535 post-init failed: {e:?}");
+            KernelError::InvalidValue
+        })?;
+        info!(
+            "nvidia: GSP-RM r535 phase 4/4: RM objects ready (client=0x{:x} device=0x{:x} subdevice=0x{:x})",
+            objs.client, objs.device, objs.subdevice
+        );
+        Ok(Some(objs))
+    }
+}
+
+/// Bounded `BAR0` MMIO backend for [`execute_sequencer`].
+struct MmioSeqBackend<'a> {
+    mmio: &'a NvidiaMmio,
+}
+
+impl SeqBackend for MmioSeqBackend<'_> {
+    fn reg_write(&mut self, addr: u32, val: u32) -> core::result::Result<(), RpcError> {
+        self.mmio
+            .write32_bar0(addr as usize, val)
+            .map_err(|_| RpcError::Status {
+                function: MSGQ_EVENT_RUN_CPU_SEQUENCER,
+                status: NV_ERR_GENERIC,
+            })
+    }
+
+    fn reg_read(&mut self, addr: u32) -> core::result::Result<u32, RpcError> {
+        self.mmio
+            .read32_bar0(addr as usize)
+            .map_err(|_| RpcError::Status {
+                function: MSGQ_EVENT_RUN_CPU_SEQUENCER,
+                status: NV_ERR_GENERIC,
+            })
+    }
+
+    fn delay_us(&mut self, us: u32) -> core::result::Result<(), RpcError> {
+        x86_64_apic::delay_us(u64::from(us.min(MAX_SEQ_DELAY_US)));
+        Ok(())
+    }
+
+    fn reg_poll(
+        &mut self,
+        addr: u32,
+        mask: u32,
+        val: u32,
+        timeout_us: u32,
+    ) -> core::result::Result<(), RpcError> {
+        let budget_us = if timeout_us == 0 {
+            DEFAULT_SEQ_POLL_US
+        } else {
+            timeout_us.min(MAX_SEQ_POLL_US)
+        };
+        let mut elapsed = 0u64;
+        let mut polled = 0u32;
+        loop {
+            let cur = self.reg_read(addr)?;
+            polled += 1;
+            if (cur & mask) == (val & mask) {
+                return Ok(());
+            }
+            if elapsed >= u64::from(budget_us) {
+                return Err(RpcError::Timeout {
+                    function: MSGQ_EVENT_RUN_CPU_SEQUENCER,
+                    polled,
+                });
+            }
+            x86_64_apic::delay_us(POLL_US);
+            elapsed += POLL_US;
+        }
+    }
+
+    fn core_reset(&mut self) -> core::result::Result<(), RpcError> {
+        warn!("nvidia: GSP sequencer CORE_RESET not supported yet");
+        Err(RpcError::Status {
+            function: MSGQ_EVENT_RUN_CPU_SEQUENCER,
+            status: NV_ERR_NOT_SUPPORTED,
+        })
+    }
+
+    fn core_start(&mut self) -> core::result::Result<(), RpcError> {
+        warn!("nvidia: GSP sequencer CORE_START not supported yet");
+        Err(RpcError::Status {
+            function: MSGQ_EVENT_RUN_CPU_SEQUENCER,
+            status: NV_ERR_NOT_SUPPORTED,
+        })
+    }
+
+    fn core_wait_for_halt(&mut self) -> core::result::Result<(), RpcError> {
+        warn!("nvidia: GSP sequencer CORE_WAIT_FOR_HALT not supported yet");
+        Err(RpcError::Status {
+            function: MSGQ_EVENT_RUN_CPU_SEQUENCER,
+            status: NV_ERR_NOT_SUPPORTED,
+        })
+    }
+
+    fn core_resume(&mut self) -> core::result::Result<(), RpcError> {
+        warn!("nvidia: GSP sequencer CORE_RESUME not supported yet");
+        Err(RpcError::Status {
+            function: MSGQ_EVENT_RUN_CPU_SEQUENCER,
+            status: NV_ERR_NOT_SUPPORTED,
+        })
     }
 }

@@ -218,6 +218,11 @@ impl MsgqTxHeader {
         Ok(())
     }
 
+    /// Returns `true` when [`MSGQ_FLAGS_SWAP_RX`] is set in `flags`.
+    pub const fn has_swap_rx(&self) -> bool {
+        (self.flags & MSGQ_FLAGS_SWAP_RX) != 0
+    }
+
     /// Byte range of `slot` in the backing store.
     pub fn entry_range(&self, slot: u32) -> core::ops::Range<usize> {
         let start = self.entry_off as usize + slot as usize * GSP_MSG_ENTRY_SIZE;
@@ -585,6 +590,10 @@ impl BootHandshake {
         }
     }
 
+    pub(crate) fn fail_with(&mut self, why: HandshakeFailure) -> HandshakeFailure {
+        self.fail(why)
+    }
+
     /// Records that polling gave up without `GSP_INIT_DONE`.
     pub fn timed_out(&mut self) -> HandshakeFailure {
         self.fail(HandshakeFailure::Timeout)
@@ -923,6 +932,165 @@ impl<'a> QueueView<'a> {
             dst.copy_from_slice(self.entry(slot)?);
         }
         Ok(())
+    }
+}
+
+/// Paired command (`CPU -> GSP`) and status (`GSP -> CPU`) queues using
+/// [`MSGQ_FLAGS_SWAP_RX`].
+///
+/// The command queue's backing store holds the host's status-queue `readPtr`
+/// in its RX header, and the status queue's backing store holds GSP's
+/// command-queue `readPtr` in its RX header. All pointer helpers enforce that
+/// swap and range-check against the *owning* queue's `msg_count`.
+pub struct MsgqPair<'a> {
+    cmd: QueueView<'a>,
+    stat: QueueView<'a>,
+}
+
+impl<'a> MsgqPair<'a> {
+    /// Attaches to an already initialized command/status queue pair and
+    /// requires [`MSGQ_FLAGS_SWAP_RX`] on both headers.
+    pub fn attach(cmd_buf: &'a mut [u8], stat_buf: &'a mut [u8]) -> Result<Self, MsgqError> {
+        let cmd = QueueView::attach(cmd_buf)?;
+        let stat = QueueView::attach(stat_buf)?;
+        if !cmd.hdr().has_swap_rx() || !stat.hdr().has_swap_rx() {
+            return Err(MsgqError::BadQueueHeader);
+        }
+        Ok(Self { cmd, stat })
+    }
+
+    /// Command queue view (CPU-produced).
+    pub const fn cmd(&self) -> &QueueView<'a> {
+        &self.cmd
+    }
+
+    /// Status queue view (GSP-produced).
+    pub const fn stat(&self) -> &QueueView<'a> {
+        &self.stat
+    }
+
+    /// Fresh cursor sized for the command queue.
+    pub fn cmd_cursor(&self) -> Result<MsgqCursor, MsgqError> {
+        self.cmd.cursor()
+    }
+
+    /// Fresh cursor sized for the status queue.
+    pub fn stat_cursor(&self) -> Result<MsgqCursor, MsgqError> {
+        self.stat.cursor()
+    }
+
+    /// Reads GSP's command-queue `readPtr` from the status queue's RX header.
+    pub fn cmd_read_ptr(&self) -> Result<u32, MsgqError> {
+        let ptr = self.stat.rx_read_ptr()?;
+        if ptr < self.cmd.hdr().msg_count {
+            Ok(ptr)
+        } else {
+            Err(MsgqError::PointerOutOfRange)
+        }
+    }
+
+    /// Publishes GSP's command-queue `readPtr` into the status queue's RX
+    /// header after checking it against the command queue's `msg_count`.
+    pub fn set_cmd_read_ptr(&mut self, ptr: u32) -> Result<(), MsgqError> {
+        if ptr >= self.cmd.hdr().msg_count {
+            return Err(MsgqError::PointerOutOfRange);
+        }
+        self.stat.set_rx_read_ptr(ptr)
+    }
+
+    /// Reads the host's status-queue `readPtr` from the command queue's RX
+    /// header.
+    pub fn stat_read_ptr(&self) -> Result<u32, MsgqError> {
+        let ptr = self.cmd.rx_read_ptr()?;
+        if ptr < self.stat.hdr().msg_count {
+            Ok(ptr)
+        } else {
+            Err(MsgqError::PointerOutOfRange)
+        }
+    }
+
+    /// Publishes the host's status-queue `readPtr` into the command queue's RX
+    /// header after checking it against the status queue's `msg_count`.
+    pub fn set_stat_read_ptr(&mut self, ptr: u32) -> Result<(), MsgqError> {
+        if ptr >= self.stat.hdr().msg_count {
+            return Err(MsgqError::PointerOutOfRange);
+        }
+        self.cmd.set_rx_read_ptr(ptr)
+    }
+
+    /// Sends one command RPC while observing GSP's command-queue `readPtr`
+    /// from the status queue's RX header.
+    pub fn send_cmd(
+        &mut self,
+        cursor: &mut MsgqCursor,
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+    ) -> Result<u32, MsgqError> {
+        send_rpc(
+            &mut self.cmd,
+            cursor,
+            Some(&self.stat),
+            scratch,
+            function,
+            payload,
+        )
+    }
+
+    /// Receives the next command element produced on `cmd`.
+    pub fn recv_cmd<'s>(
+        &self,
+        cursor: &mut MsgqCursor,
+        scratch: &'s mut [u8],
+    ) -> Result<Option<InboundRpc<'s>>, MsgqError> {
+        let wp = self.cmd.write_ptr()?;
+        recv_rpc(&self.cmd, cursor, wp, scratch)
+    }
+
+    /// Acknowledges consumed command entries by publishing `cursor.read_ptr()`
+    /// into the status queue's RX header.
+    pub fn ack_cmd(&mut self, cursor: &MsgqCursor) -> Result<(), MsgqError> {
+        self.cmd.check_cursor(cursor)?;
+        self.set_cmd_read_ptr(cursor.read_ptr())
+    }
+
+    /// Receives the next status element produced on `stat`.
+    pub fn recv_stat<'s>(
+        &self,
+        cursor: &mut MsgqCursor,
+        scratch: &'s mut [u8],
+    ) -> Result<Option<InboundRpc<'s>>, MsgqError> {
+        let wp = self.stat.write_ptr()?;
+        recv_rpc(&self.stat, cursor, wp, scratch)
+    }
+
+    /// Acknowledges consumed status entries by publishing `cursor.read_ptr()`
+    /// into the command queue's RX header.
+    pub fn ack_stat(&mut self, cursor: &MsgqCursor) -> Result<(), MsgqError> {
+        self.stat.check_cursor(cursor)?;
+        self.set_stat_read_ptr(cursor.read_ptr())
+    }
+
+    /// Enqueues a GSP-side status element while observing the host's
+    /// status-queue `readPtr` from the command queue's RX header.
+    #[cfg(test)]
+    pub(crate) fn send_stat_with_status(
+        &mut self,
+        cursor: &mut MsgqCursor,
+        scratch: &mut [u8],
+        function: u32,
+        status: u32,
+        payload: &[u8],
+    ) -> Result<u32, MsgqError> {
+        send_with_status(
+            &mut self.stat,
+            cursor,
+            Some(&self.cmd),
+            scratch,
+            function,
+            status,
+            payload,
+        )
     }
 }
 
@@ -1648,6 +1816,149 @@ mod tests {
         let mut stale = cpu_tx;
         stale.observe_read_ptr(cmdq.rx_read_ptr().unwrap()).unwrap();
         assert_ne!(stale.read_ptr(), gsp_rx.read_ptr());
+    }
+
+    #[test]
+    fn msgq_pair_swapped_rx_raw_offsets_and_both_directions() {
+        let mut cmd_store = queue();
+        let mut stat_store = queue();
+        QueueView::init_tx(&mut cmd_store).unwrap();
+        QueueView::init_tx(&mut stat_store).unwrap();
+        let rx_off = MSGQ_RX_HEADER_OFFSET as usize;
+
+        let mut pair = MsgqPair::attach(&mut cmd_store, &mut stat_store).unwrap();
+        let mut cpu_tx = pair.cmd_cursor().unwrap();
+        let mut gsp_rx = pair.cmd_cursor().unwrap();
+        let mut gsp_tx = pair.stat_cursor().unwrap();
+        let mut cpu_rx = pair.stat_cursor().unwrap();
+        let mut scratch = vec![0; GSP_MSG_ELEMENT_MAX];
+        let mut out = vec![0; GSP_MSG_ELEMENT_MAX];
+
+        // Fill command queue completely so wrapping depends on GSP advancing
+        // cmd's readPtr inside stat_store's RX header.
+        for i in 0..cpu_tx.free() {
+            pair.send_cmd(
+                &mut cpu_tx,
+                &mut scratch,
+                NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
+                &i.to_le_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            pair.send_cmd(&mut cpu_tx, &mut scratch, 73, b"full"),
+            Err(MsgqError::QueueFull)
+        );
+        for _ in 0..3 {
+            assert!(pair.recv_cmd(&mut gsp_rx, &mut out).unwrap().is_some());
+        }
+        pair.ack_cmd(&gsp_rx).unwrap();
+        assert_eq!(pair.cmd_read_ptr(), Ok(3));
+        assert_eq!(pair.stat_read_ptr(), Ok(0));
+
+        // Fill status queue completely so wrapping depends on host advancing
+        // stat's readPtr inside cmd_store's RX header.
+        for i in 0..gsp_tx.free() {
+            pair.send_stat_with_status(
+                &mut gsp_tx,
+                &mut scratch,
+                NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT,
+                NV_STATUS_OK,
+                &i.to_le_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            pair.send_stat_with_status(
+                &mut gsp_tx,
+                &mut scratch,
+                NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+                NV_STATUS_OK,
+                &[],
+            ),
+            Err(MsgqError::QueueFull)
+        );
+        for _ in 0..2 {
+            assert!(pair.recv_stat(&mut cpu_rx, &mut out).unwrap().is_some());
+        }
+        pair.ack_stat(&cpu_rx).unwrap();
+        assert_eq!(pair.stat_read_ptr(), Ok(2));
+        assert_eq!(pair.cmd_read_ptr(), Ok(3));
+
+        // Both producers can now wrap and enqueue again.
+        pair.send_cmd(&mut cpu_tx, &mut scratch, 73, b"wrap")
+            .unwrap();
+        pair.send_stat_with_status(
+            &mut gsp_tx,
+            &mut scratch,
+            NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+            NV_STATUS_OK,
+            &[],
+        )
+        .unwrap();
+
+        // Verify the exact raw backing-store RX header bytes:
+        // cmd_store[0x20..0x24] holds status RX readPtr (2),
+        // stat_store[0x20..0x24] holds command RX readPtr (3).
+        assert_eq!(
+            u32::from_le_bytes(cmd_store[rx_off..rx_off + 4].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(stat_store[rx_off..rx_off + 4].try_into().unwrap()),
+            3
+        );
+    }
+
+    #[test]
+    fn msgq_pair_rejects_missing_swap_rx_flag() {
+        let mut cmd_store = queue();
+        let mut stat_store = queue();
+        QueueView::init_tx(&mut cmd_store).unwrap();
+        QueueView::init_tx(&mut stat_store).unwrap();
+
+        // Clear MSGQ_FLAGS_SWAP_RX in status header (offset 20).
+        stat_store[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            MsgqPair::attach(&mut cmd_store, &mut stat_store).err(),
+            Some(MsgqError::BadQueueHeader)
+        );
+
+        // Restore stat, clear in cmd.
+        stat_store[20..24].copy_from_slice(&MSGQ_FLAGS_SWAP_RX.to_le_bytes());
+        cmd_store[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            MsgqPair::attach(&mut cmd_store, &mut stat_store).err(),
+            Some(MsgqError::BadQueueHeader)
+        );
+    }
+
+    #[test]
+    fn msgq_pair_asymmetric_ring_sizes_bound_check_owning_queue() {
+        // cmd has 3 entries (0..3), stat has 7 entries (0..7).
+        let mut cmd_store = vec![0u8; 4 * GSP_MSG_ENTRY_SIZE];
+        let mut stat_store = vec![0u8; 8 * GSP_MSG_ENTRY_SIZE];
+        QueueView::init_tx(&mut cmd_store).unwrap();
+        QueueView::init_tx(&mut stat_store).unwrap();
+        let mut pair = MsgqPair::attach(&mut cmd_store, &mut stat_store).unwrap();
+
+        assert_eq!(pair.set_cmd_read_ptr(2), Ok(()));
+        assert_eq!(pair.set_cmd_read_ptr(3), Err(MsgqError::PointerOutOfRange));
+        assert_eq!(pair.set_stat_read_ptr(6), Ok(()));
+        assert_eq!(pair.set_stat_read_ptr(7), Err(MsgqError::PointerOutOfRange));
+        assert_eq!(pair.cmd_read_ptr(), Ok(2));
+        assert_eq!(pair.stat_read_ptr(), Ok(6));
+
+        // Mismatched cursor rejected by ack helpers without mutating RX headers.
+        let wrong_for_cmd = pair.stat_cursor().unwrap();
+        let wrong_for_stat = pair.cmd_cursor().unwrap();
+        assert_eq!(pair.ack_cmd(&wrong_for_cmd), Err(MsgqError::CursorMismatch));
+        assert_eq!(
+            pair.ack_stat(&wrong_for_stat),
+            Err(MsgqError::CursorMismatch)
+        );
+        assert_eq!(pair.cmd_read_ptr(), Ok(2));
+        assert_eq!(pair.stat_read_ptr(), Ok(6));
     }
 
     #[test]
