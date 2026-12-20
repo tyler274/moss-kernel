@@ -159,17 +159,22 @@ pub async fn sys_mount(
             }
         }
         // Sources and `ro` are set from the arguments and flags, never from data.
-        if data.starts_with("raidz:") || data.split(',').next() == Some("ro") {
+        if data
+            .split(',')
+            .any(|opt| opt.starts_with("raidz:") || opt == "ro")
+        {
             return Err(KernelError::OpNotSupported);
         }
-        // `MS_RDONLY` reaches a leaf mount as a leading `ro`; the driver accepts
-        // `ro` only in that position. RAIDZ sources keep their own policy.
-        zfs_options = match (source, data.is_empty()) {
-            (Some(source), true) => alloc::string::String::from(source),
-            (Some(source), false) => alloc::format!("{source},{data}"),
-            (None, true) if flags.contains(MountFlags::MS_RDONLY) => "ro".into(),
-            (None, false) if flags.contains(MountFlags::MS_RDONLY) => alloc::format!("ro,{data}"),
-            (None, _) => alloc::string::String::from(data),
+        // Forward `MS_RDONLY` as `ro` for both leaf and RAIDZ mounts.
+        let read_only = flags.contains(MountFlags::MS_RDONLY);
+        zfs_options = match (source, read_only, data.is_empty()) {
+            (Some(source), true, true) => alloc::format!("{source},ro"),
+            (Some(source), true, false) => alloc::format!("{source},ro,{data}"),
+            (Some(source), false, true) => alloc::string::String::from(source),
+            (Some(source), false, false) => alloc::format!("{source},{data}"),
+            (None, true, true) => "ro".into(),
+            (None, true, false) => alloc::format!("ro,{data}"),
+            (None, false, _) => alloc::string::String::from(data),
         };
         (!zfs_options.is_empty()).then_some(zfs_options.as_str())
     } else if data.is_null() {

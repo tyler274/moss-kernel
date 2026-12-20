@@ -1241,9 +1241,10 @@ impl Driver for ZfsDriver {
 
 #[async_trait]
 impl FilesystemDriver for ZfsDriver {
-    /// `options` is a comma-separated list: an optional leading `raidz:` source
-    /// or `ro`, then `dataset=<pool/fs>`. Anything else is rejected rather than
-    /// ignored.
+    /// `options` is a comma-separated list accepting an optional `raidz:` source,
+    /// an optional `ro` flag (in either order with `raidz:`), and an optional
+    /// `dataset=<pool/fs>`. Duplicate, empty, and unknown options are rejected
+    /// rather than ignored.
     async fn construct_with_options(
         &self,
         fs_id: u64,
@@ -1261,7 +1262,7 @@ impl FilesystemDriver for ZfsDriver {
                 opts.read_only,
             )?);
         };
-        Self::construct_raidz(fs_id, source, opts.dataset)
+        Self::construct_raidz(fs_id, source, opts.dataset, opts.read_only)
     }
 
     async fn construct(
@@ -1279,27 +1280,32 @@ impl FilesystemDriver for ZfsDriver {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct ZfsMountOptions<'a> {
     source: Option<&'a str>,
     dataset: Option<&'a str>,
     read_only: bool,
 }
 
-/// Parses ZFS mount options. `sys_mount` puts `raidz:` sources and `ro` (from
-/// `MS_RDONLY`) first, so both are accepted only there.
+/// Parses comma-separated ZFS mount options.
+///
+/// Accepts at most one `raidz:...` source, at most one `ro` flag (in either
+/// order, e.g. `raidz:...,ro,...` or `ro,raidz:...,...`), and at most one
+/// non-empty `dataset=<pool/fs>`. Duplicate, empty, or unknown options are
+/// rejected with `KernelError::OpNotSupported`.
 fn parse_zfs_mount_options(options: &str) -> Result<ZfsMountOptions<'_>> {
     let mut opts = ZfsMountOptions {
         source: None,
         dataset: None,
         read_only: false,
     };
-    for (idx, opt) in options.split(',').enumerate() {
-        if opt.is_empty() && options.is_empty() {
-            break;
-        }
-        if idx == 0 && opt.starts_with("raidz:") {
+    if options.is_empty() {
+        return Ok(opts);
+    }
+    for opt in options.split(',') {
+        if opt.starts_with("raidz:") && opts.source.is_none() {
             opts.source = Some(opt);
-        } else if idx == 0 && opt == "ro" {
+        } else if opt == "ro" && !opts.read_only {
             opts.read_only = true;
         } else if let Some(name) = opt.strip_prefix("dataset=")
             && opts.dataset.is_none()
@@ -1319,6 +1325,7 @@ impl ZfsDriver {
         fs_id: u64,
         source: &str,
         dataset: Option<&str>,
+        read_only: bool,
     ) -> Result<Arc<dyn Filesystem>> {
         let adapter = SharedZfsDev::open_raidz(source, |name| {
             let dev = match name.strip_prefix("/dev/").unwrap_or(name) {
@@ -1329,7 +1336,7 @@ impl ZfsDriver {
         })
         .map_err(zfs_err_to_kernel)?;
         Ok(MossZfsFilesystem::mount_vdev(
-            adapter, fs_id, dataset, false,
+            adapter, fs_id, dataset, read_only,
         )?)
     }
 
@@ -1340,7 +1347,97 @@ impl ZfsDriver {
         _fs_id: u64,
         _source: &str,
         _dataset: Option<&str>,
+        _read_only: bool,
     ) -> Result<Arc<dyn Filesystem>> {
         Err(KernelError::InvalidValue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZfsMountOptions, parse_zfs_mount_options};
+    use libkernel::error::KernelError;
+    use moss_macros::ktest;
+
+    #[ktest]
+    fn parse_zfs_mount_options_accepts_raidz_ro_and_dataset() {
+        assert_eq!(
+            parse_zfs_mount_options(""),
+            Ok(ZfsMountOptions {
+                source: None,
+                dataset: None,
+                read_only: false,
+            })
+        );
+        assert_eq!(
+            parse_zfs_mount_options("ro"),
+            Ok(ZfsMountOptions {
+                source: None,
+                dataset: None,
+                read_only: true,
+            })
+        );
+        assert_eq!(
+            parse_zfs_mount_options("raidz:vdb:vdc:vdd"),
+            Ok(ZfsMountOptions {
+                source: Some("raidz:vdb:vdc:vdd"),
+                dataset: None,
+                read_only: false,
+            })
+        );
+        assert_eq!(
+            parse_zfs_mount_options("raidz:vdb:vdc:vdd,ro"),
+            Ok(ZfsMountOptions {
+                source: Some("raidz:vdb:vdc:vdd"),
+                dataset: None,
+                read_only: true,
+            })
+        );
+        assert_eq!(
+            parse_zfs_mount_options("ro,raidz:vdb:vdc:vdd"),
+            Ok(ZfsMountOptions {
+                source: Some("raidz:vdb:vdc:vdd"),
+                dataset: None,
+                read_only: true,
+            })
+        );
+        for opts in [
+            "raidz:vdb:vdc:vdd,ro,dataset=pool/fs",
+            "ro,raidz:vdb:vdc:vdd,dataset=pool/fs",
+            "raidz:vdb:vdc:vdd,dataset=pool/fs,ro",
+            "ro,dataset=pool/fs,raidz:vdb:vdc:vdd",
+        ] {
+            assert_eq!(
+                parse_zfs_mount_options(opts),
+                Ok(ZfsMountOptions {
+                    source: Some("raidz:vdb:vdc:vdd"),
+                    dataset: Some("pool/fs"),
+                    read_only: true,
+                })
+            );
+        }
+    }
+
+    #[ktest]
+    fn parse_zfs_mount_options_rejects_duplicates_and_invalid() {
+        for opts in [
+            "ro,ro",
+            "raidz:vdb:vdc,ro,ro",
+            "raidz:vdb:vdc,raidz:vdd:vde",
+            "ro,raidz:vdb:vdc,raidz:vdd:vde",
+            "dataset=pool/a,dataset=pool/b",
+            "dataset=",
+            "raidz:vdb:vdc,ro,dataset=",
+            "raidz:vdb:vdc,ro,",
+            ",raidz:vdb:vdc",
+            "rw",
+            "raidz:vdb:vdc,rw",
+            "raidz:vdb:vdc,ro,unknown=1",
+        ] {
+            assert_eq!(
+                parse_zfs_mount_options(opts),
+                Err(KernelError::OpNotSupported)
+            );
+        }
     }
 }
