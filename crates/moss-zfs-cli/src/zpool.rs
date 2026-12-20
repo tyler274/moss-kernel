@@ -4,7 +4,7 @@ use std::io::Write;
 
 use moss_zfs::{
     BlockDevice, BlockDeviceMut, DatasetInfo, DatasetKey, FileDevice, FileDeviceMut, RaidzVdev,
-    ScrubReport, ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys,
+    ScrubReport, ZfsDatasetWriter, ZfsError, ZfsPool, probe_vdev, scrub_pool, scrub_pool_with_keys,
     vdev_label_offset,
 };
 use moss_zfs_ioctl::{
@@ -739,13 +739,28 @@ fn validate_pool_get_props(prop_arg: &str) -> Result<(), String> {
     // (OpenZFS ZTS `cli_root/zpool_get/zpool_get_004_neg.ksh`), and duplicate
     // property names are rejected.
     const VALID_POOL_PROPS: &[&str] = &[
-        "size", "alloc", "free", "capacity", "guid", "version", "ashift", "txg", "health",
-        "readonly", "bootfs",
+        "size",
+        "alloc",
+        "free",
+        "capacity",
+        "guid",
+        "version",
+        "ashift",
+        "txg",
+        "health",
+        "readonly",
+        "bootfs",
+        "autoreplace",
+        "autoexpand",
+        "listsnapshots",
+        "autotrim",
+        "failmode",
+        "comment",
     ];
     if prop_arg != "all" {
         let mut seen: Vec<&str> = Vec::new();
         for p in prop_arg.split(',').map(str::trim) {
-            if !VALID_POOL_PROPS.contains(&p) {
+            if !VALID_POOL_PROPS.contains(&p) && !moss_zfs::props::is_user_prop(p) {
                 return Err(format!("unknown zpool property `{p}`"));
             }
             if seen.contains(&p) {
@@ -812,45 +827,112 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         } else {
             "DEGRADED"
         };
-        let mut props: Vec<(&str, String)> = vec![
-            ("size", format_bytes(size, parseable)),
-            ("alloc", format_bytes(alloc, parseable)),
-            ("free", format_bytes(free, parseable)),
+        let disk_props = pool.pool_props().unwrap_or_default();
+        let resolve_pool_prop = |name: &str, default_val: &str| -> (String, String) {
+            disk_props
+                .get(name)
+                .map(|v| (v.clone(), String::from("local")))
+                .unwrap_or_else(|| (String::from(default_val), String::from("default")))
+        };
+        let (autoreplace_v, autoreplace_s) = resolve_pool_prop("autoreplace", "off");
+        let (autoexpand_v, autoexpand_s) = resolve_pool_prop("autoexpand", "off");
+        let (listsnaps_v, listsnaps_s) = resolve_pool_prop("listsnapshots", "off");
+        let (autotrim_v, autotrim_s) = resolve_pool_prop("autotrim", "off");
+        let (failmode_v, failmode_s) = resolve_pool_prop("failmode", "wait");
+        let (comment_v, comment_s) = resolve_pool_prop("comment", "-");
+        let mut props: Vec<(String, String, String)> = vec![
             (
-                "capacity",
+                String::from("size"),
+                format_bytes(size, parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("alloc"),
+                format_bytes(alloc, parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("free"),
+                format_bytes(free, parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("capacity"),
                 if parseable {
                     format!("{cap}")
                 } else {
                     format!("{cap}%")
                 },
+                String::from("-"),
             ),
-            ("guid", format!("{}", cfg.pool_guid)),
-            ("version", format!("{}", cfg.version)),
-            ("ashift", format!("{}", pool.probe().ashift)),
             (
-                "txg",
-                format!("{}", pool.probe().active_uberblock.uberblock.txg),
+                String::from("guid"),
+                format!("{}", cfg.pool_guid),
+                String::from("-"),
             ),
-            ("health", String::from(health)),
-            ("readonly", String::from("off")),
+            (
+                String::from("version"),
+                format!("{}", cfg.version),
+                String::from("-"),
+            ),
+            (
+                String::from("ashift"),
+                format!("{}", pool.probe().ashift),
+                String::from("-"),
+            ),
+            (
+                String::from("txg"),
+                format!("{}", pool.probe().active_uberblock.uberblock.txg),
+                String::from("-"),
+            ),
+            (
+                String::from("health"),
+                String::from(health),
+                String::from("-"),
+            ),
+            (
+                String::from("readonly"),
+                String::from("off"),
+                String::from("-"),
+            ),
+            (String::from("autoreplace"), autoreplace_v, autoreplace_s),
+            (String::from("autoexpand"), autoexpand_v, autoexpand_s),
+            (String::from("listsnapshots"), listsnaps_v, listsnaps_s),
+            (String::from("autotrim"), autotrim_v, autotrim_s),
+            (String::from("failmode"), failmode_v, failmode_s),
+            (String::from("comment"), comment_v, comment_s),
         ];
         if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == "bootfs") {
             let bootfs = pool
                 .bootfs()
                 .map_err(|e| format!("resolve bootfs `{img}`: {e}"))?;
-            props.push(("bootfs", bootfs.unwrap_or_else(|| String::from("-"))));
+            let (v, s) = match bootfs {
+                Some(b) => (b, String::from("local")),
+                None => (String::from("-"), String::from("default")),
+            };
+            props.push((String::from("bootfs"), v, s));
         }
-        for (k, v) in &props {
-            if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == *k) {
+        for (k, v) in &disk_props {
+            if moss_zfs::props::is_user_prop(k) {
+                props.push((k.clone(), v.clone(), String::from("local")));
+            }
+        }
+        if prop_arg != "all" {
+            for req in prop_arg.split(',').map(str::trim) {
+                if moss_zfs::props::is_user_prop(req) && !props.iter().any(|(k, _, _)| k == req) {
+                    props.push((String::from(req), String::from("-"), String::from("-")));
+                }
+            }
+        }
+        for (k, v, src) in &props {
+            if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == k.as_str()) {
                 let mut row = Vec::with_capacity(fields.len());
                 for f in &fields {
                     let cell = match f.as_str() {
                         "name" => cfg.name.as_str(),
-                        "property" => *k,
+                        "property" => k.as_str(),
                         "value" => v.as_str(),
-                        "source" if *k == "bootfs" && v == "-" => "default",
-                        "source" if *k == "bootfs" => "local",
-                        "source" => "-",
+                        "source" => src.as_str(),
                         _ => unreachable!(),
                     };
                     row.push(cell);
@@ -868,8 +950,11 @@ fn validate_pool_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
         .ok_or_else(|| format!("property `{prop_kv}` must be `<prop>=<value>`"))?;
     moss_zfs_ioctl::validate_prop_name(prop)
         .map_err(|_| format!("invalid property name `{prop}`"))?;
-    moss_zfs_ioctl::validate_prop_value(val)
-        .map_err(|_| format!("invalid property value for `{prop}`"))?;
+    let allow_empty = prop == "comment" || moss_zfs::props::is_user_prop(prop);
+    if !(allow_empty && val.is_empty()) {
+        moss_zfs_ioctl::validate_prop_value(val)
+            .map_err(|_| format!("invalid property value for `{prop}`"))?;
+    }
     if moss_zfs_ioctl::is_readonly_pool_prop(prop) {
         return Err(format!("cannot set '{prop}': property is read-only"));
     }
@@ -885,17 +970,24 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
     let name = pool.probe().best_label().config.name.clone();
-    // Validate against the typed ZFS_IOC_POOL_SET_PROPS wire contract before failing closed.
-    let req = moss_zfs_ioctl::ZfsIoctlRequest::PoolSetProps(moss_zfs_ioctl::PoolSetPropsReq {
-        pool_name: name.clone(),
-        prop_name: String::from(prop),
-        prop_value: String::from(val),
-    });
-    moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
-        .map_err(|e| format!("encode ZFS_IOC_POOL_SET_PROPS: {e:?}"))?;
-    Err(format!(
-        "setting pool property `{prop}={val}` on `{name}` is not yet supported by moss_zfs"
-    ))
+    drop(pool);
+    drop(dev);
+    if !val.is_empty() {
+        let req = moss_zfs_ioctl::ZfsIoctlRequest::PoolSetProps(moss_zfs_ioctl::PoolSetPropsReq {
+            pool_name: name.clone(),
+            prop_name: String::from(prop),
+            prop_value: String::from(val),
+        });
+        moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
+            .map_err(|e| format!("encode ZFS_IOC_POOL_SET_PROPS: {e:?}"))?;
+    }
+    let rw_dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}` rw: {e}"))?;
+    let mut writer =
+        ZfsDatasetWriter::open(rw_dev, &name).map_err(|e| format!("open writer `{name}`: {e}"))?;
+    writer
+        .set_pool_property(prop, val)
+        .map_err(|e| format!("set pool property `{prop}={val}` on `{name}`: {e}"))?;
+    Ok(())
 }
 
 fn cmd_export(args: &[String], out: &mut dyn Write) -> Result<(), String> {

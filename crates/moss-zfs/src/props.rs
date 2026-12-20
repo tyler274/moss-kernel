@@ -10,7 +10,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::BlockDevice;
-use crate::dmu::{DslDirPhys, ObjsetPhys, ZapEntry, read_dnode, read_zap_entries};
+use crate::dmu::{
+    DMU_POOL_DIRECTORY_OBJECT, DslDirPhys, ObjsetPhys, ZapEntry, read_dnode, read_zap_entries,
+    zap_lookup,
+};
 use crate::error::ZfsError;
 use crate::zio::ZioReadContext;
 
@@ -41,6 +44,14 @@ const MAX_DIR_DEPTH: usize = 64;
 
 /// Maximum user/string property value length in bytes (excluding trailing NUL).
 const MAX_STRING_PROP_LEN: usize = 1024;
+
+/// OpenZFS `ZPROP_MAX_COMMENT` (`include/sys/fs/zfs.h:279`).
+pub const ZPROP_MAX_COMMENT: usize = 32;
+
+/// OpenZFS `zio_failure_mode` values (`include/sys/zio.h:173-175`).
+const ZIO_FAILURE_MODE_WAIT: u64 = 0;
+const ZIO_FAILURE_MODE_CONTINUE: u64 = 1;
+const ZIO_FAILURE_MODE_PANIC: u64 = 2;
 
 /// Typed value stored in a dataset's `dd_props_zapobj` ZAP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +224,128 @@ pub fn format_prop_entry(entry: &ZapEntry) -> Result<String, ZfsError> {
     }
 }
 
-/// Read effective dataset properties from `dsl_dir_obj` walking `parent_dir_obj` for inheritance.
+/// Returns `true` if `name` is supported for persistent `set` / `get` in MOS `pool_props`.
+#[must_use]
+pub fn is_supported_pool_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "autoreplace" | "autoexpand" | "listsnapshots" | "autotrim" | "failmode" | "comment"
+    ) || is_valid_user_prop_name(name)
+}
+
+/// Encode a validated pool `(prop_name, value)` pair into its exact OpenZFS `2.4.5`
+/// on-disk MOS `pool_props` ZAP representation.
+///
+/// Returns `Ok(None)` when clearing a string property (`comment=""` or user prop `""`),
+/// matching `spa_sync_props` (`module/zfs/spa.c:10552`).
+pub fn encode_pool_prop(
+    prop_name: &str,
+    value: &str,
+) -> Result<Option<DatasetPropValue>, ZfsError> {
+    if value.bytes().any(|b| b == 0) {
+        return Err(ZfsError::InvalidDmuObject("property value contains NUL"));
+    }
+    match prop_name {
+        "autoreplace" | "autoexpand" | "listsnapshots" | "autotrim" => match value {
+            "off" => Ok(Some(DatasetPropValue::U64(0))),
+            "on" => Ok(Some(DatasetPropValue::U64(1))),
+            _ => Err(ZfsError::InvalidDmuObject(
+                "boolean pool property value must be `on` or `off`",
+            )),
+        },
+        "failmode" => match value {
+            "wait" => Ok(Some(DatasetPropValue::U64(ZIO_FAILURE_MODE_WAIT))),
+            "continue" => Ok(Some(DatasetPropValue::U64(ZIO_FAILURE_MODE_CONTINUE))),
+            "panic" => Ok(Some(DatasetPropValue::U64(ZIO_FAILURE_MODE_PANIC))),
+            _ => Err(ZfsError::InvalidDmuObject(
+                "failmode must be `wait`, `continue`, or `panic`",
+            )),
+        },
+        "comment" => {
+            if value.is_empty() {
+                return Ok(None);
+            }
+            if value.len() > ZPROP_MAX_COMMENT {
+                return Err(ZfsError::InvalidDmuObject(
+                    "pool comment exceeds 32 bytes (ZPROP_MAX_COMMENT)",
+                ));
+            }
+            if !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+                return Err(ZfsError::InvalidDmuObject(
+                    "pool comment must contain printable ASCII only",
+                ));
+            }
+            Ok(Some(DatasetPropValue::Str(String::from(value))))
+        }
+        _ if is_valid_user_prop_name(prop_name) => {
+            if value.is_empty() {
+                return Ok(None);
+            }
+            if value.len() > MAX_STRING_PROP_LEN {
+                return Err(ZfsError::InvalidDmuObject("user property value too long"));
+            }
+            Ok(Some(DatasetPropValue::Str(String::from(value))))
+        }
+        _ => Err(ZfsError::InvalidDmuObject("unsupported pool property")),
+    }
+}
+
+/// Format an on-disk MOS `pool_props` [`ZapEntry`] into its human-readable OpenZFS string.
+pub fn format_pool_prop_entry(entry: &ZapEntry) -> Result<String, ZfsError> {
+    if entry.int_size == 8 && entry.raw_value.len() == 8 {
+        let v = entry.as_u64()?;
+        let s = match entry.name.as_str() {
+            "autoreplace" | "autoexpand" | "listsnapshots" | "autotrim" => match v {
+                0 => "off",
+                1 => "on",
+                _ => return Ok(alloc::format!("{v}")),
+            },
+            "failmode" => match v {
+                ZIO_FAILURE_MODE_WAIT => "wait",
+                ZIO_FAILURE_MODE_CONTINUE => "continue",
+                ZIO_FAILURE_MODE_PANIC => "panic",
+                _ => return Ok(alloc::format!("{v}")),
+            },
+            _ => return Ok(alloc::format!("{v}")),
+        };
+        Ok(String::from(s))
+    } else {
+        let nul = entry
+            .raw_value
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(entry.raw_value.len());
+        let s = core::str::from_utf8(&entry.raw_value[..nul]).map_err(|_| ZfsError::InvalidUtf8)?;
+        Ok(String::from(s))
+    }
+}
+
+/// Read all entries from the MOS `pool_props` ZAP (`DMU_POOL_PROPS`) as formatted strings.
+pub fn read_pool_props<D: BlockDevice>(
+    dev: &D,
+    mos: &ObjsetPhys,
+    ctx: &ZioReadContext<'_>,
+) -> Result<BTreeMap<String, String>, ZfsError> {
+    let dir_dn = read_dnode(dev, &mos.meta_dnode, DMU_POOL_DIRECTORY_OBJECT, ctx)?;
+    let props_obj = match zap_lookup(dev, &dir_dn, "pool_props", ctx) {
+        Ok(entry) => entry.as_u64()?,
+        Err(ZfsError::ZapKeyNotFound) => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    };
+    if props_obj == 0 {
+        return Ok(BTreeMap::new());
+    }
+    let props_dn = read_dnode(dev, &mos.meta_dnode, props_obj, ctx)?;
+    let entries = read_zap_entries(dev, &props_dn, ctx)?;
+    let mut out = BTreeMap::new();
+    for ent in entries {
+        let val = format_pool_prop_entry(&ent)?;
+        out.insert(ent.name, val);
+    }
+    Ok(out)
+}
+
+/// Read effective dataset properties from `dsl_dir_obj` walking `parent_obj` for inheritance.
 ///
 /// Returns `prop_name -> (value_string, source_string)` where `source_string` is `"local"` or
 /// `"inherited from <ancestor>"`. Internal suffix entries (`$inherit`, `$recvd`, `$iuv`) are
@@ -348,6 +480,69 @@ mod tests {
         assert_eq!(
             map.get("org.curie:role").map(String::as_str),
             Some("primary")
+        );
+    }
+
+    #[test]
+    fn encode_and_format_pool_props() {
+        assert_eq!(
+            encode_pool_prop("autoreplace", "on"),
+            Ok(Some(DatasetPropValue::U64(1)))
+        );
+        assert_eq!(
+            encode_pool_prop("autoexpand", "off"),
+            Ok(Some(DatasetPropValue::U64(0)))
+        );
+        assert_eq!(
+            encode_pool_prop("listsnapshots", "on"),
+            Ok(Some(DatasetPropValue::U64(1)))
+        );
+        assert_eq!(
+            encode_pool_prop("autotrim", "on"),
+            Ok(Some(DatasetPropValue::U64(1)))
+        );
+        assert_eq!(
+            encode_pool_prop("failmode", "wait"),
+            Ok(Some(DatasetPropValue::U64(0)))
+        );
+        assert_eq!(
+            encode_pool_prop("failmode", "continue"),
+            Ok(Some(DatasetPropValue::U64(1)))
+        );
+        assert_eq!(
+            encode_pool_prop("failmode", "panic"),
+            Ok(Some(DatasetPropValue::U64(2)))
+        );
+        assert_eq!(
+            encode_pool_prop("comment", "cyrene root"),
+            Ok(Some(DatasetPropValue::Str(String::from("cyrene root"))))
+        );
+        assert_eq!(encode_pool_prop("comment", ""), Ok(None));
+        assert_eq!(encode_pool_prop("org.curie:pool", ""), Ok(None));
+        assert!(encode_pool_prop("comment", &"a".repeat(33)).is_err());
+        assert!(encode_pool_prop("comment", "bad\nline").is_err());
+        assert!(encode_pool_prop("failmode", "reboot").is_err());
+        assert!(encode_pool_prop("autotrim", "maybe").is_err());
+        assert!(!is_supported_pool_prop("bootfs"));
+        assert!(is_supported_pool_prop("org.curie:pool"));
+
+        let mz = encode_micro_zap(
+            &[("ashift", 12), ("autoreplace", 1), ("failmode", 1)],
+            0x2222,
+            512,
+            Endianness::Little,
+        )
+        .unwrap();
+        let entries: BTreeMap<String, String> = parse_micro_zap(&mz, Endianness::Little)
+            .unwrap()
+            .iter()
+            .map(|e| (e.name.clone(), format_pool_prop_entry(e).unwrap()))
+            .collect();
+        assert_eq!(entries.get("ashift").map(String::as_str), Some("12"));
+        assert_eq!(entries.get("autoreplace").map(String::as_str), Some("on"));
+        assert_eq!(
+            entries.get("failmode").map(String::as_str),
+            Some("continue")
         );
     }
 }

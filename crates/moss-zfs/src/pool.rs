@@ -235,6 +235,15 @@ impl<D: BlockDevice> ZfsPool<D> {
         Ok(out)
     }
 
+    /// Read all entries from the MOS `pool_props` ZAP (`DMU_POOL_PROPS`).
+    pub fn pool_props(&self) -> Result<alloc::collections::BTreeMap<String, String>, ZfsError> {
+        let mos_ctx = ZioReadContext {
+            checksum_salt: self.checksum_salt,
+            crypt_key: None,
+        };
+        crate::props::read_pool_props(&self.dev, &self.mos, &mos_ctx)
+    }
+
     /// Read effective dataset properties from `dsl_dir.dd_props_zapobj` (including inherited
     /// properties from ancestor directories).
     pub fn dataset_props(

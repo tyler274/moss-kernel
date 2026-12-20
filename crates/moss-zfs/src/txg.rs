@@ -36,7 +36,7 @@ use crate::dmu::{
 use crate::error::ZfsError;
 use crate::label::{VdevProbe, probe_vdev, vdev_label_bases};
 use crate::pool::{DatasetKey, ZfsPool};
-use crate::props::{DatasetPropValue, encode_dataset_prop};
+use crate::props::{DatasetPropValue, encode_dataset_prop, encode_pool_prop};
 use crate::sa::{DMU_OT_SA, SaTable, ZplSaAttrs};
 use crate::spacemap::{MetaslabAllocator, SpaceMapPhys};
 use crate::uberblock::{Uberblock, uberblock_count_for_ashift, uberblock_size_for_ashift};
@@ -649,6 +649,10 @@ enum CommitAction {
     InheritProp {
         prop_name: String,
         received: bool,
+    },
+    SetPoolProp {
+        prop_name: String,
+        prop_value: Option<DatasetPropValue>,
     },
 }
 
@@ -2243,6 +2247,21 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         Ok(Some(summary))
     }
 
+    /// Atomically persist a pool property in the MOS `pool_props` ZAP (`DMU_POOL_PROPS`)
+    /// in the next TXG. Passing `""` for `comment` or a user property removes the entry.
+    pub fn set_pool_property(
+        &mut self,
+        prop_name: &str,
+        value: &str,
+    ) -> Result<TxgCommitSummary, ZfsError> {
+        let encoded = encode_pool_prop(prop_name, value)?;
+        let (summary, _, _, _) = self.commit_txg_with_action(CommitAction::SetPoolProp {
+            prop_name: String::from(prop_name),
+            prop_value: encoded,
+        })?;
+        Ok(summary)
+    }
+
     /// Atomically roll the dataset head back to `<dataset>@<snap_name>` in the next TXG.
     ///
     /// - Discards uncommitted staged mutations and frees all post-snapshot dataset/ZIL blocks
@@ -2329,7 +2348,8 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             | CommitAction::WriteDirtyZil(_)
             | CommitAction::ChangeKey { .. }
             | CommitAction::SetProp { .. }
-            | CommitAction::InheritProp { .. } => {}
+            | CommitAction::InheritProp { .. }
+            | CommitAction::SetPoolProp { .. } => {}
             CommitAction::Rollback {
                 snap_name,
                 recursive,
@@ -3436,6 +3456,51 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     .collect();
                 if !*received && has_recvd {
                     entries.push((inherit_key, 0u64.to_be_bytes().to_vec(), 8));
+                }
+                encode_props_zap_into_dirty(
+                    props_obj,
+                    &mut props_dn,
+                    &entries,
+                    was_fat,
+                    salt,
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                )?;
+            }
+            CommitAction::SetPoolProp {
+                prop_name,
+                prop_value,
+            } => {
+                let dir_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    DMU_POOL_DIRECTORY_OBJECT,
+                    &mos_ctx,
+                )?;
+                let props_obj = zap_lookup(&self.dev, &dir_dn, "pool_props", &mos_ctx)?.as_u64()?;
+                if props_obj == 0 {
+                    return Err(ZfsError::InvalidDmuObject("pool has no pool_props ZAP"));
+                }
+                let mut props_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, props_obj, &mos_ctx)?;
+                let blk0 = read_dnode_block(&self.dev, &props_dn, 0, &mos_ctx)?;
+                let (was_fat, salt) = read_zap_kind_and_salt(&blk0, props_dn.endian)?;
+                let mut entries: Vec<(String, Vec<u8>, u8)> =
+                    read_zap_entries(&self.dev, &props_dn, &mos_ctx)?
+                        .into_iter()
+                        .filter(|e| e.name != *prop_name)
+                        .map(|e| (e.name, e.raw_value, e.int_size))
+                        .collect();
+                if let Some(val) = prop_value {
+                    match val {
+                        DatasetPropValue::U64(v) => {
+                            entries.push((prop_name.clone(), v.to_be_bytes().to_vec(), 8));
+                        }
+                        DatasetPropValue::Str(_) => {
+                            let bytes = val.as_nul_bytes().unwrap_or_default();
+                            entries.push((prop_name.clone(), bytes, 1));
+                        }
+                    }
                 }
                 encode_props_zap_into_dirty(
                     props_obj,
@@ -5004,6 +5069,20 @@ fn adjust_mos_feature_refcounts<D: BlockDevice>(
         }
     }
     Ok(())
+}
+
+fn read_zap_kind_and_salt(blk0: &[u8], endian: Endianness) -> Result<(bool, u64), ZfsError> {
+    if blk0.len() < 16 {
+        return Err(ZfsError::InvalidDmuObject("ZAP block 0 too short"));
+    }
+    let zbt = endian.read_u64(blk0[0..8].try_into().unwrap());
+    if zbt == ZBT_MICRO {
+        Ok((false, endian.read_u64(blk0[8..16].try_into().unwrap())))
+    } else if zbt == ZBT_HEADER && blk0.len() >= 88 {
+        Ok((true, endian.read_u64(blk0[80..88].try_into().unwrap())))
+    } else {
+        Err(ZfsError::InvalidDmuObject("unknown props ZAP block type"))
+    }
 }
 
 fn encode_props_zap_into_dirty(

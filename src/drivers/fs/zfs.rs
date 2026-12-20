@@ -282,21 +282,48 @@ fn resolve_pool_get_prop(
             u64::from(pool.bootfs().ok().flatten().is_some()),
         ),
         "readonly" => (ReplyStatus::Ok, txg, 0, u64::from(is_read_only)),
+        "autoreplace" | "autoexpand" | "listsnapshots" | "autotrim" => {
+            let v = match pool
+                .pool_props()
+                .ok()
+                .and_then(|m| m.get(prop_name).cloned())
+                .as_deref()
+            {
+                Some("on") => 1,
+                _ => 0,
+            };
+            (ReplyStatus::Ok, txg, 0, v)
+        }
+        "failmode" => {
+            let v = match pool
+                .pool_props()
+                .ok()
+                .and_then(|m| m.get("failmode").cloned())
+                .as_deref()
+            {
+                Some("continue") => 1,
+                Some("panic") => 2,
+                _ => 0,
+            };
+            (ReplyStatus::Ok, txg, 0, v)
+        }
+        "comment" => {
+            let len = pool
+                .pool_props()
+                .ok()
+                .and_then(|m| m.get("comment").map(|s| s.len() as u64))
+                .unwrap_or(0);
+            (ReplyStatus::Ok, txg, 0, len)
+        }
+        p if moss_zfs::is_supported_pool_prop(p) => {
+            let len = pool
+                .pool_props()
+                .ok()
+                .and_then(|m| m.get(p).map(|s| s.len() as u64))
+                .unwrap_or(0);
+            (ReplyStatus::Ok, txg, 0, len)
+        }
         _ => (ReplyStatus::NotSupported, txg, 0, 0),
-    }
-}
-
-const fn classify_mutating_prop_status(
-    is_read_only_mount: bool,
-    is_readonly_prop: bool,
-) -> moss_zfs_ioctl::ReplyStatus {
-    use moss_zfs_ioctl::ReplyStatus;
-    if is_read_only_mount {
-        ReplyStatus::ReadOnly
-    } else if is_readonly_prop {
-        ReplyStatus::InvalidArg
-    } else {
-        ReplyStatus::NotSupported
     }
 }
 
@@ -474,12 +501,27 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
         }
         ZfsIoctlRequest::PoolSetProps(r) => {
             if let Some(m) = find_mount_for_pool(&mounts, &r.pool_name) {
-                let is_ro = m.rw.lock_save_irq().writer.is_none();
-                let st = classify_mutating_prop_status(
-                    is_ro,
-                    moss_zfs_ioctl::is_readonly_pool_prop(&r.prop_name),
-                );
-                (st, 0, 0, 0)
+                let mut rw = m.rw.lock_save_irq();
+                if rw.writer.is_none() {
+                    (ReplyStatus::ReadOnly, 0, 0, 0)
+                } else if moss_zfs_ioctl::is_readonly_pool_prop(&r.prop_name) {
+                    (ReplyStatus::InvalidArg, 0, 0, 0)
+                } else if !moss_zfs::is_supported_pool_prop(&r.prop_name) {
+                    (ReplyStatus::NotSupported, 0, 0, 0)
+                } else if moss_zfs::encode_pool_prop(&r.prop_name, &r.prop_value).is_err() {
+                    (ReplyStatus::InvalidArg, 0, 0, 0)
+                } else if m.flush_locked(&mut rw).is_err() {
+                    (ReplyStatus::IoChecksum, 0, 1, 0)
+                } else if let Some(writer) = rw.writer.as_mut() {
+                    match writer.set_pool_property(&r.prop_name, &r.prop_value) {
+                        Ok(summary) => (ReplyStatus::Ok, summary.committed_txg, 0, 0),
+                        Err(ZfsError::ReadOnlyDataset) => (ReplyStatus::ReadOnly, 0, 0, 0),
+                        Err(ZfsError::InvalidDmuObject(_)) => (ReplyStatus::InvalidArg, 0, 0, 0),
+                        Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
+                    }
+                } else {
+                    (ReplyStatus::ReadOnly, 0, 0, 0)
+                }
             } else {
                 (ReplyStatus::NotFound, 0, 0, 0)
             }
@@ -1759,25 +1801,9 @@ mod tests {
 
     #[ktest]
     fn p0_mutating_ioctl_status_rules_enforce_ro_and_busy() {
-        use super::{classify_mutating_prop_status, classify_pool_destroy_status};
+        use super::classify_pool_destroy_status;
         use moss_zfs_ioctl::ReplyStatus;
 
-        assert_eq!(
-            classify_mutating_prop_status(true, false),
-            ReplyStatus::ReadOnly
-        );
-        assert_eq!(
-            classify_mutating_prop_status(true, true),
-            ReplyStatus::ReadOnly
-        );
-        assert_eq!(
-            classify_mutating_prop_status(false, true),
-            ReplyStatus::InvalidArg
-        );
-        assert_eq!(
-            classify_mutating_prop_status(false, false),
-            ReplyStatus::NotSupported
-        );
         assert_eq!(
             classify_pool_destroy_status(true, false),
             ReplyStatus::ReadOnly

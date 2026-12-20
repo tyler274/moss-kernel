@@ -344,11 +344,37 @@ static __attribute__((noreturn)) void run_p0_ioctls(int rw, const char *dev, con
 
     rc = do_set_prop(zfd, pool, "quota", "1G", 18, &st);
     check_rc("RW_SET_PROP_UNIMPL", rc, st, -EOPNOTSUPP, REPLY_NOT_SUPPORTED);
-    rc = do_pool_set_props(zfd, pool, "comment", "x", 19, &st);
+
+    rc = do_pool_set_props(zfd, pool, "autoreplace", "on", 19, &st);
+    check_rc("RW_POOL_SET_AUTOREPLACE", rc, st, 0, REPLY_OK);
+    rc = do_pool_get_props(zfd, pool, "autoreplace", 20, &st, &bytes);
+    check_rc("RW_POOL_GET_AUTOREPLACE", rc, st, 0, REPLY_OK);
+    if (bytes != 1)
+        done(0, "ZFS_P0_RW_AUTOREPLACE_MISMATCH");
+
+    rc = do_pool_set_props(zfd, pool, "failmode", "continue", 21, &st);
+    check_rc("RW_POOL_SET_FAILMODE", rc, st, 0, REPLY_OK);
+    rc = do_pool_get_props(zfd, pool, "failmode", 22, &st, &bytes);
+    check_rc("RW_POOL_GET_FAILMODE", rc, st, 0, REPLY_OK);
+    if (bytes != 1)
+        done(0, "ZFS_P0_RW_FAILMODE_MISMATCH");
+
+    rc = do_pool_set_props(zfd, pool, "comment", "cyrene-pool", 23, &st);
+    check_rc("RW_POOL_SET_COMMENT", rc, st, 0, REPLY_OK);
+    rc = do_pool_get_props(zfd, pool, "comment", 24, &st, &bytes);
+    check_rc("RW_POOL_GET_COMMENT", rc, st, 0, REPLY_OK);
+    if (bytes != 11)
+        done(0, "ZFS_P0_RW_COMMENT_MISMATCH");
+
+    rc = do_pool_set_props(zfd, pool, "failmode", "bogus", 25, &st);
+    check_rc("RW_POOL_SET_FAILMODE_BAD", rc, st, -EINVAL, REPLY_INVALID_ARG);
+    puts1("ZFS_P0_RW_POOL_PROP_PERSIST=OK\n");
+
+    rc = do_pool_set_props(zfd, pool, "bootfs", "plain", 26, &st);
     check_rc("RW_POOL_SET_PROPS_UNIMPL", rc, st, -EOPNOTSUPP, REPLY_NOT_SUPPORTED);
-    rc = do_pool_destroy(zfd, pool, 1, 20, &st);
+    rc = do_pool_destroy(zfd, pool, 1, 27, &st);
     check_rc("RW_POOL_DESTROY_FORCE_UNIMPL", rc, st, -EOPNOTSUPP, REPLY_NOT_SUPPORTED);
-    rc = do_set_prop(zfd, pool_ds, "compression", "lz4", 21, &st);
+    rc = do_set_prop(zfd, pool_ds, "compression", "lz4", 28, &st);
     check_rc("RW_SET_PROP_MISSING_DS", rc, st, -ENOENT, REPLY_NOT_FOUND);
     sys(SYS_CLOSE, zfd, 0, 0, 0, 0);
     puts1("ZFS_P0_RW_EOPNOTSUPP=-95\n");

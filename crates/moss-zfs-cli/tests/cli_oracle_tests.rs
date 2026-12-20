@@ -1391,3 +1391,74 @@ fn dataset_prop_set_inherit_roundtrip_oracle() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zpool_prop_set_get_roundtrip_oracle() {
+    let Some(oracle_dir) = oracle_dir() else {
+        eprintln!("skipping zpool_prop_set_get_roundtrip_oracle: fixtures absent");
+        return;
+    };
+    let plain_src = oracle_dir.join("plain.img");
+    if !plain_src.is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("moss-zpool-props-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("plain.img");
+    std::fs::copy(&plain_src, &img).unwrap();
+    let img_str = img.to_str().unwrap();
+
+    // MicroZAP numeric updates
+    run_cli(&["zpool", "set", "autoreplace=on", img_str]).unwrap();
+    run_cli(&["zpool", "set", "autoexpand=on", img_str]).unwrap();
+    run_cli(&["zpool", "set", "listsnapshots=on", img_str]).unwrap();
+    run_cli(&["zpool", "set", "autotrim=on", img_str]).unwrap();
+    run_cli(&["zpool", "set", "failmode=continue", img_str]).unwrap();
+    let out = run_cli(&[
+        "zpool",
+        "get",
+        "-H",
+        "autoreplace,autoexpand,listsnapshots,autotrim,failmode,comment",
+        img_str,
+    ])
+    .unwrap();
+    assert!(out.contains("plain\tautoreplace\ton\tlocal"), "{out}");
+    assert!(out.contains("plain\tautoexpand\ton\tlocal"), "{out}");
+    assert!(out.contains("plain\tlistsnapshots\ton\tlocal"), "{out}");
+    assert!(out.contains("plain\tautotrim\ton\tlocal"), "{out}");
+    assert!(out.contains("plain\tfailmode\tcontinue\tlocal"), "{out}");
+    assert!(out.contains("plain\tcomment\t-\tdefault"), "{out}");
+
+    // MicroZAP -> FatZAP upgrade with comment + user property
+    run_cli(&["zpool", "set", "comment=cyrene pool", img_str]).unwrap();
+    run_cli(&["zpool", "set", "org.curie:pool=primary", img_str]).unwrap();
+    let out = run_cli(&[
+        "zpool",
+        "get",
+        "-H",
+        "autoreplace,failmode,comment,org.curie:pool",
+        img_str,
+    ])
+    .unwrap();
+    assert!(out.contains("plain\tautoreplace\ton\tlocal"), "{out}");
+    assert!(out.contains("plain\tfailmode\tcontinue\tlocal"), "{out}");
+    assert!(out.contains("plain\tcomment\tcyrene pool\tlocal"), "{out}");
+    assert!(
+        out.contains("plain\torg.curie:pool\tprimary\tlocal"),
+        "{out}"
+    );
+
+    // Clear comment + user prop with empty value
+    run_cli(&["zpool", "set", "comment=", img_str]).unwrap();
+    run_cli(&["zpool", "set", "org.curie:pool=", img_str]).unwrap();
+    let out = run_cli(&["zpool", "get", "-H", "comment,org.curie:pool", img_str]).unwrap();
+    assert!(out.contains("plain\tcomment\t-\tdefault"), "{out}");
+    assert!(out.contains("plain\torg.curie:pool\t-\t-"), "{out}");
+
+    // Invalid/unsupported fail closed
+    assert!(run_cli(&["zpool", "set", "failmode=reboot", img_str]).is_err());
+    assert!(run_cli(&["zpool", "set", "bootfs=plain", img_str]).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
