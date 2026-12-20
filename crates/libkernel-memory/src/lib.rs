@@ -23,6 +23,8 @@ pub mod address_space;
 #[cfg(feature = "alloc")]
 pub mod allocators;
 #[cfg(feature = "alloc")]
+pub mod asi_secret;
+#[cfg(feature = "alloc")]
 pub mod claimed_page;
 #[cfg(feature = "kbuf")]
 pub mod kbuf;
