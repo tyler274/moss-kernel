@@ -13,7 +13,8 @@ use crate::mt7925::{
 };
 use crate::nl80211::{ConnectRequest, Nl80211Session, ScanRequest, Ssid};
 use crate::rfkill::{
-    EffectiveRadioState, RFKILL_EVENT_SIZE_V1, RadioKind, RfkillController, RfkillEvent,
+    EffectiveRadioState, RFKILL_EVENT_SIZE_V1, RadioKind, RfkillBroadcastRing, RfkillController,
+    RfkillEvent,
 };
 
 #[kani::proof]
@@ -305,4 +306,47 @@ fn verify_nl80211_rfkill_and_connect_bounds() {
             assert!(session.scan_result_count() == 0);
         }
     }
+}
+
+#[kani::proof]
+fn verify_rfkill_broadcast_ring_cursors_and_bounds() {
+    let mut ring = RfkillBroadcastRing::<4>::new();
+    let mut c1 = ring.subscribe();
+    let mut c2 = ring.subscribe();
+
+    let pushes = usize::from(kani::any::<u8>() % 7);
+    for i in 0..6 {
+        if i >= pushes {
+            break;
+        }
+        let ev = RfkillEvent {
+            idx: kani::any(),
+            kind: crate::rfkill::RfkillType::Wlan,
+            op: crate::rfkill::RfkillOp::Change,
+            soft: kani::any(),
+            hard: false,
+        };
+        ring.push(ev);
+        assert!(ring.retained_len() <= 4);
+        assert!(ring.oldest_seq() <= ring.next_seq());
+    }
+
+    let p1 = ring.pending_for(c1);
+    assert!(p1 <= 4);
+    let mut read1 = 0usize;
+    for _ in 0..4 {
+        if let Some((_ev, dropped)) = ring.read_next(&mut c1) {
+            if pushes > 4 && read1 == 0 {
+                assert!(dropped);
+            }
+            read1 += 1;
+            assert!(c1 <= ring.next_seq());
+        } else {
+            break;
+        }
+    }
+    assert!(ring.read_next(&mut c1).is_none());
+    assert!(read1 == p1);
+    assert!(ring.pending_for(c1) == 0);
+    assert!(ring.pending_for(c2) == p1);
 }

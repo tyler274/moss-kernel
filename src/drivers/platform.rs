@@ -15,11 +15,13 @@ pub use libkernel_platform::*;
 mod live {
     use alloc::{format, string::String, vec::Vec};
 
+    use libkernel::error::{KernelError, Result};
     use libkernel::pci::PciBdf;
     use libkernel_platform::{
-        CYRENE_SPD5118_ADDRS, FTPM_ACPI_HID, PlatformRole, lookup_cyrene_platform_pci,
+        CYRENE_SPD5118_ADDRS, FTPM_ACPI_HID, PHILIA_HANDOFF_GUID_BYTES, ParsedPhiliaHandoff,
+        PhiliaHandoffError, PlatformRole, lookup_cyrene_platform_pci, parse_philia_handoff_v1,
     };
-    use log::{debug, info};
+    use log::{debug, info, warn};
 
     use crate::{arch::x86_64::acpi, drivers::pci, sync::SpinLock};
 
@@ -56,6 +58,45 @@ mod live {
         pub devices: Vec<PlatformSensorDevice>,
     }
 
+    /// Boot-time telemetry summary combining ACPI `TPM2`, SMBus/`k10temp`, and
+    /// validated `philia093` EFI Configuration Table state.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PlatformTelemetry {
+        pub registered: bool,
+        pub ftpm_present: bool,
+        pub ftpm_crb: bool,
+        pub ftpm_ctrl_area: u64,
+        pub smbus_present: bool,
+        pub psp_ccp_present: bool,
+        pub k10temp_present: bool,
+        pub sensor_device_count: usize,
+        pub philia_handoff_valid: bool,
+        pub philia_dma_locked: bool,
+        pub philia_drtm_active: bool,
+        pub philia_ivrs_present: bool,
+        pub philia_dmar_present: bool,
+    }
+
+    impl PlatformTelemetry {
+        const fn empty() -> Self {
+            Self {
+                registered: false,
+                ftpm_present: false,
+                ftpm_crb: false,
+                ftpm_ctrl_area: 0,
+                smbus_present: false,
+                psp_ccp_present: false,
+                k10temp_present: false,
+                sensor_device_count: 0,
+                philia_handoff_valid: false,
+                philia_dma_locked: false,
+                philia_drtm_active: false,
+                philia_ivrs_present: false,
+                philia_dmar_present: false,
+            }
+        }
+    }
+
     impl PlatformProbeSnapshot {
         const fn empty() -> Self {
             Self {
@@ -70,6 +111,119 @@ mod live {
     }
 
     static PLATFORM_SNAPSHOT: SpinLock<Option<PlatformProbeSnapshot>> = SpinLock::new(None);
+    static PHILIA_HANDOFF: SpinLock<Option<ParsedPhiliaHandoff>> = SpinLock::new(None);
+    static PLATFORM_TELEMETRY: SpinLock<PlatformTelemetry> =
+        SpinLock::new(PlatformTelemetry::empty());
+
+    fn map_philia_error(err: PhiliaHandoffError) -> KernelError {
+        match err {
+            PhiliaHandoffError::DmaLockNotSatisfied
+            | PhiliaHandoffError::DrtmNotSatisfied
+            | PhiliaHandoffError::DriverBlocklistNotLoaded => KernelError::NotPermitted,
+            PhiliaHandoffError::BufferTooShort
+            | PhiliaHandoffError::InvalidMagic
+            | PhiliaHandoffError::UnsupportedSchema(_)
+            | PhiliaHandoffError::InvalidTableLength(_)
+            | PhiliaHandoffError::CrcMismatch { .. }
+            | PhiliaHandoffError::NonZeroReserved
+            | PhiliaHandoffError::InvalidField
+            | PhiliaHandoffError::IncompleteStage(_)
+            | PhiliaHandoffError::InvalidSlbRange => KernelError::InvalidValue,
+        }
+    }
+
+    /// Parses, CRC-verifies, validates fail-closed policy invariants, and
+    /// records a raw 64-byte `philia093` v1 EFI Configuration Table handoff.
+    pub fn ingest_philia_handoff(bytes: &[u8]) -> Result<ParsedPhiliaHandoff> {
+        let parsed = parse_philia_handoff_v1(bytes).map_err(|e| {
+            warn!("platform: rejected invalid philia093 handoff table: {e:?}");
+            map_philia_error(e)
+        })?;
+        parsed.validate().map_err(|e| {
+            warn!("platform: philia093 handoff failed policy validation: {e:?}");
+            map_philia_error(e)
+        })?;
+        *PHILIA_HANDOFF.lock_save_irq() = Some(parsed);
+        info!(
+            "platform: verified philia093 handoff v{}.{}.{} sb={:?} dma_locked={} drtm_active={} vdb_loaded={} (epoch={}) ivrs={} dmar={} pcr_banks=0x{:x}",
+            parsed.version_major,
+            parsed.version_minor,
+            parsed.version_patch,
+            parsed.secure_boot,
+            parsed.dma_locked,
+            parsed.drtm_active,
+            parsed.driver_blocklist_loaded,
+            parsed.driver_blocklist_epoch,
+            parsed.has_ivrs(),
+            parsed.has_dmar(),
+            parsed.tpm2_pcr_banks,
+        );
+        update_telemetry_from_state();
+        Ok(parsed)
+    }
+
+    /// Scans `(guid_bytes_le, payload)` EFI Configuration Table entries for
+    /// `PHILIA_HANDOFF_GUID_BYTES` and ingests the first matching record.
+    pub fn find_and_ingest_philia_efi_table(
+        entries: &[([u8; 16], &[u8])],
+    ) -> Option<Result<ParsedPhiliaHandoff>> {
+        entries
+            .iter()
+            .find(|(guid, _)| *guid == PHILIA_HANDOFF_GUID_BYTES)
+            .map(|(_, payload)| ingest_philia_handoff(payload))
+    }
+
+    /// Returns the validated `philia093` handoff record, if ingested.
+    pub fn philia_handoff() -> Option<ParsedPhiliaHandoff> {
+        *PHILIA_HANDOFF.lock_save_irq()
+    }
+
+    fn update_telemetry_from_state() {
+        let snap = PLATFORM_SNAPSHOT.lock_save_irq().clone();
+        let handoff = *PHILIA_HANDOFF.lock_save_irq();
+        let mut tel = PlatformTelemetry::empty();
+        tel.registered = true;
+        if let Some(s) = snap {
+            tel.ftpm_present = s.ftpm.is_some();
+            tel.ftpm_crb = s.ftpm.is_some_and(|f| f.is_crb);
+            tel.ftpm_ctrl_area = s.ftpm.map_or(0, |f| f.control_area_addr);
+            tel.smbus_present = s.smbus_present;
+            tel.psp_ccp_present = s.psp_ccp_present;
+            tel.k10temp_present = s.k10temp_present;
+            tel.sensor_device_count = s.devices.len();
+        }
+        if let Some(h) = handoff {
+            tel.philia_handoff_valid = true;
+            tel.philia_dma_locked = h.dma_locked;
+            tel.philia_drtm_active = h.drtm_active;
+            tel.philia_ivrs_present = h.has_ivrs();
+            tel.philia_dmar_present = h.has_dmar();
+        }
+        *PLATFORM_TELEMETRY.lock_save_irq() = tel;
+    }
+
+    /// Registers boot-time ACPI `TPM2`, SMBus/`k10temp`, and `philia093`
+    /// telemetry from the latest discovery snapshots.
+    pub fn register_platform_telemetry() -> PlatformTelemetry {
+        update_telemetry_from_state();
+        let tel = *PLATFORM_TELEMETRY.lock_save_irq();
+        info!(
+            "platform: telemetry registered ftpm={} (crb={}) smbus={} psp_ccp={} k10temp={} devices={} philia={}",
+            tel.ftpm_present,
+            tel.ftpm_crb,
+            tel.smbus_present,
+            tel.psp_ccp_present,
+            tel.k10temp_present,
+            tel.sensor_device_count,
+            tel.philia_handoff_valid,
+        );
+        tel
+    }
+
+    /// Returns the current boot-time platform telemetry snapshot.
+    pub fn telemetry() -> PlatformTelemetry {
+        *PLATFORM_TELEMETRY.lock_save_irq()
+    }
 
     /// Probes ACPI `TPM2` fTPM 2.0 metadata and Cyrene platform PCIe functions
     /// (AMD FCH SMBus `1022:790b`, PSP/CCP `1022:1649`, Zen 5 `k10temp`
@@ -148,6 +302,7 @@ mod live {
             devices,
         };
         *PLATFORM_SNAPSHOT.lock_save_irq() = Some(snap.clone());
+        let _ = register_platform_telemetry();
         snap
     }
 
@@ -158,25 +313,31 @@ mod live {
 
     /// Formats the platform probe snapshot as deterministic key=value telemetry.
     pub fn format_summary() -> String {
-        match snapshot() {
-            Some(s) => format!(
-                "ftpm={} smbus={} psp_ccp={} k10temp={} devices={} spd5118_addrs={:?}\n",
-                s.ftpm.is_some(),
-                s.smbus_present,
-                s.psp_ccp_present,
-                s.k10temp_present,
-                s.devices.len(),
-                s.expected_spd5118_addrs,
-            ),
-            None => String::from("ftpm=false smbus=false psp_ccp=false k10temp=false devices=0\n"),
-        }
+        let t = telemetry();
+        format!(
+            "registered={} ftpm={} crb={} ctrl_area=0x{:x} smbus={} psp_ccp={} k10temp={} devices={} philia={} dma_locked={} drtm_active={} ivrs={} dmar={}\n",
+            t.registered,
+            t.ftpm_present,
+            t.ftpm_crb,
+            t.ftpm_ctrl_area,
+            t.smbus_present,
+            t.psp_ccp_present,
+            t.k10temp_present,
+            t.sensor_device_count,
+            t.philia_handoff_valid,
+            t.philia_dma_locked,
+            t.philia_drtm_active,
+            t.philia_ivrs_present,
+            t.philia_dmar_present,
+        )
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 pub use live::{
-    FtpmDiscovery, PlatformProbeSnapshot, PlatformSensorDevice, format_summary,
-    probe_platform_sensors, snapshot,
+    FtpmDiscovery, PlatformProbeSnapshot, PlatformSensorDevice, PlatformTelemetry,
+    find_and_ingest_philia_efi_table, format_summary, ingest_philia_handoff, philia_handoff,
+    probe_platform_sensors, register_platform_telemetry, snapshot, telemetry,
 };
 
 #[cfg(not(target_arch = "x86_64"))]

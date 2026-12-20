@@ -18,6 +18,7 @@
 
 pub mod ftpm_crb;
 pub mod hwmon;
+pub mod philia_handoff;
 pub mod profiles;
 pub mod psp_ccp;
 pub mod smbus_tco;
@@ -33,6 +34,15 @@ pub use hwmon::{
     AMD_K10TEMP_ZEN5_DEVICE_ID, SPD5118_DEVICE_TYPE_ID, Spd5118Status, decode_k10temp_tccd_mc,
     decode_k10temp_tctl_mc, decode_spd5118_temp_mc, is_spd5118_id, is_spd5118_smbus_addr,
     k10temp_tccd_smn_addr, k10temp_tdie_mc,
+};
+pub use philia_handoff::{
+    PHILIA_ACPI_DMAR_PRESENT, PHILIA_ACPI_IVRS_PRESENT, PHILIA_ACPI_RSDP_FOUND,
+    PHILIA_FLAG_DMA_LOCKED, PHILIA_FLAG_DRIVER_BLOCKLIST_LOADED,
+    PHILIA_FLAG_DRIVER_BLOCKLIST_REQUIRED, PHILIA_FLAG_DRTM_ACTIVE, PHILIA_HANDOFF_BINARY_LEN,
+    PHILIA_HANDOFF_CRC_RANGE_LEN, PHILIA_HANDOFF_GUID_BYTES, PHILIA_HANDOFF_GUID_STR,
+    PHILIA_HANDOFF_MAGIC, PHILIA_HANDOFF_SCHEMA_VERSION, ParsedPhiliaHandoff, PhiliaBootPoolKind,
+    PhiliaBootStage, PhiliaDmaPolicy, PhiliaDrtmPolicy, PhiliaHandoffError, PhiliaSecureBootMode,
+    crc32_ieee, parse_philia_handoff_v1, validate_slb_range,
 };
 pub use profiles::{
     CYRENE_FTPM_ACPI_HID, CYRENE_PLATFORM_PCI_DEVICES, CYRENE_SPD5118_ADDRS, PlatformPciEntry,

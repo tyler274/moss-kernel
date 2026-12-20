@@ -365,6 +365,95 @@ impl RfkillController {
     }
 }
 
+/// Bounded broadcast ring for `/dev/rfkill` transition events.
+///
+/// Each open file descriptor holds its own independent sequence cursor so
+/// concurrent readers each receive every transition event instead of splitting
+/// a single shared queue. Readers that fall behind by more than `N` events
+/// advance to the oldest retained slot and receive `dropped = true`.
+#[derive(Clone, Debug)]
+pub struct RfkillBroadcastRing<const N: usize> {
+    slots: [Option<RfkillEvent>; N],
+    next_seq: u64,
+}
+
+impl<const N: usize> Default for RfkillBroadcastRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> RfkillBroadcastRing<N> {
+    /// Creates an empty broadcast ring with capacity `N`.
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; N],
+            next_seq: 0,
+        }
+    }
+
+    /// Returns the total number of events published since creation.
+    pub const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Returns the sequence number of the oldest retained event.
+    pub const fn oldest_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(N as u64)
+    }
+
+    /// Returns the number of events currently retained in the ring (`<= N`).
+    pub const fn retained_len(&self) -> usize {
+        let len = self.next_seq - self.oldest_seq();
+        if len > N as u64 { N } else { len as usize }
+    }
+
+    /// Creates a new reader cursor positioned at the current head.
+    pub const fn subscribe(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Appends `event` to the broadcast ring, overwriting the oldest slot when full.
+    pub fn push(&mut self, event: RfkillEvent) {
+        if N == 0 {
+            return;
+        }
+        let idx = (self.next_seq % (N as u64)) as usize;
+        self.slots[idx] = Some(event);
+        self.next_seq = self.next_seq.saturating_add(1);
+    }
+
+    /// Reads the next event for `cursor`, advancing `cursor` by 1.
+    ///
+    /// Returns `Some((event, dropped))` where `dropped` is `true` if `cursor`
+    /// lagged behind [`Self::oldest_seq`] and skipped overwritten events.
+    pub fn read_next(&self, cursor: &mut u64) -> Option<(RfkillEvent, bool)> {
+        if N == 0 || *cursor >= self.next_seq {
+            return None;
+        }
+        let oldest = self.oldest_seq();
+        let mut dropped = false;
+        if *cursor < oldest {
+            *cursor = oldest;
+            dropped = true;
+        }
+        let idx = (*cursor % (N as u64)) as usize;
+        let ev = self.slots[idx]?;
+        *cursor = cursor.saturating_add(1);
+        Some((ev, dropped))
+    }
+
+    /// Returns the number of unread retained events pending for `cursor`.
+    pub const fn pending_for(&self, cursor: u64) -> usize {
+        if cursor >= self.next_seq {
+            return 0;
+        }
+        let oldest = self.oldest_seq();
+        let start = if cursor < oldest { oldest } else { cursor };
+        (self.next_seq - start) as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +601,59 @@ mod tests {
             ctrl.apply_write_event(&unknown),
             Err(RfkillError::UnknownIndex)
         );
+    }
+
+    #[test]
+    fn broadcast_ring_independent_cursors_and_lag_recovery() {
+        let mut ring = RfkillBroadcastRing::<3>::new();
+        let mut c1 = ring.subscribe();
+        let mut c2 = ring.subscribe();
+        assert_eq!(ring.pending_for(c1), 0);
+        assert_eq!(ring.read_next(&mut c1), None);
+
+        let ev = |idx: u32, soft: bool| RfkillEvent {
+            idx,
+            kind: if idx == 0 {
+                RfkillType::Wlan
+            } else {
+                RfkillType::Bluetooth
+            },
+            op: RfkillOp::Change,
+            soft,
+            hard: false,
+        };
+
+        let e0 = ev(0, false);
+        let e1 = ev(1, false);
+        let e2 = ev(0, true);
+        let e3 = ev(1, true);
+        ring.push(e0);
+        ring.push(e1);
+        ring.push(e2);
+        assert_eq!(ring.retained_len(), 3);
+        assert_eq!(ring.pending_for(c1), 3);
+        assert_eq!(ring.pending_for(c2), 3);
+
+        // Both readers receive e0 and e1 independently without splitting.
+        assert_eq!(ring.read_next(&mut c1), Some((e0, false)));
+        assert_eq!(ring.read_next(&mut c2), Some((e0, false)));
+        assert_eq!(ring.read_next(&mut c1), Some((e1, false)));
+
+        // Overwriting e0 causes c2 to lag? No, c2 already read e0 (cursor=1 >= oldest=1).
+        ring.push(e3);
+        assert_eq!(ring.oldest_seq(), 1);
+        assert_eq!(ring.read_next(&mut c2), Some((e1, false)));
+        assert_eq!(ring.read_next(&mut c1), Some((e2, false)));
+        assert_eq!(ring.read_next(&mut c1), Some((e3, false)));
+        assert_eq!(ring.read_next(&mut c1), None);
+
+        // A slow reader at cursor=0 jumps forward to oldest_seq=1 with dropped=true.
+        let mut slow = 0u64;
+        assert_eq!(ring.pending_for(slow), 3);
+        assert_eq!(ring.read_next(&mut slow), Some((e1, true)));
+        assert_eq!(slow, 2);
+        assert_eq!(ring.read_next(&mut slow), Some((e2, false)));
+        assert_eq!(ring.read_next(&mut slow), Some((e3, false)));
+        assert_eq!(ring.read_next(&mut slow), None);
     }
 }

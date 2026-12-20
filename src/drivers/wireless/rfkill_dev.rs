@@ -22,7 +22,7 @@ use libkernel::{
     memory::address::UA,
     proc::caps::CapabilitiesFlags,
 };
-use libkernel_wireless::{RFKILL_EVENT_SIZE_V1, RfkillError, RfkillEvent};
+use libkernel_wireless::{RFKILL_EVENT_SIZE_V1, RfkillBroadcastRing, RfkillError, RfkillEvent};
 use log::info;
 
 use crate::{
@@ -36,10 +36,11 @@ use crate::{
     sync::SpinLock,
 };
 
-/// Maximum queued `/dev/rfkill` transition events retained between reads.
+/// Maximum queued `/dev/rfkill` transition events retained in the broadcast ring.
 const MAX_RFKILL_QUEUE_EVENTS: usize = 64;
 
-static RFKILL_EVENT_QUEUE: SpinLock<VecDeque<RfkillEvent>> = SpinLock::new(VecDeque::new());
+static RFKILL_EVENT_RING: SpinLock<RfkillBroadcastRing<MAX_RFKILL_QUEUE_EVENTS>> =
+    SpinLock::new(RfkillBroadcastRing::new());
 static RFKILL_CHARDEV_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 fn map_rfkill_error(err: RfkillError) -> KernelError {
@@ -64,38 +65,49 @@ fn require_net_admin() -> Result<()> {
     }
 }
 
-/// Appends one transition event to the bounded `/dev/rfkill` event queue.
+/// Appends one transition event to the shared `/dev/rfkill` broadcast ring.
 ///
 /// Must never be called while holding `wireless::RFKILL`.
 pub fn record_rfkill_event(event: RfkillEvent) {
-    let mut q = RFKILL_EVENT_QUEUE.lock_save_irq();
-    if q.len() >= MAX_RFKILL_QUEUE_EVENTS {
-        let _ = q.pop_front();
-    }
-    q.push_back(event);
+    RFKILL_EVENT_RING.lock_save_irq().push(event);
 }
 
-/// Returns the current number of queued transition events.
+/// Returns the number of events currently retained in the broadcast ring.
 pub fn queued_event_count() -> usize {
-    RFKILL_EVENT_QUEUE.lock_save_irq().len()
+    RFKILL_EVENT_RING.lock_save_irq().retained_len()
+}
+
+/// Returns the count of unread events pending for an independent reader cursor.
+pub fn pending_events_for(cursor: u64) -> usize {
+    RFKILL_EVENT_RING.lock_save_irq().pending_for(cursor)
 }
 
 struct RfkillFileOps {
     pending: VecDeque<RfkillEvent>,
+    cursor: u64,
+    dropped_events: u64,
 }
 
 impl RfkillFileOps {
     fn new() -> Self {
+        let cursor = RFKILL_EVENT_RING.lock_save_irq().subscribe();
         let snap = wireless::rfkill_snapshot_events();
         let mut pending = VecDeque::with_capacity(2);
         pending.push_back(snap[0]);
         pending.push_back(snap[1]);
-        Self { pending }
+        Self {
+            pending,
+            cursor,
+            dropped_events: 0,
+        }
     }
 
     fn drain_global_events(&mut self) {
-        let mut global = RFKILL_EVENT_QUEUE.lock_save_irq();
-        while let Some(ev) = global.pop_front() {
+        let ring = RFKILL_EVENT_RING.lock_save_irq();
+        while let Some((ev, dropped)) = ring.read_next(&mut self.cursor) {
+            if dropped {
+                self.dropped_events = self.dropped_events.saturating_add(1);
+            }
             if self.pending.len() >= MAX_RFKILL_QUEUE_EVENTS + 2 {
                 let _ = self.pending.pop_front();
             }

@@ -41,5 +41,6 @@ pub use nl80211::{
 };
 pub use rfkill::{
     EffectiveRadioState, KillSwitchState, RFKILL_EVENT_SIZE_V1, RFKILL_IDX_BLUETOOTH,
-    RFKILL_IDX_WIFI, RadioKind, RfkillController, RfkillError, RfkillEvent, RfkillOp, RfkillType,
+    RFKILL_IDX_WIFI, RadioKind, RfkillBroadcastRing, RfkillController, RfkillError, RfkillEvent,
+    RfkillOp, RfkillType,
 };

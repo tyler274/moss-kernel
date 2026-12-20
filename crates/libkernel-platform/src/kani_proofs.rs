@@ -10,6 +10,12 @@ use crate::ftpm_crb::{
 use crate::hwmon::{
     decode_k10temp_tccd_mc, decode_k10temp_tctl_mc, decode_spd5118_temp_mc, k10temp_tccd_smn_addr,
 };
+use crate::philia_handoff::{
+    PHILIA_ACPI_IVRS_PRESENT, PHILIA_ACPI_RSDP_FOUND, PHILIA_HANDOFF_BINARY_LEN,
+    PHILIA_HANDOFF_GUID_BYTES, ParsedPhiliaHandoff, PhiliaBootPoolKind, PhiliaBootStage,
+    PhiliaDmaPolicy, PhiliaDrtmPolicy, PhiliaSecureBootMode, parse_philia_handoff_v1,
+    validate_slb_range,
+};
 use crate::psp_ccp::{
     PSP_CMD_ID_MASK, PspCmdHeader, PspMailbox, decode_mailbox_resp, encode_mailbox_cmd,
 };
@@ -163,4 +169,100 @@ fn hwmon_decoders_bounded_and_no_panic() {
 
     let temp = decode_spd5118_temp_mc(kani::any(), kani::any());
     assert!(temp >= -256_000 && temp <= 255_750);
+}
+
+#[kani::proof]
+fn philia_handoff_validate_fail_closed() {
+    assert!(PHILIA_HANDOFF_GUID_BYTES.len() == 16);
+    let stage = match kani::any::<u8>() % 6 {
+        0 => PhiliaBootStage::EarlyInit,
+        1 => PhiliaBootStage::CoreIsolation,
+        2 => PhiliaBootStage::DriverLoad,
+        3 => PhiliaBootStage::PoolResolve,
+        4 => PhiliaBootStage::EntrySelect,
+        _ => PhiliaBootStage::Handoff,
+    };
+    let dma_policy = match kani::any::<u8>() % 3 {
+        0 => PhiliaDmaPolicy::Disabled,
+        1 => PhiliaDmaPolicy::BestEffort,
+        _ => PhiliaDmaPolicy::Required,
+    };
+    let drtm_policy = match kani::any::<u8>() % 3 {
+        0 => PhiliaDrtmPolicy::Disabled,
+        1 => PhiliaDrtmPolicy::BestEffort,
+        _ => PhiliaDrtmPolicy::Required,
+    };
+    let h = ParsedPhiliaHandoff {
+        version_major: kani::any(),
+        version_minor: kani::any(),
+        version_patch: kani::any(),
+        stage,
+        secure_boot: if kani::any() {
+            PhiliaSecureBootMode::UserEnforcing
+        } else {
+            PhiliaSecureBootMode::Disabled
+        },
+        dma_policy,
+        dma_locked: kani::any(),
+        drtm_policy,
+        drtm_active: kani::any(),
+        boot_pool: if kani::any() {
+            PhiliaBootPoolKind::ZfsBootPool
+        } else {
+            PhiliaBootPoolKind::Fat32Esp
+        },
+        tpm2_pcr_banks: kani::any(),
+        driver_blocklist_required: kani::any(),
+        driver_blocklist_loaded: kani::any(),
+        driver_blocklist_epoch: kani::any(),
+        slb_base_phys: kani::any(),
+        slb_size_bytes: kani::any(),
+        acpi_table_flags: PHILIA_ACPI_IVRS_PRESENT | PHILIA_ACPI_RSDP_FOUND,
+    };
+
+    if h.validate().is_ok() {
+        assert!(matches!(h.stage, PhiliaBootStage::Handoff));
+        if matches!(h.dma_policy, PhiliaDmaPolicy::Required) {
+            assert!(h.dma_locked);
+        }
+        if matches!(h.drtm_policy, PhiliaDrtmPolicy::Required) {
+            assert!(h.drtm_active);
+        }
+        if h.drtm_active || h.slb_base_phys != 0 || h.slb_size_bytes != 0 {
+            assert!(validate_slb_range(h.slb_base_phys, h.slb_size_bytes));
+        }
+        if h.driver_blocklist_required {
+            assert!(h.driver_blocklist_loaded);
+        }
+    }
+}
+
+#[kani::proof]
+fn philia_handoff_parser_detects_single_bit_tamper() {
+    let base = ParsedPhiliaHandoff {
+        version_major: 0,
+        version_minor: 1,
+        version_patch: 0,
+        stage: PhiliaBootStage::Handoff,
+        secure_boot: PhiliaSecureBootMode::UserEnforcing,
+        dma_policy: PhiliaDmaPolicy::Required,
+        dma_locked: true,
+        drtm_policy: PhiliaDrtmPolicy::Disabled,
+        drtm_active: false,
+        boot_pool: PhiliaBootPoolKind::ZfsBootPool,
+        tpm2_pcr_banks: 0x03,
+        driver_blocklist_required: true,
+        driver_blocklist_loaded: true,
+        driver_blocklist_epoch: 1,
+        slb_base_phys: 0,
+        slb_size_bytes: 0,
+        acpi_table_flags: PHILIA_ACPI_IVRS_PRESENT | PHILIA_ACPI_RSDP_FOUND,
+    };
+    let mut raw = base.encode_v1();
+    assert!(parse_philia_handoff_v1(&raw) == Ok(base));
+
+    let byte_idx = usize::from(kani::any::<u8>()) % PHILIA_HANDOFF_BINARY_LEN;
+    let bit_idx = kani::any::<u8>() & 7;
+    raw[byte_idx] ^= 1u8 << bit_idx;
+    assert!(parse_philia_handoff_v1(&raw).is_err());
 }
