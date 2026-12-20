@@ -558,11 +558,7 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                         String::from("-"),
                         String::from("-"),
                     ),
-                    (
-                        String::from("origin"),
-                        String::from("-"),
-                        String::from("-"),
-                    ),
+                    (String::from("origin"), String::from("-"), String::from("-")),
                     (
                         String::from("mountpoint"),
                         String::from("-"),
@@ -613,11 +609,20 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                         }
                     }
                 }
-                emit_get_props(&full_name, prop_arg, &fields, source_filter.as_deref(), &props, out)?;
+                emit_get_props(
+                    &full_name,
+                    prop_arg,
+                    &fields,
+                    source_filter.as_deref(),
+                    &props,
+                    out,
+                )?;
             }
         }
         if !matched_any {
-            return Err(format!("snapshot `{parent_name}@{snap_name}` does not exist"));
+            return Err(format!(
+                "snapshot `{parent_name}@{snap_name}` does not exist"
+            ));
         }
         return Ok(());
     }
@@ -835,7 +840,14 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
                 }
             }
         }
-        emit_get_props(&ds.name, prop_arg, &fields, source_filter.as_deref(), &props, out)?;
+        emit_get_props(
+            &ds.name,
+            prop_arg,
+            &fields,
+            source_filter.as_deref(),
+            &props,
+            out,
+        )?;
     }
     if let Some(target) = filter_ds
         && !matched_any

@@ -1477,34 +1477,79 @@ fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
     run_cli(&["zfs", "set", "setuid=off", img_str, "tank"]).unwrap();
     run_cli(&["zfs", "set", "zoned=on", img_str, "tank"]).unwrap();
     assert_eq!(
-        run_cli(&["zfs", "get", "-H", "-o", "value,source", "compress", img_str, "tank"])
-            .unwrap()
-            .trim(),
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "compress",
+            img_str,
+            "tank"
+        ])
+        .unwrap()
+        .trim(),
         "lz4\tlocal"
     );
     assert_eq!(
-        run_cli(&["zfs", "get", "-H", "-o", "value,source", "compression", img_str, "tank"])
-            .unwrap()
-            .trim(),
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "compression",
+            img_str,
+            "tank"
+        ])
+        .unwrap()
+        .trim(),
         "lz4\tlocal"
     );
     assert_eq!(
-        run_cli(&["zfs", "get", "-H", "-o", "value,source", "setuid", img_str, "tank"])
-            .unwrap()
-            .trim(),
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "setuid",
+            img_str,
+            "tank"
+        ])
+        .unwrap()
+        .trim(),
         "off\tlocal"
     );
     assert_eq!(
-        run_cli(&["zfs", "get", "-H", "-o", "value,source", "zoned", img_str, "tank"])
-            .unwrap()
-            .trim(),
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "zoned",
+            img_str,
+            "tank"
+        ])
+        .unwrap()
+        .trim(),
         "on\tlocal"
     );
     run_cli(&["zfs", "inherit", "compress", img_str, "tank"]).unwrap();
     assert_eq!(
-        run_cli(&["zfs", "get", "-H", "-o", "value,source", "compression", img_str, "tank"])
-            .unwrap()
-            .trim(),
+        run_cli(&[
+            "zfs",
+            "get",
+            "-H",
+            "-o",
+            "value,source",
+            "compression",
+            img_str,
+            "tank"
+        ])
+        .unwrap()
+        .trim(),
         "on\tdefault"
     );
 
@@ -1594,40 +1639,74 @@ fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
         "parent\tinherited from tank"
     );
     assert_eq!(
-        run_cli(&["zfs", "get", "-H", "-o", "value", "type", img_str, "tank@s1"])
-            .unwrap()
-            .trim(),
+        run_cli(&[
+            "zfs", "get", "-H", "-o", "value", "type", img_str, "tank@s1"
+        ])
+        .unwrap()
+        .trim(),
         "snapshot"
     );
     assert!(run_cli(&["zfs", "get", "type", img_str, "tank@missing"]).is_err());
 
     // 4. Honest zdb flags (-c, -s, -q, -v, -P, -L, -C, -m, -M); unimplemented stay rejected
     assert!(!run_cli(&["zdb", "-C", img_str]).unwrap().is_empty());
-    assert!(run_cli(&["zdb", "-c", img_str]).unwrap().contains("checksum_errors=0"));
-    assert!(run_cli(&["zdb", "-s", img_str]).unwrap().contains("io_stats:"));
+    assert!(
+        run_cli(&["zdb", "-c", img_str])
+            .unwrap()
+            .contains("checksum_errors=0")
+    );
+    assert!(
+        run_cli(&["zdb", "-s", img_str])
+            .unwrap()
+            .contains("io_stats:")
+    );
     assert!(run_cli(&["zdb", "-q", "-l", img_str]).unwrap().is_empty());
-    assert!(run_cli(&["zdb", "-L", "-c", img_str]).unwrap().contains("leaked_blocks=skipped"));
-    assert!(run_cli(&["zdb", "-M", "-P", img_str]).unwrap().contains("tank\t"));
-    assert!(run_cli(&["zdb", "-m", img_str]).unwrap().contains("metaslab_shift="));
-    assert!(run_cli(&["zdb", "-v", img_str]).unwrap().contains("Dataset tank:"));
+    assert!(
+        run_cli(&["zdb", "-L", "-c", img_str])
+            .unwrap()
+            .contains("leaked_blocks=skipped")
+    );
+    assert!(
+        run_cli(&["zdb", "-M", "-P", img_str])
+            .unwrap()
+            .contains("tank\t")
+    );
+    assert!(
+        run_cli(&["zdb", "-m", img_str])
+            .unwrap()
+            .contains("metaslab_shift=")
+    );
+    assert!(
+        run_cli(&["zdb", "-v", img_str])
+            .unwrap()
+            .contains("Dataset tank:")
+    );
     for unsupported in ["-i", "-y", "-Y"] {
         assert!(run_cli(&["zdb", unsupported, img_str]).is_err());
     }
 
     // 5. zfs list & zpool list option parity (-H, -p, -o, -s, -S, -t, -r, -d)
-    let list_d0 = run_cli(&["zfs", "list", "-H", "-d", "0", "-t", "all", "-o", "name", img_str])
-        .unwrap();
+    let list_d0 = run_cli(&[
+        "zfs", "list", "-H", "-d", "0", "-t", "all", "-o", "name", img_str,
+    ])
+    .unwrap();
     assert_eq!(list_d0.trim(), "tank");
     let list_asc = run_cli(&[
         "zfs", "list", "-H", "-p", "-t", "all", "-s", "name", "-o", "name", img_str,
     ])
     .unwrap();
-    assert_eq!(list_asc.lines().collect::<Vec<_>>(), vec!["tank", "tank@s1"]);
+    assert_eq!(
+        list_asc.lines().collect::<Vec<_>>(),
+        vec!["tank", "tank@s1"]
+    );
     let list_desc = run_cli(&[
         "zfs", "list", "-H", "-p", "-t", "all", "-S", "name", "-o", "name", img_str,
     ])
     .unwrap();
-    assert_eq!(list_desc.lines().collect::<Vec<_>>(), vec!["tank@s1", "tank"]);
+    assert_eq!(
+        list_desc.lines().collect::<Vec<_>>(),
+        vec!["tank@s1", "tank"]
+    );
     let zpool_list = run_cli(&[
         "zpool",
         "list",
@@ -1644,7 +1723,15 @@ fn zts_phase10_props_8191_snapshot_get_zdb_and_list_parity() {
 
     // 6. Live OpenZFS 2.4.5 zdb -e -bbcc round-trip verification when available
     if let Ok(zdb_out) = std::process::Command::new("zdb")
-        .args(["-e", "-p", dir.to_str().unwrap(), "-bbcc", "-U", "/dev/null", "tank"])
+        .args([
+            "-e",
+            "-p",
+            dir.to_str().unwrap(),
+            "-bbcc",
+            "-U",
+            "/dev/null",
+            "tank",
+        ])
         .output()
     {
         let stdout = String::from_utf8_lossy(&zdb_out.stdout);
