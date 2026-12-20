@@ -34,6 +34,7 @@ use libkernel_sync::spinlock::SpinLockIrq;
 use libkernel_vfs::{
     DirStream, Dirent, FileType, Filesystem, Inode, InodeId,
     attr::{FileAttr, FilePermissions},
+    casefold::{CaseSensitivity, CasefoldLookupResult, lookup_entry_casefold},
     path::Path,
     pathbuf::PathBuf,
 };
@@ -271,6 +272,22 @@ struct TmpFsDirEnt {
     inode: Arc<dyn Inode>,
 }
 
+fn find_dir_entry_idx(
+    mode: CaseSensitivity,
+    entries: &[TmpFsDirEnt],
+    name: &str,
+) -> Result<Option<usize>> {
+    if mode == CaseSensitivity::Sensitive {
+        return Ok(entries.iter().position(|e| e.name == name));
+    }
+    let names: Vec<&[u8]> = entries.iter().map(|e| e.name.as_bytes()).collect();
+    match lookup_entry_casefold(mode, name.as_bytes(), &names) {
+        CasefoldLookupResult::Exact(idx) | CasefoldLookupResult::FoldedMatch(idx) => Ok(Some(idx)),
+        CasefoldLookupResult::NotFound => Ok(None),
+        CasefoldLookupResult::AmbiguousCollision => Err(FsError::AlreadyExists.into()),
+    }
+}
+
 struct TmpFsDirInode<C, G, T>
 where
     C: CpuOps,
@@ -279,6 +296,7 @@ where
 {
     entries: SpinLockIrq<Vec<TmpFsDirEnt>, C>,
     attrs: SpinLockIrq<FileAttr, C>,
+    case_sensitivity: SpinLockIrq<CaseSensitivity, C>,
     id: u64,
     fs: Weak<TmpFs<C, G, T>>,
     this: Weak<Self>,
@@ -332,12 +350,12 @@ where
     }
 
     async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
-        self.entries
-            .lock_save_irq()
-            .iter()
-            .find(|x| x.name == name)
-            .map(|x| x.inode.clone())
-            .ok_or(FsError::NotFound.into())
+        let mode = *self.case_sensitivity.lock_save_irq();
+        let entries = self.entries.lock_save_irq();
+        match find_dir_entry_idx(mode, &entries, name)? {
+            Some(idx) => Ok(entries[idx].inode.clone()),
+            None => Err(FsError::NotFound.into()),
+        }
     }
 
     async fn getattr(&self) -> Result<FileAttr> {
@@ -363,9 +381,10 @@ where
         mode: FilePermissions,
         _time: Option<Duration>,
     ) -> Result<Arc<dyn Inode>> {
+        let case_mode = *self.case_sensitivity.lock_save_irq();
         let mut entries = self.entries.lock_save_irq();
 
-        if entries.iter().any(|e| e.name == name) {
+        if find_dir_entry_idx(case_mode, &entries, name)?.is_some() {
             return Err(FsError::AlreadyExists.into());
         }
 
@@ -375,7 +394,11 @@ where
 
         let inode: Arc<dyn Inode> = match file_type {
             FileType::File => Arc::new(TmpFsReg::<C, G, T>::new(inode_id, mode)?),
-            FileType::Directory => TmpFsDirInode::<C, G, T>::new(new_id, self.fs.clone(), mode),
+            FileType::Directory => {
+                let dir = TmpFsDirInode::<C, G, T>::new(new_id, self.fs.clone(), mode);
+                *dir.case_sensitivity.lock_save_irq() = case_mode;
+                dir
+            }
             _ => return Err(KernelError::NotSupported),
         };
 
@@ -390,9 +413,10 @@ where
     }
 
     async fn unlink(&self, name: &str) -> Result<()> {
+        let case_mode = *self.case_sensitivity.lock_save_irq();
         let removed_inode = {
             let mut entries = self.entries.lock_save_irq();
-            let index = entries.iter().position(|e| e.name == name);
+            let index = find_dir_entry_idx(case_mode, &entries, name)?;
 
             if let Some(idx) = index {
                 entries.remove(idx).inode
@@ -414,9 +438,10 @@ where
         attr.nlinks += 1;
         inode.setattr(attr).await?;
 
+        let case_mode = *self.case_sensitivity.lock_save_irq();
         let mut entries = self.entries.lock_save_irq();
 
-        if entries.iter().any(|e| e.name == name) {
+        if find_dir_entry_idx(case_mode, &entries, name)?.is_some() {
             return Err(FsError::AlreadyExists.into());
         }
 
@@ -431,9 +456,10 @@ where
     }
 
     async fn symlink(&self, name: &str, target: &Path) -> Result<()> {
+        let case_mode = *self.case_sensitivity.lock_save_irq();
         let mut entries = self.entries.lock_save_irq();
 
-        if entries.iter().any(|e| e.name == name) {
+        if find_dir_entry_idx(case_mode, &entries, name)?.is_some() {
             return Err(FsError::AlreadyExists.into());
         }
 
@@ -469,17 +495,19 @@ where
 
         let new_name = new_name.to_owned();
         if old_parent.id().inode_id() == self.id().inode_id() {
+            let case_mode = *self.case_sensitivity.lock_save_irq();
             let mut entries = self.entries.lock_save_irq();
-            if no_replace && entries.iter().any(|e| e.name == new_name) {
+            let target_idx = find_dir_entry_idx(case_mode, &entries, &new_name)?;
+            if no_replace && target_idx.is_some() {
                 return Err(FsError::AlreadyExists.into());
             }
 
-            let source_idx = entries
-                .iter()
-                .position(|e| e.name == old_name)
-                .ok_or(FsError::NotFound)?;
+            let source_idx =
+                find_dir_entry_idx(case_mode, &entries, old_name)?.ok_or(FsError::NotFound)?;
 
-            if let Some(target_idx) = entries.iter().position(|e| e.name == new_name) {
+            if let Some(target_idx) = target_idx
+                && target_idx != source_idx
+            {
                 validate_rename_replace(entries[source_idx].kind, &entries[target_idx])?;
                 entries[source_idx].name = new_name;
                 entries.remove(target_idx);
@@ -590,6 +618,23 @@ where
         }
     }
 
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        *self.case_sensitivity.lock_save_irq()
+    }
+
+    fn set_case_sensitivity(&self, mode: CaseSensitivity) -> Result<()> {
+        let mut case_mode = self.case_sensitivity.lock_save_irq();
+        if *case_mode == mode {
+            return Ok(());
+        }
+        // Match Linux ext4/f2fs: toggling casefold requires an empty directory.
+        if !self.entries.lock_save_irq().is_empty() {
+            return Err(FsError::DirectoryNotEmpty.into());
+        }
+        *case_mode = mode;
+        Ok(())
+    }
+
     fn dir_is_empty(&self) -> Result<bool> {
         Ok(self.entries.lock_save_irq().is_empty())
     }
@@ -615,6 +660,7 @@ where
                 permissions,
                 ..Default::default()
             }),
+            case_sensitivity: SpinLockIrq::new(CaseSensitivity::Sensitive),
             id,
             fs,
             this: weak_this.clone(),
@@ -1207,5 +1253,77 @@ mod tests {
         reg.truncate(0).await.unwrap();
         assert!(reg.inner.lock_save_irq().blocks.is_empty());
         assert_eq!(reg.read_at(0, &mut tail).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_casefold_directory_ops_and_guards() {
+        let fs = setup_fs();
+        let root = fs.root_inode().await.unwrap();
+        assert_eq!(root.case_sensitivity(), CaseSensitivity::Sensitive);
+
+        let dir = root
+            .create(
+                "WinePrefix",
+                FileType::Directory,
+                FilePermissions::empty(),
+                None,
+            )
+            .await
+            .unwrap();
+        dir.set_case_sensitivity(CaseSensitivity::Mixed).unwrap();
+        assert_eq!(dir.case_sensitivity(), CaseSensitivity::Mixed);
+
+        // Child directory inherits parent casefold mode.
+        let sub = dir
+            .create(
+                "Drive_C",
+                FileType::Directory,
+                FilePermissions::empty(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub.case_sensitivity(), CaseSensitivity::Mixed);
+        assert!(dir.lookup("drive_c").await.is_ok());
+
+        // Case-preserving create + case-insensitive lookup + collision rejection.
+        let f = sub
+            .create(
+                "Kernel32.DLL",
+                FileType::File,
+                FilePermissions::empty(),
+                None,
+            )
+            .await
+            .unwrap();
+        f.write_at(0, b"PE").await.unwrap();
+        let found = sub.lookup("kernel32.dll").await.unwrap();
+        let mut buf = [0u8; 2];
+        assert_eq!(found.read_at(0, &mut buf).await.unwrap(), 2);
+        assert_eq!(&buf, b"PE");
+
+        let dup = sub
+            .create(
+                "KERNEL32.dll",
+                FileType::File,
+                FilePermissions::empty(),
+                None,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(dup, KernelError::Fs(FsError::AlreadyExists)));
+
+        // Non-empty directory cannot disable casefold.
+        let err = sub
+            .set_case_sensitivity(CaseSensitivity::Sensitive)
+            .unwrap_err();
+        assert!(matches!(err, KernelError::Fs(FsError::DirectoryNotEmpty)));
+
+        // Case-insensitive unlink empties directory and allows toggling back.
+        sub.unlink("kernel32.DLL").await.unwrap();
+        sub.set_case_sensitivity(CaseSensitivity::Sensitive)
+            .unwrap();
+        assert_eq!(sub.case_sensitivity(), CaseSensitivity::Sensitive);
     }
 }

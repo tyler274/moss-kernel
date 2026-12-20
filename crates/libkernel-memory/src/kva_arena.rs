@@ -620,6 +620,25 @@ impl RandomizedKvaArena {
         self.reservations.len()
     }
 
+    /// Returns the total number of leading and trailing guard pages enforced
+    /// across all live reservations.
+    #[must_use]
+    pub fn active_guard_pages(&self) -> usize {
+        self.reservations.iter().fold(0usize, |acc, r| {
+            let lead = r.lead_guard.size() / PAGE_SIZE;
+            let trail = r.trail_guard.size() / PAGE_SIZE;
+            acc.saturating_add(lead).saturating_add(trail)
+        })
+    }
+
+    /// Returns the total usable payload bytes held across all live reservations.
+    #[must_use]
+    pub fn active_payload_bytes(&self) -> usize {
+        self.reservations
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.usable.size()))
+    }
+
     /// Returns the sorted, non-overlapping slice of live reservations.
     #[must_use]
     pub fn reservations(&self) -> &[KvaReservation] {
@@ -1327,5 +1346,36 @@ mod kani_proofs {
         let remaining = [b];
         assert_eq!(find_exact_idx(&remaining, a.usable_base().value()), None);
         assert_eq!(find_exact_idx(&remaining, b.usable_base().value()), Some(0));
+    }
+
+    #[kani::proof]
+    fn verify_guard_page_and_payload_accounting() {
+        let lead_pages = (kani::any::<u8>() as usize).clamp(1, 8);
+        let trail_pages = (kani::any::<u8>() as usize).clamp(1, 8);
+        let usable_pages = (kani::any::<u8>() as usize).clamp(1, 16);
+        let base = 0xffff_c000_0000_0000usize;
+        let layout = ResolvedLayout {
+            lead_bytes: lead_pages * PAGE_SIZE,
+            usable_bytes: usable_pages * PAGE_SIZE,
+            trail_bytes: trail_pages * PAGE_SIZE,
+            effective_align: PAGE_SIZE,
+        };
+        let res = build_reservation(
+            KvaClass::KernelStack,
+            base + layout.lead_bytes,
+            1,
+            0,
+            layout,
+        )
+        .unwrap();
+        let arena = RandomizedKvaArena {
+            arena_start: base,
+            arena_end: res.total_end(),
+            reservations: alloc::vec![res],
+        };
+        assert_eq!(arena.active_count(), 1);
+        assert_eq!(arena.active_guard_pages(), lead_pages + trail_pages);
+        assert_eq!(arena.active_payload_bytes(), usable_pages * PAGE_SIZE);
+        assert!(arena.check_invariants());
     }
 }

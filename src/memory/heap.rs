@@ -130,7 +130,8 @@ pub fn format_health_report(w: &mut impl fmt::Write) -> fmt::Result {
         s.buddy_total_pages,
         s.buddy_free_pages,
         s.buddy_total_pages.saturating_sub(s.buddy_free_pages),
-    )
+    )?;
+    crate::memory::kva::format_kva_report(w)
 }
 
 /// Zero-sized Moss VMM/PMM/SMP adapter for `elymalloc-core`'s kernel backend.

@@ -348,6 +348,16 @@ pub trait Inode: Send + Sync + Any {
         Err(KernelError::NotSupported)
     }
 
+    /// Returns the directory's active [`casefold::CaseSensitivity`] mode.
+    fn case_sensitivity(&self) -> casefold::CaseSensitivity {
+        casefold::CaseSensitivity::Sensitive
+    }
+
+    /// Updates the directory's [`casefold::CaseSensitivity`] mode.
+    fn set_case_sensitivity(&self, _mode: casefold::CaseSensitivity) -> Result<()> {
+        Err(KernelError::NotSupported)
+    }
+
     /// Checks if a directory is empty.
     fn dir_is_empty(&self) -> Result<bool> {
         Err(FsError::NotADirectory.into())
