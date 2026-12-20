@@ -42,16 +42,22 @@ impl Drop for ZeroizeVec {
     }
 }
 
-fn check_zfs_cmd_privilege(cmd: ZfsIoctlCmd) -> Result<()> {
-    let read_only = matches!(
+const fn is_read_only_zfs_cmd(cmd: ZfsIoctlCmd) -> bool {
+    matches!(
         cmd,
-        ZfsIoctlCmd::PoolStats
+        ZfsIoctlCmd::PoolConfigs
+            | ZfsIoctlCmd::PoolStats
+            | ZfsIoctlCmd::PoolTryImport
+            | ZfsIoctlCmd::PoolGetProps
             | ZfsIoctlCmd::ObjsetStats
             | ZfsIoctlCmd::DatasetListNext
             | ZfsIoctlCmd::SnapshotListNext
             | ZfsIoctlCmd::GetHolds
-    );
-    if read_only {
+    )
+}
+
+fn check_zfs_cmd_privilege(cmd: ZfsIoctlCmd) -> Result<()> {
+    if is_read_only_zfs_cmd(cmd) {
         return Ok(());
     }
     let caller = current_work();
@@ -244,13 +250,39 @@ kernel_driver!(zfs_chardev_init);
 
 #[cfg(test)]
 mod tests {
-    use super::reply_status_to_result;
+    use super::{is_read_only_zfs_cmd, reply_status_to_result};
     use libkernel::error::{
         FsError, KernelError,
         syscall_error::{EACCES, EBUSY, EINVAL, EIO, ENOENT, kern_err_to_syscall},
     };
     use moss_macros::ktest;
-    use moss_zfs_ioctl::ReplyStatus;
+    use moss_zfs_ioctl::{ReplyStatus, ZfsIoctlCmd};
+
+    #[ktest]
+    fn zfs_p0_cmd_privilege_classification() {
+        for ro in [
+            ZfsIoctlCmd::PoolConfigs,
+            ZfsIoctlCmd::PoolStats,
+            ZfsIoctlCmd::PoolTryImport,
+            ZfsIoctlCmd::PoolGetProps,
+            ZfsIoctlCmd::ObjsetStats,
+            ZfsIoctlCmd::DatasetListNext,
+            ZfsIoctlCmd::SnapshotListNext,
+            ZfsIoctlCmd::GetHolds,
+        ] {
+            assert!(is_read_only_zfs_cmd(ro));
+        }
+        for rw in [
+            ZfsIoctlCmd::PoolDestroy,
+            ZfsIoctlCmd::SetProp,
+            ZfsIoctlCmd::PoolSetProps,
+            ZfsIoctlCmd::InheritProp,
+            ZfsIoctlCmd::LoadKey,
+            ZfsIoctlCmd::UnloadKey,
+        ] {
+            assert!(!is_read_only_zfs_cmd(rw));
+        }
+    }
 
     #[ktest]
     fn zfs_reply_status_maps_io_checksum_to_eio_and_invalid_arg_to_einval() {

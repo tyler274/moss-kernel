@@ -35,6 +35,12 @@ pub const ZFS_MAX_NAME_LEN: usize = 256;
 /// Maximum serialized payload size accepted in an ioctl envelope (64 KiB).
 pub const ZFS_IOCTL_MAX_PAYLOAD: usize = 64 * 1024;
 
+/// Maximum ZFS property name length (`ZFS_MAX_DATASET_NAME_LEN`).
+pub const ZFS_MAX_PROP_NAME_LEN: usize = 256;
+
+/// Maximum ZFS property value length (`ZFS_MAXPROPLEN`).
+pub const ZFS_MAX_PROP_VALUE_LEN: usize = 1024;
+
 /// OpenZFS `ZFS_IOC_FIRST` base (`'Z' << 8`).
 pub const ZFS_IOC_BASE: u32 = 0x5A00;
 /// OpenZFS `ZFS_IOC_POOL_CREATE`.
@@ -61,6 +67,8 @@ pub const ZFS_IOC_OBJSET_STATS: u32 = ZFS_IOC_BASE + 0x12;
 pub const ZFS_IOC_DATASET_LIST_NEXT: u32 = ZFS_IOC_BASE + 0x14;
 /// OpenZFS `ZFS_IOC_SNAPSHOT_LIST_NEXT`.
 pub const ZFS_IOC_SNAPSHOT_LIST_NEXT: u32 = ZFS_IOC_BASE + 0x15;
+/// OpenZFS `ZFS_IOC_SET_PROP` (`include/sys/fs/zfs.h`, `0x5A16`).
+pub const ZFS_IOC_SET_PROP: u32 = ZFS_IOC_BASE + 0x16;
 /// OpenZFS `ZFS_IOC_CREATE`.
 pub const ZFS_IOC_CREATE: u32 = ZFS_IOC_BASE + 0x17;
 /// OpenZFS `ZFS_IOC_DESTROY`.
@@ -77,6 +85,12 @@ pub const ZFS_IOC_SEND: u32 = ZFS_IOC_BASE + 0x1C;
 pub const ZFS_IOC_PROMOTE: u32 = ZFS_IOC_BASE + 0x22;
 /// OpenZFS `ZFS_IOC_SNAPSHOT`.
 pub const ZFS_IOC_SNAPSHOT: u32 = ZFS_IOC_BASE + 0x23;
+/// OpenZFS `ZFS_IOC_POOL_SET_PROPS` (`include/sys/fs/zfs.h`, `0x5A26`).
+pub const ZFS_IOC_POOL_SET_PROPS: u32 = ZFS_IOC_BASE + 0x26;
+/// OpenZFS `ZFS_IOC_POOL_GET_PROPS` (`include/sys/fs/zfs.h`, `0x5A27`).
+pub const ZFS_IOC_POOL_GET_PROPS: u32 = ZFS_IOC_BASE + 0x27;
+/// OpenZFS `ZFS_IOC_INHERIT_PROP` (`include/sys/fs/zfs.h`, `0x5A2B`).
+pub const ZFS_IOC_INHERIT_PROP: u32 = ZFS_IOC_BASE + 0x2B;
 /// OpenZFS `ZFS_IOC_HOLD`.
 pub const ZFS_IOC_HOLD: u32 = ZFS_IOC_BASE + 0x30;
 /// OpenZFS `ZFS_IOC_RELEASE`.
@@ -104,12 +118,18 @@ pub const ZFS_IOC_POOL_LABELCLEAR: u32 = ZFS_IOC_BASE + 0xFF;
 pub enum ZfsIoctlCmd {
     /// `ZFS_IOC_POOL_CREATE`
     PoolCreate = ZFS_IOC_POOL_CREATE,
+    /// `ZFS_IOC_POOL_DESTROY`
+    PoolDestroy = ZFS_IOC_POOL_DESTROY,
     /// `ZFS_IOC_POOL_IMPORT`
     PoolImport = ZFS_IOC_POOL_IMPORT,
     /// `ZFS_IOC_POOL_EXPORT`
     PoolExport = ZFS_IOC_POOL_EXPORT,
+    /// `ZFS_IOC_POOL_CONFIGS`
+    PoolConfigs = ZFS_IOC_POOL_CONFIGS,
     /// `ZFS_IOC_POOL_STATS`
     PoolStats = ZFS_IOC_POOL_STATS,
+    /// `ZFS_IOC_POOL_TRYIMPORT`
+    PoolTryImport = ZFS_IOC_POOL_TRYIMPORT,
     /// `ZFS_IOC_POOL_SCAN`
     PoolScan = ZFS_IOC_POOL_SCAN,
     /// `ZFS_IOC_OBJSET_STATS`
@@ -118,12 +138,20 @@ pub enum ZfsIoctlCmd {
     DatasetListNext = ZFS_IOC_DATASET_LIST_NEXT,
     /// `ZFS_IOC_SNAPSHOT_LIST_NEXT`
     SnapshotListNext = ZFS_IOC_SNAPSHOT_LIST_NEXT,
+    /// `ZFS_IOC_SET_PROP`
+    SetProp = ZFS_IOC_SET_PROP,
     /// `ZFS_IOC_CREATE`
     Create = ZFS_IOC_CREATE,
     /// `ZFS_IOC_DESTROY`
     Destroy = ZFS_IOC_DESTROY,
     /// `ZFS_IOC_SNAPSHOT`
     Snapshot = ZFS_IOC_SNAPSHOT,
+    /// `ZFS_IOC_POOL_SET_PROPS`
+    PoolSetProps = ZFS_IOC_POOL_SET_PROPS,
+    /// `ZFS_IOC_POOL_GET_PROPS`
+    PoolGetProps = ZFS_IOC_POOL_GET_PROPS,
+    /// `ZFS_IOC_INHERIT_PROP`
+    InheritProp = ZFS_IOC_INHERIT_PROP,
     /// `ZFS_IOC_CLONE`
     Clone = ZFS_IOC_CLONE,
     /// `ZFS_IOC_SEND`
@@ -163,16 +191,23 @@ impl ZfsIoctlCmd {
     pub const fn from_raw(raw: u32) -> Result<Self, IoctlError> {
         match raw {
             ZFS_IOC_POOL_CREATE => Ok(Self::PoolCreate),
+            ZFS_IOC_POOL_DESTROY => Ok(Self::PoolDestroy),
             ZFS_IOC_POOL_IMPORT => Ok(Self::PoolImport),
             ZFS_IOC_POOL_EXPORT => Ok(Self::PoolExport),
+            ZFS_IOC_POOL_CONFIGS => Ok(Self::PoolConfigs),
             ZFS_IOC_POOL_STATS => Ok(Self::PoolStats),
+            ZFS_IOC_POOL_TRYIMPORT => Ok(Self::PoolTryImport),
             ZFS_IOC_POOL_SCAN => Ok(Self::PoolScan),
             ZFS_IOC_OBJSET_STATS => Ok(Self::ObjsetStats),
             ZFS_IOC_DATASET_LIST_NEXT => Ok(Self::DatasetListNext),
             ZFS_IOC_SNAPSHOT_LIST_NEXT => Ok(Self::SnapshotListNext),
+            ZFS_IOC_SET_PROP => Ok(Self::SetProp),
             ZFS_IOC_CREATE => Ok(Self::Create),
             ZFS_IOC_DESTROY => Ok(Self::Destroy),
             ZFS_IOC_SNAPSHOT => Ok(Self::Snapshot),
+            ZFS_IOC_POOL_SET_PROPS => Ok(Self::PoolSetProps),
+            ZFS_IOC_POOL_GET_PROPS => Ok(Self::PoolGetProps),
+            ZFS_IOC_INHERIT_PROP => Ok(Self::InheritProp),
             ZFS_IOC_CLONE => Ok(Self::Clone),
             ZFS_IOC_SEND => Ok(Self::Send),
             ZFS_IOC_RECV => Ok(Self::Recv),
@@ -304,6 +339,105 @@ pub fn validate_zfs_name(name: &str) -> Result<(), IoctlError> {
         return Err(IoctlError::InvalidName);
     }
     Ok(())
+}
+
+/// Validates a ZFS native or user/feature property name.
+///
+/// Requires 1..=255 ASCII bytes consisting of lowercase letters, digits, or
+/// `_`, `:`, `@`, `.`, `-` (matching OpenZFS property names and rejecting
+/// uppercase, whitespace, control bytes, and `=`).
+pub fn validate_prop_name(name: &str) -> Result<(), IoctlError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= ZFS_MAX_PROP_NAME_LEN {
+        return Err(IoctlError::InvalidName);
+    }
+    if !bytes.iter().all(|&b| {
+        b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(b, b'_' | b':' | b'@' | b'.' | b'-')
+    }) {
+        return Err(IoctlError::InvalidName);
+    }
+    Ok(())
+}
+
+/// Validates a ZFS property value (`<= 1024` bytes, non-empty, no NUL or ASCII control chars).
+pub fn validate_prop_value(value: &str) -> Result<(), IoctlError> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > ZFS_MAX_PROP_VALUE_LEN {
+        return Err(IoctlError::InvalidName);
+    }
+    if bytes.iter().any(|&b| b == 0 || b.is_ascii_control()) {
+        return Err(IoctlError::InvalidName);
+    }
+    Ok(())
+}
+
+/// Request payload for `ZFS_IOC_POOL_DESTROY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolDestroyReq {
+    /// Pool name to destroy.
+    pub pool_name: String,
+    /// Force destroy even if busy.
+    pub force: bool,
+}
+
+/// Request payload for `ZFS_IOC_POOL_CONFIGS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolConfigsReq {
+    /// Configuration generation cursor (`0` to fetch latest).
+    pub generation: u64,
+}
+
+/// Request payload for `ZFS_IOC_POOL_TRYIMPORT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolTryImportReq {
+    /// Optional target pool name (empty scans all discoverable pools).
+    pub pool_name: String,
+    /// Optional expected pool GUID (`0` for any).
+    pub pool_guid: u64,
+}
+
+/// Request payload for `ZFS_IOC_SET_PROP`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetPropReq {
+    /// Target dataset name (`pool` or `pool/child`).
+    pub dataset_name: String,
+    /// Property name (lowercase OpenZFS property or user property).
+    pub prop_name: String,
+    /// Property value string.
+    pub prop_value: String,
+}
+
+/// Request payload for `ZFS_IOC_POOL_SET_PROPS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolSetPropsReq {
+    /// Target pool name.
+    pub pool_name: String,
+    /// Pool property name.
+    pub prop_name: String,
+    /// Pool property value string.
+    pub prop_value: String,
+}
+
+/// Request payload for `ZFS_IOC_POOL_GET_PROPS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolGetPropsReq {
+    /// Target pool name.
+    pub pool_name: String,
+    /// Optional property name (empty queries all pool properties).
+    pub prop_name: String,
+}
+
+/// Request payload for `ZFS_IOC_INHERIT_PROP`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InheritPropReq {
+    /// Target dataset name.
+    pub dataset_name: String,
+    /// Property name to reset to inherited value.
+    pub prop_name: String,
+    /// Revert to received property value (`zfs inherit -S`).
+    pub received: bool,
 }
 
 /// Scrub / scan mode for `ZFS_IOC_POOL_SCAN`.
@@ -640,10 +774,16 @@ pub struct PoolTrimReq {
 pub enum ZfsIoctlRequest {
     /// `ZFS_IOC_POOL_CREATE`
     PoolCreate(PoolCreateReq),
+    /// `ZFS_IOC_POOL_DESTROY`
+    PoolDestroy(PoolDestroyReq),
     /// `ZFS_IOC_POOL_IMPORT`
     PoolImport(PoolImportReq),
+    /// `ZFS_IOC_POOL_CONFIGS`
+    PoolConfigs(PoolConfigsReq),
     /// `ZFS_IOC_POOL_STATS`
     PoolStats(PoolStatsReq),
+    /// `ZFS_IOC_POOL_TRYIMPORT`
+    PoolTryImport(PoolTryImportReq),
     /// `ZFS_IOC_POOL_SCAN`
     PoolScan(PoolScanReq),
     /// `ZFS_IOC_OBJSET_STATS`
@@ -652,12 +792,20 @@ pub enum ZfsIoctlRequest {
     DatasetListNext(String),
     /// `ZFS_IOC_SNAPSHOT_LIST_NEXT`
     SnapshotListNext(String),
+    /// `ZFS_IOC_SET_PROP`
+    SetProp(SetPropReq),
     /// `ZFS_IOC_CREATE`
     Create(DatasetCreateReq),
     /// `ZFS_IOC_DESTROY`
     Destroy(String),
     /// `ZFS_IOC_SNAPSHOT`
     Snapshot(SnapshotReq),
+    /// `ZFS_IOC_POOL_SET_PROPS`
+    PoolSetProps(PoolSetPropsReq),
+    /// `ZFS_IOC_POOL_GET_PROPS`
+    PoolGetProps(PoolGetPropsReq),
+    /// `ZFS_IOC_INHERIT_PROP`
+    InheritProp(InheritPropReq),
     /// `ZFS_IOC_CLONE`
     Clone(CloneReq),
     /// `ZFS_IOC_SEND`
@@ -699,15 +847,22 @@ impl ZfsIoctlRequest {
     pub const fn cmd(&self) -> ZfsIoctlCmd {
         match self {
             Self::PoolCreate(_) => ZfsIoctlCmd::PoolCreate,
+            Self::PoolDestroy(_) => ZfsIoctlCmd::PoolDestroy,
             Self::PoolImport(_) => ZfsIoctlCmd::PoolImport,
+            Self::PoolConfigs(_) => ZfsIoctlCmd::PoolConfigs,
             Self::PoolStats(_) => ZfsIoctlCmd::PoolStats,
+            Self::PoolTryImport(_) => ZfsIoctlCmd::PoolTryImport,
             Self::PoolScan(_) => ZfsIoctlCmd::PoolScan,
             Self::ObjsetStats(_) => ZfsIoctlCmd::ObjsetStats,
             Self::DatasetListNext(_) => ZfsIoctlCmd::DatasetListNext,
             Self::SnapshotListNext(_) => ZfsIoctlCmd::SnapshotListNext,
+            Self::SetProp(_) => ZfsIoctlCmd::SetProp,
             Self::Create(_) => ZfsIoctlCmd::Create,
             Self::Destroy(_) => ZfsIoctlCmd::Destroy,
             Self::Snapshot(_) => ZfsIoctlCmd::Snapshot,
+            Self::PoolSetProps(_) => ZfsIoctlCmd::PoolSetProps,
+            Self::PoolGetProps(_) => ZfsIoctlCmd::PoolGetProps,
+            Self::InheritProp(_) => ZfsIoctlCmd::InheritProp,
             Self::Clone(_) => ZfsIoctlCmd::Clone,
             Self::Send(_) => ZfsIoctlCmd::Send,
             Self::Recv(_) => ZfsIoctlCmd::Recv,
@@ -742,6 +897,52 @@ impl ZfsIoctlRequest {
                 for &g in &r.child_guids {
                     payload.extend_from_slice(&g.to_le_bytes());
                 }
+            }
+            Self::PoolDestroy(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                push_str(&mut payload, &r.pool_name)?;
+                payload.push(u8::from(r.force));
+            }
+            Self::PoolConfigs(r) => {
+                payload.extend_from_slice(&r.generation.to_le_bytes());
+            }
+            Self::PoolTryImport(r) => {
+                if !r.pool_name.is_empty() {
+                    validate_zfs_name(&r.pool_name)?;
+                }
+                push_str(&mut payload, &r.pool_name)?;
+                payload.extend_from_slice(&r.pool_guid.to_le_bytes());
+            }
+            Self::SetProp(r) => {
+                validate_zfs_name(&r.dataset_name)?;
+                validate_prop_name(&r.prop_name)?;
+                validate_prop_value(&r.prop_value)?;
+                push_str(&mut payload, &r.dataset_name)?;
+                push_str(&mut payload, &r.prop_name)?;
+                push_str(&mut payload, &r.prop_value)?;
+            }
+            Self::PoolSetProps(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                validate_prop_name(&r.prop_name)?;
+                validate_prop_value(&r.prop_value)?;
+                push_str(&mut payload, &r.pool_name)?;
+                push_str(&mut payload, &r.prop_name)?;
+                push_str(&mut payload, &r.prop_value)?;
+            }
+            Self::PoolGetProps(r) => {
+                validate_zfs_name(&r.pool_name)?;
+                if !r.prop_name.is_empty() {
+                    validate_prop_name(&r.prop_name)?;
+                }
+                push_str(&mut payload, &r.pool_name)?;
+                push_str(&mut payload, &r.prop_name)?;
+            }
+            Self::InheritProp(r) => {
+                validate_zfs_name(&r.dataset_name)?;
+                validate_prop_name(&r.prop_name)?;
+                push_str(&mut payload, &r.dataset_name)?;
+                push_str(&mut payload, &r.prop_name)?;
+                payload.push(u8::from(r.received));
             }
             Self::PoolImport(r) => {
                 validate_zfs_name(&r.pool_name)?;
@@ -964,6 +1165,77 @@ impl ZfsIoctlRequest {
                 };
                 req.validate()?;
                 Self::PoolCreate(req)
+            }
+            ZfsIoctlCmd::PoolDestroy => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                let force = take_bool(&mut cursor)?;
+                Self::PoolDestroy(PoolDestroyReq { pool_name, force })
+            }
+            ZfsIoctlCmd::PoolConfigs => {
+                let generation = take_u64(&mut cursor)?;
+                Self::PoolConfigs(PoolConfigsReq { generation })
+            }
+            ZfsIoctlCmd::PoolTryImport => {
+                let pool_name = take_str(&mut cursor)?;
+                if !pool_name.is_empty() {
+                    validate_zfs_name(&pool_name)?;
+                }
+                let pool_guid = take_u64(&mut cursor)?;
+                Self::PoolTryImport(PoolTryImportReq {
+                    pool_name,
+                    pool_guid,
+                })
+            }
+            ZfsIoctlCmd::SetProp => {
+                let dataset_name = take_str(&mut cursor)?;
+                validate_zfs_name(&dataset_name)?;
+                let prop_name = take_str(&mut cursor)?;
+                validate_prop_name(&prop_name)?;
+                let prop_value = take_str(&mut cursor)?;
+                validate_prop_value(&prop_value)?;
+                Self::SetProp(SetPropReq {
+                    dataset_name,
+                    prop_name,
+                    prop_value,
+                })
+            }
+            ZfsIoctlCmd::PoolSetProps => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                let prop_name = take_str(&mut cursor)?;
+                validate_prop_name(&prop_name)?;
+                let prop_value = take_str(&mut cursor)?;
+                validate_prop_value(&prop_value)?;
+                Self::PoolSetProps(PoolSetPropsReq {
+                    pool_name,
+                    prop_name,
+                    prop_value,
+                })
+            }
+            ZfsIoctlCmd::PoolGetProps => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                let prop_name = take_str(&mut cursor)?;
+                if !prop_name.is_empty() {
+                    validate_prop_name(&prop_name)?;
+                }
+                Self::PoolGetProps(PoolGetPropsReq {
+                    pool_name,
+                    prop_name,
+                })
+            }
+            ZfsIoctlCmd::InheritProp => {
+                let dataset_name = take_str(&mut cursor)?;
+                validate_zfs_name(&dataset_name)?;
+                let prop_name = take_str(&mut cursor)?;
+                validate_prop_name(&prop_name)?;
+                let received = take_bool(&mut cursor)?;
+                Self::InheritProp(InheritPropReq {
+                    dataset_name,
+                    prop_name,
+                    received,
+                })
             }
             ZfsIoctlCmd::PoolImport => {
                 let pool_name = take_str(&mut cursor)?;

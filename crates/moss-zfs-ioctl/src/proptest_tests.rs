@@ -234,6 +234,42 @@ fn key_load_and_snapshot_validation_rules() {
             readonly: false,
             nomount: true,
         }),
+        ZfsIoctlRequest::PoolDestroy(crate::PoolDestroyReq {
+            pool_name: "tank".into(),
+            force: true,
+        }),
+        ZfsIoctlRequest::PoolConfigs(crate::PoolConfigsReq { generation: 42 }),
+        ZfsIoctlRequest::PoolTryImport(crate::PoolTryImportReq {
+            pool_name: String::new(),
+            pool_guid: 0,
+        }),
+        ZfsIoctlRequest::PoolTryImport(crate::PoolTryImportReq {
+            pool_name: "tank".into(),
+            pool_guid: 0xDEAD_BEEF,
+        }),
+        ZfsIoctlRequest::SetProp(crate::SetPropReq {
+            dataset_name: "tank/fs".into(),
+            prop_name: "compression".into(),
+            prop_value: "zstd".into(),
+        }),
+        ZfsIoctlRequest::PoolSetProps(crate::PoolSetPropsReq {
+            pool_name: "tank".into(),
+            prop_name: "bootfs".into(),
+            prop_value: "tank/root".into(),
+        }),
+        ZfsIoctlRequest::PoolGetProps(crate::PoolGetPropsReq {
+            pool_name: "tank".into(),
+            prop_name: String::new(),
+        }),
+        ZfsIoctlRequest::PoolGetProps(crate::PoolGetPropsReq {
+            pool_name: "tank".into(),
+            prop_name: "feature@encryption".into(),
+        }),
+        ZfsIoctlRequest::InheritProp(crate::InheritPropReq {
+            dataset_name: "tank/fs".into(),
+            prop_name: "atime".into(),
+            received: true,
+        }),
     ];
     for (idx, req) in all_reqs.iter().enumerate() {
         let wire =
@@ -242,6 +278,35 @@ fn key_load_and_snapshot_validation_rules() {
         assert_eq!(hdr.cmd, req.cmd());
         assert_eq!(&dec, req);
     }
+
+    // Property name/value validation must reject invalid inputs fail-closed.
+    assert!(crate::validate_prop_name("bootfs").is_ok());
+    assert!(crate::validate_prop_name("feature@async_destroy").is_ok());
+    assert!(crate::validate_prop_name("org.openzfs:tag-1.0").is_ok());
+    for bad in [
+        "",
+        "Bootfs",
+        "foo=bar",
+        "has space",
+        "bad/slash",
+        "bad\0nul",
+    ] {
+        assert_eq!(
+            crate::validate_prop_name(bad),
+            Err(IoctlError::InvalidName),
+            "expected invalid prop name: {bad:?}"
+        );
+    }
+    assert!(crate::validate_prop_value("zstd").is_ok());
+    assert_eq!(crate::validate_prop_value(""), Err(IoctlError::InvalidName));
+    assert_eq!(
+        crate::validate_prop_value("bad\nval"),
+        Err(IoctlError::InvalidName)
+    );
+    assert_eq!(
+        crate::validate_prop_value(&"a".repeat(crate::ZFS_MAX_PROP_VALUE_LEN + 1)),
+        Err(IoctlError::InvalidName)
+    );
 
     // Incremental DRR stream with fromguid != 0, DRR_OBJECT, DRR_WRITE, DRR_FREE, DRR_FREEOBJECTS.
     let mut inc = DrrStreamEncoder::begin("tank/fs@s2", 0x2222, 0x1111, 1_700_000_100).unwrap();

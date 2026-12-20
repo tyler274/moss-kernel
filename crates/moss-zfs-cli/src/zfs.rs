@@ -12,7 +12,7 @@ use crate::key::SecretKeyMaterial;
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
+            "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
         ));
     };
     let rest = &args[1..];
@@ -20,7 +20,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "-h" | "--help" => {
             let _ = writeln!(
                 out,
-                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]"
+                "usage: zfs <list|get|ls|cat|snapshot|clone|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]"
             );
             Ok(())
         }
@@ -32,6 +32,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "clone" => cmd_clone(rest, out),
         "destroy" => cmd_destroy(rest, out),
         "set" => cmd_set(rest, out),
+        "inherit" => cmd_inherit(rest, out),
         "rollback" => cmd_rollback(rest, out),
         "rename" => cmd_rename(rest, out),
         "hold" => cmd_hold(rest, out, true),
@@ -973,22 +974,47 @@ fn cmd_destroy(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     ))
 }
 
+const READONLY_DATASET_PROPS: &[&str] = &[
+    "available",
+    "compressratio",
+    "creation",
+    "guid",
+    "referenced",
+    "type",
+    "used",
+];
+
+fn validate_dataset_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
+    let (prop, val) = prop_kv
+        .split_once('=')
+        .ok_or_else(|| format!("property `{prop_kv}` must be `<prop>=<value>`"))?;
+    moss_zfs_ioctl::validate_prop_name(prop)
+        .map_err(|_| format!("invalid property name `{prop}`"))?;
+    moss_zfs_ioctl::validate_prop_value(val)
+        .map_err(|_| format!("invalid property value for `{prop}`"))?;
+    if READONLY_DATASET_PROPS.contains(&prop) {
+        return Err(format!("cannot set '{prop}': property is read-only"));
+    }
+    Ok((prop, val))
+}
+
 fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     let (key_mat, pos) = parse_key_and_positionals(args)?;
-    if pos.len() < 3 {
+    if pos.len() != 3 {
         return Err(String::from(
             "usage: zfs set [--key <file>|--passphrase <pw>] <prop=value> <pool.img> <dataset>",
         ));
     }
-    let prop_kv = &pos[0];
-    let (prop, val) = prop_kv
-        .split_once('=')
-        .ok_or_else(|| format!("property `{prop_kv}` must be `<prop>=<value>`"))?;
-    if prop.is_empty() || val.is_empty() {
-        return Err(format!("invalid property assignment `{prop_kv}`"));
-    }
+    let (prop, val) = validate_dataset_set_kv(&pos[0])?;
     let img = &pos[1];
     let ds_name = &pos[2];
+    let req = moss_zfs_ioctl::ZfsIoctlRequest::SetProp(moss_zfs_ioctl::SetPropReq {
+        dataset_name: ds_name.clone(),
+        prop_name: String::from(prop),
+        prop_value: String::from(val),
+    });
+    moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("encode ZFS_IOC_SET_PROP: {e:?}"))?;
     let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let writer = match key_mat.as_dataset_key() {
         DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
@@ -998,6 +1024,54 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     drop(writer);
     Err(format!(
         "setting `{prop}={val}` on `{ds_name}` is not yet supported by moss_zfs::ZfsDatasetWriter"
+    ))
+}
+
+fn cmd_inherit(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+    let (key_mat, rest) = parse_key_and_positionals(args)?;
+    let mut recursive = false;
+    let mut received = false;
+    let mut pos: Vec<String> = Vec::new();
+    for arg in &rest {
+        match arg.as_str() {
+            "-r" => recursive = true,
+            "-S" => received = true,
+            s if s.starts_with('-') => {
+                return Err(format!("unknown zfs inherit flag `{s}`"));
+            }
+            p => pos.push(p.to_string()),
+        }
+    }
+    let _ = recursive;
+    if pos.len() != 3 {
+        return Err(String::from(
+            "usage: zfs inherit [-r] [-S] [--key <file>|--passphrase <pw>] <prop> <pool.img> <dataset>",
+        ));
+    }
+    let prop = &pos[0];
+    let img = &pos[1];
+    let ds_name = &pos[2];
+    moss_zfs_ioctl::validate_prop_name(prop)
+        .map_err(|_| format!("invalid property name `{prop}`"))?;
+    if READONLY_DATASET_PROPS.contains(&prop.as_str()) {
+        return Err(format!("'{prop}' property cannot be inherited"));
+    }
+    let req = moss_zfs_ioctl::ZfsIoctlRequest::InheritProp(moss_zfs_ioctl::InheritPropReq {
+        dataset_name: ds_name.clone(),
+        prop_name: prop.clone(),
+        received,
+    });
+    moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("encode ZFS_IOC_INHERIT_PROP: {e:?}"))?;
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let writer = match key_mat.as_dataset_key() {
+        DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
+        key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
+    }
+    .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
+    drop(writer);
+    Err(format!(
+        "inheriting `{prop}` on `{ds_name}` is not yet supported by moss_zfs::ZfsDatasetWriter"
     ))
 }
 
@@ -1567,5 +1641,39 @@ mod tests {
                 "expected invalid snapshot spec: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn zfs_set_and_inherit_validate_props_and_readonly() {
+        assert_eq!(
+            validate_dataset_set_kv("compression=zstd"),
+            Ok(("compression", "zstd"))
+        );
+        for bad in ["noeq", "=val", "compression=", "Compression=zstd"] {
+            assert!(validate_dataset_set_kv(bad).is_err());
+        }
+        assert!(
+            validate_dataset_set_kv("used=10")
+                .unwrap_err()
+                .contains("read-only")
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let args: Vec<String> = ["moss-zfs", "zfs", "inherit", "BadProp", "/no.img", "tank"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(crate::dispatch(&args, &mut out, &mut err).is_err());
+        assert!(String::from_utf8_lossy(&err).contains("invalid property name"));
+
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let args2: Vec<String> = ["moss-zfs", "zfs", "inherit", "used", "/no.img", "tank"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(crate::dispatch(&args2, &mut out2, &mut err2).is_err());
+        assert!(String::from_utf8_lossy(&err2).contains("cannot be inherited"));
     }
 }

@@ -862,21 +862,56 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
-    if args.len() < 2 {
-        return Err(String::from("usage: zpool set <prop=value> <pool.img>"));
-    }
-    let prop_kv = &args[0];
+const READONLY_POOL_PROPS: &[&str] = &[
+    "allocated",
+    "available",
+    "capacity",
+    "checkpoint",
+    "dedupratio",
+    "expandsize",
+    "fragmentation",
+    "free",
+    "freeing",
+    "guid",
+    "health",
+    "leaked",
+    "load_guid",
+    "name",
+    "size",
+    "used",
+];
+
+fn validate_pool_set_kv(prop_kv: &str) -> Result<(&str, &str), String> {
     let (prop, val) = prop_kv
         .split_once('=')
         .ok_or_else(|| format!("property `{prop_kv}` must be `<prop>=<value>`"))?;
-    if prop.is_empty() || val.is_empty() {
-        return Err(format!("invalid property assignment `{prop_kv}`"));
+    moss_zfs_ioctl::validate_prop_name(prop)
+        .map_err(|_| format!("invalid property name `{prop}`"))?;
+    moss_zfs_ioctl::validate_prop_value(val)
+        .map_err(|_| format!("invalid property value for `{prop}`"))?;
+    if READONLY_POOL_PROPS.contains(&prop) {
+        return Err(format!("cannot set '{prop}': property is read-only"));
     }
+    Ok((prop, val))
+}
+
+fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
+    if args.len() != 2 {
+        return Err(String::from("usage: zpool set <prop=value> <pool.img>"));
+    }
+    let (prop, val) = validate_pool_set_kv(&args[0])?;
     let img = &args[1];
     let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
     let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
     let name = pool.probe().best_label().config.name.clone();
+    // Validate against the typed ZFS_IOC_POOL_SET_PROPS wire contract before failing closed.
+    let req = moss_zfs_ioctl::ZfsIoctlRequest::PoolSetProps(moss_zfs_ioctl::PoolSetPropsReq {
+        pool_name: name.clone(),
+        prop_name: String::from(prop),
+        prop_value: String::from(val),
+    });
+    moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("encode ZFS_IOC_POOL_SET_PROPS: {e:?}"))?;
     Err(format!(
         "setting pool property `{prop}={val}` on `{name}` is not yet supported by moss_zfs"
     ))
@@ -1153,5 +1188,26 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("usage")
         );
+    }
+
+    #[test]
+    fn zpool_set_validates_syntax_and_rejects_readonly_props() {
+        assert_eq!(
+            validate_pool_set_kv("bootfs=tank/root"),
+            Ok(("bootfs", "tank/root"))
+        );
+        for bad in ["noeq", "=val", "bootfs=", "Bootfs=tank", "foo bar=1"] {
+            assert!(
+                validate_pool_set_kv(bad).is_err(),
+                "expected invalid zpool set kv: {bad}"
+            );
+        }
+        for ro in ["available=100", "capacity=10", "guid=123", "size=10"] {
+            let err = validate_pool_set_kv(ro).unwrap_err();
+            assert!(
+                err.contains("read-only"),
+                "expected read-only for {ro}: {err}"
+            );
+        }
     }
 }

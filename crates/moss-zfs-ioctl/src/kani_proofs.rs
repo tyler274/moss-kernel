@@ -61,3 +61,32 @@ fn kani_ioctl_reply_roundtrip_and_truncation() {
         Err(IoctlError::Truncated)
     );
 }
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_p0_ioctl_cmd_constants_and_prop_validation() {
+    // OpenZFS 2.4.5 include/sys/fs/zfs.h numeric constants ('Z' << 8 = 0x5A00).
+    assert_eq!(ZfsIoctlCmd::PoolDestroy.to_raw(), 0x5A01);
+    assert_eq!(ZfsIoctlCmd::PoolConfigs.to_raw(), 0x5A04);
+    assert_eq!(ZfsIoctlCmd::PoolTryImport.to_raw(), 0x5A06);
+    assert_eq!(ZfsIoctlCmd::SetProp.to_raw(), 0x5A16);
+    assert_eq!(ZfsIoctlCmd::PoolSetProps.to_raw(), 0x5A26);
+    assert_eq!(ZfsIoctlCmd::PoolGetProps.to_raw(), 0x5A27);
+    assert_eq!(ZfsIoctlCmd::InheritProp.to_raw(), 0x5A2B);
+
+    let buf: [u8; 8] = kani::any();
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        if crate::validate_prop_name(s).is_ok() {
+            assert!(!s.is_empty());
+            assert!(s.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'_' | b':' | b'@' | b'.' | b'-')
+            }));
+        }
+        if crate::validate_prop_value(s).is_ok() {
+            assert!(!s.is_empty());
+            assert!(s.bytes().all(|b| b != 0 && !b.is_ascii_control()));
+        }
+    }
+}
