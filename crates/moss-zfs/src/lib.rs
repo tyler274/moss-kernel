@@ -39,6 +39,7 @@ pub mod loom_tests;
 pub mod metrics;
 pub mod nvlist;
 pub mod pool;
+pub mod props;
 #[cfg(all(test, not(target_os = "none"), not(miri), not(loom)))]
 mod proptest_tests;
 pub mod raidz;
@@ -111,6 +112,10 @@ pub use nvlist::{
     decode_xdr_nvlist, encode_xdr_nvlist,
 };
 pub use pool::{DatasetInfo, DatasetKey, OpenedDataset, SnapshotInfo, ZfsPool};
+pub use props::{
+    DatasetPropValue, encode_dataset_prop, format_prop_entry, is_supported_dataset_prop,
+    read_dataset_props,
+};
 pub use raidz::{
     MAX_RAIDZ_DATA_COLS, RaidzCol, RaidzFailurePattern, RaidzGeometry, RaidzMap, RaidzParity,
     RaidzVdev, RaidzVerifyReport, gf256_inv, gf256_mul, gf256_mul2, gf256_pow2, open_raidz_slices,

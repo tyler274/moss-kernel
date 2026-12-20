@@ -280,7 +280,7 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     assert!(!zfs_get.contains("NAME\tPROPERTY"));
     assert!(zfs_get.contains("plain\trecordsize\t131072\tdefault"));
     assert!(zfs_get.contains("plain\tencryption\toff\tdefault"));
-    assert!(zfs_get.contains("plain\tcompression\ton\tdefault"));
+    assert!(zfs_get.contains("plain\tcompression\toff\tlocal"));
     assert!(zfs_get.contains("plain\tavailable\t"));
     assert!(run_cli(&["zfs", "get", "all", plain_str, "nonexistent_ds"]).is_err());
     assert!(run_cli(&["zfs", "get", "bogus_prop", plain_str, "plain"]).is_err());
@@ -340,7 +340,8 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     assert!(zdb_dddd.contains("Dataset plain/m6c_clone:"));
 
     assert!(run_cli(&["zfs", "destroy", tmp_img_str, "plain@m6b"]).is_err());
-    assert!(run_cli(&["zfs", "set", "compression=lz4", tmp_img_str, "plain"]).is_err());
+    assert!(run_cli(&["zfs", "set", "quota=1G", tmp_img_str, "plain"]).is_err());
+    assert!(run_cli(&["zfs", "set", "used=1", tmp_img_str, "plain"]).is_err());
 
     // 10. ZFS-M6d: zdb -bbcc --json, zpool history, zfs diff, and ztest --raidz --json
     let zdb_json = run_cli(&["zdb", "-bbcc", "--json", tmp_img_str]).unwrap();
@@ -1312,6 +1313,81 @@ fn send_r_zdb_l_and_scrub_pause_stop_oracle() {
     .unwrap();
     let rz_lbl = run_cli(&["zdb", "-l", &rz_disks[0], "--json"]).unwrap();
     assert!(rz_lbl.contains("\"valid_labels\":4"), "{rz_lbl}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dataset_prop_set_inherit_roundtrip_oracle() {
+    let Some(oracle_dir) = oracle_dir() else {
+        eprintln!("skipping dataset_prop_set_inherit_roundtrip_oracle: fixtures absent");
+        return;
+    };
+    let plain_src = oracle_dir.join("plain.img");
+    if !plain_src.is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("moss-zfs-props-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("plain.img");
+    std::fs::copy(&plain_src, &img).unwrap();
+    let img_str = img.to_str().unwrap();
+
+    // MicroZAP numeric updates
+    run_cli(&["zfs", "set", "compression=lz4", img_str, "plain"]).unwrap();
+    run_cli(&["zfs", "set", "atime=on", img_str, "plain"]).unwrap();
+    run_cli(&["zfs", "set", "readonly=on", img_str, "plain"]).unwrap();
+    run_cli(&["zfs", "set", "xattr=sa", img_str, "plain"]).unwrap();
+    let out = run_cli(&[
+        "zfs",
+        "get",
+        "-H",
+        "compression,atime,readonly,xattr",
+        img_str,
+        "plain",
+    ])
+    .unwrap();
+    assert!(out.contains("plain\tcompression\tlz4\tlocal"), "{out}");
+    assert!(out.contains("plain\tatime\ton\tlocal"), "{out}");
+    assert!(out.contains("plain\treadonly\ton\tlocal"), "{out}");
+    assert!(out.contains("plain\txattr\tsa\tlocal"), "{out}");
+
+    // MicroZAP -> FatZAP upgrade with string + user property
+    run_cli(&["zfs", "set", "mountpoint=/mnt/data", img_str, "plain"]).unwrap();
+    run_cli(&["zfs", "set", "org.curie:role=primary", img_str, "plain"]).unwrap();
+    let out = run_cli(&[
+        "zfs",
+        "get",
+        "-H",
+        "compression,mountpoint,org.curie:role",
+        img_str,
+        "plain",
+    ])
+    .unwrap();
+    assert!(out.contains("plain\tcompression\tlz4\tlocal"), "{out}");
+    assert!(out.contains("plain\tmountpoint\t/mnt/data\tlocal"), "{out}");
+    assert!(
+        out.contains("plain\torg.curie:role\tprimary\tlocal"),
+        "{out}"
+    );
+
+    // Inherit clears local properties
+    run_cli(&["zfs", "inherit", "compression", img_str, "plain"]).unwrap();
+    run_cli(&["zfs", "inherit", "mountpoint", img_str, "plain"]).unwrap();
+    run_cli(&["zfs", "inherit", "org.curie:role", img_str, "plain"]).unwrap();
+    let out = run_cli(&[
+        "zfs",
+        "get",
+        "-H",
+        "compression,mountpoint,org.curie:role",
+        img_str,
+        "plain",
+    ])
+    .unwrap();
+    assert!(out.contains("plain\tcompression\ton\tdefault"), "{out}");
+    assert!(out.contains("plain\tmountpoint\t/plain\tdefault"), "{out}");
+    assert!(out.contains("plain\torg.curie:role\t-\t-"), "{out}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

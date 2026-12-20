@@ -235,6 +235,30 @@ impl<D: BlockDevice> ZfsPool<D> {
         Ok(out)
     }
 
+    /// Read effective dataset properties from `dsl_dir.dd_props_zapobj` (including inherited
+    /// properties from ancestor directories).
+    pub fn dataset_props(
+        &self,
+        dataset_name: &str,
+    ) -> Result<alloc::collections::BTreeMap<String, (String, String)>, ZfsError> {
+        let ds = self
+            .list_datasets()?
+            .into_iter()
+            .find(|d| d.name == dataset_name)
+            .ok_or(ZfsError::DatasetNotFound)?;
+        let mos_ctx = ZioReadContext {
+            checksum_salt: self.checksum_salt,
+            crypt_key: None,
+        };
+        crate::props::read_dataset_props(
+            &self.dev,
+            &self.mos,
+            ds.dsl_dir_obj,
+            dataset_name,
+            &mos_ctx,
+        )
+    }
+
     /// Resolve a locked dataset's wrapping-key owner using the full `list_datasets` result.
     /// Only plaintext datasets return `None`; a dangling root is an error.
     pub fn encryption_root<'a>(

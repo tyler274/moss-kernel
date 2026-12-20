@@ -29,12 +29,14 @@ use crate::crypto::{
 };
 use crate::dmu::{
     DMU_POOL_DIRECTORY_OBJECT, DNODE_SIZE, DnodePhys, DslDatasetPhys, DslDirPhys, FatZapValue,
-    ObjsetPhys, OnDiskCryptoKey, ZBT_MICRO, encode_fat_zap, encode_micro_zap, parse_micro_zap,
-    read_dnode, read_dnode_block, read_zap_entries, resolve_dnode_blkptr, zap_lookup,
+    ObjsetPhys, OnDiskCryptoKey, ZBT_HEADER, ZBT_MICRO, encode_fat_zap, encode_micro_zap,
+    parse_micro_zap, read_dnode, read_dnode_block, read_zap_entries, resolve_dnode_blkptr,
+    zap_lookup,
 };
 use crate::error::ZfsError;
 use crate::label::{VdevProbe, probe_vdev, vdev_label_bases};
 use crate::pool::{DatasetKey, ZfsPool};
+use crate::props::{DatasetPropValue, encode_dataset_prop};
 use crate::sa::{DMU_OT_SA, SaTable, ZplSaAttrs};
 use crate::spacemap::{MetaslabAllocator, SpaceMapPhys};
 use crate::uberblock::{Uberblock, uberblock_count_for_ashift, uberblock_size_for_ashift};
@@ -639,6 +641,14 @@ enum CommitAction {
     Rollback {
         snap_name: String,
         recursive: bool,
+    },
+    SetProp {
+        prop_name: String,
+        prop_value: DatasetPropValue,
+    },
+    InheritProp {
+        prop_name: String,
+        received: bool,
     },
 }
 
@@ -2170,6 +2180,69 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         })
     }
 
+    /// Atomically persist a dataset property in `dsl_dir.dd_props_zapobj` in the next TXG.
+    ///
+    /// Numeric/index properties (`compression`, `atime`, `readonly`, `xattr`) preserve microZAP
+    /// when existing entries fit in 512 bytes; string properties (`mountpoint` and user
+    /// properties `ns:key`) store NUL-terminated bytes and upgrade microZAP to a 16 KiB FatZAP
+    /// when needed.
+    pub fn set_property(
+        &mut self,
+        prop_name: &str,
+        value: &str,
+    ) -> Result<TxgCommitSummary, ZfsError> {
+        let encoded = encode_dataset_prop(prop_name, value)?;
+        let (summary, _, _, _) = self.commit_txg_with_action(CommitAction::SetProp {
+            prop_name: String::from(prop_name),
+            prop_value: encoded,
+        })?;
+        Ok(summary)
+    }
+
+    /// Atomically clear a local dataset property from `dsl_dir.dd_props_zapobj` so it inherits
+    /// from its parent or default value.
+    ///
+    /// Returns `Ok(None)` without writing a TXG if the property is not set locally.
+    pub fn inherit_property(
+        &mut self,
+        prop_name: &str,
+        received: bool,
+    ) -> Result<Option<TxgCommitSummary>, ZfsError> {
+        if !crate::props::is_supported_dataset_prop(prop_name) {
+            return Err(ZfsError::InvalidDmuObject("unsupported dataset property"));
+        }
+        let mos_ctx = ZioReadContext::default();
+        let dd_dn = read_dnode(&self.dev, &self.mos.meta_dnode, self.dsl_dir_obj, &mos_ctx)?;
+        let dd_phys = DslDirPhys::parse(&dd_dn.bonus, dd_dn.endian)?;
+        if dd_phys.props_zapobj == 0 {
+            return Ok(None);
+        }
+        let props_dn = read_dnode(
+            &self.dev,
+            &self.mos.meta_dnode,
+            dd_phys.props_zapobj,
+            &mos_ctx,
+        )?;
+        let existing = read_zap_entries(&self.dev, &props_dn, &mos_ctx)?;
+        let inherit_key = alloc::format!("{prop_name}$inherit");
+        let iuv_key = alloc::format!("{prop_name}$iuv");
+        let recvd_key = alloc::format!("{prop_name}$recvd");
+        let has_any = existing
+            .iter()
+            .any(|e| e.name == prop_name || e.name == inherit_key || e.name == iuv_key);
+        let needs_inherit_marker = !received
+            && existing.iter().any(|e| e.name == recvd_key)
+            && !existing.iter().any(|e| e.name == inherit_key);
+        if !has_any && !needs_inherit_marker {
+            return Ok(None);
+        }
+        let (summary, _, _, _) = self.commit_txg_with_action(CommitAction::InheritProp {
+            prop_name: String::from(prop_name),
+            received,
+        })?;
+        Ok(Some(summary))
+    }
+
     /// Atomically roll the dataset head back to `<dataset>@<snap_name>` in the next TXG.
     ///
     /// - Discards uncommitted staged mutations and frees all post-snapshot dataset/ZIL blocks
@@ -2254,7 +2327,9 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         match &action {
             CommitAction::Normal
             | CommitAction::WriteDirtyZil(_)
-            | CommitAction::ChangeKey { .. } => {}
+            | CommitAction::ChangeKey { .. }
+            | CommitAction::SetProp { .. }
+            | CommitAction::InheritProp { .. } => {}
             CommitAction::Rollback {
                 snap_name,
                 recursive,
@@ -3263,6 +3338,114 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                 mos_dirty_dnodes.insert(*dck_obj, dck_dn);
                 mos_dirty_blocks.insert((*dck_obj, 0), dck_hdr);
                 mos_dirty_blocks.insert((*dck_obj, 1), dck_leaf);
+            }
+            CommitAction::SetProp {
+                prop_name,
+                prop_value,
+            } => {
+                let dd_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dsl_dir_obj, &mos_ctx)?;
+                let dd_phys = DslDirPhys::parse(&dd_dn.bonus, dd_dn.endian)?;
+                if dd_phys.props_zapobj == 0 {
+                    return Err(ZfsError::InvalidDmuObject("dataset has no props ZAP"));
+                }
+                let props_obj = dd_phys.props_zapobj;
+                let mut props_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, props_obj, &mos_ctx)?;
+                let blk0 = read_dnode_block(&self.dev, &props_dn, 0, &mos_ctx)?;
+                let zbt = props_dn.endian.read_u64(blk0[0..8].try_into().unwrap());
+                let (was_fat, salt) = if zbt == ZBT_MICRO {
+                    (
+                        false,
+                        props_dn.endian.read_u64(blk0[8..16].try_into().unwrap()),
+                    )
+                } else if zbt == ZBT_HEADER && blk0.len() >= 88 {
+                    (
+                        true,
+                        props_dn.endian.read_u64(blk0[80..88].try_into().unwrap()),
+                    )
+                } else {
+                    return Err(ZfsError::InvalidDmuObject("unknown props ZAP block type"));
+                };
+                let mut entries: Vec<(String, Vec<u8>, u8)> =
+                    read_zap_entries(&self.dev, &props_dn, &mos_ctx)?
+                        .into_iter()
+                        .filter(|e| {
+                            e.name != *prop_name
+                                && e.name != alloc::format!("{prop_name}$inherit")
+                                && e.name != alloc::format!("{prop_name}$iuv")
+                        })
+                        .map(|e| (e.name, e.raw_value, e.int_size))
+                        .collect();
+                match prop_value {
+                    DatasetPropValue::U64(v) => {
+                        entries.push((prop_name.clone(), v.to_be_bytes().to_vec(), 8));
+                    }
+                    DatasetPropValue::Str(_) => {
+                        let bytes = prop_value.as_nul_bytes().unwrap_or_default();
+                        entries.push((prop_name.clone(), bytes, 1));
+                    }
+                }
+                encode_props_zap_into_dirty(
+                    props_obj,
+                    &mut props_dn,
+                    &entries,
+                    was_fat,
+                    salt,
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                )?;
+            }
+            CommitAction::InheritProp {
+                prop_name,
+                received,
+            } => {
+                let dd_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dsl_dir_obj, &mos_ctx)?;
+                let dd_phys = DslDirPhys::parse(&dd_dn.bonus, dd_dn.endian)?;
+                if dd_phys.props_zapobj == 0 {
+                    return Err(ZfsError::InvalidDmuObject("dataset has no props ZAP"));
+                }
+                let props_obj = dd_phys.props_zapobj;
+                let mut props_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, props_obj, &mos_ctx)?;
+                let blk0 = read_dnode_block(&self.dev, &props_dn, 0, &mos_ctx)?;
+                let zbt = props_dn.endian.read_u64(blk0[0..8].try_into().unwrap());
+                let (was_fat, salt) = if zbt == ZBT_MICRO {
+                    (
+                        false,
+                        props_dn.endian.read_u64(blk0[8..16].try_into().unwrap()),
+                    )
+                } else if zbt == ZBT_HEADER && blk0.len() >= 88 {
+                    (
+                        true,
+                        props_dn.endian.read_u64(blk0[80..88].try_into().unwrap()),
+                    )
+                } else {
+                    return Err(ZfsError::InvalidDmuObject("unknown props ZAP block type"));
+                };
+                let inherit_key = alloc::format!("{prop_name}$inherit");
+                let iuv_key = alloc::format!("{prop_name}$iuv");
+                let recvd_key = alloc::format!("{prop_name}$recvd");
+                let raw_entries = read_zap_entries(&self.dev, &props_dn, &mos_ctx)?;
+                let has_recvd = raw_entries.iter().any(|e| e.name == recvd_key);
+                let mut entries: Vec<(String, Vec<u8>, u8)> = raw_entries
+                    .into_iter()
+                    .filter(|e| e.name != *prop_name && e.name != iuv_key && e.name != inherit_key)
+                    .map(|e| (e.name, e.raw_value, e.int_size))
+                    .collect();
+                if !*received && has_recvd {
+                    entries.push((inherit_key, 0u64.to_be_bytes().to_vec(), 8));
+                }
+                encode_props_zap_into_dirty(
+                    props_obj,
+                    &mut props_dn,
+                    &entries,
+                    was_fat,
+                    salt,
+                    &mut mos_dirty_dnodes,
+                    &mut mos_dirty_blocks,
+                )?;
             }
             CommitAction::CreateSnapshot { snap_name } => {
                 let snap_zap_dn = read_dnode(
@@ -4820,6 +5003,60 @@ fn adjust_mos_feature_refcounts<D: BlockDevice>(
             mos_dirty_dnodes.insert(feat_obj, feat_dn);
         }
     }
+    Ok(())
+}
+
+fn encode_props_zap_into_dirty(
+    props_obj: u64,
+    props_dn: &mut DnodePhys,
+    entries: &[(String, Vec<u8>, u8)],
+    was_fat: bool,
+    salt: u64,
+    mos_dirty_dnodes: &mut BTreeMap<u64, DnodePhys>,
+    mos_dirty_blocks: &mut BTreeMap<(u64, u64), Vec<u8>>,
+) -> Result<(), ZfsError> {
+    let can_stay_micro = !was_fat
+        && entries.len() <= (SPA_MINBLOCKSIZE as usize - 64) / 64
+        && entries
+            .iter()
+            .all(|(k, v, int_sz)| *int_sz == 8 && v.len() == 8 && !k.is_empty() && k.len() < 50);
+    if can_stay_micro {
+        let pairs: Vec<(&str, u64)> = entries
+            .iter()
+            .map(|(k, v, _)| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(v);
+                (k.as_str(), u64::from_be_bytes(arr))
+            })
+            .collect();
+        let blk = encode_micro_zap(&pairs, salt, SPA_MINBLOCKSIZE as usize, props_dn.endian)?;
+        mos_dirty_dnodes.insert(props_obj, props_dn.clone());
+        mos_dirty_blocks.insert((props_obj, 0), blk);
+        return Ok(());
+    }
+    let blk_sz = props_dn.data_block_size().max(16384);
+    let fat_entries: Vec<(&str, FatZapValue<'_>)> = entries
+        .iter()
+        .map(|(k, v, int_sz)| {
+            if *int_sz == 8 && v.len() == 8 {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(v);
+                (k.as_str(), FatZapValue::U64(u64::from_be_bytes(arr)))
+            } else {
+                (k.as_str(), FatZapValue::Bytes(v.as_slice()))
+            }
+        })
+        .collect();
+    let (hdr, leaf) = encode_fat_zap(&fat_entries, salt, blk_sz, props_dn.endian)?;
+    if props_dn.blkptrs.len() < 2 {
+        props_dn.blkptrs.resize(3, Blkptr::zero());
+        props_dn.dn_nblkptr = 3;
+    }
+    props_dn.dn_datablkszsec = (blk_sz / SPA_MINBLOCKSIZE as usize) as u16;
+    props_dn.dn_maxblkid = props_dn.dn_maxblkid.max(1);
+    mos_dirty_dnodes.insert(props_obj, props_dn.clone());
+    mos_dirty_blocks.insert((props_obj, 0), hdr);
+    mos_dirty_blocks.insert((props_obj, 1), leaf);
     Ok(())
 }
 

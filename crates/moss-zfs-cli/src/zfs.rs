@@ -269,11 +269,12 @@ fn validate_get_props(prop_arg: &str) -> Result<(), String> {
         "mountpoint",
         "readonly",
         "atime",
+        "xattr",
         "recordsize",
     ];
     if prop_arg != "all" {
         for p in prop_arg.split(',').map(str::trim) {
-            if !VALID_PROPS.contains(&p) {
+            if !VALID_PROPS.contains(&p) && !moss_zfs::props::is_user_prop(p) {
                 return Err(format!("unknown zfs property `{p}`"));
             }
         }
@@ -383,44 +384,105 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             } else {
                 "-"
             };
-        let props: Vec<(&str, String, &str)> = vec![
-            ("type", String::from("filesystem"), "-"),
-            ("creation", format!("{}", ds.creation_time), "-"),
-            ("used", format_bytes(ds.used_bytes, parseable), "-"),
-            ("available", format_bytes(avail, parseable), "-"),
+        let disk_props = pool.dataset_props(&ds.name).unwrap_or_default();
+        let resolve_prop = |name: &str, default_val: String| -> (String, String) {
+            disk_props
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| (default_val, String::from("default")))
+        };
+        let (comp_val, comp_src) = resolve_prop("compression", String::from("on"));
+        let (mp_val, mp_src) = resolve_prop("mountpoint", format!("/{}", ds.name));
+        let (ro_val, ro_src) = resolve_prop("readonly", String::from("off"));
+        let (atime_val, atime_src) = resolve_prop("atime", String::from("on"));
+        let (xattr_val, xattr_src) = resolve_prop("xattr", String::from("on"));
+        let mut props: Vec<(String, String, String)> = vec![
             (
-                "referenced",
-                format_bytes(ds.referenced_bytes, parseable),
-                "-",
+                String::from("type"),
+                String::from("filesystem"),
+                String::from("-"),
             ),
-            ("compressratio", String::from("1.00x"), "-"),
-            ("mounted", String::from("no"), "-"),
-            ("compression", String::from("on"), "default"),
-            ("encryption", String::from(enc_val), "default"),
-            ("encryptionroot", String::from(encryptionroot), "-"),
-            ("keystatus", String::from(keystatus_val), "-"),
-            ("mountpoint", format!("/{}", ds.name), "default"),
-            ("readonly", String::from("off"), "default"),
-            ("atime", String::from("on"), "default"),
             (
-                "recordsize",
+                String::from("creation"),
+                format!("{}", ds.creation_time),
+                String::from("-"),
+            ),
+            (
+                String::from("used"),
+                format_bytes(ds.used_bytes, parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("available"),
+                format_bytes(avail, parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("referenced"),
+                format_bytes(ds.referenced_bytes, parseable),
+                String::from("-"),
+            ),
+            (
+                String::from("compressratio"),
+                String::from("1.00x"),
+                String::from("-"),
+            ),
+            (
+                String::from("mounted"),
+                String::from("no"),
+                String::from("-"),
+            ),
+            (String::from("compression"), comp_val, comp_src),
+            (
+                String::from("encryption"),
+                String::from(enc_val),
+                String::from("default"),
+            ),
+            (
+                String::from("encryptionroot"),
+                String::from(encryptionroot),
+                String::from("-"),
+            ),
+            (
+                String::from("keystatus"),
+                String::from(keystatus_val),
+                String::from("-"),
+            ),
+            (String::from("mountpoint"), mp_val, mp_src),
+            (String::from("readonly"), ro_val, ro_src),
+            (String::from("atime"), atime_val, atime_src),
+            (String::from("xattr"), xattr_val, xattr_src),
+            (
+                String::from("recordsize"),
                 if parseable {
                     String::from("131072")
                 } else {
                     String::from("128K")
                 },
-                "default",
+                String::from("default"),
             ),
         ];
+        for (k, (v, s)) in &disk_props {
+            if moss_zfs::props::is_user_prop(k) {
+                props.push((k.clone(), v.clone(), s.clone()));
+            }
+        }
+        if prop_arg != "all" {
+            for req in prop_arg.split(',').map(str::trim) {
+                if moss_zfs::props::is_user_prop(req) && !props.iter().any(|(k, _, _)| k == req) {
+                    props.push((String::from(req), String::from("-"), String::from("-")));
+                }
+            }
+        }
         for (k, v, src) in &props {
-            if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == *k) {
+            if prop_arg == "all" || prop_arg.split(',').any(|p| p.trim() == k.as_str()) {
                 let mut row = Vec::with_capacity(fields.len());
                 for f in &fields {
                     let cell = match f.as_str() {
                         "name" => ds.name.as_str(),
-                        "property" => *k,
+                        "property" => k.as_str(),
                         "value" => v.as_str(),
-                        "source" => *src,
+                        "source" => src.as_str(),
                         other => return Err(format!("unknown zfs get field `{other}`")),
                     };
                     row.push(cell);
@@ -1006,15 +1068,15 @@ fn cmd_set(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
         .map_err(|e| format!("encode ZFS_IOC_SET_PROP: {e:?}"))?;
     let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
-    let writer = match key_mat.as_dataset_key() {
+    let mut writer = match key_mat.as_dataset_key() {
         DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
         key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
     }
     .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
-    drop(writer);
-    Err(format!(
-        "setting `{prop}={val}` on `{ds_name}` is not yet supported by moss_zfs::ZfsDatasetWriter"
-    ))
+    writer
+        .set_property(prop, val)
+        .map_err(|e| format!("set `{prop}={val}` on `{ds_name}`: {e}"))?;
+    Ok(())
 }
 
 fn cmd_inherit(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
@@ -1054,15 +1116,15 @@ fn cmd_inherit(args: &[String], _out: &mut dyn Write) -> Result<(), String> {
     moss_zfs_ioctl::DevZfsTransportCodec::encode_request(&req, 0, 0)
         .map_err(|e| format!("encode ZFS_IOC_INHERIT_PROP: {e:?}"))?;
     let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
-    let writer = match key_mat.as_dataset_key() {
+    let mut writer = match key_mat.as_dataset_key() {
         DatasetKey::None => ZfsDatasetWriter::open(dev, ds_name),
         key => ZfsDatasetWriter::open_with_key(dev, ds_name, key),
     }
     .map_err(|e| format!("open writer `{ds_name}`: {e}"))?;
-    drop(writer);
-    Err(format!(
-        "inheriting `{prop}` on `{ds_name}` is not yet supported by moss_zfs::ZfsDatasetWriter"
-    ))
+    writer
+        .inherit_property(prop, received)
+        .map_err(|e| format!("inherit `{prop}` on `{ds_name}`: {e}"))?;
+    Ok(())
 }
 
 /// Map a POSIX `st_mode` to OpenZFS `zfs diff -F` file-type character.

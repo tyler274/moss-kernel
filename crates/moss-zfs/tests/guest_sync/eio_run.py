@@ -250,6 +250,7 @@ def run(tmp, kernel, enc_fixtures=None, require_enc=False):
                     "ZFS_P0_EXACT_POOL_MATCH=OK",
                     "ZFS_P0_RW_EINVAL=-22",
                     "ZFS_P0_RW_EBUSY=-16",
+                    "ZFS_P0_RW_PROP_PERSIST=OK",
                     "ZFS_P0_RW_EOPNOTSUPP=-95",
                     "ZFS_P0_RW_OK",
                 ),

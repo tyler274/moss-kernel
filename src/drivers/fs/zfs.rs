@@ -314,29 +314,103 @@ const fn classify_pool_destroy_status(
     }
 }
 
+enum DatasetPropMutation<'a> {
+    Set(&'a str),
+    Inherit { received: bool },
+}
+
 fn handle_dataset_prop_mutation(
     mounts: &[Arc<ZfsMountState>],
     dataset_name: &str,
     prop_name: &str,
+    mutation: DatasetPropMutation<'_>,
 ) -> (moss_zfs_ioctl::ReplyStatus, u64, u64, u64) {
     use moss_zfs_ioctl::ReplyStatus;
     let Some(m) = find_mount_for_name(mounts, dataset_name) else {
         return (ReplyStatus::NotFound, 0, 0, 0);
     };
-    let is_ro = m.rw.lock_save_irq().writer.is_none();
-    let st =
-        classify_mutating_prop_status(is_ro, moss_zfs_ioctl::is_readonly_dataset_prop(prop_name));
-    if st != ReplyStatus::NotSupported {
-        return (st, 0, 0, 0);
+    let mut rw = m.rw.lock_save_irq();
+    let is_ro = rw.writer.is_none();
+    if is_ro {
+        return (ReplyStatus::ReadOnly, 0, 0, 0);
     }
-    match m.dev.open_pool() {
-        Ok(pool) => match pool.list_datasets() {
-            Ok(ds_list) if ds_list.iter().any(|d| d.name == dataset_name) => {
-                (ReplyStatus::NotSupported, pool.txg(), 0, 0)
+    if moss_zfs_ioctl::is_readonly_dataset_prop(prop_name) {
+        return (ReplyStatus::InvalidArg, 0, 0, 0);
+    }
+    if !moss_zfs::is_supported_dataset_prop(prop_name) {
+        return (ReplyStatus::NotSupported, 0, 0, 0);
+    }
+    if let DatasetPropMutation::Set(val) = mutation
+        && moss_zfs::encode_dataset_prop(prop_name, val).is_err()
+    {
+        return (ReplyStatus::InvalidArg, 0, 0, 0);
+    }
+    if m.flush_locked(&mut rw).is_err() {
+        return (ReplyStatus::IoChecksum, 0, 1, 0);
+    }
+    let pool = match m.dev.open_pool() {
+        Ok(p) => p,
+        Err(_) => return (ReplyStatus::IoChecksum, 0, 1, 0),
+    };
+    let ds_exists = match pool.list_datasets() {
+        Ok(ds_list) => ds_list.iter().any(|d| d.name == dataset_name),
+        Err(_) => return (ReplyStatus::IoChecksum, 0, 1, 0),
+    };
+    if !ds_exists {
+        return (ReplyStatus::NotFound, 0, 0, 0);
+    }
+    let pool_txg = pool.txg();
+    let is_mounted_ds = rw
+        .writer
+        .as_ref()
+        .is_some_and(|w| w.dataset_name() == dataset_name);
+    let result = if is_mounted_ds {
+        let Some(writer) = rw.writer.as_mut() else {
+            return (ReplyStatus::ReadOnly, 0, 0, 0);
+        };
+        match mutation {
+            DatasetPropMutation::Set(val) => writer.set_property(prop_name, val).map(Some),
+            DatasetPropMutation::Inherit { received } => {
+                writer.inherit_property(prop_name, received)
             }
-            Ok(_) => (ReplyStatus::NotFound, 0, 0, 0),
-            Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
-        },
+        }
+    } else {
+        let loaded = loaded_key_for(dataset_name).map(|(_, k)| k);
+        let key = loaded
+            .as_ref()
+            .map_or(DatasetKey::None, LoadedKey::dataset_key);
+        let mut tmp_writer = match ZfsDatasetWriter::open_with_key(m.dev.clone(), dataset_name, key)
+        {
+            Ok(w) => w,
+            Err(ZfsError::MissingEncryptionKey | ZfsError::MacVerificationFailed) => {
+                return (ReplyStatus::InvalidArg, 0, 0, 0);
+            }
+            Err(_) => return (ReplyStatus::IoChecksum, 0, 1, 0),
+        };
+        let res = match mutation {
+            DatasetPropMutation::Set(val) => tmp_writer.set_property(prop_name, val).map(Some),
+            DatasetPropMutation::Inherit { received } => {
+                tmp_writer.inherit_property(prop_name, received)
+            }
+        };
+        // Re-open the mounted dataset's writer so its cached `next_txg` stays fresh.
+        if let Some(old) = rw.writer.take() {
+            let mounted_name = String::from(old.dataset_name());
+            drop(old);
+            let m_loaded = loaded_key_for(&mounted_name).map(|(_, k)| k);
+            let m_key = m_loaded
+                .as_ref()
+                .map_or(DatasetKey::None, LoadedKey::dataset_key);
+            rw.writer = ZfsDatasetWriter::open_with_key(m.dev.clone(), &mounted_name, m_key).ok();
+        }
+        res
+    };
+    match result {
+        Ok(Some(summary)) => (ReplyStatus::Ok, summary.committed_txg, 0, 0),
+        Ok(None) => (ReplyStatus::Ok, pool_txg, 0, 0),
+        Err(ZfsError::ReadOnlyDataset) => (ReplyStatus::ReadOnly, 0, 0, 0),
+        Err(ZfsError::DatasetNotFound) => (ReplyStatus::NotFound, 0, 0, 0),
+        Err(ZfsError::InvalidDmuObject(_)) => (ReplyStatus::InvalidArg, 0, 0, 0),
         Err(_) => (ReplyStatus::IoChecksum, 0, 1, 0),
     }
 }
@@ -410,12 +484,20 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
                 (ReplyStatus::NotFound, 0, 0, 0)
             }
         }
-        ZfsIoctlRequest::SetProp(r) => {
-            handle_dataset_prop_mutation(&mounts, &r.dataset_name, &r.prop_name)
-        }
-        ZfsIoctlRequest::InheritProp(r) => {
-            handle_dataset_prop_mutation(&mounts, &r.dataset_name, &r.prop_name)
-        }
+        ZfsIoctlRequest::SetProp(r) => handle_dataset_prop_mutation(
+            &mounts,
+            &r.dataset_name,
+            &r.prop_name,
+            DatasetPropMutation::Set(&r.prop_value),
+        ),
+        ZfsIoctlRequest::InheritProp(r) => handle_dataset_prop_mutation(
+            &mounts,
+            &r.dataset_name,
+            &r.prop_name,
+            DatasetPropMutation::Inherit {
+                received: r.received,
+            },
+        ),
         ZfsIoctlRequest::PoolDestroy(r) => {
             if let Some(m) = find_mount_for_pool(&mounts, &r.pool_name) {
                 let is_ro = m.rw.lock_save_irq().writer.is_none();
