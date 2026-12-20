@@ -186,7 +186,7 @@ static void puts_fd(int fd, const char *s) {
 static int streq(const char *a, const char *b) {
     while (*a && *b) { if (*a++ != *b++) return 0; } return *a == *b;
 }
-static void init_main(long *sp) {
+__attribute__((used)) void init_main(long *sp) {
     long argc = *sp;
     const char *arg = (argc > 1) ? (const char *)sp[2] : "write";
     const char *msg = "encrypted-rpool-rw-ok\n";
@@ -505,8 +505,8 @@ if command -v zdb >/dev/null 2>&1; then
     cp "${WORK_DIR}/rpool.img" "${WORK_DIR}/${POOL_NAME}.img"
     mkdir -p "${WORK_DIR}/zdb-dir"
     mv "${WORK_DIR}/${POOL_NAME}.img" "${WORK_DIR}/zdb-dir/${POOL_NAME}.img"
-    zdb -e -bbcc -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
-    zdb -e -d -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
+    zdb -e -bbcc -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
+    zdb -e -d -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
     echo "  PASS: zdb -e -bbcc and zdb -e -d exited 0"
 fi
 

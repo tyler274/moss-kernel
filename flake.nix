@@ -32,6 +32,7 @@
             qemu
             sbsigntool
             swtpm
+            tpm2-tools
             toolchain
             minicom
             wget
