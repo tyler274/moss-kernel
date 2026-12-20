@@ -252,6 +252,34 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_get_props(prop_arg: &str) -> Result<(), String> {
+    const VALID_PROPS: &[&str] = &[
+        "type",
+        "creation",
+        "used",
+        "available",
+        "referenced",
+        "compressratio",
+        "mounted",
+        "compression",
+        "encryption",
+        "encryptionroot",
+        "keystatus",
+        "mountpoint",
+        "readonly",
+        "atime",
+        "recordsize",
+    ];
+    if prop_arg != "all" {
+        for p in prop_arg.split(',').map(str::trim) {
+            if !VALID_PROPS.contains(&p) {
+                return Err(format!("unknown zfs property `{p}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let mut scripted = false;
     let mut parseable = false;
@@ -294,31 +322,10 @@ fn cmd_get(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             other => return Err(format!("unknown zfs get field `{other}`")),
         }
     }
-    let prop_arg = pos[0].to_lowercase();
-    const VALID_PROPS: &[&str] = &[
-        "type",
-        "creation",
-        "used",
-        "available",
-        "referenced",
-        "compressratio",
-        "mounted",
-        "compression",
-        "encryption",
-        "encryptionroot",
-        "keystatus",
-        "mountpoint",
-        "readonly",
-        "atime",
-        "recordsize",
-    ];
-    if prop_arg != "all" {
-        for p in prop_arg.split(',').map(str::trim) {
-            if !VALID_PROPS.contains(&p) {
-                return Err(format!("unknown zfs property `{p}`"));
-            }
-        }
-    }
+    // OpenZFS `zfs get` treats native property names and `all` case-sensitively
+    // (verified by upstream ZTS `cli_root/zfs_get/zfs_get_005_neg.ksh`).
+    let prop_arg = pos[0].as_str();
+    validate_get_props(prop_arg)?;
     let img = &pos[1];
     let filter_ds = pos.get(2).map(String::as_str);
 
@@ -1476,4 +1483,67 @@ fn cmd_mount(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zfs_get_property_names_are_case_sensitive() {
+        for valid in ["all", "type", "used", "mounted", "type,used,mounted"] {
+            assert!(validate_get_props(valid).is_ok(), "expected valid: {valid}");
+        }
+        for invalid in ["ALL", "Type", "USED", "MOUNTED", "used,MOUNTED"] {
+            assert!(
+                validate_get_props(invalid).is_err(),
+                "expected invalid: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn zfs_get_cli_rejects_uppercase_native_props_and_accepts_lowercase() {
+        let dir = std::env::temp_dir().join(format!("moss-zfs-get-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("pool.img");
+        let img_str = img.to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let create_args: Vec<String> = ["moss-zfs", "zpool", "create", "tank", &img_str]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        crate::dispatch(&create_args, &mut out, &mut err).unwrap();
+
+        for valid in ["type", "used", "mounted", "all"] {
+            let mut o = Vec::new();
+            let mut e = Vec::new();
+            let args: Vec<String> = ["moss-zfs", "zfs", "get", valid, &img_str]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                crate::dispatch(&args, &mut o, &mut e).is_ok(),
+                "expected zfs get {valid} to succeed, stderr={}",
+                String::from_utf8_lossy(&e)
+            );
+        }
+        for invalid in ["Type", "USED", "MOUNTED", "ALL"] {
+            let mut o = Vec::new();
+            let mut e = Vec::new();
+            let args: Vec<String> = ["moss-zfs", "zfs", "get", invalid, &img_str]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                crate::dispatch(&args, &mut o, &mut e).is_err(),
+                "expected zfs get {invalid} to fail"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
