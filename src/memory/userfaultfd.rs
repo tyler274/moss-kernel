@@ -16,6 +16,7 @@ use libkernel::{
         address::{TUA, UA, VA},
         address_space::{AccessKind, UserAddressSpace},
         paging::permissions::PtePermissions,
+        region::VirtMemoryRegion,
     },
     pkru::{SecretPagePolicy, UffdError as UffdPolicyError, UffdFaultMode, UffdUserModeOnlyPolicy},
     sync::{
@@ -368,11 +369,15 @@ impl FileOps for UffdFileOps {
                 let proc_vm = self.0.proc_vm.upgrade().ok_or(KernelError::InvalidValue)?;
                 {
                     let vm = proc_vm.lock_save_irq();
-                    let vma = vm
-                        .mm()
+                    vm.mm()
                         .find_vma(VA::from_value(start))
                         .ok_or(KernelError::NoMemory)?;
-                    if vma.is_sealed() || vma.name() == MEMFD_SECRET_VMA_NAME {
+                    let reg = VirtMemoryRegion::new(VA::from_value(start), end - start);
+                    let forbidden = vm.mm().iter_vmas().any(|vma| {
+                        vma.region().overlaps(reg)
+                            && (vma.is_sealed() || vma.name() == MEMFD_SECRET_VMA_NAME)
+                    });
+                    if forbidden {
                         SecretPagePolicy::sealed_non_swappable()
                             .check_uffd_register()
                             .map_err(map_secret_err)?;
