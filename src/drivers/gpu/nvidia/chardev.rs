@@ -81,17 +81,43 @@ struct NvOs54ControlParams {
     status: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvOs21AllocParams {
+    h_root: u32,
+    h_object_parent: u32,
+    h_object_new: u32,
+    h_class: u32,
+    params: u64,
+    params_size: u32,
+    status: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvOs00FreeParams {
+    h_root: u32,
+    h_object_parent: u32,
+    h_object_old: u32,
+    status: u32,
+}
+
 const _: () = {
     assert!(size_of::<NvIoctlCardInfo>() == 64);
     assert!(align_of::<NvIoctlCardInfo>() == 8);
     assert!(size_of::<NvRmApiVersion>() == 72);
     assert!(size_of::<NvOs54ControlParams>() == 32);
+    assert!(size_of::<NvOs21AllocParams>() == 32);
+    assert!(align_of::<NvOs21AllocParams>() == 8);
+    assert!(size_of::<NvOs00FreeParams>() == 16);
 };
 
 // SAFETY: All NVIDIA escape UAPI structures above are `#[repr(C)]` plain POD data.
 unsafe impl UserCopyable for NvIoctlCardInfo {}
 unsafe impl UserCopyable for NvRmApiVersion {}
 unsafe impl UserCopyable for NvOs54ControlParams {}
+unsafe impl UserCopyable for NvOs21AllocParams {}
+unsafe impl UserCopyable for NvOs00FreeParams {}
 
 /// Linux NVIDIA character-device minor for `/dev/nvidiactl`.
 pub const NVIDIA_CTL_MINOR: u64 = 255;
@@ -186,7 +212,13 @@ impl FileOps for NvidiaFileOps {
             NVIDIA_CTL_MINOR => format_ctl_status(),
             NVIDIA_MODESET_MINOR => {
                 let n = attached_gpus().len();
-                format!("nvidia-modeset: gpus={n}\n")
+                let kms = super::modeset_snapshot();
+                format!(
+                    "nvidia-modeset: gpus={n} crtcs={} connectors={} commits={}\n",
+                    kms.active_crtc_count(),
+                    kms.connected_count(),
+                    kms.commits
+                )
             }
             NVIDIA_GPU0_MINOR => {
                 let gpus = attached_gpus();
@@ -322,11 +354,54 @@ impl FileOps for NvidiaFileOps {
                 super::submit_rm_control(0, req.cmd, params_bytes)?;
                 Ok(0)
             }
-            NV_ESC_RM_ALLOC | NV_ESC_RM_FREE => {
-                if attached_gpus().is_empty() {
-                    return Err(FsError::NoDevice.into());
+            NV_ESC_RM_ALLOC => {
+                if ioc_size != size_of::<NvOs21AllocParams>() {
+                    return Err(KernelError::InvalidValue);
                 }
-                Err(KernelError::NotSupported)
+                let req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NvOs21AllocParams>::from_value(argp)).await?,
+                )
+                .validate(|p| {
+                    if (p.params_size as usize) > MAX_RM_CTRL_PARAMS {
+                        Err(SecurityError::Einval)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                let mut kbuf = alloc::vec![0u8; req.params_size as usize];
+                if !kbuf.is_empty() {
+                    let p_ua = UA::from_value(req.params as usize);
+                    validate_user_buf(p_ua, kbuf.len())?;
+                    copy_from_user_slice(p_ua, &mut kbuf).await?;
+                }
+                let mut snap = CopyOnceSlice::from_kernel_snapshot(&kbuf);
+                let params_bytes = snap
+                    .take_bytes(req.params_size as usize)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                super::submit_rm_alloc(
+                    0,
+                    req.h_root,
+                    req.h_object_parent,
+                    req.h_object_new,
+                    req.h_class,
+                    params_bytes,
+                )?;
+                Ok(0)
+            }
+            NV_ESC_RM_FREE => {
+                if ioc_size != size_of::<NvOs00FreeParams>() {
+                    return Err(KernelError::InvalidValue);
+                }
+                let req = SingleFetchGuard::from_single_copy(
+                    copy_from_user(TUA::<NvOs00FreeParams>::from_value(argp)).await?,
+                )
+                .validate(|_| Ok(()))
+                .map_err(|_| KernelError::InvalidValue)?
+                .consume();
+                super::submit_rm_free(0, req.h_root, req.h_object_parent, req.h_object_old)?;
+                Ok(0)
             }
             _ => Err(KernelError::NotATty),
         }

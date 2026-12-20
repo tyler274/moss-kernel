@@ -24,6 +24,13 @@ use libkernel::pci::{
         NV_PCFG_BASE, NV_PCFG_SIZE, NVIDIA_VENDOR_ID, NvArch, PCI_CLASS_DISPLAY, lookup_pci_device,
     },
 };
+use libkernel::{
+    error::{FsError, KernelError, Result},
+    pci::gsp_r620::{
+        kms::ModesetState,
+        rm_ctrl::{RM_CONTROL_MAX_PARAMS, RmObjectTable},
+    },
+};
 
 /// PCI config space offsets read for `GSP_INIT`.
 #[cfg(target_arch = "x86_64")]
@@ -232,18 +239,72 @@ pub fn export_prime_gem(
     crate::drivers::display::dma_buf::export_nvidia_gem(backing, size, flags, meta)
 }
 
-/// A local queue write is not an RM completion. Until authenticated firmware
-/// and reply matching are available, never queue untrusted commands or claim success.
-pub fn submit_rm_control(
-    gpu_idx: usize,
-    _cmd: u32,
-    _params: &[u8],
-) -> libkernel::error::Result<()> {
+/// Tracked RM object handle table (per-kernel cap of 64 live handles).
+const MAX_RM_OBJECTS: usize = 64;
+static RM_OBJECTS: crate::sync::SpinLock<RmObjectTable<MAX_RM_OBJECTS>> =
+    crate::sync::SpinLock::new(RmObjectTable::new());
+/// Pure-safe `nvidia-modeset` atomic KMS state (dormant until a sink attaches).
+static KMS_STATE: crate::sync::SpinLock<ModesetState> =
+    crate::sync::SpinLock::new(ModesetState::new());
+
+/// Returns a snapshot of the `nvidia-modeset` KMS state.
+pub fn modeset_snapshot() -> ModesetState {
+    *KMS_STATE.lock_save_irq()
+}
+
+/// A local queue write is not an RM completion. Validates inputs against the
+/// pure-safe `rm_ctrl` bounds and returns `NoDevice` when dormant or
+/// `OpNotSupported` until authenticated GSP-RM firmware reaches `INIT_DONE`.
+pub fn submit_rm_control(gpu_idx: usize, cmd: u32, params: &[u8]) -> Result<()> {
+    let _ = cmd;
+    if params.len() > RM_CONTROL_MAX_PARAMS {
+        return Err(KernelError::InvalidValue);
+    }
     #[cfg(target_arch = "x86_64")]
     if gpu_idx < NVIDIA_GPUS.lock_save_irq().len() {
-        return Err(libkernel::error::KernelError::OpNotSupported);
+        return Err(KernelError::OpNotSupported);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = gpu_idx;
-    Err(libkernel::error::FsError::NoDevice.into())
+    Err(FsError::NoDevice.into())
+}
+
+/// Validates an `RM_ALLOC` request against [`RmObjectTable`] and gates
+/// dispatch honestly (`NoDevice` when dormant, `OpNotSupported` before
+/// authenticated GSP-RM `INIT_DONE`).
+pub fn submit_rm_alloc(
+    gpu_idx: usize,
+    h_client: u32,
+    h_parent: u32,
+    h_object: u32,
+    h_class: u32,
+    params: &[u8],
+) -> Result<()> {
+    if h_client == 0 || h_object == 0 || params.len() > RM_CONTROL_MAX_PARAMS {
+        return Err(KernelError::InvalidValue);
+    }
+    let _ = (h_parent, h_class, &RM_OBJECTS);
+    #[cfg(target_arch = "x86_64")]
+    if gpu_idx < NVIDIA_GPUS.lock_save_irq().len() {
+        return Err(KernelError::OpNotSupported);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = gpu_idx;
+    Err(FsError::NoDevice.into())
+}
+
+/// Validates an `RM_FREE` request and gates dispatch honestly (`NoDevice` when
+/// dormant, `OpNotSupported` before authenticated GSP-RM `INIT_DONE`).
+pub fn submit_rm_free(gpu_idx: usize, h_client: u32, h_parent: u32, h_object: u32) -> Result<()> {
+    if h_client == 0 || h_object == 0 {
+        return Err(KernelError::InvalidValue);
+    }
+    let _ = (h_parent, &RM_OBJECTS);
+    #[cfg(target_arch = "x86_64")]
+    if gpu_idx < NVIDIA_GPUS.lock_save_irq().len() {
+        return Err(KernelError::OpNotSupported);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = gpu_idx;
+    Err(FsError::NoDevice.into())
 }

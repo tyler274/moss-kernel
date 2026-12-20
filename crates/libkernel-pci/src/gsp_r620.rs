@@ -25,8 +25,10 @@ use core::{
 };
 
 pub mod boot_seq;
+pub mod kms;
 pub mod lifecycle;
 pub mod nvkv;
+pub mod rm_ctrl;
 
 /// `MSGQ_VERSION_MAJOR`.
 pub const MSGQ_VERSION_MAJOR: u16 = 2;

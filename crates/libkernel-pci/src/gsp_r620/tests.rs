@@ -1270,3 +1270,203 @@ fn mock_mmio_gsp_init_done_end_to_end() {
     ));
     assert_eq!(seq.phase(), GspBootPhase::Failed);
 }
+
+#[test]
+fn rm_ctrl_encode_reply_and_object_table_lifetime() {
+    use rm_ctrl::{
+        NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, RM_CONTROL_HDR_SIZE, RM_CONTROL_MAX_PARAMS, RmControl,
+        RmControlHeader, RmObjectError, RmObjectTable, ctrl,
+    };
+
+    let params = [0x11u8, 0x22, 0x33, 0x44];
+    let req = RmControl {
+        h_client: 0xc1d0_0000,
+        h_object: 0x5d1d_0000,
+        cmd: ctrl::DISP_GET_CONNECT_STATE,
+        flags: 0,
+        params: &params,
+    };
+    let mut wire = [0u8; RM_CONTROL_HDR_SIZE + 4];
+    assert_eq!(req.encode_into(&mut wire).unwrap(), RM_CONTROL_HDR_SIZE + 4);
+    assert_eq!(req.check_reply(&wire), Ok(&params[..]));
+
+    // Bad status, mismatched cmd, and truncated reply are rejected.
+    let mut bad_status = wire;
+    bad_status[12..16].copy_from_slice(&0x57u32.to_le_bytes());
+    assert_eq!(
+        req.check_reply(&bad_status),
+        Err(CallError::Status {
+            function: NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL,
+            status: 0x57
+        })
+    );
+    let mut bad_cmd = wire;
+    bad_cmd[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    assert!(matches!(
+        req.check_reply(&bad_cmd),
+        Err(CallError::BadReply { .. })
+    ));
+    assert!(RmControlHeader::decode(&wire[..RM_CONTROL_HDR_SIZE - 1]).is_none());
+
+    // Oversized parameter slice is rejected.
+    let big = vec![0u8; RM_CONTROL_MAX_PARAMS + 1];
+    let too_big = RmControl {
+        h_client: 1,
+        h_object: 1,
+        cmd: ctrl::FB_GET_INFO,
+        flags: 0,
+        params: &big,
+    };
+    assert!(too_big.encode_into(&mut wire).is_err());
+
+    // Full FakeGsp round-trip over msgq 2.0 Channel.
+    let mut b = bufs();
+    let mut fake = FakeGsp::new(
+        QUEUE,
+        vec![Reply::Rpc {
+            result: NV_OK,
+            alloc_status: NV_OK,
+        }],
+    );
+    let mut ch = Channel::new(&mut b.cmd, &mut b.stat, &mut b.rx, Regs::default(), 16).unwrap();
+    let reply = ch
+        .rpc_call(&mut fake, NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, &wire)
+        .unwrap();
+    assert_eq!(req.check_reply(reply), Ok(&params[..]));
+
+    // Object table enforces hierarchy, uniqueness, capacity, and parent-free guard.
+    let mut tbl = RmObjectTable::<3>::new();
+    let c = lifecycle::ROOT_CLIENT_HANDLE;
+    let d = lifecycle::DEVICE_HANDLE;
+    let s = lifecycle::SUBDEVICE_HANDLE;
+    assert_eq!(tbl.alloc(0, 0, 0, 0), Err(RmObjectError::ZeroHandle));
+    assert_eq!(tbl.alloc(c, 0, d, 0), Err(RmObjectError::InvalidParent));
+    assert_eq!(tbl.alloc(c, c, d, 0x80), Err(RmObjectError::InvalidParent));
+    tbl.alloc(c, 0, c, lifecycle::NV01_ROOT).unwrap();
+    assert_eq!(
+        tbl.alloc(c, 0, c, lifecycle::NV01_ROOT),
+        Err(RmObjectError::DuplicateHandle)
+    );
+    tbl.alloc(c, c, d, lifecycle::NV01_DEVICE_0).unwrap();
+    tbl.alloc(c, d, s, lifecycle::NV20_SUBDEVICE_0).unwrap();
+    assert_eq!(tbl.alloc(c, d, 0x77, 0x73), Err(RmObjectError::TableFull));
+    assert_eq!(tbl.free(c, c), Err(RmObjectError::HasChildren));
+    assert_eq!(tbl.free(c, d), Err(RmObjectError::HasChildren));
+    tbl.free(c, s).unwrap();
+    tbl.free(c, d).unwrap();
+    tbl.free(c, c).unwrap();
+    assert!(tbl.is_empty());
+}
+
+fn edid_1080p60_fixture() -> [u8; 128] {
+    let mut e = [0u8; 128];
+    e[..8].copy_from_slice(&kms::EDID_HEADER);
+    // PNP ID "DEL": D=4, E=5, L=12 -> (4 << 10) | (5 << 5) | 12 = 0x10AC.
+    e[8..10].copy_from_slice(&0x10ACu16.to_be_bytes());
+    e[10..12].copy_from_slice(&0x40A1u16.to_le_bytes()); // product code
+    e[17] = 35; // 1990 + 35 = 2025
+    e[18] = 1; // version 1
+    e[19] = 4; // revision 4
+    // DTD 0: 1920x1080 @ 60Hz (pixel clock 148.50 MHz -> 14850 * 10 kHz).
+    let dtd = &mut e[54..72];
+    dtd[0..2].copy_from_slice(&14850u16.to_le_bytes());
+    // h_active = 1920 (0x780), h_blank = 280 (0x118)
+    dtd[2] = 0x80;
+    dtd[3] = 0x18;
+    dtd[4] = 0x71;
+    // v_active = 1080 (0x438), v_blank = 45 (0x02D)
+    dtd[5] = 0x38;
+    dtd[6] = 0x2D;
+    dtd[7] = 0x40;
+    // h_sync_off = 88, h_sync_width = 44, v_sync_off = 4, v_sync_width = 5
+    dtd[8] = 88;
+    dtd[9] = 44;
+    dtd[10] = (4 << 4) | 5;
+    dtd[11] = 0;
+    e[126] = 1; // 1 extension block
+    let sum = e[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    e[127] = sum.wrapping_neg();
+    e
+}
+
+#[test]
+fn kms_edid_parsing_and_atomic_modeset() {
+    use kms::{DisplayMode, EdidError, KmsError, ModesetState, ScanoutFb, parse_edid};
+
+    let edid_bytes = edid_1080p60_fixture();
+    let info = parse_edid(&edid_bytes).unwrap();
+    assert_eq!(info.manufacturer, *b"DEL");
+    assert_eq!(info.product_code, 0x40A1);
+    assert_eq!((info.version, info.revision), (1, 4));
+    assert_eq!(info.year, 2025);
+    assert_eq!(info.extension_blocks, 1);
+    assert_eq!(info.preferred_mode.h_active, 1920);
+    assert_eq!(info.preferred_mode.v_active, 1080);
+    assert_eq!(info.preferred_mode.h_total, 2200);
+    assert_eq!(info.preferred_mode.v_total, 1125);
+    assert_eq!(info.preferred_mode.refresh_hz(), Some(60));
+
+    assert_eq!(parse_edid(&edid_bytes[..100]), Err(EdidError::Truncated));
+    let mut bad_hdr = edid_bytes;
+    bad_hdr[0] = 0x01;
+    assert_eq!(parse_edid(&bad_hdr), Err(EdidError::BadHeader));
+    let mut bad_sum = edid_bytes;
+    bad_sum[127] ^= 0x01;
+    assert_eq!(parse_edid(&bad_sum), Err(EdidError::BadChecksum));
+
+    let mode = info.preferred_mode;
+    let fb = ScanoutFb {
+        width: 1920,
+        height: 1080,
+        pitch: 1920 * 4,         // 7680 (64-byte aligned)
+        size_bytes: 0x0080_0000, // 8 MiB
+        fourcc: u32::from_le_bytes(*b"XR24"),
+    };
+    let mut kms = ModesetState::new();
+    // Disconnected connector fails atomically with no state change.
+    assert_eq!(
+        kms.commit_modeset(0, 0, mode, fb),
+        Err(KmsError::Disconnected)
+    );
+    assert_eq!(kms.commits, 0);
+    assert_eq!(kms.active_crtc_count(), 0);
+
+    kms.set_connected(0, Some(info)).unwrap();
+    assert_eq!(kms.connected_count(), 1);
+    // Undersized FB rejected atomically.
+    let small_fb = ScanoutFb {
+        size_bytes: 4096,
+        ..fb
+    };
+    assert_eq!(
+        kms.commit_modeset(0, 0, mode, small_fb),
+        Err(KmsError::InvalidFramebuffer)
+    );
+    assert_eq!(kms.commits, 0);
+    // Invalid mode rejected atomically.
+    let bad_mode = DisplayMode {
+        h_total: 100,
+        ..mode
+    };
+    assert_eq!(
+        kms.commit_modeset(0, 0, bad_mode, fb),
+        Err(KmsError::InvalidMode)
+    );
+
+    kms.commit_modeset(0, 0, mode, fb).unwrap();
+    assert_eq!(kms.active_crtc_count(), 1);
+    assert_eq!(kms.commits, 1);
+    // Busy connector cannot be claimed by another CRTC.
+    assert_eq!(
+        kms.commit_modeset(1, 0, mode, fb),
+        Err(KmsError::ConnectorBusy)
+    );
+
+    // Disable releases connector cleanly; disconnect disables active CRTC.
+    kms.disable_crtc(0).unwrap();
+    assert_eq!(kms.active_crtc_count(), 0);
+    kms.commit_modeset(1, 0, mode, fb).unwrap();
+    kms.disconnect(0).unwrap();
+    assert_eq!(kms.active_crtc_count(), 0);
+    assert_eq!(kms.connected_count(), 0);
+}
