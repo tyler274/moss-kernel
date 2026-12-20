@@ -153,6 +153,9 @@ fn errno() -> i32 {
 unsafe fn open_card() -> i32 {
     let path = CString::new("/dev/dri/card0").unwrap();
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 && errno() == libc::ENOENT {
+        unsafe { libc::_exit(77) };
+    }
     assert!(fd >= 0, "open /dev/dri/card0: errno {}", errno());
     fd
 }
