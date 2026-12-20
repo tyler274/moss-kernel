@@ -929,7 +929,7 @@ impl<const MAX_REGIONS: usize, const MAX_BLOCKLIST: usize>
     /// Verifies the global HVCI invariants across every tracked region:
     /// - every region satisfies `W^X` (`!(write && exec)`);
     /// - every `KernelText` region is `KernelTextRxImmutable` and non-writable;
-    /// - every `KernelData` and `VramBar` region is `DataNx` and non-executable;
+    /// - every `KernelData` and `VramBar` region is `DataNx` or `Quarantined` and non-executable;
     /// - every `VramBar` region retains its original hugepage size unsplit;
     /// - every `Quarantined` region has `NONE` permissions.
     pub fn invariants_hold(&self) -> bool {
@@ -947,13 +947,19 @@ impl<const MAX_REGIONS: usize, const MAX_BLOCKLIST: usize>
                         }
                     }
                     RegionKind::KernelData => {
-                        if region.state != CodePageState::DataNx || perm.exec {
+                        if !matches!(
+                            region.state,
+                            CodePageState::DataNx | CodePageState::Quarantined
+                        ) || perm.exec
+                        {
                             return false;
                         }
                     }
                     RegionKind::VramBar => {
-                        if region.state != CodePageState::DataNx
-                            || perm.exec
+                        if !matches!(
+                            region.state,
+                            CodePageState::DataNx | CodePageState::Quarantined
+                        ) || perm.exec
                             || region.split_for_dynamic
                             || region.effective_page_size != region.original_page_size
                         {
@@ -1453,5 +1459,169 @@ mod tests {
         // VRAM BAR remains 1 GiB unsplit.
         assert!(engine.region_for_gpa(vram_1g).unwrap().hugepage_preserved());
         assert!(engine.invariants_hold());
+    }
+
+    #[test]
+    fn quarantine_data_and_vram_preserves_invariants_and_blocks_all_access() {
+        let mut engine = HvciPolicyEngine::<8, 4>::new(
+            VsmArch::AmdSvm,
+            ExecModeCaps::amd_zen5_gmet(),
+            [0x88; 32],
+            DriverBlocklist::new(),
+        );
+        let data_gpa = 0x0080_0000;
+        let vram_gpa = 0x4000_0000;
+        engine.register_data_nx(data_gpa, PageSize::MiB2).unwrap();
+        engine
+            .register_vram_bar_nx(vram_gpa, PageSize::GiB1)
+            .unwrap();
+
+        // VTL0 may never quarantine regions.
+        assert_eq!(
+            engine.quarantine_region(VtlId::Vtl0, data_gpa),
+            Err(HvciError::UnauthorizedVtl)
+        );
+        assert_eq!(
+            engine.quarantine_region(VtlId::Vtl0, vram_gpa),
+            Err(HvciError::UnauthorizedVtl)
+        );
+        assert_eq!(
+            engine.region_for_gpa(data_gpa).unwrap().state,
+            CodePageState::DataNx
+        );
+        assert_eq!(
+            engine.region_for_gpa(vram_gpa).unwrap().state,
+            CodePageState::DataNx
+        );
+
+        // VTL1 quarantining DataNx and VramBar denies R/W/X while keeping invariants intact.
+        engine.quarantine_region(VtlId::Vtl1, data_gpa).unwrap();
+        engine.quarantine_region(VtlId::Vtl1, vram_gpa).unwrap();
+        for gpa in [data_gpa, vram_gpa] {
+            let region = engine.region_for_gpa(gpa).unwrap();
+            assert_eq!(region.state, CodePageState::Quarantined);
+            assert_eq!(region.perm(), AccessPerm::NONE);
+            assert_eq!(region.exec_perm, Stage2ExecPerm::NONE);
+            for access in [AccessKind::Read, AccessKind::Write, AccessKind::Execute] {
+                for priv_mode in [ExecPriv::Supervisor, ExecPriv::User] {
+                    assert_eq!(
+                        engine.check_access(gpa, access, priv_mode, 0xDEAD_0000),
+                        Err(TrapReason::Npf)
+                    );
+                }
+            }
+        }
+        assert!(
+            engine
+                .region_for_gpa(vram_gpa)
+                .unwrap()
+                .hugepage_preserved()
+        );
+        assert!(engine.invariants_hold());
+    }
+
+    #[test]
+    fn gmet_wx_violation_matrix_across_split_hugepage_and_software_fallback() {
+        let pki = [0x99; 32];
+        let img = [0x3C; 32];
+        let valid_v = valid_verifier(pki, img);
+        let wrong_keyring_v = StubVerifier {
+            verdict: SigVerification {
+                status: SigStatus::Valid,
+                keyring: KeyringOrigin::Unknown,
+                signer_digest: pki,
+                image_sha256: img,
+            },
+        };
+
+        for (caps, expected_model, expect_sw_split) in [
+            (
+                ExecModeCaps::amd_zen5_gmet(),
+                Stage2ExecModel::AmdGmet,
+                false,
+            ),
+            (
+                ExecModeCaps::software_fallback(),
+                Stage2ExecModel::SoftwareSplit,
+                true,
+            ),
+        ] {
+            let mut engine =
+                HvciPolicyEngine::<8, 4>::new(VsmArch::AmdSvm, caps, pki, DriverBlocklist::new());
+            assert_eq!(engine.exec_model(), expected_model);
+            let data_2m = 0x0080_0000;
+            let dyn_ok = data_2m + PAGE_SIZE;
+            let dyn_bad_ring = data_2m + 2 * PAGE_SIZE;
+
+            engine.register_data_nx(data_2m, PageSize::MiB2).unwrap();
+            engine.split_hugepage_for_dynamic(dyn_ok).unwrap();
+            engine.split_hugepage_for_dynamic(dyn_bad_ring).unwrap();
+
+            // Re-carving an already-carved dynamic page fails closed.
+            assert_eq!(
+                engine.split_hugepage_for_dynamic(dyn_ok),
+                Err(HvciError::RangeConflict)
+            );
+
+            // Wrong keyring is quarantined even with SigStatus::Valid.
+            assert_eq!(
+                engine.seal_dynamic_code(VtlId::Vtl1, dyn_bad_ring, img, b"sig", &wrong_keyring_v),
+                Err(HvciError::SignatureInvalid)
+            );
+            assert_eq!(
+                engine.region_for_gpa(dyn_bad_ring).unwrap().state,
+                CodePageState::Quarantined
+            );
+
+            // Staging denies Execute regardless of CR3 or privilege mode.
+            for priv_mode in [ExecPriv::Supervisor, ExecPriv::User] {
+                assert_eq!(
+                    engine.check_access(dyn_ok, AccessKind::Execute, priv_mode, 0xCAFE_0000),
+                    Err(TrapReason::Npf)
+                );
+            }
+
+            // VTL1 sealing transitions atomically to DynamicSealedRx (no W, no User X).
+            engine
+                .seal_dynamic_code(VtlId::Vtl1, dyn_ok, img, b"sig", &valid_v)
+                .unwrap();
+            let sealed = engine.region_for_gpa(dyn_ok).unwrap();
+            assert_eq!(sealed.state, CodePageState::DynamicSealedRx);
+            assert_eq!(sealed.split_for_software_exec, expect_sw_split);
+            assert!(sealed.perm().is_wx_safe());
+            assert_eq!(
+                engine.check_access(dyn_ok, AccessKind::Write, ExecPriv::Supervisor, 0xCAFE_0000),
+                Err(TrapReason::Npf)
+            );
+            assert_eq!(
+                engine.check_access(dyn_ok, AccessKind::Execute, ExecPriv::User, 0xCAFE_0000),
+                Err(TrapReason::Npf)
+            );
+            assert_eq!(
+                engine.check_access(
+                    dyn_ok,
+                    AccessKind::Execute,
+                    ExecPriv::Supervisor,
+                    0xCAFE_0000
+                ),
+                Ok(CodePageState::DynamicSealedRx)
+            );
+            // Neighboring carved-parent bytes remain DataNx.
+            assert_eq!(
+                engine.check_access(data_2m, AccessKind::Execute, ExecPriv::Supervisor, 0),
+                Err(TrapReason::Npf)
+            );
+            // VTL0 cannot quarantine sealed code; VTL1 can.
+            assert_eq!(
+                engine.quarantine_region(VtlId::Vtl0, dyn_ok),
+                Err(HvciError::UnauthorizedVtl)
+            );
+            engine.quarantine_region(VtlId::Vtl1, dyn_ok).unwrap();
+            assert_eq!(
+                engine.check_access(dyn_ok, AccessKind::Execute, ExecPriv::Supervisor, 0),
+                Err(TrapReason::Npf)
+            );
+            assert!(engine.invariants_hold());
+        }
     }
 }

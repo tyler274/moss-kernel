@@ -737,3 +737,60 @@ fn kani_map_stack_signal_frame_overflow_free_containment() {
         assert_eq!(up.signal(), Some(SIGSEGV));
     }
 }
+
+#[kani::proof]
+fn kani_mitigation_mmap_and_mprotect_enforce_nx_stack_and_mseal() {
+    use crate::SecurityError;
+    use crate::mitigations::PROT_EXEC;
+
+    let enable_nx: bool = kani::any();
+    let mut policy = MitigationPolicy::default();
+    policy.enable_nx = enable_nx;
+
+    let flags: u64 = kani::any();
+    let prot: u64 = kani::any();
+    let is_sealed: bool = kani::any();
+    let is_stack: bool = kani::any();
+
+    let mmap_res = policy.check_mmap_prot(flags, prot);
+    if enable_nx && (flags & MAP_STACK) != 0 && (prot & PROT_EXEC) != 0 {
+        assert_eq!(mmap_res, Err(SecurityError::Eperm));
+    } else {
+        assert_eq!(mmap_res, Ok(()));
+    }
+
+    let mprotect_res = policy.check_mprotect(prot, is_sealed, is_stack);
+    if is_sealed || (enable_nx && is_stack && (prot & PROT_EXEC) != 0) {
+        assert_eq!(mprotect_res, Err(SecurityError::Eperm));
+    } else {
+        assert_eq!(mprotect_res, Ok(()));
+    }
+}
+
+#[kani::proof]
+fn kani_map_stack_mmap_fixed_validation_sound() {
+    let base: u64 = kani::any();
+    let len: u64 = kani::any();
+    let flags: u64 = kani::any();
+
+    let res = StackVma::new_with_flags(base, len, 0, StackKind::ThreadStack, flags);
+    if let Ok(vma) = res {
+        assert_ne!(flags & MAP_STACK, 0);
+        assert!(len > 0);
+        assert!(base % PAGE_SIZE == 0);
+        assert!(len % PAGE_SIZE == 0);
+        assert!(crate::uaccess::is_canonical_user_va(base));
+        assert_eq!(base.checked_add(len), Some(vma.end()));
+        assert!(vma.end() <= USER_VA_MAX);
+        assert_eq!(vma.usable_start(), base);
+        assert_eq!(vma.usable_end(), vma.end());
+    } else {
+        let valid = (flags & MAP_STACK) != 0
+            && len > 0
+            && base % PAGE_SIZE == 0
+            && len % PAGE_SIZE == 0
+            && crate::uaccess::is_canonical_user_va(base)
+            && matches!(base.checked_add(len), Some(end) if end <= USER_VA_MAX);
+        assert!(!valid);
+    }
+}

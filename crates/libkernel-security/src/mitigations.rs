@@ -1,5 +1,16 @@
-//! Kernel pointer scrubbing (`kptr_restrict`) and x86_64/Zen 5 CPU
-//! exploit-mitigation policy decoding.
+//! Kernel pointer scrubbing (`kptr_restrict`), x86_64/Zen 5 CPU
+//! exploit-mitigation policy decoding, and `mmap`/`mprotect` protection checks
+//! honoring `NX`, `MAP_STACK`, and `mseal(2)`.
+
+use crate::SecurityError;
+use crate::pinsyscalls::MAP_STACK;
+
+/// POSIX `PROT_READ` protection bit for `mmap(2)` / `mprotect(2)`.
+pub const PROT_READ: u64 = 1;
+/// POSIX `PROT_WRITE` protection bit for `mmap(2)` / `mprotect(2)`.
+pub const PROT_WRITE: u64 = 2;
+/// POSIX `PROT_EXEC` protection bit for `mmap(2)` / `mprotect(2)`.
+pub const PROT_EXEC: u64 = 4;
 
 /// Linux `/proc/sys/kernel/kptr_restrict` policy level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +104,33 @@ pub struct MitigationPolicy {
 }
 
 impl MitigationPolicy {
+    /// Returns a minimal policy with hardware `NX` stack enforcement enabled.
+    #[inline]
+    pub const fn nx_only() -> Self {
+        Self {
+            caps: CpuMitigationCaps {
+                smap: false,
+                smep: false,
+                nx: true,
+                umip: false,
+                pku: false,
+                ibrs: false,
+                stibp: false,
+                ssbd: false,
+                md_clear: false,
+            },
+            enable_smap: false,
+            enable_smep: false,
+            enable_nx: true,
+            enable_umip: false,
+            enable_pku: false,
+            enable_ibrs: false,
+            enable_stibp: false,
+            enable_ssbd: false,
+            enable_verw_flush: false,
+        }
+    }
+
     /// Derives the maximally hardened policy supported by `caps`.
     #[inline]
     pub const fn from_caps(caps: CpuMitigationCaps) -> Self {
@@ -119,5 +157,39 @@ impl MitigationPolicy {
             && self.enable_umip
             && self.enable_ibrs
             && self.enable_ssbd
+    }
+
+    /// Validates `mmap(2)` flags and protection bits under this mitigation policy.
+    ///
+    /// When `enable_nx` is active, `MAP_STACK` mappings may never request
+    /// [`PROT_EXEC`] (fails closed with [`SecurityError::Eperm`]).
+    #[inline]
+    pub const fn check_mmap_prot(&self, flags: u64, prot: u64) -> Result<(), SecurityError> {
+        if self.enable_nx && (flags & MAP_STACK) != 0 && (prot & PROT_EXEC) != 0 {
+            return Err(SecurityError::Eperm);
+        }
+        Ok(())
+    }
+
+    /// Validates an `mprotect(2)` protection change under `mseal(2)` and `NX`
+    /// stack policy.
+    ///
+    /// Sealed mappings unconditionally return [`SecurityError::Eperm`] before
+    /// any other check. When `enable_nx` is active, stack VMAs may never be
+    /// changed to request [`PROT_EXEC`].
+    #[inline]
+    pub const fn check_mprotect(
+        &self,
+        prot: u64,
+        is_sealed: bool,
+        is_stack: bool,
+    ) -> Result<(), SecurityError> {
+        if is_sealed {
+            return Err(SecurityError::Eperm);
+        }
+        if self.enable_nx && is_stack && (prot & PROT_EXEC) != 0 {
+            return Err(SecurityError::Eperm);
+        }
+        Ok(())
     }
 }

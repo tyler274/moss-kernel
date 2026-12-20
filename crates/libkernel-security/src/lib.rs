@@ -187,6 +187,63 @@ mod tests {
     }
 
     #[test]
+    fn mmap_and_mprotect_enforce_nx_stack_and_mseal() {
+        use crate::mitigations::{PROT_EXEC, PROT_READ, PROT_WRITE};
+        use crate::pinsyscalls::MAP_STACK;
+
+        let nx = MitigationPolicy::nx_only();
+        assert!(nx.enable_nx);
+        assert!(!nx.is_baseline_hardened());
+
+        // MAP_STACK mappings allow RW and PROT_NONE, deny PROT_EXEC under NX.
+        assert_eq!(nx.check_mmap_prot(MAP_STACK, 0), Ok(()));
+        assert_eq!(
+            nx.check_mmap_prot(MAP_STACK, PROT_READ | PROT_WRITE),
+            Ok(())
+        );
+        assert_eq!(
+            nx.check_mmap_prot(MAP_STACK, PROT_READ | PROT_EXEC),
+            Err(SecurityError::Eperm)
+        );
+        assert_eq!(
+            nx.check_mmap_prot(MAP_STACK, PROT_READ | PROT_WRITE | PROT_EXEC),
+            Err(SecurityError::Eperm)
+        );
+        // Non-stack RX mapping stays permitted.
+        assert_eq!(nx.check_mmap_prot(0, PROT_READ | PROT_EXEC), Ok(()));
+
+        // Disabled NX allows stack PROT_EXEC, but mseal still fails closed.
+        let no_nx = MitigationPolicy::default();
+        assert_eq!(no_nx.check_mmap_prot(MAP_STACK, PROT_EXEC), Ok(()));
+        assert_eq!(
+            no_nx.check_mprotect(PROT_READ, true, false),
+            Err(SecurityError::Eperm)
+        );
+        assert_eq!(
+            no_nx.check_mprotect(PROT_READ | PROT_EXEC, false, true),
+            Ok(())
+        );
+
+        // mprotect rejects sealed ranges unconditionally and PROT_EXEC on stacks.
+        assert_eq!(
+            nx.check_mprotect(PROT_READ, true, false),
+            Err(SecurityError::Eperm)
+        );
+        assert_eq!(
+            nx.check_mprotect(PROT_READ | PROT_EXEC, false, true),
+            Err(SecurityError::Eperm)
+        );
+        assert_eq!(
+            nx.check_mprotect(PROT_READ | PROT_WRITE, false, true),
+            Ok(())
+        );
+        assert_eq!(
+            nx.check_mprotect(PROT_READ | PROT_EXEC, false, false),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn seccomp_verifier_abi_stacking_and_toctou() {
         use crate::seccomp::{
             AUDIT_ARCH_X86_64, BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_LSH,

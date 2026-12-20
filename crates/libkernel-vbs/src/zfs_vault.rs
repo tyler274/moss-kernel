@@ -1830,4 +1830,228 @@ mod tests {
         };
         assert_ne!(none_binding.policy_digest(), zero_binding.policy_digest());
     }
+
+    #[test]
+    fn unwrap_data_key_rejects_invalid_paths_without_allocating_child_slots() {
+        let (map, vault_hpa, bounce_hpa, req_gpa, resp_gpa) = setup_mem_map();
+        let mut vault: Vtl1ZfsKeyVault<2, 128, ModelTestCipher> =
+            Vtl1ZfsKeyVault::new(vault_hpa, PAGE_SIZE, &map).unwrap();
+        let mut ch = make_bounce(&map, bounce_hpa);
+
+        let master_key: [u8; VAULT_KEY_LEN] =
+            core::array::from_fn(|i| 0xB1u8.wrapping_add(i as u8));
+        let data_key: [u8; VAULT_KEY_LEN] =
+            core::array::from_fn(|i| 0x2Cu8 ^ (i as u8).wrapping_mul(11));
+        let dataset = test_dataset();
+        let other_dataset = [0x4D; 32];
+        let pcr = test_pcr();
+        let other_pcr = PcrBinding {
+            sprout_tpm2_digest: [0xFE; 32],
+            skinit_pcr17_19_digest: pcr.skinit_pcr17_19_digest,
+        };
+
+        let mut ingress = master_key;
+        let parent = vault
+            .seal_and_register(
+                SealParams {
+                    dataset_hash: dataset,
+                    pcr_binding: pcr,
+                    max_uses: 3,
+                    expires_at_tick: 50,
+                },
+                VAULT_KEY_LEN,
+                &mut ingress,
+                &map,
+            )
+            .unwrap();
+        assert_eq!(vault.active_slots(), 1);
+
+        let valid_wrapped =
+            wrap_data_key::<ModelTestCipher>(&master_key, [0x09; 12], &dataset, &data_key).unwrap();
+        let ctx_ok = VaultCallContext {
+            dataset_hash: dataset,
+            current_pcr: pcr,
+            now_tick: 10,
+        };
+
+        // Cross-dataset unwrap fails without allocating a slot or consuming parent use.
+        assert_eq!(
+            vault.unwrap_data_key(
+                parent,
+                VaultCallContext {
+                    dataset_hash: other_dataset,
+                    ..ctx_ok
+                },
+                valid_wrapped,
+                &map,
+            ),
+            Err(VaultError::DatasetMismatch)
+        );
+        assert_eq!(vault.active_slots(), 1);
+
+        // Mismatched PCR fails closed.
+        assert_eq!(
+            vault.unwrap_data_key(
+                parent,
+                VaultCallContext {
+                    current_pcr: other_pcr,
+                    ..ctx_ok
+                },
+                valid_wrapped,
+                &map,
+            ),
+            Err(VaultError::PcrMismatch)
+        );
+        assert_eq!(vault.active_slots(), 1);
+
+        // Expired tick fails closed.
+        assert_eq!(
+            vault.unwrap_data_key(
+                parent,
+                VaultCallContext {
+                    now_tick: 51,
+                    ..ctx_ok
+                },
+                valid_wrapped,
+                &map,
+            ),
+            Err(VaultError::HandleExpired)
+        );
+        assert_eq!(vault.active_slots(), 1);
+
+        // Tampered tag over bounce channel fails closed, scrubs buffers, and allocates no slot.
+        let mut bad_tag = valid_wrapped;
+        bad_tag.tag[0] ^= 0x80;
+        let hdr = VmcallRequestHeader {
+            id: VmcallId::ZfsVaultRpc,
+            req_gpa,
+            req_len: 0,
+            resp_gpa,
+            resp_cap: KEY_HANDLE_WIRE_LEN,
+        };
+        ch.begin_vmcall(VtlId::Vtl0, hdr, &[], &map).unwrap();
+        assert_eq!(
+            vault.dispatch_bounce(
+                VaultRpc::UnwrapDataKey {
+                    handle: parent,
+                    dataset_hash: dataset,
+                    current_pcr: pcr,
+                    now_tick: 11,
+                    wrapped_key: bad_tag,
+                },
+                &mut ch,
+                &map,
+            ),
+            Err(VaultError::AuthFailed)
+        );
+        assert_eq!(ch.state(), VmcallState::Idle);
+        assert!(ch.request_buf_raw().iter().all(|&b| b == 0));
+        assert!(ch.response_buf_raw().iter().all(|&b| b == 0));
+        assert_eq!(vault.active_slots(), 1);
+
+        // Valid unwrap consumes use 2 of 3 and fills slot 2 of 2.
+        let child = vault
+            .unwrap_data_key(parent, ctx_ok, valid_wrapped, &map)
+            .unwrap();
+        assert_ne!(child.slot, parent.slot);
+        assert_eq!(vault.active_slots(), 2);
+
+        // Full vault rejects another unwrap (use 3 of 3) with CapacityExceeded.
+        assert_eq!(
+            vault.unwrap_data_key(parent, ctx_ok, valid_wrapped, &map),
+            Err(VaultError::CapacityExceeded)
+        );
+        assert_eq!(vault.active_slots(), 2);
+
+        // Exhausted parent refuses further unwraps even after freeing the child slot.
+        vault.revoke_handle(child, dataset, &map).unwrap();
+        assert_eq!(vault.active_slots(), 1);
+        assert_eq!(
+            vault.unwrap_data_key(parent, ctx_ok, valid_wrapped, &map),
+            Err(VaultError::UsesExhausted)
+        );
+
+        // Revoked parent refuses unwrap.
+        vault.revoke_handle(parent, dataset, &map).unwrap();
+        assert_eq!(
+            vault.unwrap_data_key(parent, ctx_ok, valid_wrapped, &map),
+            Err(VaultError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn dispatch_bounce_unwrap_data_key_scrubs_and_returns_only_child_handle() {
+        let (map, vault_hpa, bounce_hpa, req_gpa, resp_gpa) = setup_mem_map();
+        let mut vault: Vtl1ZfsKeyVault<4, 128, ModelTestCipher> =
+            Vtl1ZfsKeyVault::new(vault_hpa, PAGE_SIZE, &map).unwrap();
+        let mut ch = make_bounce(&map, bounce_hpa);
+
+        let master_canary: [u8; VAULT_KEY_LEN] =
+            core::array::from_fn(|i| 0xE2u8.wrapping_sub(i as u8));
+        let data_canary: [u8; VAULT_KEY_LEN] =
+            core::array::from_fn(|i| 0x33u8 ^ (i as u8).wrapping_mul(13).wrapping_add(5));
+        let dataset = test_dataset();
+        let pcr = test_pcr();
+
+        let mut ingress = master_canary;
+        let parent = vault
+            .seal_and_register(
+                SealParams {
+                    dataset_hash: dataset,
+                    pcr_binding: pcr,
+                    max_uses: 4,
+                    expires_at_tick: 100,
+                },
+                VAULT_KEY_LEN,
+                &mut ingress,
+                &map,
+            )
+            .unwrap();
+
+        let wrapped =
+            wrap_data_key::<ModelTestCipher>(&master_canary, [0x77; 12], &dataset, &data_canary)
+                .unwrap();
+
+        let hdr = VmcallRequestHeader {
+            id: VmcallId::ZfsVaultRpc,
+            req_gpa,
+            req_len: 0,
+            resp_gpa,
+            resp_cap: KEY_HANDLE_WIRE_LEN,
+        };
+        ch.begin_vmcall(VtlId::Vtl0, hdr, &[], &map).unwrap();
+        let resp = vault
+            .dispatch_bounce(
+                VaultRpc::UnwrapDataKey {
+                    handle: parent,
+                    dataset_hash: dataset,
+                    current_pcr: pcr,
+                    now_tick: 25,
+                    wrapped_key: wrapped,
+                },
+                &mut ch,
+                &map,
+            )
+            .unwrap();
+        let child = match resp {
+            VaultResponse::UnwrappedHandle { handle } => handle,
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        assert_ne!(child.slot, parent.slot);
+        assert_eq!(child.dataset_hash, parent.dataset_hash);
+        assert_eq!(child.pcr_policy_digest, parent.pcr_policy_digest);
+        assert!(ch.request_buf_raw().iter().all(|&b| b == 0));
+        assert_eq!(
+            &ch.response_buf_raw()[..KEY_HANDLE_WIRE_LEN],
+            &child.to_bytes()
+        );
+        assert!(!contains_subslice(ch.response_buf_raw(), &master_canary));
+        assert!(!contains_subslice(ch.response_buf_raw(), &data_canary));
+
+        let mut out = [0u8; KEY_HANDLE_WIRE_LEN];
+        let written = ch.copy_out_response(VtlId::Vtl0, &mut out).unwrap();
+        assert_eq!(written, KEY_HANDLE_WIRE_LEN);
+        assert_eq!(KeyHandle::from_bytes(&out).unwrap(), child);
+    }
 }

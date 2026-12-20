@@ -26,9 +26,11 @@ use libkernel::{
     },
 };
 
-const PROT_READ: u64 = 1;
-const PROT_WRITE: u64 = 2;
-const PROT_EXEC: u64 = 4;
+use libkernel_security::{
+    SecurityError,
+    mitigations::{MitigationPolicy, PROT_EXEC, PROT_READ, PROT_WRITE},
+    pinsyscalls::{MAP_STACK, StackKind, StackVma},
+};
 
 const MAP_SHARED: u64 = 0x0001;
 const MAP_PRIVATE: u64 = 0x0002;
@@ -40,6 +42,21 @@ const MAP_ANONYMOUS: u64 = 0x0020;
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
+
+const ANON_STACK_VMA_NAME: &str = "[anon:stack]";
+const MMAP_SECURITY_POLICY: MitigationPolicy = MitigationPolicy::nx_only();
+
+fn security_err_to_kernel(err: SecurityError) -> KernelError {
+    match err {
+        SecurityError::Efault => KernelError::Fault,
+        SecurityError::Einval => KernelError::InvalidValue,
+        SecurityError::Eperm => KernelError::NotPermitted,
+    }
+}
+
+fn is_stack_vma_name(name: &str) -> bool {
+    name == "[stack]" || name == ANON_STACK_VMA_NAME
+}
 
 /// Determines the minimal address that user-space is allowed to specify for
 /// MAP_FIXED{,_NOREPLACE}.
@@ -87,6 +104,11 @@ pub async fn sys_mmap(
         return Err(KernelError::InvalidValue);
     }
 
+    // Enforce NX stack protection policy on `MAP_STACK` mappings.
+    MMAP_SECURITY_POLICY
+        .check_mmap_prot(flags, prot)
+        .map_err(security_err_to_kernel)?;
+
     let addr = VA::from_value(addr as usize);
 
     // If `MAP_FIXED` or `MAP_FIXED_NOREPLACE` is specified, the address must be
@@ -101,6 +123,23 @@ pub async fn sys_mmap(
 
     let requested_len = len as usize;
 
+    // Validate fixed `MAP_STACK` mappings against canonical user stack bounds.
+    if (flags & MAP_STACK) != 0 && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0 {
+        let page_size = libkernel::memory::PAGE_SIZE;
+        let aligned_len = requested_len
+            .checked_add(page_size - 1)
+            .map(|n| n & !(page_size - 1))
+            .ok_or(KernelError::NoMemory)?;
+        StackVma::new_with_flags(
+            addr.value() as u64,
+            aligned_len as u64,
+            0,
+            StackKind::ThreadStack,
+            flags,
+        )
+        .map_err(|_| KernelError::InvalidValue)?;
+    }
+
     let (kind, name) = if is_anon {
         if offset != 0 {
             return Err(KernelError::InvalidValue);
@@ -110,7 +149,12 @@ pub async fn sys_mmap(
         } else {
             VMAreaKind::Anon
         };
-        (kind, String::new())
+        let name = if (flags & MAP_STACK) != 0 {
+            String::from(ANON_STACK_VMA_NAME)
+        } else {
+            String::new()
+        };
+        (kind, name)
     } else {
         // File-backed mapping: require a valid fd and use the provided offset.
         if !(offset as usize).is_multiple_of(libkernel::memory::PAGE_SIZE) {
@@ -463,12 +507,24 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
 
     let proc_vm = ctx.shared().vm.shared_vm();
     let mut vm_guard = proc_vm.lock_save_irq();
-    // Like Linux, a sealed range gives `EPERM` before any other check.
-    if addr.is_page_aligned() && len > 0 && addr.value().checked_add(len).is_some() {
-        vm_guard
+    // Like Linux, a sealed range gives `EPERM` before any other check; also
+    // forbid upgrading stack VMAs (`[stack]` / `[anon:stack]`) to `PROT_EXEC`.
+    let checked_range =
+        addr.is_page_aligned() && len > 0 && addr.value().checked_add(len).is_some();
+    let (is_sealed, is_stack) = if checked_range {
+        let aligned = region.align_to_page_boundary();
+        let sealed = vm_guard.mm().ensure_unsealed(aligned).is_err();
+        let stack = vm_guard
             .mm()
-            .ensure_unsealed(region.align_to_page_boundary())?;
-    }
+            .iter_vmas()
+            .any(|vma| vma.region().overlaps(aligned) && is_stack_vma_name(vma.name()));
+        (sealed, stack)
+    } else {
+        (false, false)
+    };
+    MMAP_SECURITY_POLICY
+        .check_mprotect(prot, is_sealed, is_stack)
+        .map_err(security_err_to_kernel)?;
     // Like Linux, a shared mapping whose backing was not opened for writing
     // cannot be upgraded to writable.
     if perms.write

@@ -641,6 +641,328 @@ fn kani_vault_seal_scrubs_bounce_and_returns_only_handle() {
     );
 }
 
+#[kani::proof]
+#[kani::unwind(100)]
+fn kani_vault_unwrap_handle_only_and_never_leaks_key() {
+    let mut map = VsmMemoryMap::<4>::new();
+    let vault_hpa: u64 = 0x6100_0000;
+    let bounce_hpa: u64 = 0x6100_1000;
+    let req_gpa: u64 = 0x6100_2000;
+    let resp_gpa: u64 = 0x6100_3000;
+    assert!(
+        map.register_frame(vault_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+    assert!(
+        map.register_frame(bounce_hpa, PageOwner::BounceShared)
+            .is_ok()
+    );
+    assert!(map.register_frame(req_gpa, PageOwner::Vtl0Ram).is_ok());
+    assert!(map.register_frame(resp_gpa, PageOwner::Vtl0Ram).is_ok());
+
+    let mut vault: Vtl1ZfsKeyVault<2, 24, KaniPolicyCipher> =
+        Vtl1ZfsKeyVault::new(vault_hpa, PAGE_SIZE, &map).unwrap();
+    let mut ch = BounceChannel::<96>::new(
+        96,
+        DEFAULT_BOUNCE_ALIGN,
+        PhysRange::new(bounce_hpa, 96).unwrap(),
+        &map,
+    )
+    .unwrap();
+
+    let master_byte: u8 = kani::any();
+    let data_byte: u8 = kani::any();
+    let master_key = [master_byte; VAULT_KEY_LEN];
+    let data_key = [data_byte; VAULT_KEY_LEN];
+    let dataset = [0x42; 32];
+    let pcr = PcrBinding {
+        sprout_tpm2_digest: [0x11; 32],
+        skinit_pcr17_19_digest: Some([0x22; 32]),
+    };
+
+    let mut key_buf = master_key;
+    let parent = vault
+        .seal_and_register(
+            SealParams {
+                dataset_hash: dataset,
+                pcr_binding: pcr,
+                max_uses: 2,
+                expires_at_tick: 50,
+            },
+            VAULT_KEY_LEN,
+            &mut key_buf,
+            &map,
+        )
+        .unwrap();
+    assert_eq!(vault.active_slots(), 1);
+
+    let wrapped = crate::zfs_vault::wrap_data_key::<KaniPolicyCipher>(
+        &master_key,
+        [0x05; 12],
+        &dataset,
+        &data_key,
+    )
+    .unwrap();
+    let hdr = VmcallRequestHeader {
+        id: VmcallId::ZfsVaultRpc,
+        req_gpa,
+        req_len: 0,
+        resp_gpa,
+        resp_cap: KEY_HANDLE_WIRE_LEN,
+    };
+    ch.begin_vmcall(VtlId::Vtl0, hdr, &[], &map).unwrap();
+
+    let resp = vault
+        .dispatch_bounce(
+            VaultRpc::UnwrapDataKey {
+                handle: parent,
+                dataset_hash: dataset,
+                current_pcr: pcr,
+                now_tick: 10,
+                wrapped_key: wrapped,
+            },
+            &mut ch,
+            &map,
+        )
+        .unwrap();
+    let child = match resp {
+        VaultResponse::UnwrappedHandle { handle } => handle,
+        _ => panic!("expected UnwrappedHandle response"),
+    };
+
+    assert_ne!(child.slot, parent.slot);
+    assert_eq!(child.dataset_hash, parent.dataset_hash);
+    assert_eq!(child.pcr_policy_digest, parent.pcr_policy_digest);
+    assert_eq!(vault.active_slots(), 2);
+
+    let req_raw = ch.request_buf_raw();
+    let mut i = 0;
+    while i < req_raw.len() {
+        assert_eq!(req_raw[i], 0);
+        i += 1;
+    }
+
+    let expected_wire = child.to_bytes();
+    let resp_raw = ch.response_buf_raw();
+    let mut j = 0;
+    while j < KEY_HANDLE_WIRE_LEN {
+        assert_eq!(resp_raw[j], expected_wire[j]);
+        j += 1;
+    }
+    assert_eq!(
+        KeyHandle::from_bytes(&resp_raw[..KEY_HANDLE_WIRE_LEN]),
+        Ok(child)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_vault_unwrap_rejects_tamper_dataset_pcr_expiry_and_keeps_slots() {
+    let mut map = VsmMemoryMap::<4>::new();
+    let vault_hpa: u64 = 0x6200_0000;
+    assert!(
+        map.register_frame(vault_hpa, PageOwner::Vtl1Private)
+            .is_ok()
+    );
+
+    let mut vault: Vtl1ZfsKeyVault<2, 24, KaniPolicyCipher> =
+        Vtl1ZfsKeyVault::new(vault_hpa, PAGE_SIZE, &map).unwrap();
+
+    let dataset = [0x33; 32];
+    let pcr = PcrBinding {
+        sprout_tpm2_digest: [0x12; 32],
+        skinit_pcr17_19_digest: Some([0x34; 32]),
+    };
+    let master_key = [0x55; VAULT_KEY_LEN];
+    let data_key = [0xAA; VAULT_KEY_LEN];
+    let mut key_buf = master_key;
+    let parent = vault
+        .seal_and_register(
+            SealParams {
+                dataset_hash: dataset,
+                pcr_binding: pcr,
+                max_uses: 2,
+                expires_at_tick: 100,
+            },
+            VAULT_KEY_LEN,
+            &mut key_buf,
+            &map,
+        )
+        .unwrap();
+
+    let mut wrapped = crate::zfs_vault::wrap_data_key::<KaniPolicyCipher>(
+        &master_key,
+        [0x01; 12],
+        &dataset,
+        &data_key,
+    )
+    .unwrap();
+    let mode = kani::any::<u8>() % 4;
+    let mut ctx = VaultCallContext {
+        dataset_hash: dataset,
+        current_pcr: pcr,
+        now_tick: 10,
+    };
+    let expected_err = match mode {
+        0 => {
+            ctx.dataset_hash = [0x99; 32];
+            VaultError::DatasetMismatch
+        }
+        1 => {
+            ctx.current_pcr.skinit_pcr17_19_digest = None;
+            VaultError::PcrMismatch
+        }
+        2 => {
+            ctx.now_tick = 101;
+            VaultError::HandleExpired
+        }
+        _ => {
+            wrapped.tag[0] ^= 0x01;
+            VaultError::AuthFailed
+        }
+    };
+
+    assert_eq!(
+        vault.unwrap_data_key(parent, ctx, wrapped, &map),
+        Err(expected_err)
+    );
+    assert_eq!(vault.active_slots(), 1);
+}
+
+#[kani::proof]
+fn kani_hvci_all_code_page_states_wx_safe() {
+    let state = match kani::any::<u8>() % 5 {
+        0 => CodePageState::KernelTextRxImmutable,
+        1 => CodePageState::DataNx,
+        2 => CodePageState::DynamicStagingRwNx,
+        3 => CodePageState::DynamicSealedRx,
+        _ => CodePageState::Quarantined,
+    };
+    let perm = state.perm();
+    assert!(perm.is_wx_safe());
+    assert!(!(perm.allows(AccessKind::Write) && perm.allows(AccessKind::Execute)));
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_hvci_split_seal_quarantine_wx_and_gmet_invariants() {
+    let pki = [0x66u8; 32];
+    let img = [0x77u8; 32];
+    let arch = any_arch();
+    let caps = ExecModeCaps {
+        amd_gmet: kani::any(),
+        intel_mbec: kani::any(),
+        arm64_stage2_xn: kani::any(),
+    };
+    let mut engine = HvciPolicyEngine::<2, 1>::new(arch, caps, pki, DriverBlocklist::new());
+    let base_gpa: u64 = 0x4000_0000;
+    let dyn_gpa = base_gpa + PAGE_SIZE;
+    assert!(engine.register_data_nx(base_gpa, PageSize::MiB2).is_ok());
+    assert!(engine.split_hugepage_for_dynamic(dyn_gpa).is_ok());
+
+    let guest_cr3: u64 = kani::any();
+    let exec_priv = any_exec_priv();
+    assert_eq!(
+        engine.check_access(dyn_gpa, AccessKind::Execute, exec_priv, guest_cr3),
+        Err(TrapReason::Npf)
+    );
+
+    let v = KaniStubVerifier {
+        verdict: SigVerification {
+            status: SigStatus::Valid,
+            keyring: KeyringOrigin::SproutSbctl,
+            signer_digest: pki,
+            image_sha256: img,
+        },
+    };
+    assert!(
+        engine
+            .seal_dynamic_code(VtlId::Vtl1, dyn_gpa, img, &[], &v)
+            .is_ok()
+    );
+    let sealed = engine.region_for_gpa(dyn_gpa).unwrap();
+    assert_eq!(sealed.state, CodePageState::DynamicSealedRx);
+    assert!(sealed.perm().is_wx_safe());
+    assert_eq!(
+        engine.check_access(dyn_gpa, AccessKind::Write, exec_priv, guest_cr3),
+        Err(TrapReason::Npf)
+    );
+    let exec_res = engine.check_access(dyn_gpa, AccessKind::Execute, exec_priv, guest_cr3);
+    if exec_priv == ExecPriv::User {
+        assert_eq!(exec_res, Err(TrapReason::Npf));
+    } else {
+        assert_eq!(exec_res, Ok(CodePageState::DynamicSealedRx));
+    }
+
+    let q_caller = any_vtl();
+    let q_res = engine.quarantine_region(q_caller, dyn_gpa);
+    if q_caller == VtlId::Vtl0 {
+        assert_eq!(q_res, Err(HvciError::UnauthorizedVtl));
+        assert_eq!(
+            engine.region_for_gpa(dyn_gpa).unwrap().state,
+            CodePageState::DynamicSealedRx
+        );
+    } else {
+        assert!(q_res.is_ok());
+        assert_eq!(
+            engine.region_for_gpa(dyn_gpa).unwrap().state,
+            CodePageState::Quarantined
+        );
+        assert_eq!(
+            engine.check_access(dyn_gpa, AccessKind::Execute, exec_priv, guest_cr3),
+            Err(TrapReason::Npf)
+        );
+    }
+    assert!(engine.invariants_hold());
+}
+
+#[kani::proof]
+#[kani::unwind(36)]
+fn kani_hvci_quarantine_data_and_vram_preserves_invariants() {
+    let mut engine = HvciPolicyEngine::<2, 1>::new(
+        VsmArch::AmdSvm,
+        ExecModeCaps::amd_zen5_gmet(),
+        [0x88; 32],
+        DriverBlocklist::new(),
+    );
+    let is_vram = kani::any::<bool>();
+    let page_size = any_page_size();
+    let gpa: u64 = 0x8000_0000;
+    if is_vram {
+        assert!(engine.register_vram_bar_nx(gpa, page_size).is_ok());
+    } else {
+        assert!(engine.register_data_nx(gpa, page_size).is_ok());
+    }
+
+    let caller = any_vtl();
+    let res = engine.quarantine_region(caller, gpa);
+    let access = any_access_kind();
+    let exec_priv = any_exec_priv();
+    let guest_cr3: u64 = kani::any();
+
+    if caller == VtlId::Vtl0 {
+        assert_eq!(res, Err(HvciError::UnauthorizedVtl));
+        assert_eq!(
+            engine.region_for_gpa(gpa).unwrap().state,
+            CodePageState::DataNx
+        );
+    } else {
+        assert!(res.is_ok());
+        assert_eq!(
+            engine.region_for_gpa(gpa).unwrap().state,
+            CodePageState::Quarantined
+        );
+        assert_eq!(
+            engine.check_access(gpa, access, exec_priv, guest_cr3),
+            Err(TrapReason::Npf)
+        );
+    }
+    if is_vram && page_size.is_huge() {
+        assert!(engine.region_for_gpa(gpa).unwrap().hugepage_preserved());
+    }
+    assert!(engine.invariants_hold());
+}
+
 struct KaniStubVerifier {
     verdict: SigVerification,
 }
