@@ -1,0 +1,11 @@
+[package]
+name = "libkernel-usb"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std xHCI ring state machines, Cyrene controller quirk tables, and USB HID boot-protocol decoder for Moss"
+license = "MIT"
+
+[dependencies]
+
+[lints]
+workspace = true

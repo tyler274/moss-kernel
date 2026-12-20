@@ -905,6 +905,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-usb"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-vbs"
 version = "0.1.0"
 dependencies = [
