@@ -162,7 +162,7 @@ fn kani_dag_edges_strictly_increase_rank() {
     let edge = matches!(
         (parent, child),
         (ObjectKind::Device, ObjectKind::Context)
-            | (ObjectKind::Context, ObjectKind::Pd)
+            | (ObjectKind::Context, ObjectKind::Pd | ObjectKind::Cq)
             | (
                 ObjectKind::Pd,
                 ObjectKind::Mr
@@ -241,4 +241,134 @@ fn kani_uverbs_ex_header_lengths_are_exact() {
             );
         }
     }
+}
+
+/// Zero-`assume` proof: RoCEv2 `BTH` and `RETH` headers round-trip exactly for all valid
+/// fields, and `next_psn` stays strictly within 24 bits.
+#[kani::proof]
+fn kani_roce_bth_reth_roundtrip_and_psn_bounds() {
+    use crate::loopback::{BthHeader, PSN_MASK, RethHeader, RoceOpcode, next_psn};
+    const OPS: [RoceOpcode; 11] = [
+        RoceOpcode::RcSendOnly,
+        RoceOpcode::RcSendOnlyWithImm,
+        RoceOpcode::RcRdmaWriteOnly,
+        RoceOpcode::RcRdmaWriteOnlyWithImm,
+        RoceOpcode::RcRdmaReadRequest,
+        RoceOpcode::UcSendOnly,
+        RoceOpcode::UcSendOnlyWithImm,
+        RoceOpcode::UcRdmaWriteOnly,
+        RoceOpcode::UcRdmaWriteOnlyWithImm,
+        RoceOpcode::UdSendOnly,
+        RoceOpcode::UdSendOnlyWithImm,
+    ];
+    let opcode = OPS[kani::any::<usize>() % OPS.len()];
+    let bth = BthHeader {
+        opcode,
+        solicited: kani::any(),
+        pad_count: kani::any::<u8>() & 0x03,
+        pkey: kani::any(),
+        dest_qp: kani::any::<u32>() & PSN_MASK,
+        ack_req: kani::any(),
+        psn: kani::any::<u32>() & PSN_MASK,
+    };
+    assert_eq!(BthHeader::decode(bth.encode()), Some(bth));
+    assert!(next_psn(kani::any()) <= PSN_MASK);
+
+    let reth = RethHeader {
+        vaddr: kani::any(),
+        rkey: kani::any(),
+        dma_len: kani::any(),
+    };
+    assert_eq!(RethHeader::decode(reth.encode()), reth);
+}
+
+/// Zero-`assume` proof: `validate_post_send_layout` never overflows and enforces both
+/// `CVE-2026-45856` (`wqe_size >= 56`) and `CVE-2024-57890` (exact overflow-free size).
+#[kani::proof]
+fn kani_post_send_layout_enforces_cve_bounds() {
+    use crate::loopback::{MAX_QP_WR, SEND_WR_SIZE, validate_post_send_layout};
+    use crate::sge::{MAX_SGE, UVERBS_SGE_SIZE};
+    let wr_count: u32 = kani::any();
+    let sge_count: u32 = kani::any();
+    let wqe_size: u32 = kani::any();
+    let payload_len: usize = kani::any();
+    if let Ok(total) = validate_post_send_layout(wr_count, sge_count, wqe_size, payload_len) {
+        assert!(wqe_size >= SEND_WR_SIZE as u32);
+        assert!(wr_count <= MAX_QP_WR);
+        assert!(u64::from(sge_count) <= u64::from(wr_count) * MAX_SGE as u64);
+        assert_eq!(total, payload_len);
+        assert_eq!(
+            (wr_count as u128) * (wqe_size as u128)
+                + (sge_count as u128) * (UVERBS_SGE_SIZE as u128),
+            total as u128
+        );
+    }
+}
+
+/// Zero-`assume` proof: `poll_cq_max_wc` never overflows and fits within `out_bytes`.
+#[kani::proof]
+fn kani_poll_cq_max_wc_never_overflows() {
+    use crate::loopback::{MAX_POLL_WC, POLL_CQ_RESP_HDR_SIZE, WC_SIZE, poll_cq_max_wc};
+    let ne: u32 = kani::any();
+    let out_bytes: usize = kani::any();
+    match poll_cq_max_wc(ne, out_bytes) {
+        Ok(max_wc) => {
+            assert!(out_bytes >= POLL_CQ_RESP_HDR_SIZE);
+            assert!(max_wc <= ne as usize);
+            assert!(max_wc <= MAX_POLL_WC as usize);
+            assert!(
+                (POLL_CQ_RESP_HDR_SIZE as u128) + (max_wc as u128) * (WC_SIZE as u128)
+                    <= out_bytes as u128
+            );
+        }
+        Err(_) => assert!(out_bytes < POLL_CQ_RESP_HDR_SIZE),
+    }
+}
+
+/// Zero-`assume` proof: `WorkCompletion::encode` preserves all primary fields without truncation.
+#[kani::proof]
+fn kani_work_completion_encode_exact() {
+    use crate::loopback::{WC_SIZE, WorkCompletion};
+    let wc = WorkCompletion {
+        wr_id: kani::any(),
+        status: kani::any(),
+        opcode: kani::any(),
+        vendor_err: kani::any(),
+        byte_len: kani::any(),
+        ex: kani::any(),
+        qp_num: kani::any(),
+        src_qp: kani::any(),
+        wc_flags: kani::any(),
+        pkey_index: kani::any(),
+        slid: kani::any(),
+        sl: kani::any(),
+        dlid_path_bits: kani::any(),
+        port_num: kani::any(),
+        reserved: kani::any(),
+    };
+    let enc = wc.encode();
+    assert_eq!(enc.len(), WC_SIZE);
+    assert_eq!(
+        u64::from_le_bytes([
+            enc[0], enc[1], enc[2], enc[3], enc[4], enc[5], enc[6], enc[7]
+        ]),
+        wc.wr_id
+    );
+    assert_eq!(
+        u32::from_le_bytes([enc[8], enc[9], enc[10], enc[11]]),
+        wc.status
+    );
+    assert_eq!(
+        u32::from_le_bytes([enc[12], enc[13], enc[14], enc[15]]),
+        wc.opcode
+    );
+    assert_eq!(
+        u32::from_le_bytes([enc[20], enc[21], enc[22], enc[23]]),
+        wc.byte_len
+    );
+    assert_eq!(
+        u32::from_le_bytes([enc[28], enc[29], enc[30], enc[31]]),
+        wc.qp_num
+    );
+    assert_eq!(enc[46], wc.port_num);
 }

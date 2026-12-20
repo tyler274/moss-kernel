@@ -3,12 +3,13 @@
 extern crate alloc;
 
 use crate::uapi::{
-    CMD_ALLOC_PD, CMD_DEALLOC_PD, CMD_GET_CONTEXT, CMD_QUERY_DEVICE, CMD_QUERY_PORT, UverbsError,
-    decode_write,
+    CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_DEALLOC_PD, CMD_DEREG_MR, CMD_DESTROY_CQ,
+    CMD_DESTROY_QP, CMD_GET_CONTEXT, CMD_POLL_CQ, CMD_POST_SEND, CMD_QUERY_DEVICE, CMD_QUERY_PORT,
+    CMD_REG_MR, UverbsError, decode_write,
 };
 use crate::uverbs::{
-    AsyncFdSlot, FILE_MAX_PD, Outcome, PdBudget, Reply, SoftDevice, USER_MAX_PD, UserPdQuotas,
-    UverbsFile,
+    AsyncFdSlot, FILE_MAX_PD, Outcome, PdBudget, Reply, SoftDevice, USER_MAX_PD, UndoObject,
+    UserPdQuotas, UserPinQuotas, UverbsFile,
 };
 use alloc::rc::Rc;
 use alloc::sync::Arc;
@@ -62,7 +63,7 @@ fn alloc_pd(file: &mut UverbsFile) -> u32 {
     match run(file, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes())).unwrap() {
         Outcome::Reply {
             reply,
-            undo_pd: Some(handle),
+            undo: Some(UndoObject::Pd(handle)),
         } => {
             assert_eq!(reply.bytes, handle.to_le_bytes());
             handle
@@ -79,23 +80,23 @@ fn dealloc_pd(file: &mut UverbsFile, handle: u32) -> Result<Outcome, UverbsError
 fn commands_need_a_context_first() {
     let mut file = new_file();
     assert_eq!(
-        run(&mut file, &write(CMD_QUERY_DEVICE, 44, &RESP.to_le_bytes())),
-        Err(UverbsError::Inval)
+        run(&mut file, &write(CMD_QUERY_DEVICE, 44, &RESP.to_le_bytes())).unwrap_err(),
+        UverbsError::Inval
     );
-    assert_eq!(query_port(&mut file, 1), Err(UverbsError::Inval));
+    assert_eq!(query_port(&mut file, 1).unwrap_err(), UverbsError::Inval);
     assert_eq!(
-        run(&mut file, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes())),
-        Err(UverbsError::Inval)
+        run(&mut file, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes())).unwrap_err(),
+        UverbsError::Inval
     );
-    assert_eq!(
+    assert!(matches!(
         get_context(&mut file),
         Ok(Outcome::Context {
             response: RESP,
             core_out: 8,
         })
-    );
+    ));
     assert!(file.has_context());
-    assert_eq!(get_context(&mut file), Err(UverbsError::Inval));
+    assert_eq!(get_context(&mut file).unwrap_err(), UverbsError::Inval);
 }
 
 #[test]
@@ -103,12 +104,12 @@ fn query_device_and_port_report_the_soft_device() {
     let soft = dev();
     let mut file = new_file();
     get_context(&mut file).unwrap();
-    let Outcome::Reply { reply, undo_pd } =
+    let Outcome::Reply { reply, undo } =
         run(&mut file, &write(CMD_QUERY_DEVICE, 46, &RESP.to_le_bytes())).unwrap()
     else {
         panic!("QUERY_DEVICE must reply");
     };
-    assert_eq!(undo_pd, None);
+    assert_eq!(undo, None);
     assert_eq!(reply.response, RESP);
     assert_eq!(reply.bytes, soft.device.encode());
     assert_eq!(reply.zero, 8);
@@ -118,8 +119,8 @@ fn query_device_and_port_report_the_soft_device() {
         panic!("QUERY_PORT must reply");
     };
     assert_eq!(reply.bytes, soft.port.encode());
-    assert_eq!(query_port(&mut file, 0), Err(UverbsError::Inval));
-    assert_eq!(query_port(&mut file, 2), Err(UverbsError::Inval));
+    assert_eq!(query_port(&mut file, 0).unwrap_err(), UverbsError::Inval);
+    assert_eq!(query_port(&mut file, 2).unwrap_err(), UverbsError::Inval);
 }
 
 #[test]
@@ -130,16 +131,19 @@ fn pd_handles_are_checked_and_freed() {
     let b = alloc_pd(&mut file);
     assert_ne!(a, b);
     assert_eq!(file.pd_count(), 2);
-    assert_eq!(dealloc_pd(&mut file, a), Ok(Outcome::Done));
+    assert!(matches!(dealloc_pd(&mut file, a), Ok(Outcome::Done)));
     // Stale, never issued, and wrong-kind handles.
-    assert_eq!(dealloc_pd(&mut file, a), Err(UverbsError::NoEnt));
-    assert_eq!(dealloc_pd(&mut file, 0xffff_0000), Err(UverbsError::NoEnt));
-    assert_eq!(dealloc_pd(&mut file, 0), Err(UverbsError::Inval));
+    assert_eq!(dealloc_pd(&mut file, a).unwrap_err(), UverbsError::NoEnt);
+    assert_eq!(
+        dealloc_pd(&mut file, 0xffff_0000).unwrap_err(),
+        UverbsError::NoEnt
+    );
+    assert_eq!(dealloc_pd(&mut file, 0).unwrap_err(), UverbsError::Inval);
     // The slot of `a` is reused under a new generation; `a` still names nothing.
     let c = alloc_pd(&mut file);
     assert_ne!(c, a);
     assert_eq!(c >> 16, a >> 16);
-    assert_eq!(dealloc_pd(&mut file, a), Err(UverbsError::NoEnt));
+    assert_eq!(dealloc_pd(&mut file, a).unwrap_err(), UverbsError::NoEnt);
     assert!(file.check_invariants());
     assert_eq!(file.pd_count(), 2);
 }
@@ -151,7 +155,7 @@ fn handles_from_another_file_name_nothing() {
     get_context(&mut first).unwrap();
     get_context(&mut second).unwrap();
     let pd = alloc_pd(&mut first);
-    assert_eq!(dealloc_pd(&mut second, pd), Err(UverbsError::NoEnt));
+    assert_eq!(dealloc_pd(&mut second, pd).unwrap_err(), UverbsError::NoEnt);
     assert_eq!(first.pd_count(), 1);
 }
 
@@ -163,8 +167,8 @@ fn pd_limit_is_enomem() {
         alloc_pd(&mut file);
     }
     assert_eq!(
-        run(&mut file, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes())),
-        Err(UverbsError::NoMem)
+        run(&mut file, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes())).unwrap_err(),
+        UverbsError::NoMem
     );
     assert_eq!(UverbsError::NoMem.errno(), 12);
 }
@@ -222,8 +226,8 @@ fn device_pd_budget_is_shared_and_refunded_on_teardown() {
     let pd = alloc_pd(&mut second);
     assert_eq!(budget.live(), 3);
     assert_eq!(
-        run(&mut second, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes())),
-        Err(UverbsError::NoMem)
+        run(&mut second, &write(CMD_ALLOC_PD, 1, &RESP.to_le_bytes())).unwrap_err(),
+        UverbsError::NoMem
     );
     dealloc_pd(&mut second, pd).unwrap();
     assert_eq!(budget.live(), 2);
@@ -454,8 +458,8 @@ fn user_pd_quota_is_shared_by_a_users_files_and_is_eagain() {
         alloc_pd(&mut a);
         alloc_pd(&mut b);
     }
-    assert_eq!(try_alloc(&mut a), Err(UverbsError::Again));
-    assert_eq!(try_alloc(&mut b), Err(UverbsError::Again));
+    assert_eq!(try_alloc(&mut a).unwrap_err(), UverbsError::Again);
+    assert_eq!(try_alloc(&mut b).unwrap_err(), UverbsError::Again);
     assert_eq!(UverbsError::Again.errno(), 11);
     // A refused charge takes nothing from the device budget.
     assert_eq!(budget.live(), 4);
@@ -485,7 +489,7 @@ fn one_users_pd_flood_does_not_block_another_user() {
     for _ in 0..8 {
         alloc_pd(&mut other);
     }
-    assert_eq!(try_alloc(&mut other), Err(UverbsError::Again));
+    assert_eq!(try_alloc(&mut other).unwrap_err(), UverbsError::Again);
     assert_eq!(budget.live(), 16);
     assert_eq!(users.users(), 2);
 }
@@ -504,11 +508,11 @@ fn device_budget_still_caps_every_user_with_enomem() {
     }
     alloc_pd(&mut b);
     alloc_pd(&mut b);
-    assert_eq!(try_alloc(&mut b), Err(UverbsError::NoMem));
+    assert_eq!(try_alloc(&mut b).unwrap_err(), UverbsError::NoMem);
     // The refused device charge refunded b's user charge, so b can use a freed device slot.
     dealloc_pd(&mut a, first).unwrap();
     alloc_pd(&mut b);
-    assert_eq!(try_alloc(&mut b), Err(UverbsError::NoMem));
+    assert_eq!(try_alloc(&mut b).unwrap_err(), UverbsError::NoMem);
     assert_eq!(budget.live(), 6);
 }
 
@@ -521,13 +525,13 @@ fn dealloc_pd_releases_the_user_quota() {
     get_context(&mut file).unwrap();
     let a = alloc_pd(&mut file);
     alloc_pd(&mut file);
-    assert_eq!(try_alloc(&mut file), Err(UverbsError::Again));
+    assert_eq!(try_alloc(&mut file).unwrap_err(), UverbsError::Again);
     dealloc_pd(&mut file, a).unwrap();
     assert_eq!(quota.stats().live_bytes, 1);
     alloc_pd(&mut file);
     assert_eq!(quota.stats().live_bytes, 2);
     // A failed DEALLOC_PD refunds nothing.
-    assert_eq!(dealloc_pd(&mut file, a), Err(UverbsError::NoEnt));
+    assert_eq!(dealloc_pd(&mut file, a).unwrap_err(), UverbsError::NoEnt);
     assert_eq!(quota.stats().live_bytes, 2);
 }
 
@@ -557,7 +561,7 @@ fn teardown_and_close_release_the_user_quota() {
     for _ in 0..3 {
         alloc_pd(&mut next);
     }
-    assert_eq!(try_alloc(&mut next), Err(UverbsError::Again));
+    assert_eq!(try_alloc(&mut next).unwrap_err(), UverbsError::Again);
 }
 
 #[test]
@@ -571,4 +575,506 @@ fn quotas_of_closed_users_are_dropped() {
     let held = users.quota_for(8);
     assert_eq!(users.users(), 1);
     drop(held);
+}
+
+fn reg_mr_cmd(pd: u32, start: u64, length: u64, hca_va: u64, access: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&start.to_le_bytes());
+    body.extend_from_slice(&length.to_le_bytes());
+    body.extend_from_slice(&hca_va.to_le_bytes());
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&access.to_le_bytes());
+    write(CMD_REG_MR, 3, &body)
+}
+
+fn create_cq_cmd(cqe: u32, comp_channel: i32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&0x55aa_u64.to_le_bytes());
+    body.extend_from_slice(&cqe.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&comp_channel.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write(CMD_CREATE_CQ, 2, &body)
+}
+
+fn create_qp_cmd(pd: u32, send_cq: u32, recv_cq: u32, qp_type: u8, sq_sig_all: u8) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&0x1234_u64.to_le_bytes());
+    body.extend_from_slice(&pd.to_le_bytes());
+    body.extend_from_slice(&send_cq.to_le_bytes());
+    body.extend_from_slice(&recv_cq.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // srq_handle
+    body.extend_from_slice(&16u32.to_le_bytes()); // max_send_wr
+    body.extend_from_slice(&16u32.to_le_bytes()); // max_recv_wr
+    body.extend_from_slice(&4u32.to_le_bytes()); // max_send_sge
+    body.extend_from_slice(&4u32.to_le_bytes()); // max_recv_sge
+    body.extend_from_slice(&0u32.to_le_bytes()); // max_inline_data
+    body.push(sq_sig_all);
+    body.push(qp_type);
+    body.push(0); // is_srq
+    body.push(0); // reserved
+    write(CMD_CREATE_QP, 8, &body)
+}
+
+fn post_send_cmd(
+    qp: u32,
+    wr_id: u64,
+    opcode: u32,
+    send_flags: u32,
+    imm: u32,
+    remote: (u64, u32),
+    sges: &[(u64, u32, u32)],
+) -> Vec<u8> {
+    let (remote_addr, remote_rkey) = remote;
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&qp.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes()); // wr_count
+    body.extend_from_slice(&(sges.len() as u32).to_le_bytes());
+    body.extend_from_slice(&(crate::loopback::SEND_WR_SIZE as u32).to_le_bytes());
+    // ib_uverbs_send_wr (56 bytes)
+    body.extend_from_slice(&wr_id.to_le_bytes());
+    body.extend_from_slice(&(sges.len() as u32).to_le_bytes());
+    body.extend_from_slice(&opcode.to_le_bytes());
+    body.extend_from_slice(&send_flags.to_le_bytes());
+    body.extend_from_slice(&imm.to_le_bytes());
+    body.extend_from_slice(&remote_addr.to_le_bytes());
+    body.extend_from_slice(&remote_rkey.to_le_bytes());
+    body.extend_from_slice(&[0u8; 20]);
+    for &(addr, len, lkey) in sges {
+        body.extend_from_slice(&addr.to_le_bytes());
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend_from_slice(&lkey.to_le_bytes());
+    }
+    write(CMD_POST_SEND, 1, &body)
+}
+
+fn poll_cq_cmd(cq: u32, ne: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&cq.to_le_bytes());
+    body.extend_from_slice(&ne.to_le_bytes());
+    let out_words = ((8 + ne as usize * crate::loopback::WC_SIZE) / 4) as u16;
+    write(CMD_POLL_CQ, out_words, &body)
+}
+
+fn destroy_cq_cmd(cq: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&cq.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write(CMD_DESTROY_CQ, 2, &body)
+}
+
+fn destroy_qp_cmd(qp: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&qp.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    write(CMD_DESTROY_QP, 1, &body)
+}
+
+fn u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+fn u64_le(bytes: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&bytes[off..off + 8]);
+    u64::from_le_bytes(b)
+}
+
+#[test]
+fn mr_cq_qp_loopback_lifecycle_and_dag_order() {
+    use crate::access::Access;
+    use crate::loopback::{
+        IB_QPT_RC, IB_SEND_SIGNALED, IB_WC_RDMA_READ, IB_WC_RDMA_WRITE, IB_WC_RECV_RDMA_WITH_IMM,
+        IB_WC_SEND, IB_WC_SUCCESS, IB_WC_WITH_IMM, IB_WR_RDMA_READ, IB_WR_RDMA_WRITE,
+        IB_WR_RDMA_WRITE_WITH_IMM, IB_WR_SEND,
+    };
+
+    let mut file = new_file();
+    get_context(&mut file).unwrap();
+
+    // Context-scoped CQ can be created before ALLOC_PD, matching Linux ib_uverbs_create_cq.
+    let Outcome::Reply { reply, undo } = run(&mut file, &create_cq_cmd(8, -1)).unwrap() else {
+        panic!("CREATE_CQ must reply");
+    };
+    let send_cq = u32_le(&reply.bytes, 0);
+    assert_eq!(u32_le(&reply.bytes, 4), 8);
+    assert_eq!(undo, Some(UndoObject::Cq(send_cq)));
+
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_cq_cmd(8, -1)).unwrap() else {
+        panic!("CREATE_CQ must reply");
+    };
+    let recv_cq = u32_le(&reply.bytes, 0);
+
+    let pd = alloc_pd(&mut file);
+    let access = (Access::LOCAL_WRITE | Access::REMOTE_READ | Access::REMOTE_WRITE).bits();
+    let Outcome::Reply { reply, undo } =
+        run(&mut file, &reg_mr_cmd(pd, 0x10_0000, 4096, 0, access)).unwrap()
+    else {
+        panic!("REG_MR must reply");
+    };
+    let mr = u32_le(&reply.bytes, 0);
+    let lkey = u32_le(&reply.bytes, 4);
+    let rkey = u32_le(&reply.bytes, 8);
+    assert_eq!(lkey, mr);
+    assert_eq!(rkey, mr);
+    assert_eq!(undo, Some(UndoObject::Mr(mr)));
+    assert_eq!(file.memlock_pinned_pages(), 1);
+    assert_eq!(file.pin_quota_used_bytes(), 4096);
+
+    // PD cannot be destroyed while MR exists.
+    assert_eq!(dealloc_pd(&mut file, pd).unwrap_err(), UverbsError::Busy);
+
+    let Outcome::Reply { reply, undo } = run(
+        &mut file,
+        &create_qp_cmd(pd, send_cq, recv_cq, IB_QPT_RC, 0),
+    )
+    .unwrap() else {
+        panic!("CREATE_QP must reply");
+    };
+    let qp = u32_le(&reply.bytes, 0);
+    let qpn = u32_le(&reply.bytes, 4);
+    assert_eq!(qpn, 1);
+    assert_eq!(undo, Some(UndoObject::Qp(qp)));
+
+    // CQs cannot be destroyed while QP references them.
+    assert_eq!(
+        run(&mut file, &destroy_cq_cmd(send_cq)).unwrap_err(),
+        UverbsError::Busy
+    );
+    assert_eq!(
+        run(&mut file, &destroy_cq_cmd(recv_cq)).unwrap_err(),
+        UverbsError::Busy
+    );
+
+    // POST_SEND: signaled SEND, unsignaled RDMA_WRITE, signaled RDMA_WRITE_WITH_IMM, RDMA_READ.
+    let sge = &[(0x10_0000u64, 64u32, lkey)];
+    let Outcome::PostSend(prep_send) = run(
+        &mut file,
+        &post_send_cmd(qp, 0x101, IB_WR_SEND, IB_SEND_SIGNALED, 0, (0, 0), sge),
+    )
+    .unwrap() else {
+        panic!("POST_SEND must return PreparedSend");
+    };
+    assert_eq!(prep_send.wrs[0].frame.bth.psn, 0);
+    file.complete_post_send(prep_send).unwrap();
+
+    // Unsignaled write should produce no send CQE.
+    let Outcome::PostSend(prep_wr) = run(
+        &mut file,
+        &post_send_cmd(qp, 0x102, IB_WR_RDMA_WRITE, 0, 0, (0x10_0100, rkey), sge),
+    )
+    .unwrap() else {
+        panic!("POST_SEND must return PreparedSend");
+    };
+    assert_eq!(prep_wr.wrs[0].frame.bth.psn, 1);
+    assert!(prep_wr.wrs[0].frame.reth.is_some());
+    file.complete_post_send(prep_wr).unwrap();
+
+    // RDMA_WRITE_WITH_IMM emits both send CQE (when signaled) and recv CQE with imm.
+    let Outcome::PostSend(prep_imm) = run(
+        &mut file,
+        &post_send_cmd(
+            qp,
+            0x103,
+            IB_WR_RDMA_WRITE_WITH_IMM,
+            IB_SEND_SIGNALED,
+            0xdead_beefu32,
+            (0x10_0200, rkey),
+            sge,
+        ),
+    )
+    .unwrap() else {
+        panic!("POST_SEND must return PreparedSend");
+    };
+    file.complete_post_send(prep_imm).unwrap();
+
+    let Outcome::PostSend(prep_rd) = run(
+        &mut file,
+        &post_send_cmd(
+            qp,
+            0x104,
+            IB_WR_RDMA_READ,
+            IB_SEND_SIGNALED,
+            0,
+            (0x10_0300, rkey),
+            sge,
+        ),
+    )
+    .unwrap() else {
+        panic!("POST_SEND must return PreparedSend");
+    };
+    file.complete_post_send(prep_rd).unwrap();
+
+    // Poll send CQ: expects 3 completions (SEND, RDMA_WRITE, RDMA_READ).
+    let Outcome::Reply { reply, .. } = run(&mut file, &poll_cq_cmd(send_cq, 4)).unwrap() else {
+        panic!("POLL_CQ must reply");
+    };
+    assert_eq!(u32_le(&reply.bytes, 0), 3);
+    assert_eq!(u64_le(&reply.bytes, 8), 0x101);
+    assert_eq!(u32_le(&reply.bytes, 16), IB_WC_SUCCESS);
+    assert_eq!(u32_le(&reply.bytes, 20), IB_WC_SEND);
+    assert_eq!(u64_le(&reply.bytes, 8 + 48), 0x103);
+    assert_eq!(u32_le(&reply.bytes, 20 + 48), IB_WC_RDMA_WRITE);
+    assert_eq!(u64_le(&reply.bytes, 8 + 96), 0x104);
+    assert_eq!(u32_le(&reply.bytes, 20 + 96), IB_WC_RDMA_READ);
+
+    // Poll recv CQ: expects 1 RECV_RDMA_WITH_IMM completion carrying immediate data.
+    let Outcome::Reply { reply, .. } = run(&mut file, &poll_cq_cmd(recv_cq, 4)).unwrap() else {
+        panic!("POLL_CQ must reply");
+    };
+    assert_eq!(u32_le(&reply.bytes, 0), 1);
+    assert_eq!(u32_le(&reply.bytes, 20), IB_WC_RECV_RDMA_WITH_IMM);
+    assert_eq!(u32_le(&reply.bytes, 32), 0xdead_beef);
+    assert_eq!(u32_le(&reply.bytes, 44), IB_WC_WITH_IMM);
+
+    // Tear down in DAG order.
+    assert!(run(&mut file, &destroy_qp_cmd(qp)).is_ok());
+    assert!(run(&mut file, &destroy_cq_cmd(send_cq)).is_ok());
+    assert!(run(&mut file, &destroy_cq_cmd(recv_cq)).is_ok());
+    assert!(matches!(
+        run(&mut file, &write(CMD_DEREG_MR, 0, &mr.to_le_bytes())),
+        Ok(Outcome::Done)
+    ));
+    assert_eq!(file.memlock_pinned_pages(), 0);
+    assert_eq!(file.pin_quota_used_bytes(), 0);
+    assert!(matches!(dealloc_pd(&mut file, pd), Ok(Outcome::Done)));
+    assert!(file.check_invariants());
+}
+
+#[test]
+fn rt_m3_pin_quota_enforces_memlock_cap_ipc_lock_and_partition_cap() {
+    use crate::access::Access;
+    use crate::quota::{PAGE_SIZE, PinLimits};
+
+    let budget = Arc::new(PdBudget::new(16));
+    let mut pd_quotas = UserPdQuotas::new(16);
+    let mut pin_quotas = UserPinQuotas::new(3 * PAGE_SIZE as usize);
+    let (memlock, partition) = pin_quotas.quota_for(7, 1000);
+    let mut file = UverbsFile::with_pin_quota(
+        Arc::clone(&budget),
+        pd_quotas.quota_for(1000),
+        Arc::clone(&memlock),
+        Arc::clone(&partition),
+        PinLimits {
+            memlock_bytes: Some(2 * PAGE_SIZE),
+            cap_ipc_lock: false,
+        },
+    )
+    .unwrap();
+    get_context(&mut file).unwrap();
+    let pd = alloc_pd(&mut file);
+    let access = Access::LOCAL_WRITE.bits();
+
+    // 3 pages fails RLIMIT_MEMLOCK (2 pages) with ENOMEM and leaves counters zero.
+    assert_eq!(
+        run(
+            &mut file,
+            &reg_mr_cmd(pd, 0x10_0000, 3 * PAGE_SIZE, 0, access)
+        )
+        .unwrap_err(),
+        UverbsError::NoMem
+    );
+    assert_eq!(memlock.pinned_pages(), 0);
+    assert_eq!(partition.stats().live_bytes, 0);
+
+    // CAP_IPC_LOCK bypasses RLIMIT_MEMLOCK (2 pages) but still respects partition ArenaQuota (3 pages).
+    file.set_pin_limits(PinLimits {
+        memlock_bytes: Some(2 * PAGE_SIZE),
+        cap_ipc_lock: true,
+    });
+    assert!(
+        run(
+            &mut file,
+            &reg_mr_cmd(pd, 0x10_0000, 3 * PAGE_SIZE, 0, access)
+        )
+        .is_ok()
+    );
+    assert_eq!(memlock.pinned_pages(), 3);
+    assert_eq!(partition.stats().live_bytes, 3 * PAGE_SIZE as usize);
+
+    // A 4th page hits the partition ArenaQuota cap even with CAP_IPC_LOCK.
+    assert_eq!(
+        run(&mut file, &reg_mr_cmd(pd, 0x20_0000, PAGE_SIZE, 0, access)).unwrap_err(),
+        UverbsError::NoMem
+    );
+
+    // Teardown destroys MR first, refunding both memlock and partition ArenaQuota.
+    assert_eq!(file.teardown(), 1);
+    assert_eq!(memlock.pinned_pages(), 0);
+    assert_eq!(partition.stats().live_bytes, 0);
+}
+
+#[test]
+fn post_send_holds_dma_ticket_and_rejects_cross_pd_and_missing_access() {
+    use crate::access::Access;
+    use crate::loopback::{IB_QPT_RC, IB_SEND_SIGNALED, IB_WR_RDMA_READ, IB_WR_RDMA_WRITE};
+
+    let mut file = new_file();
+    get_context(&mut file).unwrap();
+    let pd1 = alloc_pd(&mut file);
+    let pd2 = alloc_pd(&mut file);
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_cq_cmd(4, -1)).unwrap() else {
+        panic!();
+    };
+    let cq = u32_le(&reply.bytes, 0);
+
+    let rw = (Access::LOCAL_WRITE | Access::REMOTE_READ | Access::REMOTE_WRITE).bits();
+    let ro = 0u32;
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &reg_mr_cmd(pd1, 0x10_0000, 4096, 0, rw)).unwrap()
+    else {
+        panic!();
+    };
+    let mr1 = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &reg_mr_cmd(pd1, 0x20_0000, 4096, 0, ro)).unwrap()
+    else {
+        panic!();
+    };
+    let mr_ro = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &reg_mr_cmd(pd2, 0x30_0000, 4096, 0, rw)).unwrap()
+    else {
+        panic!();
+    };
+    let mr_pd2 = u32_le(&reply.bytes, 0);
+
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &create_qp_cmd(pd1, cq, cq, IB_QPT_RC, 1)).unwrap()
+    else {
+        panic!();
+    };
+    let qp = u32_le(&reply.bytes, 0);
+
+    // Cross-PD remote key rejected.
+    assert_eq!(
+        run(
+            &mut file,
+            &post_send_cmd(
+                qp,
+                1,
+                IB_WR_RDMA_WRITE,
+                0,
+                0,
+                (0x30_0000, mr_pd2),
+                &[(0x10_0000, 16, mr1)],
+            )
+        )
+        .unwrap_err(),
+        UverbsError::Inval
+    );
+    // RDMA_READ into read-only local MR rejected with EACCES.
+    assert_eq!(
+        run(
+            &mut file,
+            &post_send_cmd(
+                qp,
+                2,
+                IB_WR_RDMA_READ,
+                0,
+                0,
+                (0x10_0000, mr1),
+                &[(0x20_0000, 16, mr_ro)],
+            )
+        )
+        .unwrap_err(),
+        UverbsError::Access
+    );
+    // While PreparedSend holds its DmaTicket, DEREG_MR fails with EBUSY and keeps MR alive.
+    let Outcome::PostSend(prep) = run(
+        &mut file,
+        &post_send_cmd(
+            qp,
+            3,
+            IB_WR_RDMA_WRITE,
+            IB_SEND_SIGNALED,
+            0,
+            (0x10_0000, mr1),
+            &[(0x10_0000, 16, mr1)],
+        ),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    assert_eq!(
+        run(&mut file, &write(CMD_DEREG_MR, 0, &mr1.to_le_bytes())).unwrap_err(),
+        UverbsError::Busy
+    );
+    file.complete_post_send(prep).unwrap();
+    // After completion releases the ticket, MR is already revoked and deregisters cleanly.
+    assert!(matches!(
+        run(&mut file, &write(CMD_DEREG_MR, 0, &mr1.to_le_bytes())),
+        Ok(Outcome::Done)
+    ));
+    assert!(file.check_invariants());
+}
+
+#[test]
+fn undo_and_requeue_leave_no_leaked_resources_or_lost_completions() {
+    use crate::access::Access;
+    use crate::loopback::{IB_QPT_RC, IB_WR_SEND};
+
+    let mut file = new_file();
+    get_context(&mut file).unwrap();
+    let pd = alloc_pd(&mut file);
+    let Outcome::Reply { reply, undo } = run(
+        &mut file,
+        &reg_mr_cmd(pd, 0x10_0000, 4096, 0, Access::LOCAL_WRITE.bits()),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    let mr = u32_le(&reply.bytes, 0);
+    file.undo(undo.unwrap());
+    assert_eq!(file.mr_count(), 0);
+    assert_eq!(file.memlock_pinned_pages(), 0);
+    assert_eq!(file.pin_quota_used_bytes(), 0);
+
+    let Outcome::Reply { reply, .. } = run(&mut file, &create_cq_cmd(4, -1)).unwrap() else {
+        panic!();
+    };
+    let cq = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } = run(
+        &mut file,
+        &reg_mr_cmd(pd, 0x10_0000, 4096, 0, Access::LOCAL_WRITE.bits()),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    let mr2 = u32_le(&reply.bytes, 0);
+    let Outcome::Reply { reply, .. } =
+        run(&mut file, &create_qp_cmd(pd, cq, cq, IB_QPT_RC, 1)).unwrap()
+    else {
+        panic!();
+    };
+    let qp = u32_le(&reply.bytes, 0);
+
+    let Outcome::PostSend(prep) = run(
+        &mut file,
+        &post_send_cmd(qp, 0xabc, IB_WR_SEND, 0, 0, (0, 0), &[(0x10_0000, 8, mr2)]),
+    )
+    .unwrap() else {
+        panic!();
+    };
+    file.complete_post_send(prep).unwrap();
+
+    // Poll then requeue simulates a mid-copy page fault in uverbs.rs.
+    let (_, wcs) = file
+        .poll_cq(cq, 1, RESP, 8 + crate::loopback::WC_SIZE)
+        .unwrap();
+    assert_eq!(wcs.len(), 1);
+    assert_eq!(wcs[0].wr_id, 0xabc);
+    file.requeue_cq(cq, &wcs);
+    let (_, wcs2) = file
+        .poll_cq(cq, 1, RESP, 8 + crate::loopback::WC_SIZE)
+        .unwrap();
+    assert_eq!(wcs2, wcs);
+    assert_eq!(mr, mr); // silence unused warning if any
 }

@@ -6,6 +6,8 @@
 //!   user pages and imported `dma-buf` attachments, gated by a lock-free [`pin::DmaGate`].
 //! - [`sge`]: single-fetch `ib_uverbs_sge` decoding and overflow-checked SGE/IOVA bounds.
 //! - [`quota`]: `RLIMIT_MEMLOCK` plus per-partition `ArenaQuota` pin accounting.
+//! - [`loopback`]: pure-safe RoCEv2 software loopback transport (`BTH`/`RETH`/`ICRC`),
+//!   CQ/QP state, and `POST_SEND` WR decoding.
 //! - [`uapi`]: Linux `ib_user_verbs.h` layouts and the legacy write-ABI command decoder.
 //! - [`uverbs`]: per-file uverbs objects and command execution for a software device.
 
@@ -15,6 +17,7 @@
 
 pub mod access;
 pub mod handle;
+pub mod loopback;
 pub mod pin;
 pub mod quota;
 pub mod sge;

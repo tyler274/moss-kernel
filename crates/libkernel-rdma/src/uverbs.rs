@@ -1,30 +1,40 @@
-//! Per-file uverbs state and command execution for a software device with no data path.
+//! Per-file uverbs state and command execution for a software RoCEv2 loopback device.
 //!
-//! Each open of `/dev/infiniband/uverbsN` owns a [`UverbsFile`]: a private
-//! [`ResourceTable`] holding the device node, at most one context, and the file's
-//! protection domains. Handles given to userspace are table keys, so a handle from another
-//! file or a freed object never names a live object here. [`UverbsFile::teardown`], run on
-//! close, destroys every PD before the context, as the DAG requires.
-//!
-//! [`UverbsFile::execute`] applies a decoded command and returns what the kernel must copy
-//! out. The errnos follow Linux `uverbs_cmd.c` and `rdma_core.c`: a command that needs a
-//! context before `GET_CONTEXT` is `EINVAL`, a second `GET_CONTEXT` is `EINVAL`, an
-//! unknown port is `EINVAL`, a handle naming no live object is `ENOENT`, and a handle
-//! naming an object of another type is `EINVAL`.
+//! Each open owns a [`UverbsFile`]: a private [`ResourceTable`] holding the device node,
+//! at most one context, and the file's protection domains, memory regions, completion
+//! queues, and queue pairs. Handles given to userspace are table keys, so a handle from
+//! another file or a freed object never names a live object here. [`UverbsFile::teardown`],
+//! run on close, destroys QPs, then CQs, then MRs (revoke -> unmap -> quiesce -> release
+//! -> destroy, refunding pin quotas), then PDs, then the context, matching the DAG.
 //!
 //! PDs are charged twice: to the device-wide [`PdBudget`] reported as `max_pd` (`ENOMEM`
-//! when spent), and to the opener's per-uid quota from [`UserPdQuotas`], [`USER_MAX_PD`]
-//! by default (`EAGAIN` when spent). The per-uid quota is what keeps one unprivileged user
-//! from exhausting `max_pd` for everyone else.
+//! when spent), and to the opener's per-uid quota from [`UserPdQuotas`] (`EAGAIN`).
+//! Memory region pins are charged twice under `RT-M3`: to the caller's per-uid
+//! [`MemlockAccount`] checked against `RLIMIT_MEMLOCK` (bypassed by `CAP_IPC_LOCK`) and to
+//! the partition [`ArenaQuota`] from [`UserPinQuotas`] (`ENOMEM` when spent).
 
 extern crate alloc;
 
 use crate::RdmaError;
+use crate::access::Access;
 use crate::handle::{Handle, Key, ObjectKind, kind};
+use crate::loopback::{
+    CqState, DEVICE_MAX_CQ, DEVICE_MAX_MR, DEVICE_MAX_QP, IB_QPT_RC, IB_QPT_UC, IB_QPT_UD,
+    IB_SEND_SIGNALED, IB_SEND_SOLICITED, IB_WC_RDMA_READ, IB_WC_RDMA_WRITE,
+    IB_WC_RECV_RDMA_WITH_IMM, IB_WC_SEND, IB_WC_SUCCESS, IB_WC_WITH_IMM, IB_WR_RDMA_READ,
+    IB_WR_RDMA_WRITE, IB_WR_RDMA_WRITE_WITH_IMM, IB_WR_SEND, IB_WR_SEND_WITH_IMM, LoopbackCopyOp,
+    MAX_CQE, MAX_INLINE_DATA, MAX_LOOPBACK_MSG_LEN, MAX_QP_WR, POLL_CQ_RESP_HDR_SIZE, PreparedSend,
+    PreparedWr, QpState, RethHeader, RoceFrame, RoceOpcode, WC_SIZE, WorkCompletion,
+    decode_send_wrs, poll_cq_max_wc, required_remote_access,
+};
+use crate::pin::{PinSource, PinnedRegion};
+use crate::quota::{MemlockAccount, PAGE_SIZE, PinCharge, PinLimits};
+use crate::sge::{IovaRange, MAX_SGE};
 use crate::table::ResourceTable;
 use crate::uapi::{
-    AllocPdResp, Command, GetContextResp, QueryDeviceResp, QueryPortResp, UverbsError, WriteCmd,
-    response_copy,
+    AllocPdResp, Command, CreateCqReq, CreateCqResp, CreateQpReq, CreateQpResp, DestroyCqResp,
+    DestroyQpResp, GetContextResp, PollCqRespHdr, PostSendReq, PostSendResp, QueryDeviceResp,
+    QueryPortResp, RegMrReq, RegMrResp, UverbsError, WriteCmd, response_copy,
 };
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -43,6 +53,12 @@ pub const FILE_MAX_PD: u32 = TABLE_SLOTS as u32 - 2;
 /// Protection domains one uid may hold at once across every file it opened: a quarter of
 /// the Moss device's 1024, so one user can never take the whole device-wide `max_pd`.
 pub const USER_MAX_PD: u32 = 256;
+
+/// Default per-partition RDMA pin quota (`RT-M3` `ArenaQuota`): 64 MiB.
+pub const DEFAULT_PARTITION_PIN_BYTES: usize = 64 * 1024 * 1024;
+/// Default per-uid `RLIMIT_MEMLOCK` limit used when constructing a standalone `UverbsFile`:
+/// 64 KiB, matching the Linux and Moss default.
+pub const DEFAULT_MEMLOCK_BYTES: u64 = 64 * 1024;
 
 /// Per-uid protection domain quotas.
 ///
@@ -95,13 +111,60 @@ impl UserPdQuotas {
     }
 }
 
+/// Device-wide registries of `RT-M3` per-partition pin [`ArenaQuota`]s and per-uid
+/// [`MemlockAccount`]s shared across all open uverbs files.
+pub struct UserPinQuotas {
+    partition_max_bytes: usize,
+    partitions: BTreeMap<u32, Arc<ArenaQuota>>,
+    memlocks: BTreeMap<u32, Arc<MemlockAccount>>,
+}
+
+impl fmt::Debug for UserPinQuotas {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserPinQuotas")
+            .field("partition_max_bytes", &self.partition_max_bytes)
+            .field("partitions", &self.partitions.len())
+            .field("memlocks", &self.memlocks.len())
+            .finish()
+    }
+}
+
+impl UserPinQuotas {
+    /// Creates a pin-quota registry capping each partition at `partition_max_bytes`.
+    pub const fn new(partition_max_bytes: usize) -> Self {
+        Self {
+            partition_max_bytes,
+            partitions: BTreeMap::new(),
+            memlocks: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the shared `(memlock, partition_quota)` pair for `(partition_id, uid)`.
+    /// Unreferenced entries are reclaimed on lookup.
+    pub fn quota_for(
+        &mut self,
+        partition_id: u32,
+        uid: u32,
+    ) -> (Arc<MemlockAccount>, Arc<ArenaQuota>) {
+        self.partitions.retain(|_, q| Arc::strong_count(q) > 1);
+        self.memlocks.retain(|_, m| Arc::strong_count(m) > 1);
+        let cap = self.partition_max_bytes;
+        let partition = Arc::clone(
+            self.partitions
+                .entry(partition_id)
+                .or_insert_with(|| Arc::new(ArenaQuota::new(ArenaConfig::partition(cap)))),
+        );
+        let memlock = Arc::clone(
+            self.memlocks
+                .entry(uid)
+                .or_insert_with(|| Arc::new(MemlockAccount::new())),
+        );
+        (memlock, partition)
+    }
+}
+
 /// One descriptor slot for the `GET_CONTEXT` async event file, following Linux
 /// `get_unused_fd_flags` and `fd_install`.
-///
-/// [`reserve`](Self::reserve) takes the lowest free number without making it visible to
-/// any other thread. [`publish`](Self::publish) installs the file there. Dropping a slot
-/// that was reserved but not published must release the number, which keeps a faulting
-/// or cancelled `GET_CONTEXT` from touching any descriptor userspace can see.
 pub trait AsyncFdSlot {
     /// Error returned when no descriptor number is free.
     type Error;
@@ -166,8 +229,12 @@ impl PdBudget {
 
 /// `IB_PORT_DOWN`.
 pub const PORT_DOWN: u8 = 1;
+/// `IB_PORT_ACTIVE`.
+pub const PORT_ACTIVE: u8 = 4;
 /// `IB_PORT_PHYS_STATE_DISABLED`.
 pub const PHYS_STATE_DISABLED: u8 = 3;
+/// `IB_PORT_PHYS_STATE_LINK_UP`.
+pub const PHYS_STATE_LINK_UP: u8 = 5;
 /// `IB_LINK_LAYER_ETHERNET`.
 pub const LINK_LAYER_ETHERNET: u8 = 2;
 /// `IB_MTU_1024`.
@@ -185,31 +252,38 @@ pub struct SoftDevice {
 }
 
 impl SoftDevice {
-    /// The Moss software device: one Ethernet port that is down, PDs only, and `max_pd`
-    /// protection domains device-wide.
+    /// The Moss software RoCEv2 loopback device: one active Ethernet port supporting
+    /// PDs, MRs, CQs, QPs, `POST_SEND`, and `POLL_CQ`.
     pub fn moss(max_pd: u32) -> Self {
         Self {
             device: QueryDeviceResp {
                 node_guid: 0x4d4f_5353_0000_0001,
                 sys_image_guid: 0x4d4f_5353_0000_0001,
-                max_mr_size: u64::MAX,
-                page_size_cap: 0xffff_f000,
+                max_mr_size: u64::from(MAX_LOOPBACK_MSG_LEN),
+                page_size_cap: !(PAGE_SIZE - 1),
                 vendor_id: 0x4d_4f53,
+                max_qp: DEVICE_MAX_QP,
+                max_qp_wr: MAX_QP_WR,
+                max_sge: MAX_SGE as u32,
+                max_sge_rd: MAX_SGE as u32,
+                max_cq: DEVICE_MAX_CQ,
+                max_cqe: MAX_CQE,
+                max_mr: DEVICE_MAX_MR,
                 max_pd,
                 max_pkeys: 1,
                 phys_port_cnt: 1,
                 ..QueryDeviceResp::default()
             },
             port: QueryPortResp {
-                max_msg_sz: 1 << 31,
+                max_msg_sz: MAX_LOOPBACK_MSG_LEN,
                 gid_tbl_len: 1,
                 pkey_tbl_len: 1,
-                state: PORT_DOWN,
+                state: PORT_ACTIVE,
                 max_mtu: MTU_1024,
                 active_mtu: MTU_1024,
                 active_width: 1,
                 active_speed: 1,
-                phys_state: PHYS_STATE_DISABLED,
+                phys_state: PHYS_STATE_LINK_UP,
                 link_layer: LINK_LAYER_ETHERNET,
                 ..QueryPortResp::default()
             },
@@ -249,25 +323,42 @@ impl Reply {
     }
 }
 
+/// Object created by a command that must be destroyed if copying its response faults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndoObject {
+    /// Protection domain handle from `ALLOC_PD`.
+    Pd(u32),
+    /// Memory region handle from `REG_MR`.
+    Mr(u32),
+    /// Completion queue handle from `CREATE_CQ`.
+    Cq(u32),
+    /// Queue pair handle from `CREATE_QP`.
+    Qp(u32),
+}
+
 /// What the kernel must do to finish a command [`UverbsFile::execute`] accepted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Outcome {
-    /// A context was opened. Finish it with [`UverbsFile::finish_context`], which reserves
-    /// the async event fd, copies the response and only then publishes the fd.
+    /// A context was opened. Finish it with [`UverbsFile::finish_context`].
     Context {
         /// User address of the response buffer.
         response: u64,
         /// Bytes of user response buffer for the core response.
         core_out: usize,
     },
-    /// Copy `reply`. If the copy faults and `undo_pd` is set, free that PD with
-    /// [`UverbsFile::dealloc_pd`] so a failed command leaves nothing behind.
+    /// Copy `reply`. If the copy faults and `undo` is set, roll it back with
+    /// [`UverbsFile::undo`] so a failed command leaves nothing behind.
     Reply {
         /// Bytes to copy out.
         reply: Reply,
-        /// PD allocated by this command.
-        undo_pd: Option<u32>,
+        /// Object created by this command.
+        undo: Option<UndoObject>,
     },
+    /// A `POST_SEND` batch was validated and admitted against every source and
+    /// destination MR's [`DmaGate`](crate::pin::DmaGate). Execute the loopback copy
+    /// while holding the tickets inside [`PreparedSend`], then call
+    /// [`UverbsFile::complete_post_send`].
+    PostSend(PreparedSend),
     /// Nothing to copy out.
     Done,
 }
@@ -278,8 +369,16 @@ pub struct UverbsFile {
     device: Handle<kind::Device>,
     context: Option<Handle<kind::Context>>,
     pds: Vec<Handle<kind::Pd>>,
+    mrs: Vec<Handle<kind::Mr>>,
+    mr_user_bases: BTreeMap<u32, (u64, u64)>,
+    cqs: BTreeMap<u32, CqState>,
+    qps: BTreeMap<u32, QpState>,
+    next_qpn: u32,
     budget: Arc<PdBudget>,
     user: Arc<ArenaQuota>,
+    memlock: Arc<MemlockAccount>,
+    pin_partition: Arc<ArenaQuota>,
+    pin_limits: PinLimits,
 }
 
 impl fmt::Debug for UverbsFile {
@@ -287,15 +386,38 @@ impl fmt::Debug for UverbsFile {
         f.debug_struct("UverbsFile")
             .field("context", &self.context)
             .field("pds", &self.pds)
+            .field("mrs", &self.mrs)
+            .field("cqs", &self.cqs.len())
+            .field("qps", &self.qps.len())
             .field("budget", &self.budget)
             .finish_non_exhaustive()
     }
 }
 
 impl UverbsFile {
-    /// Creates the state for a newly opened file charging PDs to the device-wide `budget`
-    /// and to `user`, the opener's quota from [`UserPdQuotas::quota_for`].
+    /// Creates the state for a newly opened file charging PDs to `budget` and `user`,
+    /// using standalone default `RT-M3` pin quotas (`DEFAULT_MEMLOCK_BYTES` and
+    /// `DEFAULT_PARTITION_PIN_BYTES`).
     pub fn new(budget: Arc<PdBudget>, user: Arc<ArenaQuota>) -> Result<Self, RdmaError> {
+        let memlock = Arc::new(MemlockAccount::new());
+        let pin_partition = Arc::new(ArenaQuota::new(ArenaConfig::partition(
+            DEFAULT_PARTITION_PIN_BYTES,
+        )));
+        let limits = PinLimits {
+            memlock_bytes: Some(DEFAULT_MEMLOCK_BYTES),
+            cap_ipc_lock: false,
+        };
+        Self::with_pin_quota(budget, user, memlock, pin_partition, limits)
+    }
+
+    /// Creates the state for a newly opened file with explicit `RT-M3` pin quotas.
+    pub fn with_pin_quota(
+        budget: Arc<PdBudget>,
+        user: Arc<ArenaQuota>,
+        memlock: Arc<MemlockAccount>,
+        pin_partition: Arc<ArenaQuota>,
+        pin_limits: PinLimits,
+    ) -> Result<Self, RdmaError> {
         let mut table = Box::new(ResourceTable::new());
         let device = table.create_device()?;
         Ok(Self {
@@ -303,9 +425,33 @@ impl UverbsFile {
             device,
             context: None,
             pds: Vec::new(),
+            mrs: Vec::new(),
+            mr_user_bases: BTreeMap::new(),
+            cqs: BTreeMap::new(),
+            qps: BTreeMap::new(),
+            next_qpn: 1,
             budget,
             user,
+            memlock,
+            pin_partition,
+            pin_limits,
         })
+    }
+
+    /// Updates the `RLIMIT_MEMLOCK` and `CAP_IPC_LOCK` limits applied to subsequent
+    /// `REG_MR` calls.
+    pub fn set_pin_limits(&mut self, limits: PinLimits) {
+        self.pin_limits = limits;
+    }
+
+    /// Pages currently pinned against this file's [`MemlockAccount`].
+    pub fn memlock_pinned_pages(&self) -> u64 {
+        self.memlock.pinned_pages()
+    }
+
+    /// Bytes currently charged against this file's partition pin [`ArenaQuota`].
+    pub fn pin_quota_used_bytes(&self) -> usize {
+        self.pin_partition.stats().live_bytes
     }
 
     /// Whether `GET_CONTEXT` has succeeded on this file.
@@ -316,6 +462,21 @@ impl UverbsFile {
     /// Number of live protection domains.
     pub fn pd_count(&self) -> usize {
         self.pds.len()
+    }
+
+    /// Number of live memory regions.
+    pub fn mr_count(&self) -> usize {
+        self.mrs.len()
+    }
+
+    /// Number of live completion queues.
+    pub fn cq_count(&self) -> usize {
+        self.cqs.len()
+    }
+
+    /// Number of live queue pairs.
+    pub fn qp_count(&self) -> usize {
+        self.qps.len()
     }
 
     /// Number of live objects in the file's table, including the device.
@@ -332,6 +493,15 @@ impl UverbsFile {
         self.context.ok_or(UverbsError::Inval)
     }
 
+    fn require_kind(&self, handle: u32, expected: ObjectKind) -> Result<Key, UverbsError> {
+        let key = Key(handle);
+        match self.table.kind_of(key) {
+            Some(kind) if kind == expected => Ok(key),
+            Some(_) => Err(UverbsError::Inval),
+            None => Err(UverbsError::NoEnt),
+        }
+    }
+
     /// Opens the file's context. A second context is `EINVAL`.
     pub fn open_context(&mut self) -> Result<(), UverbsError> {
         if self.context.is_some() {
@@ -341,11 +511,7 @@ impl UverbsFile {
         Ok(())
     }
 
-    /// Finishes a `GET_CONTEXT` that [`execute`](Self::execute) accepted, in the order Linux
-    /// `ib_uverbs_get_context` uses: reserve the async event fd in `slot`, `copy` the
-    /// response naming it to userspace, then publish the fd. If no fd is free or the copy
-    /// fails, the reservation is dropped unpublished and the context is undone, so no other
-    /// descriptor is ever closed or replaced.
+    /// Finishes a `GET_CONTEXT` that [`execute`](Self::execute) accepted.
     pub async fn finish_context<S, E, C, F>(
         &mut self,
         dev: &SoftDevice,
@@ -373,8 +539,6 @@ impl UverbsFile {
             }
         }
 
-        // Declared before `slot` so reverse drop order releases the reserved
-        // fd before tearing down the context on error or mid-copy cancellation.
         let mut guard = ContextAbortGuard {
             file: self,
             armed: true,
@@ -391,6 +555,7 @@ impl UverbsFile {
     pub fn abort_context(&mut self) {
         if let Some(context) = self.context
             && self.pds.is_empty()
+            && self.cqs.is_empty()
             && self.table.destroy(context).is_ok()
         {
             self.context = None;
@@ -406,8 +571,7 @@ impl UverbsFile {
         Reply::new(response, &resp.encode(), core_out)
     }
 
-    /// Allocates a protection domain and returns its userspace handle. A spent user quota
-    /// is `EAGAIN`; a spent device budget or file table is `ENOMEM`.
+    /// Allocates a protection domain and returns its userspace handle.
     pub fn alloc_pd(&mut self) -> Result<u32, UverbsError> {
         let context = self.context()?;
         if !self.user.try_charge(1) {
@@ -436,12 +600,7 @@ impl UverbsFile {
 
     /// Frees the protection domain named by `handle`.
     pub fn dealloc_pd(&mut self, handle: u32) -> Result<(), UverbsError> {
-        let key = Key(handle);
-        match self.table.kind_of(key) {
-            Some(ObjectKind::Pd) => {}
-            Some(_) => return Err(UverbsError::Inval),
-            None => return Err(UverbsError::NoEnt),
-        }
+        let key = self.require_kind(handle, ObjectKind::Pd)?;
         let pd = Handle::<kind::Pd>::from_key(key);
         self.table.destroy(pd)?;
         self.pds.retain(|live| *live != pd);
@@ -449,12 +608,441 @@ impl UverbsFile {
         Ok(())
     }
 
-    /// Destroys every PD and then the context, leaving only the device. Returns the
-    /// number of PDs destroyed.
+    /// Registers a memory region, enforcing `RT-M3` `RLIMIT_MEMLOCK` (unless
+    /// `CAP_IPC_LOCK` is held) and the partition [`ArenaQuota`].
+    pub fn reg_mr(&mut self, req: &RegMrReq) -> Result<RegMrResp, UverbsError> {
+        self.context()?;
+        let pd_key = self.require_kind(req.pd_handle, ObjectKind::Pd)?;
+        let pd = Handle::<kind::Pd>::from_key(pd_key);
+        if req.length == 0 || req.length > u64::from(MAX_LOOPBACK_MSG_LEN) {
+            return Err(UverbsError::Inval);
+        }
+        let user_range = IovaRange::user(req.start, req.length)?;
+        let iova = if req.hca_va == 0 || req.hca_va == req.start {
+            user_range
+        } else {
+            IovaRange::new(req.hca_va, req.length)?
+        };
+        let access = Access::decode(req.access_flags)?;
+        let pages = user_range.pages();
+        if iova.pages() > pages {
+            return Err(UverbsError::Inval);
+        }
+        let charge =
+            PinCharge::try_new(&self.memlock, &self.pin_partition, pages, self.pin_limits)?;
+        let source = PinSource::UserPages {
+            start: (req.start / PAGE_SIZE) * PAGE_SIZE,
+            pages,
+            writable: access.needs_writable_pin(),
+        };
+        let region = PinnedRegion::new(source, charge)?;
+        region.gate().complete_map()?;
+        let mr = match self.table.reg_mr(pd, region, iova, access) {
+            Ok(mr) => mr,
+            Err((err, region)) => {
+                // Transition the rejected region to Released so its PinCharge refunds cleanly.
+                let _ = region.gate().revoke();
+                let _ = region.gate().complete_unmap();
+                let _ = region.gate().try_quiesce();
+                let _ = region.gate().release();
+                let _ = region.into_unpin();
+                return Err(err.into());
+            }
+        };
+        self.mrs.push(mr);
+        let key = mr.key().0;
+        self.mr_user_bases.insert(key, (iova.start(), req.start));
+        Ok(RegMrResp {
+            mr_handle: key,
+            lkey: key,
+            rkey: key,
+        })
+    }
+
+    /// Translates a validated `iova` inside memory region `key` to its registered user
+    /// virtual address (supporting custom `hca_va` bases).
+    pub fn translate_mr_va(&self, key: Key, iova: u64) -> Result<u64, UverbsError> {
+        let &(iova_start, user_start) = self.mr_user_bases.get(&key.0).ok_or(UverbsError::NoEnt)?;
+        let offset = iova.checked_sub(iova_start).ok_or(UverbsError::Inval)?;
+        user_start.checked_add(offset).ok_or(UverbsError::Fault)
+    }
+
+    /// Deregisters a memory region using the full revoke-before-free transition sequence
+    /// and refunds its `RT-M3` pin quota.
+    pub fn dereg_mr(&mut self, handle: u32) -> Result<(), UverbsError> {
+        let key = self.require_kind(handle, ObjectKind::Mr)?;
+        let mr = Handle::<kind::Mr>::from_key(key);
+        let gate = self.table.revoke_mr(mr)?;
+        let _ = gate.complete_unmap();
+        gate.try_quiesce()?;
+        let _ = gate.release();
+        let _source = self.table.destroy_mr(mr)?;
+        self.mrs.retain(|live| *live != mr);
+        self.mr_user_bases.remove(&handle);
+        Ok(())
+    }
+
+    /// Creates a completion queue scoped to the file's context.
+    pub fn create_cq(&mut self, req: &CreateCqReq) -> Result<CreateCqResp, UverbsError> {
+        let context = self.context()?;
+        if req.comp_channel >= 0 {
+            return Err(UverbsError::OpNotSupp);
+        }
+        let state = CqState::new(req.cqe)?;
+        let cq = self.table.create_context_cq(context)?;
+        let handle = cq.key().0;
+        self.cqs.insert(handle, state);
+        Ok(CreateCqResp {
+            cq_handle: handle,
+            cqe: req.cqe,
+        })
+    }
+
+    /// Destroys a completion queue with no live QPs referencing it.
+    pub fn destroy_cq(&mut self, handle: u32) -> Result<DestroyCqResp, UverbsError> {
+        let key = self.require_kind(handle, ObjectKind::Cq)?;
+        let cq = Handle::<kind::Cq>::from_key(key);
+        self.table.destroy(cq)?;
+        let state = self.cqs.remove(&handle).unwrap_or(CqState {
+            cqe: 0,
+            entries: alloc::collections::VecDeque::new(),
+            comp_events_reported: 0,
+            async_events_reported: 0,
+        });
+        Ok(DestroyCqResp {
+            comp_events_reported: state.comp_events_reported,
+            async_events_reported: state.async_events_reported,
+        })
+    }
+
+    /// Creates a queue pair in `pd_handle` bound to `send_cq_handle` and `recv_cq_handle`.
+    pub fn create_qp(&mut self, req: &CreateQpReq) -> Result<CreateQpResp, UverbsError> {
+        self.context()?;
+        if req.is_srq != 0 {
+            return Err(UverbsError::OpNotSupp);
+        }
+        if !matches!(req.qp_type, IB_QPT_RC | IB_QPT_UC | IB_QPT_UD) {
+            return Err(UverbsError::Inval);
+        }
+        let pd = Handle::<kind::Pd>::from_key(self.require_kind(req.pd_handle, ObjectKind::Pd)?);
+        let send_cq =
+            Handle::<kind::Cq>::from_key(self.require_kind(req.send_cq_handle, ObjectKind::Cq)?);
+        let recv_cq =
+            Handle::<kind::Cq>::from_key(self.require_kind(req.recv_cq_handle, ObjectKind::Cq)?);
+        let max_send_wr = req.max_send_wr.clamp(1, MAX_QP_WR);
+        let max_recv_wr = req.max_recv_wr.clamp(1, MAX_QP_WR);
+        let max_send_sge = req.max_send_sge.clamp(1, MAX_SGE as u32);
+        let max_recv_sge = req.max_recv_sge.clamp(1, MAX_SGE as u32);
+        let qp = self.table.create_qp(pd, send_cq, recv_cq, None, None)?;
+        let handle = qp.key().0;
+        let qpn = self.next_qpn;
+        self.next_qpn = self.next_qpn.wrapping_add(1).max(1);
+        self.qps.insert(
+            handle,
+            QpState {
+                qpn,
+                pd,
+                send_cq,
+                recv_cq,
+                qp_type: req.qp_type,
+                max_send_wr,
+                max_recv_wr,
+                max_send_sge,
+                max_recv_sge,
+                max_inline_data: MAX_INLINE_DATA,
+                sq_sig_all: req.sq_sig_all != 0,
+                sq_psn: 0,
+                events_reported: 0,
+            },
+        );
+        Ok(CreateQpResp {
+            qp_handle: handle,
+            qpn,
+            max_send_wr,
+            max_recv_wr,
+            max_send_sge,
+            max_recv_sge,
+            max_inline_data: MAX_INLINE_DATA,
+            reserved: 0,
+        })
+    }
+
+    /// Destroys a queue pair.
+    pub fn destroy_qp(&mut self, handle: u32) -> Result<DestroyQpResp, UverbsError> {
+        let key = self.require_kind(handle, ObjectKind::Qp)?;
+        let qp = Handle::<kind::Qp>::from_key(key);
+        self.table.destroy(qp)?;
+        let events_reported = self.qps.remove(&handle).map_or(0, |st| st.events_reported);
+        Ok(DestroyQpResp { events_reported })
+    }
+
+    /// Validates a `POST_SEND` batch, admits every source and destination MR's
+    /// [`DmaGate`](crate::pin::DmaGate), builds RoCEv2 `BTH`/`RETH` loopback frames,
+    /// and returns a [`PreparedSend`] holding live `DmaTicket`s until completion.
+    pub fn prepare_post_send(
+        &mut self,
+        req: &PostSendReq,
+        payload: &[u8],
+        core_out: usize,
+    ) -> Result<PreparedSend, UverbsError> {
+        self.context()?;
+        let qp_key = self.require_kind(req.qp_handle, ObjectKind::Qp)?;
+        let qp_handle = Handle::<kind::Qp>::from_key(qp_key);
+        let decoded = decode_send_wrs(payload, req.wr_count, req.sge_count, req.wqe_size)?;
+        let (qpn, qp_type, sq_sig_all, max_send_sge, send_cq, recv_cq) = {
+            let qp = self.qps.get(&req.qp_handle).ok_or(UverbsError::NoEnt)?;
+            (
+                qp.qpn,
+                qp.qp_type,
+                qp.sq_sig_all,
+                qp.max_send_sge,
+                qp.send_cq,
+                qp.recv_cq,
+            )
+        };
+
+        let mut prepared = Vec::with_capacity(decoded.len());
+        for wr in decoded {
+            let Some(roce_op) = RoceOpcode::for_wr(qp_type, wr.opcode) else {
+                return Err(UverbsError::Inval);
+            };
+            if wr.sges.len() > max_send_sge as usize {
+                return Err(UverbsError::Inval);
+            }
+            let local_write = wr.opcode == IB_WR_RDMA_READ;
+            let mut tickets = Vec::with_capacity(wr.sges.len() + 1);
+            for &sge in &wr.sges {
+                tickets.push(self.table.admit_local(qp_handle, sge, local_write)?);
+            }
+            let (wc_opcode, copy_op, reth, recv_wc) = match wr.opcode {
+                IB_WR_SEND | IB_WR_SEND_WITH_IMM => (
+                    IB_WC_SEND,
+                    LoopbackCopyOp::SendOnly { local: wr.sges },
+                    None,
+                    None,
+                ),
+                IB_WR_RDMA_WRITE | IB_WR_RDMA_WRITE_WITH_IMM => {
+                    let needed = required_remote_access(wr.opcode).unwrap_or(Access::REMOTE_WRITE);
+                    tickets.push(self.table.admit_remote(
+                        qp_handle,
+                        wr.remote_rkey,
+                        wr.remote_addr,
+                        u64::from(wr.total_len),
+                        needed,
+                    )?);
+                    let reth = RethHeader {
+                        vaddr: wr.remote_addr,
+                        rkey: wr.remote_rkey.0,
+                        dma_len: wr.total_len,
+                    };
+                    let recv_wc =
+                        (wr.opcode == IB_WR_RDMA_WRITE_WITH_IMM).then_some(WorkCompletion {
+                            wr_id: 0,
+                            status: IB_WC_SUCCESS,
+                            opcode: IB_WC_RECV_RDMA_WITH_IMM,
+                            byte_len: wr.total_len,
+                            ex: wr.ex,
+                            qp_num: qpn,
+                            src_qp: qpn,
+                            wc_flags: IB_WC_WITH_IMM,
+                            port_num: 1,
+                            ..WorkCompletion::default()
+                        });
+                    (
+                        IB_WC_RDMA_WRITE,
+                        LoopbackCopyOp::RdmaWrite {
+                            local: wr.sges,
+                            remote_addr: wr.remote_addr,
+                            remote_rkey: wr.remote_rkey,
+                        },
+                        Some(reth),
+                        recv_wc,
+                    )
+                }
+                IB_WR_RDMA_READ => {
+                    let needed = required_remote_access(wr.opcode).unwrap_or(Access::REMOTE_READ);
+                    tickets.push(self.table.admit_remote(
+                        qp_handle,
+                        wr.remote_rkey,
+                        wr.remote_addr,
+                        u64::from(wr.total_len),
+                        needed,
+                    )?);
+                    let reth = RethHeader {
+                        vaddr: wr.remote_addr,
+                        rkey: wr.remote_rkey.0,
+                        dma_len: wr.total_len,
+                    };
+                    (
+                        IB_WC_RDMA_READ,
+                        LoopbackCopyOp::RdmaRead {
+                            local: wr.sges,
+                            remote_addr: wr.remote_addr,
+                            remote_rkey: wr.remote_rkey,
+                        },
+                        Some(reth),
+                        None,
+                    )
+                }
+                _ => return Err(UverbsError::Inval),
+            };
+            let psn = self
+                .qps
+                .get_mut(&req.qp_handle)
+                .ok_or(UverbsError::NoEnt)?
+                .take_psn();
+            let frame = RoceFrame::build(
+                roce_op,
+                qpn,
+                psn,
+                (wr.send_flags & IB_SEND_SOLICITED) != 0,
+                reth,
+                &[],
+            );
+            prepared.push(PreparedWr {
+                wr_id: wr.wr_id,
+                wc_opcode,
+                copy_op,
+                total_len: wr.total_len,
+                signaled: sq_sig_all || (wr.send_flags & IB_SEND_SIGNALED) != 0,
+                recv_wc,
+                qpn,
+                frame,
+                tickets,
+            });
+        }
+
+        Ok(PreparedSend {
+            response: req.response,
+            core_out,
+            qp_handle,
+            send_cq,
+            recv_cq,
+            wrs: prepared,
+        })
+    }
+
+    /// Commits completions for a [`PreparedSend`] after loopback payload copies finish,
+    /// releasing all held `DmaTicket`s and returning the `POST_SEND` reply.
+    pub fn complete_post_send(&mut self, prepared: PreparedSend) -> Result<Reply, UverbsError> {
+        let send_cq_key = prepared.send_cq.key().0;
+        let recv_cq_key = prepared.recv_cq.key().0;
+        let response = prepared.response;
+        let core_out = prepared.core_out;
+        for wr in prepared.wrs {
+            if wr.signaled {
+                let cq = self.cqs.get_mut(&send_cq_key).ok_or(UverbsError::NoEnt)?;
+                cq.push(WorkCompletion {
+                    wr_id: wr.wr_id,
+                    status: IB_WC_SUCCESS,
+                    opcode: wr.wc_opcode,
+                    byte_len: wr.total_len,
+                    qp_num: wr.qpn,
+                    src_qp: wr.qpn,
+                    port_num: 1,
+                    ..WorkCompletion::default()
+                })?;
+            }
+            if let Some(recv_wc) = wr.recv_wc {
+                let cq = self.cqs.get_mut(&recv_cq_key).ok_or(UverbsError::NoEnt)?;
+                cq.push(recv_wc)?;
+            }
+            // Explicitly drop DMA admission tickets as each WR completes.
+            drop(wr.tickets);
+        }
+        Ok(Reply::new(
+            response,
+            &PostSendResp { bad_wr: 0 }.encode(),
+            core_out,
+        ))
+    }
+
+    /// Convenience helper for pure validation / host loopback: prepares and immediately
+    /// completes a `POST_SEND` batch without userspace memory copies.
+    pub fn post_send_loopback(
+        &mut self,
+        req: &PostSendReq,
+        payload: &[u8],
+        core_out: usize,
+    ) -> Result<Reply, UverbsError> {
+        let prepared = self.prepare_post_send(req, payload, core_out)?;
+        self.complete_post_send(prepared)
+    }
+
+    /// Polls up to `ne` completions from `cq_handle` into a `POLL_CQ` wire reply.
+    pub fn poll_cq(
+        &mut self,
+        cq_handle: u32,
+        ne: u32,
+        response: u64,
+        core_out: usize,
+    ) -> Result<(Reply, Vec<WorkCompletion>), UverbsError> {
+        self.context()?;
+        self.require_kind(cq_handle, ObjectKind::Cq)?;
+        let max_wc = poll_cq_max_wc(ne, core_out)?;
+        let cq = self.cqs.get_mut(&cq_handle).ok_or(UverbsError::NoEnt)?;
+        let wcs = cq.poll(max_wc);
+        let mut bytes = Vec::with_capacity(POLL_CQ_RESP_HDR_SIZE + wcs.len() * WC_SIZE);
+        let hdr = PollCqRespHdr {
+            count: wcs.len() as u32,
+            reserved: 0,
+        };
+        bytes.extend_from_slice(&hdr.encode());
+        for &wc in &wcs {
+            bytes.extend_from_slice(&wc.encode());
+        }
+        Ok((Reply::new(response, &bytes, core_out), wcs))
+    }
+
+    /// Re-inserts polled completions at the front of `cq_handle` after a copy fault.
+    pub fn requeue_cq(&mut self, cq_handle: u32, wcs: &[WorkCompletion]) {
+        if let Some(cq) = self.cqs.get_mut(&cq_handle) {
+            cq.requeue_front(wcs);
+        }
+    }
+
+    /// Rolls back an object created by a command whose response copy faulted.
+    pub fn undo(&mut self, obj: UndoObject) {
+        match obj {
+            UndoObject::Pd(h) => {
+                let _ = self.dealloc_pd(h);
+            }
+            UndoObject::Mr(h) => {
+                let _ = self.dereg_mr(h);
+            }
+            UndoObject::Cq(h) => {
+                let _ = self.destroy_cq(h);
+            }
+            UndoObject::Qp(h) => {
+                let _ = self.destroy_qp(h);
+            }
+        }
+    }
+
+    /// Destroys all objects in reverse topological order: QPs -> CQs -> MRs -> PDs ->
+    /// context, leaving only the device. Returns the number of PDs destroyed.
     pub fn teardown(&mut self) -> usize {
+        for handle in core::mem::take(&mut self.qps).into_keys() {
+            let _ = self
+                .table
+                .destroy(Handle::<kind::Qp>::from_key(Key(handle)));
+        }
+        for handle in core::mem::take(&mut self.cqs).into_keys() {
+            let _ = self
+                .table
+                .destroy(Handle::<kind::Cq>::from_key(Key(handle)));
+        }
+        for mr in core::mem::take(&mut self.mrs) {
+            if let Ok(gate) = self.table.revoke_mr(mr) {
+                let _ = gate.complete_unmap();
+                let _ = gate.try_quiesce();
+                let _ = gate.release();
+                let _ = self.table.destroy_mr(mr);
+            }
+        }
+        self.mr_user_bases.clear();
         let mut freed = 0;
         for pd in core::mem::take(&mut self.pds) {
-            // No command creates PD children yet, so destroy cannot report Busy.
             if self.table.destroy(pd).is_ok() {
                 self.refund_pd();
                 freed += 1;
@@ -478,7 +1066,7 @@ impl UverbsFile {
                 self.context()?;
                 Outcome::Reply {
                     reply: Reply::new(response, &dev.device.encode(), core_out),
-                    undo_pd: None,
+                    undo: None,
                 }
             }
             Command::QueryPort { response, port_num } => {
@@ -486,19 +1074,76 @@ impl UverbsFile {
                 let port = dev.query_port(port_num)?;
                 Outcome::Reply {
                     reply: Reply::new(response, &port.encode(), core_out),
-                    undo_pd: None,
+                    undo: None,
                 }
             }
             Command::AllocPd { response, .. } => {
                 let pd_handle = self.alloc_pd()?;
                 Outcome::Reply {
                     reply: Reply::new(response, &AllocPdResp { pd_handle }.encode(), core_out),
-                    undo_pd: Some(pd_handle),
+                    undo: Some(UndoObject::Pd(pd_handle)),
                 }
             }
             Command::DeallocPd { pd_handle } => {
                 self.dealloc_pd(pd_handle)?;
                 Outcome::Done
+            }
+            Command::RegMr { req, .. } => {
+                let resp = self.reg_mr(&req)?;
+                Outcome::Reply {
+                    reply: Reply::new(req.response, &resp.encode(), core_out),
+                    undo: Some(UndoObject::Mr(resp.mr_handle)),
+                }
+            }
+            Command::DeregMr { mr_handle } => {
+                self.dereg_mr(mr_handle)?;
+                Outcome::Done
+            }
+            Command::CreateCq { req, .. } => {
+                let resp = self.create_cq(&req)?;
+                Outcome::Reply {
+                    reply: Reply::new(req.response, &resp.encode(), core_out),
+                    undo: Some(UndoObject::Cq(resp.cq_handle)),
+                }
+            }
+            Command::DestroyCq {
+                response,
+                cq_handle,
+            } => {
+                let resp = self.destroy_cq(cq_handle)?;
+                Outcome::Reply {
+                    reply: Reply::new(response, &resp.encode(), core_out),
+                    undo: None,
+                }
+            }
+            Command::PollCq {
+                response,
+                cq_handle,
+                ne,
+            } => {
+                let (reply, _) = self.poll_cq(cq_handle, ne, response, core_out)?;
+                Outcome::Reply { reply, undo: None }
+            }
+            Command::CreateQp { req, .. } => {
+                let resp = self.create_qp(&req)?;
+                Outcome::Reply {
+                    reply: Reply::new(req.response, &resp.encode(), core_out),
+                    undo: Some(UndoObject::Qp(resp.qp_handle)),
+                }
+            }
+            Command::DestroyQp {
+                response,
+                qp_handle,
+            } => {
+                let resp = self.destroy_qp(qp_handle)?;
+                Outcome::Reply {
+                    reply: Reply::new(response, &resp.encode(), core_out),
+                    undo: None,
+                }
+            }
+            Command::PostSend { req, payload } => {
+                let prepared = self.prepare_post_send(&req, payload, core_out)?;
+                Outcome::PostSend(prepared)
             }
         })
     }

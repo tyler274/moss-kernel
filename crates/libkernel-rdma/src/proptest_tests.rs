@@ -319,4 +319,57 @@ proptest! {
         prop_assert_eq!(memlock.pinned_pages(), 0);
         prop_assert_eq!(partition.stats().live_bytes, 0);
     }
+
+    #[test]
+    fn roce_bth_reth_roundtrip_and_post_send_layout_never_panic(
+        op_idx in 0usize..11,
+        solicited in any::<bool>(),
+        pad_count in 0u8..4,
+        pkey in any::<u16>(),
+        dest_qp in 0u32..(1 << 24),
+        ack_req in any::<bool>(),
+        psn in 0u32..(1 << 24),
+        vaddr in any::<u64>(),
+        rkey in any::<u32>(),
+        dma_len in any::<u32>(),
+        payload in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        use crate::loopback::{BthHeader, RethHeader, RoceFrame, RoceOpcode, next_psn};
+        const OPS: [RoceOpcode; 11] = [
+            RoceOpcode::RcSendOnly,
+            RoceOpcode::RcSendOnlyWithImm,
+            RoceOpcode::RcRdmaWriteOnly,
+            RoceOpcode::RcRdmaWriteOnlyWithImm,
+            RoceOpcode::RcRdmaReadRequest,
+            RoceOpcode::UcSendOnly,
+            RoceOpcode::UcSendOnlyWithImm,
+            RoceOpcode::UcRdmaWriteOnly,
+            RoceOpcode::UcRdmaWriteOnlyWithImm,
+            RoceOpcode::UdSendOnly,
+            RoceOpcode::UdSendOnlyWithImm,
+        ];
+        let opcode = OPS[op_idx];
+        let bth = BthHeader { opcode, solicited, pad_count, pkey, dest_qp, ack_req, psn };
+        prop_assert_eq!(BthHeader::decode(bth.encode()), Some(bth));
+        prop_assert!(next_psn(psn) <= 0x00ff_ffff);
+        let reth = RethHeader { vaddr, rkey, dma_len };
+        prop_assert_eq!(RethHeader::decode(reth.encode()), reth);
+        let frame = RoceFrame::build(opcode, dest_qp, psn, solicited, Some(reth), &payload);
+        prop_assert!(frame.verify_icrc(&payload));
+    }
+
+    #[test]
+    fn arbitrary_post_send_payload_never_panics(
+        wr_count in 0u32..4,
+        sge_count in 0u32..4,
+        wqe_size in any::<u32>(),
+        bytes in proptest::collection::vec(any::<u8>(), 0..256),
+    ) {
+        use crate::loopback::{SEND_WR_SIZE, decode_send_wrs};
+        let res = decode_send_wrs(&bytes, wr_count, sge_count, wqe_size);
+        if let Ok(wrs) = res {
+            prop_assert!(wqe_size >= SEND_WR_SIZE as u32);
+            prop_assert_eq!(wrs.len(), wr_count as usize);
+        }
+    }
 }

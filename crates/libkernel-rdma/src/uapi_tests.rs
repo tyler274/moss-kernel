@@ -3,10 +3,11 @@
 extern crate alloc;
 
 use crate::uapi::{
-    AllocPdResp, CMD_ALLOC_PD, CMD_DEALLOC_PD, CMD_FLAG_EXTENDED, CMD_GET_CONTEXT,
-    CMD_QUERY_DEVICE, CMD_QUERY_PORT, CmdHdr, Command, ExCmdHdr, GetContextResp, Lengths,
-    QueryDeviceResp, QueryPortResp, ResponseCopy, Udata, UverbsError, decode_write, method,
-    response_copy, verify_ex,
+    AllocPdResp, CMD_ALLOC_PD, CMD_CREATE_CQ, CMD_CREATE_QP, CMD_DEALLOC_PD, CMD_DEREG_MR,
+    CMD_DESTROY_CQ, CMD_DESTROY_QP, CMD_FLAG_EXTENDED, CMD_GET_CONTEXT, CMD_POLL_CQ, CMD_POST_SEND,
+    CMD_QUERY_DEVICE, CMD_QUERY_PORT, CMD_REG_MR, CmdHdr, Command, ExCmdHdr, GetContextResp,
+    Lengths, QueryDeviceResp, QueryPortResp, ResponseCopy, Udata, UverbsError, decode_write,
+    method, response_copy, verify_ex,
 };
 use alloc::vec::Vec;
 
@@ -96,6 +97,192 @@ fn header_errors_match_linux() {
     assert_eq!(errno(&write(CMD_QUERY_PORT, 10, &[0; 12])), 28);
     assert_eq!(errno(&write(CMD_QUERY_DEVICE, 43, &[0; 8])), 28);
     assert_eq!(errno(&write(CMD_DEALLOC_PD, 0, &[])), 28);
+}
+
+#[test]
+fn decodes_mr_cq_qp_post_send_poll_cq_and_rejects_cve_bounds() {
+    use crate::loopback::{
+        BthHeader, RethHeader, RoceFrame, RoceOpcode, SEND_WR_SIZE, WC_SIZE, WorkCompletion,
+        compute_icrc, decode_send_wrs, next_psn, poll_cq_max_wc, validate_post_send_layout,
+    };
+
+    // REG_MR + DEREG_MR
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&0x1000u64.to_le_bytes());
+    body.extend_from_slice(&4096u64.to_le_bytes());
+    body.extend_from_slice(&0x2000u64.to_le_bytes());
+    body.extend_from_slice(&3u32.to_le_bytes());
+    body.extend_from_slice(&7u32.to_le_bytes());
+    body.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    let binding = write(CMD_REG_MR, 5, &body);
+    let cmd = decode_write(&binding).unwrap();
+    match cmd.command {
+        Command::RegMr { req, udata } => {
+            assert_eq!(req.start, 0x1000);
+            assert_eq!(req.length, 4096);
+            assert_eq!(req.hca_va, 0x2000);
+            assert_eq!(req.pd_handle, 3);
+            assert_eq!(req.access_flags, 7);
+            assert_eq!(udata.inbuf, &[0xaa, 0xbb, 0xcc, 0xdd]);
+            assert_eq!(udata.outlen, 8);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        decode_write(&write(CMD_DEREG_MR, 0, &42u32.to_le_bytes()))
+            .unwrap()
+            .command,
+        Command::DeregMr { mr_handle: 42 }
+    );
+
+    // CREATE_CQ, DESTROY_CQ, POLL_CQ
+    let mut body = Vec::new();
+    body.extend_from_slice(&RESP.to_le_bytes());
+    body.extend_from_slice(&99u64.to_le_bytes());
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&(-1i32).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        decode_write(&write(CMD_CREATE_CQ, 2, &body)).unwrap().command,
+        Command::CreateCq { req, .. } if req.cqe == 16 && req.comp_channel == -1
+    ));
+    let mut body = RESP.to_le_bytes().to_vec();
+    body.extend_from_slice(&5u32.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        decode_write(&write(CMD_DESTROY_CQ, 2, &body))
+            .unwrap()
+            .command,
+        Command::DestroyCq { cq_handle: 5, .. }
+    ));
+    let mut body = RESP.to_le_bytes().to_vec();
+    body.extend_from_slice(&5u32.to_le_bytes());
+    body.extend_from_slice(&4u32.to_le_bytes());
+    assert!(matches!(
+        decode_write(&write(CMD_POLL_CQ, 2, &body)).unwrap().command,
+        Command::PollCq {
+            cq_handle: 5,
+            ne: 4,
+            ..
+        }
+    ));
+
+    // CREATE_QP, DESTROY_QP
+    let mut body = vec![0u8; 56];
+    body[0..8].copy_from_slice(&RESP.to_le_bytes());
+    body[53] = 2; // IB_QPT_RC
+    assert!(matches!(
+        decode_write(&write(CMD_CREATE_QP, 8, &body)).unwrap().command,
+        Command::CreateQp { req, .. } if req.qp_type == 2
+    ));
+    let mut body = RESP.to_le_bytes().to_vec();
+    body.extend_from_slice(&7u32.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        decode_write(&write(CMD_DESTROY_QP, 1, &body))
+            .unwrap()
+            .command,
+        Command::DestroyQp { qp_handle: 7, .. }
+    ));
+
+    // CVE-2026-45856: wqe_size < 56 rejected.
+    assert!(validate_post_send_layout(1, 0, SEND_WR_SIZE as u32 - 1, 55).is_err());
+    assert!(validate_post_send_layout(1, 0, 1, 1).is_err());
+    // CVE-2024-57890: wrapping multiplication rejected.
+    assert!(validate_post_send_layout(128, u32::MAX, u32::MAX, 0).is_err());
+    // POST_SEND with short wqe_size rejected directly in decode_write.
+    let mut bad = Vec::new();
+    bad.extend_from_slice(&RESP.to_le_bytes());
+    bad.extend_from_slice(&1u32.to_le_bytes());
+    bad.extend_from_slice(&1u32.to_le_bytes());
+    bad.extend_from_slice(&0u32.to_le_bytes());
+    bad.extend_from_slice(&16u32.to_le_bytes()); // wqe_size = 16 < 56
+    bad.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_write(&write(CMD_POST_SEND, 1, &bad)),
+        Err(UverbsError::Inval)
+    );
+
+    // Valid POST_SEND round-trip with 1 WR and 1 SGE.
+    let mut ps = Vec::new();
+    ps.extend_from_slice(&RESP.to_le_bytes());
+    ps.extend_from_slice(&9u32.to_le_bytes());
+    ps.extend_from_slice(&1u32.to_le_bytes());
+    ps.extend_from_slice(&1u32.to_le_bytes());
+    ps.extend_from_slice(&(SEND_WR_SIZE as u32).to_le_bytes());
+    ps.extend_from_slice(&0xfeed_face_u64.to_le_bytes());
+    ps.extend_from_slice(&1u32.to_le_bytes()); // num_sge
+    ps.extend_from_slice(&2u32.to_le_bytes()); // IB_WR_SEND
+    ps.extend_from_slice(&2u32.to_le_bytes()); // IB_SEND_SIGNALED
+    ps.extend_from_slice(&0u32.to_le_bytes());
+    ps.extend_from_slice(&[0u8; 32]); // union wr
+    ps.extend_from_slice(&0x4000u64.to_le_bytes());
+    ps.extend_from_slice(&128u32.to_le_bytes());
+    ps.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    let binding = write(CMD_POST_SEND, 1, &ps);
+    let Command::PostSend { req, payload } = decode_write(&binding).unwrap().command else {
+        panic!("expected PostSend");
+    };
+    let wrs = decode_send_wrs(payload, req.wr_count, req.sge_count, req.wqe_size).unwrap();
+    assert_eq!(wrs.len(), 1);
+    assert_eq!(wrs[0].wr_id, 0xfeed_face);
+    assert_eq!(wrs[0].total_len, 128);
+
+    // RoCEv2 BTH, RETH, ICRC, PSN wrap, poll_cq_max_wc, WorkCompletion encode.
+    let bth = BthHeader {
+        opcode: RoceOpcode::RcRdmaWriteOnly,
+        solicited: true,
+        pad_count: 2,
+        pkey: 0xffff,
+        dest_qp: 0x00ab_cdef,
+        ack_req: true,
+        psn: 0x00ff_ffff,
+    };
+    assert_eq!(BthHeader::decode(bth.encode()), Some(bth));
+    assert_eq!(next_psn(0x00ff_ffff), 0);
+    let reth = RethHeader {
+        vaddr: 0x1234_5678_9abc_def0,
+        rkey: 0x0002_0003,
+        dma_len: 512,
+    };
+    assert_eq!(RethHeader::decode(reth.encode()), reth);
+    let frame = RoceFrame::build(
+        RoceOpcode::RcRdmaWriteOnly,
+        42,
+        7,
+        false,
+        Some(reth),
+        b"hello rocev2",
+    );
+    assert!(frame.verify_icrc(b"hello rocev2"));
+    assert!(!frame.verify_icrc(b"hello rocev3"));
+    let mut raw_bth = frame.bth.encode();
+    raw_bth[4] = 0x5a; // FECN/BECN variant bits masked out by Annex A17.
+    let altered = BthHeader::decode(raw_bth).unwrap();
+    assert_eq!(
+        compute_icrc(altered, Some(reth), b"hello rocev2"),
+        frame.icrc
+    );
+
+    assert!(poll_cq_max_wc(4, 7).is_err());
+    assert_eq!(poll_cq_max_wc(4, 8 + 2 * WC_SIZE).unwrap(), 2);
+    assert_eq!(poll_cq_max_wc(u32::MAX, usize::MAX).unwrap(), 256);
+
+    let wc = WorkCompletion {
+        wr_id: 0x1122_3344_5566_7788,
+        status: 0,
+        opcode: 1,
+        byte_len: 64,
+        qp_num: 3,
+        port_num: 1,
+        ..WorkCompletion::default()
+    };
+    let enc = wc.encode();
+    assert_eq!(enc.len(), WC_SIZE);
+    assert_eq!(&enc[0..8], &0x1122_3344_5566_7788_u64.to_le_bytes());
+    assert_eq!(enc[46], 1);
 }
 
 #[test]

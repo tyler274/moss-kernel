@@ -1,15 +1,19 @@
-//! `/dev/infiniband/uverbs0`: the Linux uverbs legacy `write(2)` ABI over a software RDMA
-//! device with no data path (`M6.6b.2`).
+//! `/dev/infiniband/uverbs0`: the Linux uverbs legacy `write(2)` ABI over a pure-safe
+//! software RoCEv2 loopback RDMA device (`DAB-375` / `M6.6`).
 //!
 //! Each open owns a [`UverbsFile`] from `libkernel-rdma`, whose resource DAG holds the
-//! file's context and protection domains. `write(2)` copies the command once into a
-//! kernel buffer, decodes it with [`decode_write`], executes it, and copies the response
-//! out. `ioctl(2)` is `ENOTTY`, which tells `libibverbs` to use the write ABI. Closing the
-//! file destroys every PD and the context.
+//! file's context, protection domains, memory regions, completion queues, and queue pairs.
+//! `write(2)` copies the command once into a kernel buffer, decodes it with
+//! [`decode_write`], executes it, and copies the response out. `ioctl(2)` is `ENOTTY`,
+//! which tells `libibverbs` to use the write ABI. Closing the file tears down QPs, CQs,
+//! MRs (revoke -> unmap -> quiesce -> release -> destroy, refunding pin quotas), PDs,
+//! and the context in reverse topological order.
 //!
 //! The node is mode 0666. PDs are limited per real uid to [`USER_MAX_PD`] (`EAGAIN` when
-//! spent) on top of the device-wide [`DEVICE_MAX_PD`] (`ENOMEM`), so one unprivileged user
-//! cannot exhaust `max_pd` for everyone else.
+//! spent) on top of the device-wide [`DEVICE_MAX_PD`] (`ENOMEM`). Memory region pins are
+//! charged under `RT-M3` to both the caller's per-uid `MemlockAccount` (checked against
+//! live `RLIMIT_MEMLOCK`, bypassed by `CAP_IPC_LOCK`) and the caller's per-partition
+//! `ArenaQuota` (`DEFAULT_PARTITION_PIN_BYTES`).
 
 use alloc::{boxed::Box, sync::Arc, vec};
 use async_trait::async_trait;
@@ -19,11 +23,17 @@ use libkernel::{
     error::{FsError, KernelError, Result},
     fs::{OpenFlags, attr::FilePermissions},
     memory::address::UA,
+    proc::caps::CapabilitiesFlags,
 };
 use libkernel_rdma::{
-    uapi::{CMD_HDR_SIZE, UverbsError, decode_write},
+    handle::Key,
+    loopback::{LoopbackCopyOp, PreparedSend, compute_icrc},
+    quota::PinLimits,
+    sge::Sge,
+    uapi::{CMD_HDR_SIZE, Command, UverbsError, decode_write},
     uverbs::{
-        AsyncFdSlot, Outcome, PdBudget, Reply, SoftDevice, USER_MAX_PD, UserPdQuotas, UverbsFile,
+        AsyncFdSlot, DEFAULT_PARTITION_PIN_BYTES, Outcome, PdBudget, Reply, SoftDevice,
+        USER_MAX_PD, UserPdQuotas, UserPinQuotas, UverbsFile,
     },
 };
 
@@ -37,7 +47,11 @@ use crate::{
     memory::uaccess::{copy_from_user_slice, copy_to_user_slice, validate_user_buf},
     process::{
         fd_table::{FdFlags, FileDescriptorTable, ReservedFd},
-        thread_group::signal::{InterruptResult, Interruptable},
+        partition::partition_for_task,
+        thread_group::{
+            rsrc_lim::{RLIM_INFINITY, RlimitId},
+            signal::{InterruptResult, Interruptable},
+        },
     },
     sched::current_work,
     sync::SpinLock,
@@ -49,6 +63,8 @@ const UVERBS_MINOR: u64 = 192;
 const DEVICE_MAX_PD: u32 = 1024;
 /// Largest legacy write: a header with the maximum `in_words`.
 const MAX_WRITE: usize = u16::MAX as usize * 4;
+/// Kernel bounce buffer chunk size for software RoCEv2 loopback copies.
+const LOOPBACK_CHUNK_SIZE: usize = 4096;
 
 fn errno(err: UverbsError) -> KernelError {
     match err {
@@ -60,16 +76,120 @@ fn errno(err: UverbsError) -> KernelError {
         UverbsError::NoMem => KernelError::NoMemory,
         UverbsError::Busy => KernelError::InUse,
         UverbsError::Again => KernelError::TryAgain,
+        UverbsError::Access => KernelError::Fs(FsError::PermissionDenied),
     }
 }
 
-async fn copy_reply(reply: &Reply) -> Result<()> {
-    let len = reply.bytes.len() + reply.zero;
-    let dst = UA::from_value(usize::try_from(reply.response).map_err(|_| KernelError::Fault)?);
+fn current_pin_limits() -> PinLimits {
+    let task = current_work();
+    let cap_ipc_lock = task
+        .creds
+        .lock_save_irq()
+        .caps()
+        .is_capable(CapabilitiesFlags::CAP_IPC_LOCK);
+    let rlim = task.process.rsrc_lim.lock_save_irq().get(RlimitId::MEMLOCK);
+    let memlock_bytes = (rlim.rlim_cur != RLIM_INFINITY).then_some(rlim.rlim_cur);
+    PinLimits {
+        memlock_bytes,
+        cap_ipc_lock,
+    }
+}
+
+fn user_addr(raw: u64, len: usize) -> Result<UA> {
+    let dst = UA::from_value(usize::try_from(raw).map_err(|_| KernelError::Fault)?);
     validate_user_buf(dst, len).map_err(|_| KernelError::Fault)?;
+    Ok(dst)
+}
+
+async fn copy_reply(reply: &Reply) -> Result<()> {
+    let len = reply
+        .bytes
+        .len()
+        .checked_add(reply.zero)
+        .ok_or(KernelError::Fault)?;
+    let dst = user_addr(reply.response, len)?;
     copy_to_user_slice(&reply.bytes, dst).await?;
     if reply.zero != 0 {
         copy_to_user_slice(&vec![0u8; reply.zero], dst.add_bytes(reply.bytes.len())).await?;
+    }
+    Ok(())
+}
+
+/// Executes a software RoCEv2 loopback copy for one scatter-gather list into or from a
+/// contiguous remote MR address using a bounded kernel bounce buffer.
+async fn copy_sges_to_remote(
+    file: &UverbsFile,
+    local: &[Sge],
+    remote_addr: u64,
+    remote_rkey: Key,
+    bounce: &mut [u8],
+) -> Result<()> {
+    let mut remote_base = file
+        .translate_mr_va(remote_rkey, remote_addr)
+        .map_err(errno)?;
+    for sge in local {
+        let mut src_va = file.translate_mr_va(sge.lkey, sge.addr).map_err(errno)?;
+        let mut rem = sge.length as usize;
+        while rem > 0 {
+            let n = rem.min(bounce.len());
+            let src = user_addr(src_va, n)?;
+            let dst = user_addr(remote_base, n)?;
+            copy_from_user_slice(src, &mut bounce[..n]).await?;
+            copy_to_user_slice(&bounce[..n], dst).await?;
+            src_va = src_va.checked_add(n as u64).ok_or(KernelError::Fault)?;
+            remote_base = remote_base
+                .checked_add(n as u64)
+                .ok_or(KernelError::Fault)?;
+            rem -= n;
+        }
+    }
+    Ok(())
+}
+
+async fn copy_remote_to_sges(
+    file: &UverbsFile,
+    local: &[Sge],
+    remote_addr: u64,
+    remote_rkey: Key,
+    bounce: &mut [u8],
+) -> Result<()> {
+    let mut remote_base = file
+        .translate_mr_va(remote_rkey, remote_addr)
+        .map_err(errno)?;
+    for sge in local {
+        let mut dst_va = file.translate_mr_va(sge.lkey, sge.addr).map_err(errno)?;
+        let mut rem = sge.length as usize;
+        while rem > 0 {
+            let n = rem.min(bounce.len());
+            let src = user_addr(remote_base, n)?;
+            let dst = user_addr(dst_va, n)?;
+            copy_from_user_slice(src, &mut bounce[..n]).await?;
+            copy_to_user_slice(&bounce[..n], dst).await?;
+            dst_va = dst_va.checked_add(n as u64).ok_or(KernelError::Fault)?;
+            remote_base = remote_base
+                .checked_add(n as u64)
+                .ok_or(KernelError::Fault)?;
+            rem -= n;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_send_sges_readable(
+    file: &UverbsFile,
+    local: &[Sge],
+    bounce: &mut [u8],
+) -> Result<()> {
+    for sge in local {
+        let mut src_va = file.translate_mr_va(sge.lkey, sge.addr).map_err(errno)?;
+        let mut rem = sge.length as usize;
+        while rem > 0 {
+            let n = rem.min(bounce.len());
+            let src = user_addr(src_va, n)?;
+            copy_from_user_slice(src, &mut bounce[..n]).await?;
+            src_va = src_va.checked_add(n as u64).ok_or(KernelError::Fault)?;
+            rem -= n;
+        }
     }
     Ok(())
 }
@@ -112,8 +232,7 @@ struct UverbsFileOps {
 }
 
 /// The async event fd of one `GET_CONTEXT`, reserved in the caller's fd table and installed
-/// only after the response reached userspace. Until then no other thread can see, close or
-/// reuse the number; dropping an unpublished slot gives the number back.
+/// only after the response reached userspace.
 struct EventFdSlot {
     table: Arc<SpinLock<FileDescriptorTable>>,
     reserved: Option<ReservedFd>,
@@ -137,9 +256,6 @@ impl AsyncFdSlot for EventFdSlot {
             Box::new(AsyncEventFile),
             OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
         ));
-        // Fails if an exec replaced the table since `reserve` (the reservation
-        // carries the old table's generation); the event file is then dropped,
-        // as Linux drops it when the reserving table is gone.
         let _ = reserved.install(event, FdFlags::CLOEXEC);
     }
 }
@@ -160,6 +276,39 @@ impl UverbsFileOps {
             )
             .await
     }
+
+    async fn finish_post_send(&mut self, prepared: PreparedSend) -> Result<()> {
+        let mut bounce = vec![0u8; LOOPBACK_CHUNK_SIZE];
+        for wr in &prepared.wrs {
+            // Re-verify RoCEv2 header invariant CRC before executing the loopback copy.
+            if compute_icrc(wr.frame.bth, wr.frame.reth, &[]) != wr.frame.icrc {
+                return Err(KernelError::InvalidValue);
+            }
+            match &wr.copy_op {
+                LoopbackCopyOp::SendOnly { local } => {
+                    verify_send_sges_readable(&self.file, local, &mut bounce).await?;
+                }
+                LoopbackCopyOp::RdmaWrite {
+                    local,
+                    remote_addr,
+                    remote_rkey,
+                } => {
+                    copy_sges_to_remote(&self.file, local, *remote_addr, *remote_rkey, &mut bounce)
+                        .await?;
+                }
+                LoopbackCopyOp::RdmaRead {
+                    local,
+                    remote_addr,
+                    remote_rkey,
+                } => {
+                    copy_remote_to_sges(&self.file, local, *remote_addr, *remote_rkey, &mut bounce)
+                        .await?;
+                }
+            }
+        }
+        let reply = self.file.complete_post_send(prepared).map_err(errno)?;
+        copy_reply(&reply).await
+    }
 }
 
 #[async_trait]
@@ -176,19 +325,43 @@ impl FileOps for UverbsFileOps {
         if !(CMD_HDR_SIZE..=MAX_WRITE).contains(&count) {
             return Err(KernelError::InvalidValue);
         }
+        // Refresh RLIMIT_MEMLOCK and CAP_IPC_LOCK on every write so prlimit64 changes apply.
+        self.file.set_pin_limits(current_pin_limits());
+
         let mut snapshot = vec![0u8; count];
         copy_from_user_slice(buf, &mut snapshot).await?;
         let cmd = decode_write(&snapshot).map_err(errno)?;
+
+        // PollCq pops completions: pre-validate the response buffer and requeue on copy fault.
+        if let Command::PollCq {
+            response,
+            cq_handle,
+            ne,
+        } = cmd.command
+        {
+            user_addr(response, cmd.core_out)?;
+            let (reply, wcs) = self
+                .file
+                .poll_cq(cq_handle, ne, response, cmd.core_out)
+                .map_err(errno)?;
+            if let Err(err) = copy_reply(&reply).await {
+                self.file.requeue_cq(cq_handle, &wcs);
+                return Err(err);
+            }
+            return Ok(count);
+        }
+
         match self.file.execute(&self.dev.soft, cmd).map_err(errno)? {
             Outcome::Context { response, core_out } => self.get_context(response, core_out).await?,
-            Outcome::Reply { reply, undo_pd } => {
+            Outcome::Reply { reply, undo } => {
                 if let Err(err) = copy_reply(&reply).await {
-                    if let Some(pd) = undo_pd {
-                        let _ = self.file.dealloc_pd(pd);
+                    if let Some(obj) = undo {
+                        self.file.undo(obj);
                     }
                     return Err(err);
                 }
             }
+            Outcome::PostSend(prepared) => self.finish_post_send(prepared).await?,
             Outcome::Done => {}
         }
         Ok(count)
@@ -208,18 +381,31 @@ struct UverbsDevice {
     soft: SoftDevice,
     budget: Arc<PdBudget>,
     users: SpinLock<UserPdQuotas>,
+    pin_quotas: SpinLock<UserPinQuotas>,
 }
 
 struct UverbsOpenable(Arc<UverbsDevice>);
 
 impl OpenableDevice for UverbsOpenable {
     fn open(&self, flags: OpenFlags) -> Result<Arc<OpenFile>> {
-        // PDs are charged to the opener's real uid for the life of the file, as Linux charges
-        // rdma cgroup resources to the opener.
-        let uid: u32 = current_work().creds.lock_save_irq().uid().into();
+        let task = current_work();
+        let uid: u32 = task.creds.lock_save_irq().uid().into();
+        let partition_id = partition_for_task(&task).id.raw();
         let user = self.0.users.lock_save_irq().quota_for(uid);
-        let file =
-            UverbsFile::new(Arc::clone(&self.0.budget), user).map_err(|_| KernelError::NoMemory)?;
+        let (memlock, pin_partition) = self
+            .0
+            .pin_quotas
+            .lock_save_irq()
+            .quota_for(partition_id, uid);
+        let limits = current_pin_limits();
+        let file = UverbsFile::with_pin_quota(
+            Arc::clone(&self.0.budget),
+            user,
+            memlock,
+            pin_partition,
+            limits,
+        )
+        .map_err(|_| KernelError::NoMemory)?;
         Ok(Arc::new(OpenFile::new(
             Box::new(UverbsFileOps {
                 dev: Arc::clone(&self.0),
@@ -255,6 +441,7 @@ pub fn uverbs_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Re
         soft: SoftDevice::moss(DEVICE_MAX_PD),
         budget: Arc::new(PdBudget::new(DEVICE_MAX_PD)),
         users: SpinLock::new(UserPdQuotas::new(USER_MAX_PD)),
+        pin_quotas: SpinLock::new(UserPinQuotas::new(DEFAULT_PARTITION_PIN_BYTES)),
     });
     dm.register_char_driver(
         major,

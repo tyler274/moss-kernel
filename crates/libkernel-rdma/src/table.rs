@@ -277,6 +277,16 @@ impl<const N: usize> ResourceTable<N> {
         self.pd_child(pd, Payload::None)
     }
 
+    /// Creates a context-scoped completion queue, matching Linux `ib_uverbs_create_cq`
+    /// where CQs belong to `ib_ucontext` rather than a specific protection domain.
+    pub fn create_context_cq(
+        &mut self,
+        context: Handle<kind::Context>,
+    ) -> Result<Handle<kind::Cq>, RdmaError> {
+        self.entry(context)?;
+        self.insert_plain(owner(context.index()), Payload::None)
+    }
+
     /// Creates a shared receive queue in `pd`.
     pub fn create_srq(&mut self, pd: Handle<kind::Pd>) -> Result<Handle<kind::Srq>, RdmaError> {
         self.pd_child(pd, Payload::None)
@@ -339,7 +349,8 @@ impl<const N: usize> ResourceTable<N> {
             })
     }
 
-    /// Creates a queue pair in `pd`. Both CQs, the SRQ and the job must belong to `pd`.
+    /// Creates a queue pair in `pd`. Each CQ must belong either to `pd` or to `pd`'s
+    /// owning context; the SRQ and the job must belong to `pd`.
     pub fn create_qp(
         &mut self,
         pd: Handle<kind::Pd>,
@@ -348,9 +359,10 @@ impl<const N: usize> ResourceTable<N> {
         srq: Option<Handle<kind::Srq>>,
         job: Option<Handle<kind::Job>>,
     ) -> Result<Handle<kind::Qp>, RdmaError> {
-        self.entry(pd)?;
+        let pd_context = self.entry(pd)?.edges[0];
         let pd_index = Some(pd.index());
-        if self.entry(send_cq)?.edges[0] != pd_index || self.entry(recv_cq)?.edges[0] != pd_index {
+        let cq_ok = |cq_owner: Option<u16>| cq_owner == pd_index || cq_owner == pd_context;
+        if !cq_ok(self.entry(send_cq)?.edges[0]) || !cq_ok(self.entry(recv_cq)?.edges[0]) {
             return Err(RdmaError::CrossDomain);
         }
         if let Some(srq) = srq
