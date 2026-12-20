@@ -12,6 +12,7 @@ members = [
     "crates/libkernel-clone",
     "crates/libkernel-core",
     "crates/libkernel-cpu",
+    "crates/libkernel-dm-crypt",
     "crates/libkernel-epoll",
     "crates/libkernel-fd-table",
     "crates/libkernel-futex",

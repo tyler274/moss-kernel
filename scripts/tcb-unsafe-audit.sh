@@ -11,6 +11,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-bpf-jit"
     "crates/libkernel-clone"
     "crates/libkernel-cpu"
+    "crates/libkernel-dm-crypt"
     "crates/libkernel-epoll"
     "crates/libkernel-fd-table"
     "crates/libkernel-fs-ext4"
