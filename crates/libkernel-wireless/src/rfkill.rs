@@ -156,6 +156,215 @@ impl RfkillController {
     }
 }
 
+/// Size in bytes of the Linux `/dev/rfkill` v0/v1 wire event structure.
+pub const RFKILL_EVENT_SIZE_V1: usize = 8;
+
+/// Fixed `/dev/rfkill` device index assigned to the Wi-Fi radio.
+pub const RFKILL_IDX_WIFI: u32 = 0;
+
+/// Fixed `/dev/rfkill` device index assigned to the Bluetooth radio.
+pub const RFKILL_IDX_BLUETOOTH: u32 = 1;
+
+/// Linux `/dev/rfkill` radio type discriminant (`enum rfkill_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RfkillType {
+    /// Wildcard targeting all radios (valid for `ChangeAll`).
+    All = 0,
+    /// IEEE 802.11 Wi-Fi radio.
+    Wlan = 1,
+    /// Bluetooth radio.
+    Bluetooth = 2,
+}
+
+impl RfkillType {
+    /// Decodes a raw `rfkill_event.type` byte.
+    pub const fn from_byte(raw: u8) -> Result<Self, RfkillError> {
+        match raw {
+            0 => Ok(Self::All),
+            1 => Ok(Self::Wlan),
+            2 => Ok(Self::Bluetooth),
+            _ => Err(RfkillError::InvalidType),
+        }
+    }
+
+    /// Maps a [`RadioKind`] to its matching [`RfkillType`].
+    pub const fn from_radio_kind(kind: RadioKind) -> Self {
+        match kind {
+            RadioKind::Wifi => Self::Wlan,
+            RadioKind::Bluetooth => Self::Bluetooth,
+        }
+    }
+}
+
+/// Linux `/dev/rfkill` event operation (`enum rfkill_operation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RfkillOp {
+    /// Radio registered.
+    Add = 0,
+    /// Radio removed.
+    Del = 1,
+    /// Single radio state changed (or requested via write).
+    Change = 2,
+    /// Bulk state change across all radios (or matching `RfkillType`).
+    ChangeAll = 3,
+}
+
+impl RfkillOp {
+    /// Decodes a raw `rfkill_event.op` byte.
+    pub const fn from_byte(raw: u8) -> Result<Self, RfkillError> {
+        match raw {
+            0 => Ok(Self::Add),
+            1 => Ok(Self::Del),
+            2 => Ok(Self::Change),
+            3 => Ok(Self::ChangeAll),
+            _ => Err(RfkillError::InvalidOperation),
+        }
+    }
+}
+
+/// Errors produced when decoding or applying a `/dev/rfkill` wire event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RfkillError {
+    /// Input slice is shorter than [`RFKILL_EVENT_SIZE_V1`].
+    BufferTooShort,
+    /// `type` byte does not correspond to a supported [`RfkillType`].
+    InvalidType,
+    /// `op` byte does not correspond to a supported [`RfkillOp`].
+    InvalidOperation,
+    /// `soft` or `hard` byte was neither `0` nor `1`.
+    InvalidFlag,
+    /// `idx` does not refer to a known radio for `RfkillOp::Change`.
+    UnknownIndex,
+    /// Operation is not permitted as a userspace write (e.g. `Add` / `Del`).
+    UnsupportedWriteOp,
+}
+
+/// Decoded Linux `/dev/rfkill` v1 8-byte event (`struct rfkill_event`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RfkillEvent {
+    /// Radio index (`0` = Wi-Fi, `1` = Bluetooth).
+    pub idx: u32,
+    /// Radio type (`All`, `Wlan`, or `Bluetooth`).
+    pub kind: RfkillType,
+    /// Event operation code.
+    pub op: RfkillOp,
+    /// Software kill-switch state (`true` = blocked).
+    pub soft: bool,
+    /// Hardware kill-switch state (`true` = blocked; ignored on userspace writes).
+    pub hard: bool,
+}
+
+impl RfkillEvent {
+    /// Encodes this event into the exact 8-byte little-endian Linux wire format.
+    pub const fn encode(&self) -> [u8; RFKILL_EVENT_SIZE_V1] {
+        let idx = self.idx.to_le_bytes();
+        [
+            idx[0],
+            idx[1],
+            idx[2],
+            idx[3],
+            self.kind as u8,
+            self.op as u8,
+            self.soft as u8,
+            self.hard as u8,
+        ]
+    }
+
+    /// Decodes and validates an 8-byte Linux `/dev/rfkill` wire event.
+    pub const fn decode(bytes: &[u8]) -> Result<Self, RfkillError> {
+        if bytes.len() < RFKILL_EVENT_SIZE_V1 {
+            return Err(RfkillError::BufferTooShort);
+        }
+        let idx = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let kind = match RfkillType::from_byte(bytes[4]) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let op = match RfkillOp::from_byte(bytes[5]) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let soft = match bytes[6] {
+            0 => false,
+            1 => true,
+            _ => return Err(RfkillError::InvalidFlag),
+        };
+        let hard = match bytes[7] {
+            0 => false,
+            1 => true,
+            _ => return Err(RfkillError::InvalidFlag),
+        };
+        Ok(Self {
+            idx,
+            kind,
+            op,
+            soft,
+            hard,
+        })
+    }
+}
+
+/// Applies a validated userspace `/dev/rfkill` write event to this controller.
+///
+/// Only `Change` and `ChangeAll` are accepted, and only `soft` is updated:
+/// userspace can never clear or modify a hardware kill switch (`hard`).
+impl RfkillController {
+    /// Produces an [`RfkillEvent`] snapshot for `kind` with operation `op`.
+    pub const fn event_for(&self, kind: RadioKind, op: RfkillOp) -> RfkillEvent {
+        let idx = match kind {
+            RadioKind::Wifi => RFKILL_IDX_WIFI,
+            RadioKind::Bluetooth => RFKILL_IDX_BLUETOOTH,
+        };
+        let state = self.state(kind);
+        RfkillEvent {
+            idx,
+            kind: RfkillType::from_radio_kind(kind),
+            op,
+            soft: state.soft_blocked,
+            hard: state.hard_blocked,
+        }
+    }
+
+    /// Returns initial `Add` snapshot events for both Wi-Fi and Bluetooth.
+    pub const fn snapshot_events(&self) -> [RfkillEvent; 2] {
+        [
+            self.event_for(RadioKind::Wifi, RfkillOp::Add),
+            self.event_for(RadioKind::Bluetooth, RfkillOp::Add),
+        ]
+    }
+
+    /// Applies a userspace write event, returning `(wifi_blocked, bt_blocked)`
+    /// effective flags for teardown enforcement when successful.
+    pub fn apply_write_event(&mut self, event: &RfkillEvent) -> Result<(bool, bool), RfkillError> {
+        match event.op {
+            RfkillOp::Change => {
+                let kind = match event.idx {
+                    RFKILL_IDX_WIFI => RadioKind::Wifi,
+                    RFKILL_IDX_BLUETOOTH => RadioKind::Bluetooth,
+                    _ => return Err(RfkillError::UnknownIndex),
+                };
+                self.set_soft_block(kind, event.soft);
+            }
+            RfkillOp::ChangeAll => match event.kind {
+                RfkillType::All => self.set_all_soft_block(event.soft),
+                RfkillType::Wlan => {
+                    self.set_soft_block(RadioKind::Wifi, event.soft);
+                }
+                RfkillType::Bluetooth => {
+                    self.set_soft_block(RadioKind::Bluetooth, event.soft);
+                }
+            },
+            RfkillOp::Add | RfkillOp::Del => return Err(RfkillError::UnsupportedWriteOp),
+        }
+        Ok((
+            !self.is_tx_allowed(RadioKind::Wifi),
+            !self.is_tx_allowed(RadioKind::Bluetooth),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +430,87 @@ mod tests {
             EffectiveRadioState::Unblocked
         );
         assert!(ctrl.is_tx_allowed(RadioKind::Wifi));
+    }
+
+    #[test]
+    fn rfkill_wire_codec_and_hard_block_immutability() {
+        let mut ctrl = RfkillController::new();
+        let snap = ctrl.snapshot_events();
+        assert_eq!(snap[0].idx, RFKILL_IDX_WIFI);
+        assert_eq!(snap[0].kind, RfkillType::Wlan);
+        assert_eq!(snap[0].op, RfkillOp::Add);
+        assert!(snap[0].soft && !snap[0].hard);
+        assert_eq!(snap[1].idx, RFKILL_IDX_BLUETOOTH);
+        assert_eq!(snap[1].kind, RfkillType::Bluetooth);
+
+        let raw = snap[0].encode();
+        assert_eq!(raw.len(), RFKILL_EVENT_SIZE_V1);
+        assert_eq!(RfkillEvent::decode(&raw), Ok(snap[0]));
+        assert_eq!(
+            RfkillEvent::decode(&raw[..7]),
+            Err(RfkillError::BufferTooShort)
+        );
+        let mut bad = raw;
+        bad[4] = 9;
+        assert_eq!(RfkillEvent::decode(&bad), Err(RfkillError::InvalidType));
+        let mut bad_op = raw;
+        bad_op[5] = 9;
+        assert_eq!(
+            RfkillEvent::decode(&bad_op),
+            Err(RfkillError::InvalidOperation)
+        );
+        let mut bad_flag = raw;
+        bad_flag[6] = 2;
+        assert_eq!(
+            RfkillEvent::decode(&bad_flag),
+            Err(RfkillError::InvalidFlag)
+        );
+
+        // Userspace Add/Del rejected.
+        assert_eq!(
+            ctrl.apply_write_event(&snap[0]),
+            Err(RfkillError::UnsupportedWriteOp)
+        );
+
+        // Hard-blocked Wi-Fi cannot be cleared by userspace Change or ChangeAll.
+        ctrl.set_hard_block(RadioKind::Wifi, true);
+        let unblock_wifi = RfkillEvent {
+            idx: RFKILL_IDX_WIFI,
+            kind: RfkillType::Wlan,
+            op: RfkillOp::Change,
+            soft: false,
+            hard: false,
+        };
+        assert_eq!(ctrl.apply_write_event(&unblock_wifi), Ok((true, true)));
+        assert_eq!(
+            ctrl.effective(RadioKind::Wifi),
+            EffectiveRadioState::HardBlocked
+        );
+        assert!(ctrl.state(RadioKind::Wifi).hard_blocked);
+
+        let unblock_all = RfkillEvent {
+            idx: 0,
+            kind: RfkillType::All,
+            op: RfkillOp::ChangeAll,
+            soft: false,
+            hard: false,
+        };
+        assert_eq!(ctrl.apply_write_event(&unblock_all), Ok((true, false)));
+        assert!(ctrl.state(RadioKind::Wifi).hard_blocked);
+        assert!(!ctrl.state(RadioKind::Wifi).soft_blocked);
+        assert!(ctrl.is_tx_allowed(RadioKind::Bluetooth));
+
+        // Unknown index rejected.
+        let unknown = RfkillEvent {
+            idx: 99,
+            kind: RfkillType::Wlan,
+            op: RfkillOp::Change,
+            soft: true,
+            hard: false,
+        };
+        assert_eq!(
+            ctrl.apply_write_event(&unknown),
+            Err(RfkillError::UnknownIndex)
+        );
     }
 }

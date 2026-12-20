@@ -11,6 +11,7 @@
 
 pub mod btmtk;
 pub mod mt7925;
+pub mod rfkill_dev;
 
 pub use libkernel_wireless::*;
 
@@ -43,12 +44,26 @@ pub fn rfkill_transitions() -> u64 {
     RFKILL.lock_save_irq().transitions()
 }
 
+/// Returns the initial `Add` snapshot events for Wi-Fi and Bluetooth.
+pub fn rfkill_snapshot_events() -> [RfkillEvent; 2] {
+    RFKILL.lock_save_irq().snapshot_events()
+}
+
 /// Updates the software kill switch for `kind`.
 ///
 /// If the resulting effective state blocks transmission, the matching radio
 /// controller is immediately torn down to its fail-closed idle/down state.
 pub fn set_soft_block(kind: RadioKind, blocked: bool) -> EffectiveRadioState {
-    let eff = RFKILL.lock_save_irq().set_soft_block(kind, blocked);
+    let (eff, ev) = {
+        let mut ctrl = RFKILL.lock_save_irq();
+        let before = ctrl.transitions();
+        let eff = ctrl.set_soft_block(kind, blocked);
+        let ev = (ctrl.transitions() != before).then(|| ctrl.event_for(kind, RfkillOp::Change));
+        (eff, ev)
+    };
+    if let Some(ev) = ev {
+        rfkill_dev::record_rfkill_event(ev);
+    }
     if eff != EffectiveRadioState::Unblocked {
         enforce_block_for(kind);
     }
@@ -60,7 +75,16 @@ pub fn set_soft_block(kind: RadioKind, blocked: bool) -> EffectiveRadioState {
 /// Hardware blocks dominate software toggles; asserting a hardware block
 /// immediately tears down the matching radio controller.
 pub fn set_hard_block(kind: RadioKind, blocked: bool) -> EffectiveRadioState {
-    let eff = RFKILL.lock_save_irq().set_hard_block(kind, blocked);
+    let (eff, ev) = {
+        let mut ctrl = RFKILL.lock_save_irq();
+        let before = ctrl.transitions();
+        let eff = ctrl.set_hard_block(kind, blocked);
+        let ev = (ctrl.transitions() != before).then(|| ctrl.event_for(kind, RfkillOp::Change));
+        (eff, ev)
+    };
+    if let Some(ev) = ev {
+        rfkill_dev::record_rfkill_event(ev);
+    }
     if eff != EffectiveRadioState::Unblocked {
         enforce_block_for(kind);
     }
@@ -71,7 +95,16 @@ pub fn set_hard_block(kind: RadioKind, blocked: bool) -> EffectiveRadioState {
 ///
 /// Hard-blocked state still dominates the returned effective state.
 pub fn toggle_soft_block(kind: RadioKind) -> EffectiveRadioState {
-    let eff = RFKILL.lock_save_irq().toggle_soft_block(kind);
+    let (eff, ev) = {
+        let mut ctrl = RFKILL.lock_save_irq();
+        let before = ctrl.transitions();
+        let eff = ctrl.toggle_soft_block(kind);
+        let ev = (ctrl.transitions() != before).then(|| ctrl.event_for(kind, RfkillOp::Change));
+        (eff, ev)
+    };
+    if let Some(ev) = ev {
+        rfkill_dev::record_rfkill_event(ev);
+    }
     if eff != EffectiveRadioState::Unblocked {
         enforce_block_for(kind);
     }
@@ -80,20 +113,62 @@ pub fn toggle_soft_block(kind: RadioKind) -> EffectiveRadioState {
 
 /// Applies the same software kill-switch state to both Wi-Fi and Bluetooth.
 pub fn set_all_soft_block(blocked: bool) {
-    let (wifi_eff, bt_eff) = {
+    let (wifi_eff, bt_eff, wifi_ev, bt_ev) = {
         let mut ctrl = RFKILL.lock_save_irq();
+        let w_before = ctrl.state(RadioKind::Wifi);
+        let b_before = ctrl.state(RadioKind::Bluetooth);
         ctrl.set_all_soft_block(blocked);
+        let wifi_ev = (ctrl.state(RadioKind::Wifi) != w_before)
+            .then(|| ctrl.event_for(RadioKind::Wifi, RfkillOp::Change));
+        let bt_ev = (ctrl.state(RadioKind::Bluetooth) != b_before)
+            .then(|| ctrl.event_for(RadioKind::Bluetooth, RfkillOp::Change));
         (
             ctrl.effective(RadioKind::Wifi),
             ctrl.effective(RadioKind::Bluetooth),
+            wifi_ev,
+            bt_ev,
         )
     };
+    if let Some(ev) = wifi_ev {
+        rfkill_dev::record_rfkill_event(ev);
+    }
+    if let Some(ev) = bt_ev {
+        rfkill_dev::record_rfkill_event(ev);
+    }
     if wifi_eff != EffectiveRadioState::Unblocked {
         mt7925::enforce_wifi_rfkill_block();
     }
     if bt_eff != EffectiveRadioState::Unblocked {
         btmtk::enforce_bt_rfkill_block();
     }
+}
+
+/// Applies a validated `/dev/rfkill` userspace write event (soft-block only).
+pub fn apply_rfkill_write_event(event: &RfkillEvent) -> Result<(), RfkillError> {
+    let (wifi_blocked, bt_blocked, wifi_ev, bt_ev) = {
+        let mut ctrl = RFKILL.lock_save_irq();
+        let w_before = ctrl.state(RadioKind::Wifi);
+        let b_before = ctrl.state(RadioKind::Bluetooth);
+        let (wb, bb) = ctrl.apply_write_event(event)?;
+        let wifi_ev = (ctrl.state(RadioKind::Wifi) != w_before)
+            .then(|| ctrl.event_for(RadioKind::Wifi, RfkillOp::Change));
+        let bt_ev = (ctrl.state(RadioKind::Bluetooth) != b_before)
+            .then(|| ctrl.event_for(RadioKind::Bluetooth, RfkillOp::Change));
+        (wb, bb, wifi_ev, bt_ev)
+    };
+    if let Some(ev) = wifi_ev {
+        rfkill_dev::record_rfkill_event(ev);
+    }
+    if let Some(ev) = bt_ev {
+        rfkill_dev::record_rfkill_event(ev);
+    }
+    if wifi_blocked {
+        mt7925::enforce_wifi_rfkill_block();
+    }
+    if bt_blocked {
+        btmtk::enforce_bt_rfkill_block();
+    }
+    Ok(())
 }
 
 fn enforce_block_for(kind: RadioKind) {

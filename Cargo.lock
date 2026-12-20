@@ -1320,6 +1320,7 @@ dependencies = [
  "libkernel-nvme-core",
  "libkernel-partition",
  "libkernel-perf",
+ "libkernel-platform",
  "libkernel-prctl",
  "libkernel-proc-fmt",
  "libkernel-ptrace",

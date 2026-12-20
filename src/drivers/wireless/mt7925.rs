@@ -19,9 +19,9 @@ mod live {
         pci::{PciBar, PciBdf},
     };
     use libkernel_wireless::{
-        EffectiveRadioState, FirmwareHeader, MT7925_PCI_DEVICE, MT7925_PCI_VENDOR, McuHeader,
-        MloConfig, RadioKind, StationState, StationStateMachine, WfdmaDesc, WfdmaRing,
-        WirelessError,
+        Cfg80211Cmd, Cfg80211Event, ConnectRequest, EffectiveRadioState, FirmwareHeader,
+        MT7925_PCI_DEVICE, MT7925_PCI_VENDOR, McuHeader, MloConfig, Nl80211Session, RadioKind,
+        ScanRequest, ScanResult, Ssid, StationState, WfdmaDesc, WfdmaRing, WirelessError,
     };
     use log::{debug, info, warn};
 
@@ -52,6 +52,9 @@ mod live {
         pub tx_pending: usize,
         pub rx_pending: usize,
         pub fw_validated: bool,
+        pub scan_result_count: usize,
+        pub connected_ssid: Option<Ssid>,
+        pub connected_bssid: Option<[u8; 6]>,
     }
 
     /// Discovered MediaTek MT7925 PCIe Wi-Fi 7 controller.
@@ -62,7 +65,7 @@ mod live {
         pub bar_base: u64,
         pub bar_size: u64,
         _regs: Option<MmioRegion>,
-        station: StationStateMachine,
+        nl80211: Nl80211Session,
         tx_ring: WfdmaRing<MT7925_RING_LEN>,
         rx_ring: WfdmaRing<MT7925_RING_LEN>,
         fw_validated: bool,
@@ -167,7 +170,7 @@ mod live {
                 bar_base,
                 bar_size,
                 _regs: regs,
-                station: StationStateMachine::new(),
+                nl80211: Nl80211Session::new(),
                 tx_ring: WfdmaRing::new(),
                 rx_ring: WfdmaRing::new(),
                 fw_validated: false,
@@ -188,7 +191,7 @@ mod live {
                 return Err(KernelError::NotPermitted);
             }
             let hdr = self.validate_firmware(image)?;
-            self.station
+            self.nl80211
                 .start_fw_load(allowed)
                 .map_err(map_wireless_error)?;
             self.fw_validated = true;
@@ -201,7 +204,64 @@ mod live {
                 self.enforce_rfkill_block();
                 return Err(KernelError::NotPermitted);
             }
-            self.station.finish_fw_load().map_err(map_wireless_error)
+            self.nl80211
+                .finish_fw_load(true)
+                .map_err(map_wireless_error)
+        }
+
+        /// Triggers an `nl80211` scan across the requested bands (`rfkill`-gated).
+        pub fn trigger_scan(&mut self, req: ScanRequest) -> Result<Cfg80211Event> {
+            let allowed = wireless::is_tx_allowed(RadioKind::Wifi);
+            let res = self.nl80211.trigger_scan(req, allowed);
+            if !allowed {
+                self.tx_ring.reset();
+                self.rx_ring.reset();
+            }
+            res.map_err(map_wireless_error)
+        }
+
+        /// Records one bounded BSS scan result reported during an active scan.
+        pub fn record_scan_result(&mut self, result: ScanResult) -> Result<usize> {
+            self.nl80211
+                .record_scan_result(result)
+                .map_err(map_wireless_error)
+        }
+
+        /// Completes an active `nl80211` scan and returns to `Ready`.
+        pub fn finish_scan(&mut self) -> Result<Cfg80211Event> {
+            self.nl80211.finish_scan().map_err(map_wireless_error)
+        }
+
+        /// Aborts an active `nl80211` scan and returns to `Ready`.
+        pub fn abort_scan(&mut self) -> Result<Cfg80211Event> {
+            self.nl80211.abort_scan().map_err(map_wireless_error)
+        }
+
+        /// Runs an `nl80211` connect transition (`auth -> assoc -> 4-way -> connected`).
+        pub fn connect(&mut self, req: ConnectRequest) -> Result<Cfg80211Event> {
+            let allowed = wireless::is_tx_allowed(RadioKind::Wifi);
+            let res = self.nl80211.connect(req, allowed);
+            if !allowed {
+                self.tx_ring.reset();
+                self.rx_ring.reset();
+            }
+            res.map_err(map_wireless_error)
+        }
+
+        /// Disconnects from the active BSS and returns to `Ready`.
+        pub fn disconnect(&mut self) -> Result<Cfg80211Event> {
+            self.nl80211.disconnect().map_err(map_wireless_error)
+        }
+
+        /// Dispatches a high-level `cfg80211` control-plane command (`rfkill`-gated).
+        pub fn handle_cfg80211_cmd(&mut self, cmd: Cfg80211Cmd) -> Result<Cfg80211Event> {
+            let allowed = wireless::is_tx_allowed(RadioKind::Wifi);
+            let res = self.nl80211.handle_cmd(cmd, allowed);
+            if !allowed {
+                self.tx_ring.reset();
+                self.rx_ring.reset();
+            }
+            res.map_err(map_wireless_error)
         }
 
         /// Encodes an MCU command frame into `out` and reserves one TX WFDMA
@@ -218,7 +278,7 @@ mod live {
                 return Err(KernelError::NotPermitted);
             }
             if matches!(
-                self.station.state(),
+                self.nl80211.station_state(),
                 StationState::Down | StationState::Fault
             ) {
                 return Err(KernelError::InvalidValue);
@@ -237,18 +297,10 @@ mod live {
             self.tx_ring.complete_next().map_err(map_wireless_error)
         }
 
-        /// Completes an IEEE 802.11be connection with validated MLO link set.
-        pub fn complete_connection(&mut self, mlo: MloConfig) -> Result<()> {
-            let allowed = wireless::is_tx_allowed(RadioKind::Wifi);
-            self.station
-                .complete_connection(mlo, allowed)
-                .map_err(map_wireless_error)
-        }
-
         /// Enforces an immediate `rfkill` block, forcing station state to `Down`
         /// and resetting both TX and RX WFDMA rings.
         pub fn enforce_rfkill_block(&mut self) {
-            self.station.enforce_rfkill_block();
+            let _ = self.nl80211.enforce_rfkill_block();
             self.tx_ring.reset();
             self.rx_ring.reset();
         }
@@ -261,11 +313,14 @@ mod live {
                 subsystem_device_id: self.subsystem_device_id,
                 bar_base: self.bar_base,
                 bar_size: self.bar_size,
-                station_state: self.station.state(),
+                station_state: self.nl80211.station_state(),
                 rfkill_state: wireless::rfkill_effective(RadioKind::Wifi),
                 tx_pending: self.tx_ring.len(),
                 rx_pending: self.rx_ring.len(),
                 fw_validated: self.fw_validated,
+                scan_result_count: self.nl80211.scan_result_count(),
+                connected_ssid: self.nl80211.connected_ssid(),
+                connected_bssid: self.nl80211.connected_bssid(),
             }
         }
     }

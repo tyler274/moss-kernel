@@ -22,7 +22,7 @@ pub use libkernel::pci::amd::{
 
 #[cfg(target_arch = "x86_64")]
 mod live {
-    use alloc::vec::Vec;
+    use alloc::{format, string::String, vec::Vec};
 
     use libkernel::pci::{PciBar, PciBdf};
     use log::{debug, info, warn};
@@ -45,11 +45,48 @@ mod live {
         pub is_secondary_render: bool,
     }
 
+    /// Telemetry snapshot tracking dual-GPU arbitration decisions and transitions.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct DualGpuTelemetry {
+        pub total_probes: u64,
+        pub invalid_gop_count: u64,
+        pub invalid_amd_bar_count: u64,
+        pub primary_switches: u64,
+        pub secondary_switches: u64,
+        pub gop_owner_changes: u64,
+        pub policy: ArbitrationPolicy,
+        pub primary_kms: Option<PciBdf>,
+        pub secondary_render: Option<PciBdf>,
+        pub gop_owner: Option<PciBdf>,
+        pub igpu_present: bool,
+        pub companion_hda_present: bool,
+    }
+
+    impl DualGpuTelemetry {
+        const fn empty() -> Self {
+            Self {
+                total_probes: 0,
+                invalid_gop_count: 0,
+                invalid_amd_bar_count: 0,
+                primary_switches: 0,
+                secondary_switches: 0,
+                gop_owner_changes: 0,
+                policy: ArbitrationPolicy::NoGpu,
+                primary_kms: None,
+                secondary_render: None,
+                gop_owner: None,
+                igpu_present: false,
+                companion_hda_present: false,
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct AmdGopState {
         assignment: DrmNodeAssignment,
         igpu: Option<AmdIgpuSnapshot>,
         validated_gop: Option<ValidatedGopFramebuffer>,
+        telemetry: DualGpuTelemetry,
     }
 
     static AMD_GOP_STATE: SpinLock<Option<AmdGopState>> = SpinLock::new(None);
@@ -90,10 +127,14 @@ mod live {
     /// the computed [`DrmNodeAssignment`] (or `Policy::NoGpu` when no display
     /// controller is present).
     pub fn probe_pci_amd_gop(active_gop: Option<GopFramebuffer>) -> DrmNodeAssignment {
+        let mut invalid_gop_delta = 0u64;
+        let mut invalid_amd_bar_delta = 0u64;
+
         let validated_gop = match active_gop {
             Some(raw) => match validate_gop_framebuffer(raw) {
                 Ok(v) => Some(v),
                 Err(e) => {
+                    invalid_gop_delta = 1;
                     warn!("amd_gop: ignoring invalid UEFI GOP framebuffer: {e:?}");
                     None
                 }
@@ -122,6 +163,7 @@ mod live {
                         }
                     }
                     Err(e) => {
+                        invalid_amd_bar_delta = invalid_amd_bar_delta.saturating_add(1);
                         warn!(
                             "amd_gop: invalid Granite Ridge BAR layout on {:04x}:{:02x}:{:02x}.{}: {e:?}",
                             dev.bdf.segment, dev.bdf.bus, dev.bdf.device, dev.bdf.function
@@ -202,10 +244,41 @@ mod live {
             );
         }
 
-        *AMD_GOP_STATE.lock_save_irq() = Some(AmdGopState {
+        let mut guard = AMD_GOP_STATE.lock_save_irq();
+        let mut telemetry = guard
+            .as_ref()
+            .map_or_else(DualGpuTelemetry::empty, |s| s.telemetry);
+        let prev_present = guard.is_some();
+        telemetry.total_probes = telemetry.total_probes.saturating_add(1);
+        telemetry.invalid_gop_count = telemetry
+            .invalid_gop_count
+            .saturating_add(invalid_gop_delta);
+        telemetry.invalid_amd_bar_count = telemetry
+            .invalid_amd_bar_count
+            .saturating_add(invalid_amd_bar_delta);
+        if prev_present {
+            if telemetry.primary_kms != assignment.primary_kms {
+                telemetry.primary_switches = telemetry.primary_switches.saturating_add(1);
+            }
+            if telemetry.secondary_render != assignment.secondary_render {
+                telemetry.secondary_switches = telemetry.secondary_switches.saturating_add(1);
+            }
+            if telemetry.gop_owner != assignment.gop_owner {
+                telemetry.gop_owner_changes = telemetry.gop_owner_changes.saturating_add(1);
+            }
+        }
+        telemetry.policy = assignment.policy;
+        telemetry.primary_kms = assignment.primary_kms;
+        telemetry.secondary_render = assignment.secondary_render;
+        telemetry.gop_owner = assignment.gop_owner;
+        telemetry.igpu_present = igpu.is_some();
+        telemetry.companion_hda_present = igpu.is_some_and(|s| s.companion_hda_bdf.is_some());
+
+        *guard = Some(AmdGopState {
             assignment,
             igpu,
             validated_gop,
+            telemetry,
         });
 
         assignment
@@ -225,11 +298,39 @@ mod live {
     pub fn validated_gop() -> Option<ValidatedGopFramebuffer> {
         AMD_GOP_STATE.lock_save_irq().and_then(|s| s.validated_gop)
     }
+
+    /// Returns the current dual-GPU arbitration telemetry snapshot.
+    pub fn telemetry() -> DualGpuTelemetry {
+        AMD_GOP_STATE
+            .lock_save_irq()
+            .map_or_else(DualGpuTelemetry::empty, |s| s.telemetry)
+    }
+
+    /// Formats dual-GPU arbitration telemetry as a deterministic key=value line.
+    pub fn format_telemetry() -> String {
+        let t = telemetry();
+        format!(
+            "probes={} policy={:?} primary={:?} secondary={:?} gop_owner={:?} igpu={} hda={} primary_switches={} secondary_switches={} gop_changes={} invalid_gop={} invalid_bar={}\n",
+            t.total_probes,
+            t.policy,
+            t.primary_kms,
+            t.secondary_render,
+            t.gop_owner,
+            t.igpu_present,
+            t.companion_hda_present,
+            t.primary_switches,
+            t.secondary_switches,
+            t.gop_owner_changes,
+            t.invalid_gop_count,
+            t.invalid_amd_bar_count,
+        )
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 pub use live::{
-    AmdIgpuSnapshot, current_assignment, igpu_snapshot, probe_pci_amd_gop, validated_gop,
+    AmdIgpuSnapshot, DualGpuTelemetry, current_assignment, format_telemetry, igpu_snapshot,
+    probe_pci_amd_gop, telemetry, validated_gop,
 };
 
 #[cfg(not(target_arch = "x86_64"))]

@@ -37,6 +37,7 @@ pub mod mmio;
 pub mod nvme;
 #[cfg(target_arch = "x86_64")]
 pub mod pci;
+pub mod platform;
 pub mod probe;
 pub mod rng;
 pub mod rtc;

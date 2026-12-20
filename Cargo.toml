@@ -184,6 +184,7 @@ libkernel-partition = { workspace = true }
 libkernel-proc-fmt = { workspace = true }
 libkernel-ptrace = { workspace = true }
 libkernel-perf = { path = "crates/libkernel-perf" }
+libkernel-platform = { path = "crates/libkernel-platform" }
 libkernel-ntsync = { path = "crates/libkernel-ntsync" }
 libkernel-nvme-core = { workspace = true }
 libkernel-rdma = { path = "crates/libkernel-rdma" }

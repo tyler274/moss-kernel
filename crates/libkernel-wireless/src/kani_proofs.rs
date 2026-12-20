@@ -11,7 +11,10 @@ use crate::mt7925::{
     FW_HEADER_BYTES, FirmwareHeader, MCU_HEADER_BYTES, McuHeader, McuPacketType, MloConfig,
     SetQuery, StationState, StationStateMachine, WfdmaDesc, WfdmaRing, validate_firmware_region,
 };
-use crate::rfkill::{EffectiveRadioState, RadioKind, RfkillController};
+use crate::nl80211::{ConnectRequest, Nl80211Session, ScanRequest, Ssid};
+use crate::rfkill::{
+    EffectiveRadioState, RFKILL_EVENT_SIZE_V1, RadioKind, RfkillController, RfkillEvent,
+};
 
 #[kani::proof]
 fn verify_mcu_header_roundtrip() {
@@ -226,5 +229,80 @@ fn verify_rfkill_lattice_dominance() {
     } else {
         assert!(ctrl.effective(RadioKind::Bluetooth) == EffectiveRadioState::Unblocked);
         assert!(ctrl.is_tx_allowed(RadioKind::Bluetooth));
+    }
+}
+
+#[kani::proof]
+fn verify_rfkill_event_codec_and_hard_block_immutable() {
+    let raw: [u8; RFKILL_EVENT_SIZE_V1] = kani::any();
+    let hard_wifi: bool = kani::any();
+    let hard_bt: bool = kani::any();
+
+    if let Ok(ev) = RfkillEvent::decode(&raw) {
+        assert!(ev.encode() == raw);
+
+        let mut ctrl = RfkillController::new();
+        ctrl.set_hard_block(RadioKind::Wifi, hard_wifi);
+        ctrl.set_hard_block(RadioKind::Bluetooth, hard_bt);
+
+        if let Ok((wifi_blocked, bt_blocked)) = ctrl.apply_write_event(&ev) {
+            assert!(ctrl.state(RadioKind::Wifi).hard_blocked == hard_wifi);
+            assert!(ctrl.state(RadioKind::Bluetooth).hard_blocked == hard_bt);
+            assert!(wifi_blocked == !ctrl.is_tx_allowed(RadioKind::Wifi));
+            assert!(bt_blocked == !ctrl.is_tx_allowed(RadioKind::Bluetooth));
+            if hard_wifi {
+                assert!(wifi_blocked);
+            }
+            if hard_bt {
+                assert!(bt_blocked);
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn verify_nl80211_rfkill_and_connect_bounds() {
+    let ssid_raw: [u8; 4] = kani::any();
+    let ssid_len = usize::from(kani::any::<u8>() % 5);
+    let bssid: [u8; 6] = kani::any();
+    let band_mask: u8 = kani::any();
+    let mlo_mask: u8 = kani::any();
+    let mlo_primary: u8 = kani::any();
+    let radio_allowed: bool = kani::any();
+
+    let ssid = Ssid::from_bytes(&ssid_raw[..ssid_len]).unwrap();
+    let mut session = Nl80211Session::new();
+
+    if !radio_allowed {
+        assert!(session.start_fw_load(false).is_err());
+        assert!(session.station_state() == StationState::Down);
+        return;
+    }
+
+    session.start_fw_load(true).unwrap();
+    session.finish_fw_load(true).unwrap();
+
+    let scan = ScanRequest {
+        ssid,
+        band_mask,
+        passive: kani::any(),
+    };
+    if session.trigger_scan(scan, true).is_ok() {
+        assert!(band_mask != 0 && (band_mask & !0b111) == 0);
+        assert!(session.station_state() == StationState::Scanning);
+        session.finish_scan().unwrap();
+    }
+
+    if let Ok(mlo) = MloConfig::new(mlo_mask, mlo_primary) {
+        let req = ConnectRequest { ssid, bssid, mlo };
+        if session.connect(req, true).is_ok() {
+            assert!(session.is_connected());
+            assert!(ssid.len() >= 1 && ssid.len() <= 32);
+            assert!((bssid[0] & 0x01) == 0);
+            session.enforce_rfkill_block();
+            assert!(!session.is_connected());
+            assert!(session.connected_ssid().is_none());
+            assert!(session.scan_result_count() == 0);
+        }
     }
 }

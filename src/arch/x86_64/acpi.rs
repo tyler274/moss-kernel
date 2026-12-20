@@ -18,9 +18,9 @@ use moss_fw_tables::{
     TableCursor,
     acpi::{
         ChecksumAcc, FADT_RESET_MIN_LEN, MADT_HEADER_LEN, MCFG_ENTRY_LEN, MCFG_HEADER_LEN,
-        RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_MIN_LEN, Rsdp, SDT_HEADER_LEN, parse_fadt_fields,
-        parse_madt_header_fields, parse_madt_record, parse_mcfg_entry, parse_rsdp_v1,
-        parse_rsdp_v2_fields, parse_sdt_header,
+        RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_MIN_LEN, Rsdp, SDT_HEADER_LEN, TPM2_LOG_MIN_LEN,
+        TPM2_MIN_LEN, parse_fadt_fields, parse_madt_header_fields, parse_madt_record,
+        parse_mcfg_entry, parse_rsdp_v1, parse_rsdp_v2_fields, parse_sdt_header, parse_tpm2,
     },
     mp::{
         MP_FP_SIGNATURE, MpEntry, PCMP_HEADER_LEN, PCMP_SIGNATURE, parse_mp_config_header,
@@ -44,13 +44,25 @@ pub struct FadtInfo {
 
 /// Physical location of an optional ACPI IOMMU table (`IVRS` for AMD-Vi or
 /// `DMAR` for Intel VT-d).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AcpiTableSpan {
     pub phys_addr: u64,
     pub length: u32,
 }
 
-/// Discovered ACPI platform tables (`MCFG`, `FADT`, `IVRS`, `DMAR`).
+/// Parsed TCG ACPI `TPM2` descriptor discovered during early boot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tpm2Info {
+    pub present: bool,
+    pub platform_class: u16,
+    pub control_area_addr: u64,
+    pub start_method: u32,
+    pub log_area_min_length: Option<u32>,
+    pub log_area_start_addr: Option<u64>,
+    pub table_span: AcpiTableSpan,
+}
+
+/// Discovered ACPI platform tables (`MCFG`, `FADT`, `IVRS`, `DMAR`, `TPM2`).
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiTables {
     pub ecam_count: usize,
@@ -58,6 +70,7 @@ pub struct AcpiTables {
     pub fadt: FadtInfo,
     pub ivrs: Option<AcpiTableSpan>,
     pub dmar: Option<AcpiTableSpan>,
+    pub tpm2: Tpm2Info,
 }
 
 impl AcpiTables {
@@ -80,6 +93,18 @@ impl AcpiTables {
             },
             ivrs: None,
             dmar: None,
+            tpm2: Tpm2Info {
+                present: false,
+                platform_class: 0,
+                control_area_addr: 0,
+                start_method: 0,
+                log_area_min_length: None,
+                log_area_start_addr: None,
+                table_span: AcpiTableSpan {
+                    phys_addr: 0,
+                    length: 0,
+                },
+            },
         }
     }
 
@@ -458,6 +483,26 @@ fn discover_platform_tables(mem: &EarlyPhysMem, rsdp_hint: usize) -> (AcpiTables
             phys_addr: dmar_pa as u64,
             length: dmar_len as u32,
         });
+    }
+    if let Some((tpm2_pa, tpm2_len)) = find_acpi_table(mem, rsdp_hint, b"TPM2", TPM2_MIN_LEN) {
+        let read_len = tpm2_len.min(TPM2_LOG_MIN_LEN);
+        let mut tpm2_buf = [0u8; TPM2_LOG_MIN_LEN];
+        if mem.read_phys_bytes(tpm2_pa, &mut tpm2_buf[..read_len])
+            && let Ok(parsed) = parse_tpm2(&tpm2_buf[..read_len])
+        {
+            out.tpm2 = Tpm2Info {
+                present: true,
+                platform_class: parsed.platform_class,
+                control_area_addr: parsed.control_area_addr,
+                start_method: parsed.start_method,
+                log_area_min_length: parsed.log_area_min_length,
+                log_area_start_addr: parsed.log_area_start_addr,
+                table_span: AcpiTableSpan {
+                    phys_addr: tpm2_pa as u64,
+                    length: tpm2_len as u32,
+                },
+            };
+        }
     }
 
     (out, ivrs_copied_len)
