@@ -35,6 +35,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-irq-core"
     "crates/libkernel-itimer"
     "crates/libkernel-linuxkpi"
+    "crates/libkernel-macho"
     "crates/libkernel-media"
     "crates/libkernel-mount"
     "crates/libkernel-net-fw"

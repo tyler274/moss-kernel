@@ -67,13 +67,20 @@ pub const SNDRV_PCM_FORMAT_S32_LE: u32 = 10;
 pub const V4L2_CAPABILITY_SIZE: usize = 104;
 /// Exact byte size of `struct v4l2_format` on 64-bit Linux.
 pub const V4L2_FORMAT_SIZE: usize = 208;
+/// Exact byte size of `struct v4l2_fmtdesc` on 64-bit Linux.
+pub const V4L2_FMTDESC_SIZE: usize = 64;
 /// Exact byte size of `struct v4l2_requestbuffers` on 64-bit Linux.
 pub const V4L2_REQUESTBUFFERS_SIZE: usize = 20;
 /// Exact byte size of `struct v4l2_buffer` on 64-bit Linux.
 pub const V4L2_BUFFER_SIZE: usize = 88;
 
+/// `V4L2_FMT_FLAG_COMPRESSED`.
+pub const V4L2_FMT_FLAG_COMPRESSED: u32 = 0x0000_0001;
+
 /// `VIDIOC_QUERYCAP` (`_IOR('V', 0, struct v4l2_capability)`).
 pub const VIDIOC_QUERYCAP: u32 = 0x8068_5600;
+/// `VIDIOC_ENUM_FMT` (`_IOWR('V', 2, struct v4l2_fmtdesc)`).
+pub const VIDIOC_ENUM_FMT: u32 = 0xc040_5602;
 /// `VIDIOC_G_FMT` (`_IOWR('V', 4, struct v4l2_format)`).
 pub const VIDIOC_G_FMT: u32 = 0xc0d0_5604;
 /// `VIDIOC_S_FMT` (`_IOWR('V', 5, struct v4l2_format)`).
@@ -88,6 +95,8 @@ pub const VIDIOC_DQBUF: u32 = 0xc058_5611;
 pub const VIDIOC_STREAMON: u32 = 0x4004_5612;
 /// `VIDIOC_STREAMOFF` (`_IOW('V', 19, int)`).
 pub const VIDIOC_STREAMOFF: u32 = 0x4004_5613;
+/// `VIDIOC_TRY_FMT` (`_IOWR('V', 64, struct v4l2_format)`).
+pub const VIDIOC_TRY_FMT: u32 = 0xc0d0_5640;
 
 /// `V4L2_MEMORY_MMAP`.
 pub const V4L2_MEMORY_MMAP: u32 = 1;
@@ -1311,6 +1320,70 @@ impl<const SLOTS: usize> V4l2BufferRing<SLOTS> {
     }
 }
 
+/// Wire codec for Linux `struct v4l2_fmtdesc` (64 bytes on 64-bit Linux).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V4l2FmtDesc {
+    /// Enumeration index (`0, 1, ...`).
+    pub index: u32,
+    /// Buffer type (`V4L2_BUF_TYPE_VIDEO_{CAPTURE,OUTPUT}`).
+    pub buf_type: u32,
+    /// Format flags (`V4L2_FMT_FLAG_COMPRESSED`, ...).
+    pub flags: u32,
+    /// NUL-padded human-readable description.
+    pub description: [u8; 32],
+    /// FourCC pixel format code.
+    pub pixelformat: u32,
+}
+
+impl V4l2FmtDesc {
+    /// Build a `v4l2_fmtdesc` entry for a supported [`V4l2PixelFormat`].
+    pub fn for_pixel_format(index: u32, buf_type: u32, fmt: V4l2PixelFormat) -> Self {
+        let (name, flags) = match fmt {
+            V4l2PixelFormat::Mjpeg => (b"Motion-JPEG".as_slice(), V4L2_FMT_FLAG_COMPRESSED),
+            V4l2PixelFormat::Yuyv => (b"YUYV 4:2:2".as_slice(), 0),
+            V4l2PixelFormat::Nv12 => (b"Y/UV 4:2:0".as_slice(), 0),
+            V4l2PixelFormat::Rgb24 => (b"24-bit RGB 8-8-8".as_slice(), 0),
+            V4l2PixelFormat::Rgba32 => (b"32-bit RGBA 8-8-8-8".as_slice(), 0),
+        };
+        let mut description = [0u8; 32];
+        copy_cstr_padded(&mut description, name);
+        Self {
+            index,
+            buf_type,
+            flags,
+            description,
+            pixelformat: pixel_format_to_fourcc_le(fmt),
+        }
+    }
+
+    /// Encode into the 64-byte Linux `v4l2_fmtdesc` layout.
+    pub fn encode(&self) -> [u8; V4L2_FMTDESC_SIZE] {
+        let mut out = [0u8; V4L2_FMTDESC_SIZE];
+        out[0..4].copy_from_slice(&self.index.to_le_bytes());
+        out[4..8].copy_from_slice(&self.buf_type.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[12..44].copy_from_slice(&self.description);
+        out[44..48].copy_from_slice(&self.pixelformat.to_le_bytes());
+        out
+    }
+
+    /// Decode `(index, buf_type, flags, description, pixelformat)` from a 64-byte buffer.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MediaUapiError> {
+        if bytes.len() < V4L2_FMTDESC_SIZE {
+            return Err(MediaUapiError::Truncated);
+        }
+        let mut description = [0u8; 32];
+        description.copy_from_slice(&bytes[12..44]);
+        Ok(Self {
+            index: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            buf_type: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            flags: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            description,
+            pixelformat: u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1551,5 +1624,19 @@ mod tests {
         assert_eq!(ring.stream_off(), 1);
         assert_eq!(ring.queued_count(), 0);
         assert_eq!(ring.reqbufs(0, V4L2_MEMORY_MMAP), Ok(0));
+    }
+
+    #[test]
+    fn v4l2_fmtdesc_roundtrip_and_enum() {
+        let desc =
+            V4l2FmtDesc::for_pixel_format(0, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4l2PixelFormat::Mjpeg);
+        let wire = desc.encode();
+        assert_eq!(wire.len(), V4L2_FMTDESC_SIZE);
+        assert_eq!(V4l2FmtDesc::decode(&wire), Ok(desc));
+        assert_eq!(desc.flags, V4L2_FMT_FLAG_COMPRESSED);
+        assert_eq!(
+            desc.pixelformat,
+            pixel_format_to_fourcc_le(V4l2PixelFormat::Mjpeg)
+        );
     }
 }

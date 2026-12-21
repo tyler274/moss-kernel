@@ -62,6 +62,7 @@ members = [
     "crates/libkernel-fs-sys",
     "crates/libkernel-fs-tmpfs",
     "crates/libkernel-inotify",
+    "crates/libkernel-macho",
     "crates/libkernel-media",
     "crates/libkernel-net-fw",
     "crates/libkernel-net-unix",

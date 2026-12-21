@@ -50,9 +50,9 @@ pub use loopback::{
 };
 pub use uac::{
     ALC408X_USB_AUDIO_ID, CYRENE_USB_AUDIO_PROFILES, ClockSourceKind, EMEET_C960_MIC_ID,
-    IsoSyncType, PcmSampleFormat, SCARLETT_4I4_GEN4_ID, SampleRateRange, UacControlRequest,
-    UacDescriptor, UacDescriptorIter, UacError, UacParseContext, UacQuirks, UacVersion,
-    UsbAudioProfile, UsbId, VolumeRange, decode_feedback_10_14, decode_feedback_16_16,
+    IsoSyncType, PcmSampleFormat, SCARLETT_4I4_GEN4_ID, SampleRateRange, Uac2IsoScheduler,
+    UacControlRequest, UacDescriptor, UacDescriptorIter, UacError, UacParseContext, UacQuirks,
+    UacVersion, UsbAudioProfile, UsbId, VolumeRange, decode_feedback_10_14, decode_feedback_16_16,
     decode_uac1_cur_rate, decode_uac2_cur_rate, decode_uac2_mute, decode_uac2_volume,
     encode_feedback_10_14, encode_feedback_16_16, encode_uac1_cur_rate, encode_uac2_cur_rate,
     encode_uac2_volume, lookup_cyrene_usb_audio, nominal_feedback_q16_16, parse_next_descriptor,
@@ -72,10 +72,11 @@ pub use uapi::{
     V4L2_BUF_FLAG_QUEUED, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUF_TYPE_VIDEO_OUTPUT,
     V4L2_BUFFER_SIZE, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_READWRITE, V4L2_CAP_STREAMING,
     V4L2_CAP_VIDEO_CAPTURE, V4L2_CAP_VIDEO_OUTPUT, V4L2_CAPABILITY_SIZE, V4L2_FIELD_NONE,
-    V4L2_FORMAT_SIZE, V4L2_MEMORY_MMAP, V4L2_MEMORY_USERPTR, V4L2_REQUESTBUFFERS_SIZE, V4l2Buffer,
-    V4l2BufferRing, V4l2Capability, V4l2Format, V4l2RequestBuffers, VIDIOC_DQBUF, VIDIOC_G_FMT,
+    V4L2_FMT_FLAG_COMPRESSED, V4L2_FMTDESC_SIZE, V4L2_FORMAT_SIZE, V4L2_MEMORY_MMAP,
+    V4L2_MEMORY_USERPTR, V4L2_REQUESTBUFFERS_SIZE, V4l2Buffer, V4l2BufferRing, V4l2Capability,
+    V4l2FmtDesc, V4l2Format, V4l2RequestBuffers, VIDIOC_DQBUF, VIDIOC_ENUM_FMT, VIDIOC_G_FMT,
     VIDIOC_QBUF, VIDIOC_QUERYCAP, VIDIOC_REQBUFS, VIDIOC_S_FMT, VIDIOC_STREAMOFF, VIDIOC_STREAMON,
-    copy_cstr_padded, pixel_format_from_fourcc_le, pixel_format_to_fourcc_le,
+    VIDIOC_TRY_FMT, copy_cstr_padded, pixel_format_from_fourcc_le, pixel_format_to_fourcc_le,
     validate_v4l2_format_config, validate_v4l2_stream_type,
 };
 pub use uvc::{

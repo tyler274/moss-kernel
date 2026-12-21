@@ -550,3 +550,38 @@ fn uapi_v4l2_buffer_ring_conservation() {
         i += 1;
     }
 }
+
+#[kani::proof]
+fn uac2_iso_scheduler_bounded_and_clamped() {
+    let nominal = u32::from(kani::any::<u16>()) + (4u32 << 16);
+    let drift = u32::from(kani::any::<u16>() & 0x0fff);
+    let mut sched = crate::uac::Uac2IsoScheduler::from_nominal(nominal, drift);
+    let raw: u32 = kani::any();
+    let in_bounds = sched.apply_feedback(raw);
+    let cur = sched.current_q16_16();
+    assert!(cur >= sched.min_q16_16());
+    assert!(cur <= sched.max_q16_16());
+    assert_eq!(
+        in_bounds,
+        raw >= sched.min_q16_16() && raw <= sched.max_q16_16()
+    );
+    let frames = sched.next_packet_frames();
+    assert!(frames >= (cur >> 16));
+    assert!(frames <= (cur >> 16) + 1);
+}
+
+#[kani::proof]
+fn uapi_v4l2_fmtdesc_roundtrip() {
+    let fmt = match kani::any::<u8>() % 5 {
+        0 => V4l2PixelFormat::Mjpeg,
+        1 => V4l2PixelFormat::Yuyv,
+        2 => V4l2PixelFormat::Nv12,
+        3 => V4l2PixelFormat::Rgb24,
+        _ => V4l2PixelFormat::Rgba32,
+    };
+    let desc =
+        crate::uapi::V4l2FmtDesc::for_pixel_format(kani::any(), V4L2_BUF_TYPE_VIDEO_CAPTURE, fmt);
+    let wire = desc.encode();
+    assert!(wire.len() == crate::uapi::V4L2_FMTDESC_SIZE);
+    assert!(crate::uapi::V4l2FmtDesc::decode(&wire) == Ok(desc));
+}

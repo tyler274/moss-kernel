@@ -22,10 +22,11 @@ use libkernel_media::{
     AssemblyEvent, LoopbackError, LoopbackStats, MediaUapiError, OverflowPolicy, UsbId,
     UvcCameraProfile, UvcFrameAssembler, UvcProbeCommit, UvcQuirks, UvcVsDescriptor,
     V4L2_BUFFER_SIZE, V4L2_CAP_READWRITE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
-    V4L2_CAP_VIDEO_OUTPUT, V4L2_FIELD_NONE, V4L2_FORMAT_SIZE, V4L2_REQUESTBUFFERS_SIZE, V4l2Buffer,
-    V4l2BufferRing, V4l2Capability, V4l2Format, V4l2FormatConfig, V4l2FrameMeta, V4l2LoopbackQueue,
-    V4l2PixelFormat, V4l2RequestBuffers, VIDIOC_DQBUF, VIDIOC_G_FMT, VIDIOC_QBUF, VIDIOC_QUERYCAP,
-    VIDIOC_REQBUFS, VIDIOC_S_FMT, VIDIOC_STREAMOFF, VIDIOC_STREAMON, lookup_cyrene_uvc,
+    V4L2_CAP_VIDEO_OUTPUT, V4L2_FIELD_NONE, V4L2_FMTDESC_SIZE, V4L2_FORMAT_SIZE,
+    V4L2_REQUESTBUFFERS_SIZE, V4l2Buffer, V4l2BufferRing, V4l2Capability, V4l2FmtDesc, V4l2Format,
+    V4l2FormatConfig, V4l2FrameMeta, V4l2LoopbackQueue, V4l2PixelFormat, V4l2RequestBuffers,
+    VIDIOC_DQBUF, VIDIOC_ENUM_FMT, VIDIOC_G_FMT, VIDIOC_QBUF, VIDIOC_QUERYCAP, VIDIOC_REQBUFS,
+    VIDIOC_S_FMT, VIDIOC_STREAMOFF, VIDIOC_STREAMON, VIDIOC_TRY_FMT, lookup_cyrene_uvc,
     parse_payload_header, parse_vs_descriptor, validate_v4l2_format_config,
     validate_v4l2_stream_type,
 };
@@ -335,6 +336,48 @@ impl FileOps for UvcVideoFileOps {
                 copy_to_user_slice(&cap, dst).await?;
                 Ok(0)
             }
+            VIDIOC_ENUM_FMT => {
+                validate_user_buf(dst, V4L2_FMTDESC_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FMTDESC_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let req = V4l2FmtDesc::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(req.buf_type, true, false).map_err(map_uapi_err)?;
+                let (has_mjpeg, has_yuy2) = match self.dev.summary.kind {
+                    VideoDeviceKind::UvcCamera {
+                        supports_mjpeg,
+                        supports_yuy2,
+                        ..
+                    } => (supports_mjpeg, supports_yuy2),
+                    VideoDeviceKind::Loopback { .. } => (false, false),
+                };
+                let mut fmts = [None, None];
+                let mut count = 0usize;
+                if has_mjpeg {
+                    fmts[count] = Some(V4l2PixelFormat::Mjpeg);
+                    count += 1;
+                }
+                if has_yuy2 {
+                    fmts[count] = Some(V4l2PixelFormat::Yuyv);
+                }
+                let fmt = fmts
+                    .get(req.index as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or(KernelError::InvalidValue)?;
+                let encoded = V4l2FmtDesc::for_pixel_format(req.index, req.buf_type, fmt).encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_TRY_FMT => {
+                validate_user_buf(dst, V4L2_FORMAT_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FORMAT_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let fmt = V4l2Format::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(fmt.buf_type, true, false).map_err(map_uapi_err)?;
+                let encoded = fmt.encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
             VIDIOC_G_FMT => {
                 validate_user_buf(dst, V4L2_FORMAT_SIZE).map_err(|_| KernelError::Fault)?;
                 let mut raw = [0u8; V4L2_FORMAT_SIZE];
@@ -488,6 +531,37 @@ impl FileOps for LoopbackFileOps {
                 .encode();
                 validate_user_buf(dst, cap.len()).map_err(|_| KernelError::Fault)?;
                 copy_to_user_slice(&cap, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_ENUM_FMT => {
+                const LOOPBACK_FMTS: [V4l2PixelFormat; 5] = [
+                    V4l2PixelFormat::Yuyv,
+                    V4l2PixelFormat::Nv12,
+                    V4l2PixelFormat::Mjpeg,
+                    V4l2PixelFormat::Rgb24,
+                    V4l2PixelFormat::Rgba32,
+                ];
+                validate_user_buf(dst, V4L2_FMTDESC_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FMTDESC_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let req = V4l2FmtDesc::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(req.buf_type, true, true).map_err(map_uapi_err)?;
+                let fmt = LOOPBACK_FMTS
+                    .get(req.index as usize)
+                    .copied()
+                    .ok_or(KernelError::InvalidValue)?;
+                let encoded = V4l2FmtDesc::for_pixel_format(req.index, req.buf_type, fmt).encode();
+                copy_to_user_slice(&encoded, dst).await?;
+                Ok(0)
+            }
+            VIDIOC_TRY_FMT => {
+                validate_user_buf(dst, V4L2_FORMAT_SIZE).map_err(|_| KernelError::Fault)?;
+                let mut raw = [0u8; V4L2_FORMAT_SIZE];
+                copy_from_user_slice(dst, &mut raw).await?;
+                let fmt = V4l2Format::decode(&raw).map_err(map_uapi_err)?;
+                validate_v4l2_stream_type(fmt.buf_type, true, true).map_err(map_uapi_err)?;
+                let encoded = fmt.encode();
+                copy_to_user_slice(&encoded, dst).await?;
                 Ok(0)
             }
             VIDIOC_G_FMT => {

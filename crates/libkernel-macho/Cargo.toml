@@ -1,0 +1,11 @@
+[package]
+name = "libkernel-macho"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Mach-O 64-bit, Universal/Fat binary, and dyld header validation parser"
+license = "MIT"
+
+[dependencies]
+
+[lints]
+workspace = true

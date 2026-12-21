@@ -1113,6 +1113,132 @@ pub const fn step_feedback_frames(feedback_q16_16: u32, frac_accum: u16) -> (u32
     (int_part + carry, (sum & 0xFFFF) as u16)
 }
 
+/// Adaptive UAC2 Q16.16 isochronous packet scheduler with drift clamping.
+///
+/// Bounds incoming endpoint feedback to a symmetric `±max_drift_q16_16`
+/// envelope around the nominal rate (e.g. ±5% for USB Audio Class 2.0) so a
+/// faulty or noisy feedback endpoint cannot stall or overrun the PCM ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uac2IsoScheduler {
+    nominal_q16_16: u32,
+    current_q16_16: u32,
+    min_q16_16: u32,
+    max_q16_16: u32,
+    frac_accum: u16,
+    /// Total packets emitted since creation or last reset.
+    pub total_packets: u64,
+    /// Total frames scheduled across all emitted packets.
+    pub total_frames: u64,
+    /// Count of feedback updates clamped to the drift envelope.
+    pub clamped_feedback_events: u64,
+}
+
+impl Uac2IsoScheduler {
+    /// Construct a scheduler for `sample_rate_hz` over `packets_per_sec`
+    /// (`8000` for High-Speed 125 us microframes) with `±5%` feedback bounds.
+    pub const fn new(sample_rate_hz: u32, packets_per_sec: u32) -> Result<Self, UacError> {
+        let Ok(nominal) = nominal_feedback_q16_16(sample_rate_hz, packets_per_sec) else {
+            return Err(if sample_rate_hz == 0 || packets_per_sec == 0 {
+                UacError::DivideByZero
+            } else {
+                UacError::UnsupportedSampleRate
+            });
+        };
+        let drift = nominal / 20; // ±5% USB audio clock tolerance
+        let sub = nominal.saturating_sub(drift);
+        let min_q = if sub == 0 { 1 } else { sub };
+        let max_q = nominal.saturating_add(drift);
+        Ok(Self {
+            nominal_q16_16: nominal,
+            current_q16_16: nominal,
+            min_q16_16: min_q,
+            max_q16_16: max_q,
+            frac_accum: 0,
+            total_packets: 0,
+            total_frames: 0,
+            clamped_feedback_events: 0,
+        })
+    }
+
+    /// Construct a scheduler from precomputed Q16.16 nominal and drift values
+    /// (constant-time, no division).
+    #[must_use]
+    pub const fn from_nominal(nominal_q16_16: u32, max_drift_q16_16: u32) -> Self {
+        let nominal = if nominal_q16_16 == 0 {
+            1
+        } else {
+            nominal_q16_16
+        };
+        let sub = nominal.saturating_sub(max_drift_q16_16);
+        let min_q = if sub == 0 { 1 } else { sub };
+        let max_q = nominal.saturating_add(max_drift_q16_16);
+        Self {
+            nominal_q16_16: nominal,
+            current_q16_16: nominal,
+            min_q16_16: min_q,
+            max_q16_16: max_q,
+            frac_accum: 0,
+            total_packets: 0,
+            total_frames: 0,
+            clamped_feedback_events: 0,
+        }
+    }
+
+    /// Current active feedback rate (Q16.16).
+    #[inline]
+    pub const fn current_q16_16(&self) -> u32 {
+        self.current_q16_16
+    }
+
+    /// Minimum permitted feedback rate (Q16.16).
+    #[inline]
+    pub const fn min_q16_16(&self) -> u32 {
+        self.min_q16_16
+    }
+
+    /// Maximum permitted feedback rate (Q16.16).
+    #[inline]
+    pub const fn max_q16_16(&self) -> u32 {
+        self.max_q16_16
+    }
+
+    /// Apply a raw Q16.16 feedback sample, clamping out-of-envelope values.
+    ///
+    /// Returns `true` if the value was within bounds, or `false` if clamped.
+    pub fn apply_feedback(&mut self, raw_q16_16: u32) -> bool {
+        if raw_q16_16 < self.min_q16_16 {
+            self.current_q16_16 = self.min_q16_16;
+            self.clamped_feedback_events = self.clamped_feedback_events.saturating_add(1);
+            false
+        } else if raw_q16_16 > self.max_q16_16 {
+            self.current_q16_16 = self.max_q16_16;
+            self.clamped_feedback_events = self.clamped_feedback_events.saturating_add(1);
+            false
+        } else {
+            self.current_q16_16 = raw_q16_16;
+            true
+        }
+    }
+
+    /// Advance one microframe and return the number of frames to schedule.
+    pub fn next_packet_frames(&mut self) -> u32 {
+        let (frames, rem) = step_feedback_frames(self.current_q16_16, self.frac_accum);
+        self.frac_accum = rem;
+        self.total_packets = self.total_packets.saturating_add(1);
+        self.total_frames = self.total_frames.saturating_add(frames as u64);
+        frames
+    }
+
+    /// Reset accumulator and revert active rate to nominal.
+    pub fn reset(&mut self) {
+        self.current_q16_16 = self.nominal_q16_16;
+        self.frac_accum = 0;
+        self.total_packets = 0;
+        self.total_frames = 0;
+        self.clamped_feedback_events = 0;
+    }
+}
+
 /// USB `VID:PID` identifier pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UsbId {
@@ -1673,5 +1799,31 @@ mod tests {
         );
         assert_eq!(encode_uac1_cur_rate(0), None);
         assert_eq!(encode_uac1_cur_rate(0x0100_0000), None);
+    }
+
+    #[test]
+    fn uac2_iso_scheduler_rate_accuracy_and_clamp() {
+        // 44.1 kHz over 8000 HS microframes/s = 5.5125 frames/uframe.
+        let mut sched = Uac2IsoScheduler::new(44_100, 8_000).unwrap();
+        let mut sum = 0u64;
+        for _ in 0..8_000 {
+            let n = sched.next_packet_frames();
+            assert!(n == 5 || n == 6);
+            sum += n as u64;
+        }
+        // Integer Q16.16 rounding yields within 1 frame over 1 full second.
+        assert!((44_099..=44_101).contains(&sum));
+        assert_eq!(sched.total_packets, 8_000);
+        assert_eq!(sched.total_frames, sum);
+
+        // Out-of-envelope spikes clamp cleanly.
+        assert!(!sched.apply_feedback(0));
+        assert_eq!(sched.current_q16_16(), sched.min_q16_16());
+        assert!(!sched.apply_feedback(u32::MAX));
+        assert_eq!(sched.current_q16_16(), sched.max_q16_16());
+        assert_eq!(sched.clamped_feedback_events, 2);
+        sched.reset();
+        assert_eq!(sched.clamped_feedback_events, 0);
+        assert_eq!(sched.total_packets, 0);
     }
 }
