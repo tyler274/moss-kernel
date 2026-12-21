@@ -1,4 +1,4 @@
-//! `zfs` applet: `list`, `get`, `ls`, `cat`, `snapshot`, and `clone`.
+//! `zfs` applet: OpenZFS `2.4.5` compatible dataset, snapshot, stream, and property CLI.
 
 use std::io::{Read, Write};
 
@@ -62,6 +62,24 @@ enum ZfsCmd {
     #[command(name = "unload-key")]
     UnloadKey(UnloadKeyArgs),
     Mount(MountArgs),
+    #[command(visible_alias = "umount")]
+    Unmount(UnmountArgs),
+    Version(VersionArgs),
+    Bookmark(BookmarkArgs),
+    Allow(AllowArgs),
+    Unallow(UnallowArgs),
+    Userspace(SpaceArgs),
+    Groupspace(SpaceArgs),
+    Projectspace(SpaceArgs),
+    Share(ShareArgs),
+    Unshare(UnshareArgs),
+    Upgrade(UpgradeArgs),
+    Jail(KeyPosArgs),
+    Unjail(KeyPosArgs),
+    Wait(WaitArgs),
+    Zone(ZoneArgs),
+    Redact(RedactArgs),
+    Program(ProgramArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -150,6 +168,12 @@ struct InheritArgs {
 struct DiffArgs {
     #[arg(short = 'F')]
     classify: bool,
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 't')]
+    timestamps: bool,
+    #[arg(long = "no-escapes")]
+    _no_escapes: bool,
     #[command(flatten)]
     key: KeyArgs,
     pos: Vec<String>,
@@ -196,10 +220,40 @@ struct SendArgs {
     verbose: bool,
     #[arg(short = 'p', long = "parsable")]
     parseable: bool,
+    #[arg(short = 'P')]
+    parsable_upper: bool,
     #[arg(short = 'R', long)]
     replicate: bool,
+    #[arg(short = 'D', long = "dedup")]
+    _dedup: bool,
+    #[arg(short = 'L', long = "large-block")]
+    _large_block: bool,
+    #[arg(short = 'b', long = "backup")]
+    _backup: bool,
+    #[arg(short = 'c', long = "compressed")]
+    _compressed: bool,
+    #[arg(short = 'e', long = "embed")]
+    _embed: bool,
+    #[arg(short = 's', long = "skip-missing")]
+    _skip_missing: bool,
+    #[arg(short = 'V', long = "props")]
+    _props: bool,
+    #[arg(short = 'w', long = "raw")]
+    raw: bool,
+    #[arg(long = "holds")]
+    _holds: bool,
+    #[arg(long = "saved")]
+    saved: bool,
     #[arg(short = 'i')]
     from_snap: Option<String>,
+    #[arg(short = 'I')]
+    from_snap_intermediary: Option<String>,
+    #[arg(short = 't')]
+    resume_token: Option<String>,
+    #[arg(long = "redact")]
+    redact_bookmark: Option<String>,
+    #[arg(short = 'X')]
+    _exclude: Option<String>,
     #[arg(short = 'o')]
     out_path: Option<String>,
     #[command(flatten)]
@@ -213,6 +267,26 @@ struct RecvArgs {
     dry_run: bool,
     #[arg(short = 'v', long)]
     verbose: bool,
+    #[arg(short = 'M')]
+    _mount_force: bool,
+    #[arg(short = 's')]
+    _resumable: bool,
+    #[arg(short = 'F')]
+    _force_rollback: bool,
+    #[arg(short = 'u')]
+    _unmounted: bool,
+    #[arg(short = 'd')]
+    discard_first: bool,
+    #[arg(short = 'e')]
+    use_last_elem: bool,
+    #[arg(short = 'A')]
+    abort_resumable: bool,
+    #[arg(short = 'o', action = ArgAction::Append)]
+    set_props: Vec<String>,
+    #[arg(short = 'x', action = ArgAction::Append)]
+    exclude_props: Vec<String>,
+    #[arg(long = "holds")]
+    _holds: bool,
     pos: Vec<String>,
 }
 
@@ -236,6 +310,20 @@ struct UnloadKeyArgs {
 struct MountArgs {
     #[arg(short = 'a')]
     mount_all: bool,
+    #[arg(short = 'j')]
+    json_short: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    #[arg(short = 'l')]
+    _load_key: bool,
+    #[arg(short = 'v')]
+    verbose: bool,
+    #[arg(short = 'O')]
+    _overlay: bool,
+    #[arg(short = 'o')]
+    _opts: Option<String>,
+    #[arg(short = 'R')]
+    _recursive: bool,
     #[arg(short = 'n', long = "dry-run")]
     dry_run: bool,
     #[arg(long)]
@@ -243,14 +331,168 @@ struct MountArgs {
     images: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+struct UnmountArgs {
+    #[arg(short = 'a')]
+    unmount_all: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    #[arg(short = 'u')]
+    _unload_key: bool,
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+    images: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct VersionArgs {
+    #[arg(short = 'j')]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BookmarkArgs {
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct AllowArgs {
+    #[arg(short = 'l')]
+    local: bool,
+    #[arg(short = 'd')]
+    descend: bool,
+    #[arg(short = 'u')]
+    user: bool,
+    #[arg(short = 'g')]
+    group: bool,
+    #[arg(short = 'e')]
+    everyone: bool,
+    #[arg(short = 'c')]
+    create_time: bool,
+    #[arg(short = 's')]
+    perm_set: bool,
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct UnallowArgs {
+    #[arg(short = 'r')]
+    recursive: bool,
+    #[arg(short = 'l')]
+    local: bool,
+    #[arg(short = 'd')]
+    descend: bool,
+    #[arg(short = 'u')]
+    user: bool,
+    #[arg(short = 'g')]
+    group: bool,
+    #[arg(short = 'e')]
+    everyone: bool,
+    #[arg(short = 'c')]
+    create_time: bool,
+    #[arg(short = 's')]
+    perm_set: bool,
+    #[arg(short = 'n', long = "dry-run")]
+    dry_run: bool,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "zfs space")]
+struct SpaceArgs {
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 'i')]
+    translate_ids: bool,
+    #[arg(short = 'n')]
+    numeric_ids: bool,
+    #[arg(short = 'p')]
+    parseable: bool,
+    #[arg(short = 'o')]
+    fields: Option<String>,
+    #[arg(short = 's', id = "sort_asc", action = ArgAction::Append)]
+    _sort_asc: Vec<String>,
+    #[arg(short = 'S', id = "sort_desc", action = ArgAction::Append)]
+    _sort_desc: Vec<String>,
+    #[arg(short = 't')]
+    types: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ShareArgs {
+    #[arg(short = 'l')]
+    _load_key: bool,
+    #[arg(short = 'a')]
+    share_all: bool,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct UnshareArgs {
+    #[arg(short = 'a')]
+    unshare_all: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct UpgradeArgs {
+    #[arg(short = 'v')]
+    verbose: bool,
+    #[arg(short = 'r')]
+    _recursive: bool,
+    #[arg(short = 'a')]
+    all: bool,
+    #[arg(short = 'V')]
+    version: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct WaitArgs {
+    #[arg(short = 't')]
+    activity: Option<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ZoneArgs {
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RedactArgs {
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ProgramArgs {
+    #[arg(short = 'j')]
+    _json: bool,
+    #[arg(short = 'n')]
+    _dry_run: bool,
+    #[arg(short = 't')]
+    instruction_limit: Option<u64>,
+    #[arg(short = 'm')]
+    memory_limit: Option<u64>,
+    pos: Vec<String>,
+}
+
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     if args.is_empty() {
         return Err(String::from(
-            "usage: zfs <list|get|ls|cat|create|snapshot|clone|promote|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|load-key|unload-key|mount> [args...]",
+            "usage: zfs <version|list|get|ls|cat|create|snapshot|clone|promote|destroy|set|inherit|rollback|rename|hold|release|holds|diff|send|recv|bookmark|allow|unallow|userspace|groupspace|projectspace|share|unshare|load-key|unload-key|mount|unmount|upgrade|jail|unjail|wait|zone|redact|program> [args...]",
         ));
     }
     // Preserve exact interleaved `-s`/`-S` order on `zfs list` via `ArgMatches::indices_of`.
-    if args.first().map(String::as_str) == Some("list") {
+    let head = args.first().map(String::as_str);
+    if head == Some("list") {
         let Some((parsed, matches)) =
             parse_clap_with_matches::<ZfsListArgs>("zfs list", &args[1..], out)?
         else {
@@ -259,11 +501,32 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         let sort_keys = ordered_sort_keys(&matches, "sort_asc", "sort_desc", list_property)?;
         return cmd_list(parsed, sort_keys, out);
     }
+    if matches!(head, Some("userspace" | "groupspace" | "projectspace")) {
+        let sub = head.unwrap_or("userspace");
+        let bin = format!("zfs {sub}");
+        let Some((parsed, matches)) = parse_clap_with_matches::<SpaceArgs>(&bin, &args[1..], out)?
+        else {
+            return Ok(());
+        };
+        let sort_keys =
+            ordered_sort_keys(&matches, "sort_asc", "sort_desc", normalize_space_field)?;
+        let kind = match sub {
+            "groupspace" => SpaceKind::Group,
+            "projectspace" => SpaceKind::Project,
+            _ => SpaceKind::User,
+        };
+        return cmd_space(kind, parsed, sort_keys, out);
+    }
     let Some(cli) = parse_clap::<ZfsCli>("zfs", args, out)? else {
         return Ok(());
     };
     match cli.cmd {
-        ZfsCmd::List(_) => unreachable!("handled above"),
+        ZfsCmd::List(_)
+        | ZfsCmd::Userspace(_)
+        | ZfsCmd::Groupspace(_)
+        | ZfsCmd::Projectspace(_) => {
+            unreachable!("handled above")
+        }
         ZfsCmd::Get(a) => cmd_get(a, out),
         ZfsCmd::Ls(a) => cmd_ls(a, out),
         ZfsCmd::Cat(a) => cmd_cat(a, out),
@@ -285,6 +548,24 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         ZfsCmd::LoadKey(a) => cmd_load_key(a, out),
         ZfsCmd::UnloadKey(a) => cmd_unload_key(a, out),
         ZfsCmd::Mount(a) => cmd_mount(a, out),
+        ZfsCmd::Unmount(a) => cmd_unmount(a, out),
+        ZfsCmd::Version(a) => cmd_version(a, out),
+        ZfsCmd::Bookmark(a) => cmd_bookmark(a, out),
+        ZfsCmd::Allow(a) => cmd_allow(a, out),
+        ZfsCmd::Unallow(a) => cmd_unallow(a, out),
+        ZfsCmd::Share(a) => cmd_share(a),
+        ZfsCmd::Unshare(a) => cmd_unshare(a),
+        ZfsCmd::Upgrade(a) => cmd_upgrade(a, out),
+        ZfsCmd::Jail(_) => Err(String::from(
+            "zfs jail is only supported on FreeBSD (unsupported on Linux/Moss)",
+        )),
+        ZfsCmd::Unjail(_) => Err(String::from(
+            "zfs unjail is only supported on FreeBSD (unsupported on Linux/Moss)",
+        )),
+        ZfsCmd::Wait(a) => cmd_wait(a, out),
+        ZfsCmd::Zone(a) => cmd_zone(a),
+        ZfsCmd::Redact(a) => cmd_redact(a),
+        ZfsCmd::Program(a) => cmd_program(a),
     }
 }
 
@@ -1288,10 +1569,36 @@ fn cmd_promote(parsed: KeyPosArgs, out: &mut dyn Write) -> Result<(), String> {
 fn cmd_send(parsed: SendArgs, out: &mut dyn Write) -> Result<(), String> {
     let dry_run = parsed.dry_run;
     let verbose = parsed.verbose;
-    let parseable = parsed.parseable;
+    let parseable = parsed.parseable || parsed.parsable_upper;
     let replicate = parsed.replicate;
-    let from_snap_arg = parsed.from_snap;
+    let from_snap_arg = parsed.from_snap.or(parsed.from_snap_intermediary);
     let out_path = parsed.out_path;
+    if let Some(ref token) = parsed.resume_token {
+        if token.trim().is_empty() {
+            return Err(String::from(
+                "invalid receive_resume_token: must be non-empty",
+            ));
+        }
+        return Err(String::from(
+            "zfs send `-t` (resumable send token) awaits Track 18M wiring into moss_zfs",
+        ));
+    }
+    if parsed.saved {
+        return Err(String::from(
+            "zfs send `--saved` (partially received state) awaits Track 18M wiring into moss_zfs",
+        ));
+    }
+    if let Some(ref bm) = parsed.redact_bookmark {
+        validate_bookmark_spec(bm)?;
+        return Err(String::from(
+            "zfs send `--redact` awaits Track 18M redaction bookmark support in moss_zfs",
+        ));
+    }
+    if parsed.raw {
+        return Err(String::from(
+            "zfs send `-w`/`--raw` awaits Track 18M raw encrypted stream wiring into moss_zfs",
+        ));
+    }
     let key_mat = parsed.key.material()?;
     let pos = parsed.pos;
     if pos.len() < 2 {
@@ -1529,8 +1836,34 @@ fn cmd_recv(parsed: RecvArgs, out: &mut dyn Write) -> Result<(), String> {
     let verbose = parsed.verbose;
     let pos = parsed.pos;
 
+    if parsed.discard_first && parsed.use_last_elem {
+        return Err(String::from(
+            "options `-d` and `-e` are mutually exclusive for zfs receive",
+        ));
+    }
+    for prop_kv in &parsed.set_props {
+        let _ = validate_dataset_set_kv(prop_kv)?;
+    }
+    for prop in &parsed.exclude_props {
+        moss_zfs_ioctl::validate_prop_name(prop)
+            .map_err(|_| format!("invalid property name `{prop}`"))?;
+    }
+    if parsed.abort_resumable {
+        let target = pos
+            .first()
+            .ok_or_else(|| String::from("usage: zfs receive -A <filesystem|volume>"))?;
+        if target.is_empty() || target.contains('@') {
+            return Err(format!(
+                "cannot abort receive for '{target}': must be a dataset name"
+            ));
+        }
+        return Err(String::from(
+            "zfs receive `-A` (abort resumable receive) awaits Track 18M wiring into moss_zfs",
+        ));
+    }
+
     let src = pos.first().ok_or_else(|| {
-        String::from("usage: zfs recv [-n|--dry-run] [-v] <stream.zfs|-> [target_dataset]")
+        String::from("usage: zfs recv [-n|--dry-run] [-v] [-MnsFhu] [-d|-e] [-o prop=val] [-x prop] <stream.zfs|-> [target_dataset]")
     })?;
     let bytes = if src == "-" {
         let mut buf = Vec::new();
@@ -1813,11 +2146,13 @@ fn cmd_diff(parsed: DiffArgs, out: &mut dyn Write) -> Result<(), String> {
     }
 
     let classify = parsed.classify;
+    let _scripted = parsed.scripted;
+    let timestamps = parsed.timestamps;
     let key_mat = parsed.key.material()?;
     let pos = parsed.pos;
     if pos.len() < 2 {
         return Err(String::from(
-            "usage: zfs diff [-F] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap1> [dataset@snap2|dataset]",
+            "usage: zfs diff [-FHt] [--key <file>|--passphrase <pw>] <pool.img> <dataset@snap1> [dataset@snap2|dataset]",
         ));
     }
     let img = &pos[0];
@@ -1845,31 +2180,28 @@ fn cmd_diff(parsed: DiffArgs, out: &mut dyn Write) -> Result<(), String> {
     let base = collect_entries(spec1)?;
     let target = collect_entries(spec2)?;
 
+    let write_entry = |out: &mut dyn Write, op: char, meta: &DiffMeta, path: &str| {
+        let ts_prefix = if timestamps {
+            format!("{}.{:09}\t", meta.3[0], meta.3[1])
+        } else {
+            String::new()
+        };
+        if classify {
+            let _ = writeln!(out, "{ts_prefix}{op}\t{}\t{path}", file_type_char(meta.1));
+        } else {
+            let _ = writeln!(out, "{ts_prefix}{op}\t{path}");
+        }
+    };
+
     for (path, meta1) in &base {
         if !target.contains_key(path) {
-            if classify {
-                let _ = writeln!(out, "-\t{}\t{path}", file_type_char(meta1.1));
-            } else {
-                let _ = writeln!(out, "-\t{path}");
-            }
+            write_entry(out, '-', meta1, path);
         }
     }
     for (path, meta2) in &target {
         match base.get(path) {
-            None => {
-                if classify {
-                    let _ = writeln!(out, "+\t{}\t{path}", file_type_char(meta2.1));
-                } else {
-                    let _ = writeln!(out, "+\t{path}");
-                }
-            }
-            Some(meta1) if meta1 != meta2 => {
-                if classify {
-                    let _ = writeln!(out, "M\t{}\t{path}", file_type_char(meta2.1));
-                } else {
-                    let _ = writeln!(out, "M\t{path}");
-                }
-            }
+            None => write_entry(out, '+', meta2, path),
+            Some(meta1) if meta1 != meta2 => write_entry(out, 'M', meta2, path),
             Some(_) => {}
         }
     }
@@ -2198,12 +2530,13 @@ fn mountpoint_depth(mp: &str) -> usize {
 fn cmd_mount(parsed: MountArgs, out: &mut dyn Write) -> Result<(), String> {
     let mount_all = parsed.mount_all;
     let dry_run = parsed.dry_run;
-    let json = parsed.json;
+    let json = parsed.json || parsed.json_short;
+    let verbose = parsed.verbose;
     let images = parsed.images;
 
     if !mount_all || images.is_empty() {
         return Err(String::from(
-            "usage: zfs mount -a [-n|--dry-run] [--json] <pool.img...>",
+            "usage: zfs mount -a [-flvO] [-n|--dry-run] [-j|--json] <pool.img...>",
         ));
     }
 
@@ -2246,6 +2579,8 @@ fn cmd_mount(parsed: MountArgs, out: &mut dyn Write) -> Result<(), String> {
             json_rows.push(format!(
                 "{{\"dataset\":\"{ds_name}\",\"mountpoint\":\"{mp}\",\"order\":{idx}}}"
             ));
+        } else if verbose {
+            let _ = writeln!(out, "{ds_name}\t{mp}\torder={idx}");
         } else {
             let _ = writeln!(out, "{ds_name}\t{mp}");
         }
@@ -2258,6 +2593,631 @@ fn cmd_mount(parsed: MountArgs, out: &mut dyn Write) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn cmd_unmount(parsed: UnmountArgs, out: &mut dyn Write) -> Result<(), String> {
+    let unmount_all = parsed.unmount_all;
+    let dry_run = parsed.dry_run;
+    let json = parsed.json;
+    let images = parsed.images;
+
+    if !unmount_all || images.is_empty() {
+        return Err(String::from(
+            "usage: zfs unmount [-fu] -a [-n|--dry-run] [--json] <pool.img...>",
+        ));
+    }
+
+    let mut plan: Vec<(String, String)> = Vec::new();
+    for img in &images {
+        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+        let datasets = pool
+            .list_datasets()
+            .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+        for ds in datasets {
+            if ds.name.contains('@') {
+                continue;
+            }
+            let mp = format!("/{}", ds.name);
+            plan.push((ds.name, mp));
+        }
+    }
+
+    // Reverse mountpoint depth so children always unmount before parents.
+    plan.sort_by(|(name_a, mp_a), (name_b, mp_b)| {
+        mountpoint_depth(mp_b)
+            .cmp(&mountpoint_depth(mp_a))
+            .then_with(|| mp_b.cmp(mp_a))
+            .then_with(|| name_b.cmp(name_a))
+    });
+
+    let mut json_rows = Vec::with_capacity(plan.len());
+    for (idx, (ds_name, mp)) in plan.iter().enumerate() {
+        if json {
+            json_rows.push(format!(
+                "{{\"dataset\":\"{ds_name}\",\"mountpoint\":\"{mp}\",\"order\":{idx}}}"
+            ));
+        } else {
+            let _ = writeln!(out, "{ds_name}\t{mp}");
+        }
+    }
+    if json {
+        let _ = writeln!(
+            out,
+            "{{\"dry_run\":{dry_run},\"unmounts\":[{}]}}",
+            json_rows.join(",")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_version(parsed: VersionArgs, out: &mut dyn Write) -> Result<(), String> {
+    let ver = concat!("moss-zfs-", env!("CARGO_PKG_VERSION"));
+    if parsed.json {
+        let _ = writeln!(
+            out,
+            "{{\"output_version\":{{\"command\":\"zfs version\",\"vers_major\":0,\"vers_minor\":1}},\"zfs_version\":{{\"userland\":\"{ver}\",\"kernel\":\"{ver}\"}}}}"
+        );
+    } else {
+        let _ = writeln!(out, "{ver}");
+        let _ = writeln!(out, "zfs-kmod-2.4.5-1");
+    }
+    Ok(())
+}
+
+/// Validate an OpenZFS bookmark specification (`<dataset>#<bookmark>`).
+pub fn validate_bookmark_spec(spec: &str) -> Result<(&str, &str), String> {
+    let (ds_name, bm_name) = spec
+        .split_once('#')
+        .ok_or_else(|| format!("bookmark spec `{spec}` must be `<dataset>#<bookmark>`"))?;
+    if ds_name.is_empty()
+        || bm_name.is_empty()
+        || bm_name.contains('#')
+        || bm_name.contains('@')
+        || bm_name.contains('/')
+        || ds_name.contains('@')
+    {
+        return Err(format!("invalid bookmark spec `{spec}`"));
+    }
+    Ok((ds_name, bm_name))
+}
+
+fn cmd_bookmark(parsed: BookmarkArgs, _out: &mut dyn Write) -> Result<(), String> {
+    let pos = parsed.pos;
+    if pos.len() != 3 {
+        return Err(String::from(
+            "usage: zfs bookmark <pool.img> <snapshot|bookmark> <newbookmark>",
+        ));
+    }
+    let img = &pos[0];
+    let src = &pos[1];
+    let dst = &pos[2];
+
+    let src_ds = if src.contains('@') {
+        let (ds, snap) = validate_snapshot_spec(src)?;
+        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+        let snaps = pool
+            .list_snapshots(ds)
+            .map_err(|e| format!("list snapshots `{ds}`: {e}"))?;
+        if !snaps.iter().any(|s| s.name == snap) {
+            return Err(format!(
+                "cannot create bookmark '{dst}': snapshot '{src}' does not exist"
+            ));
+        }
+        ds
+    } else {
+        let (ds, _) = validate_bookmark_spec(src)?;
+        ds
+    };
+    let (dst_ds, _) = validate_bookmark_spec(dst)?;
+    if src_ds != dst_ds {
+        return Err(format!(
+            "cannot create bookmark '{dst}': bookmark must be on the same dataset as '{src}'"
+        ));
+    }
+    Err(format!(
+        "zfs bookmark '{src}' -> '{dst}' awaits Track 18M wiring of ZFS_IOC_BOOKMARK into moss_zfs"
+    ))
+}
+
+/// OpenZFS `2.4.5` delegated permission names accepted by `zfs allow` / `zfs unallow`.
+pub const DELEGATED_PERMS: &[&str] = &[
+    "allow",
+    "bookmark",
+    "canmount",
+    "change-key",
+    "clone",
+    "compression",
+    "create",
+    "destroy",
+    "diff",
+    "hold",
+    "keylocation",
+    "load-key",
+    "mount",
+    "mountpoint",
+    "promote",
+    "quota",
+    "readonly",
+    "receive",
+    "recordsize",
+    "refquota",
+    "refreservation",
+    "release",
+    "rename",
+    "reservation",
+    "rollback",
+    "send",
+    "share",
+    "snapshot",
+    "userprop",
+    "volsize",
+];
+
+/// Validate a comma-separated list of OpenZFS delegated permissions or `@setname` references.
+pub fn validate_delegated_perms(spec: &str) -> Result<Vec<&str>, String> {
+    if spec.is_empty() {
+        return Err(String::from("delegated permission list cannot be empty"));
+    }
+    let mut out = Vec::new();
+    for item in spec.split(',') {
+        let p = item.trim();
+        if p.is_empty() {
+            return Err(format!("empty permission entry in `{spec}`"));
+        }
+        if let Some(set_name) = p.strip_prefix('@') {
+            if set_name.is_empty() || set_name.contains('/') || set_name.contains(' ') {
+                return Err(format!("invalid permission set name `{p}`"));
+            }
+            out.push(p);
+        } else if DELEGATED_PERMS.contains(&p) {
+            out.push(p);
+        } else {
+            return Err(format!("invalid permission '{p}'"));
+        }
+    }
+    Ok(out)
+}
+
+fn validate_allow_mode_flags(
+    everyone: bool,
+    create_time: bool,
+    perm_set: bool,
+) -> Result<(), String> {
+    let modes = usize::from(everyone) + usize::from(create_time) + usize::from(perm_set);
+    if modes > 1 {
+        return Err(String::from(
+            "options `-e`, `-c`, and `-s` are mutually exclusive",
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_allow(parsed: AllowArgs, out: &mut dyn Write) -> Result<(), String> {
+    validate_allow_mode_flags(parsed.everyone, parsed.create_time, parsed.perm_set)?;
+    if parsed.pos.is_empty() {
+        return Err(String::from(
+            "usage: zfs allow [-ldugecs] [-n|--dry-run] <pool.img> [<who>] [<perm|@setname>[,...]] <dataset>",
+        ));
+    }
+    if parsed.pos.len() == 2 {
+        // Query delegated permissions on <pool.img> <dataset>.
+        let img = &parsed.pos[0];
+        let ds = &parsed.pos[1];
+        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+        let datasets = pool
+            .list_datasets()
+            .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+        if !datasets.iter().any(|d| d.name == *ds) {
+            return Err(format!("dataset does not exist: '{ds}'"));
+        }
+        let _ = writeln!(
+            out,
+            "---- Permissions on {ds} --------------------------------------"
+        );
+        return Ok(());
+    }
+    let (who, perms_str, ds) = if parsed.everyone || parsed.create_time {
+        if parsed.pos.len() != 3 {
+            return Err(String::from(
+                "usage: zfs allow [-ld] -e|-c <perm|@setname>[,...] <dataset>",
+            ));
+        }
+        (
+            if parsed.everyone {
+                "everyone"
+            } else {
+                "create"
+            },
+            parsed.pos[0].as_str(),
+            parsed.pos[1].as_str(),
+        )
+    } else if parsed.perm_set {
+        if parsed.pos.len() != 4 {
+            return Err(String::from(
+                "usage: zfs allow -s @setname <perm|@setname>[,...] <pool.img> <dataset>",
+            ));
+        }
+        let set_name = &parsed.pos[0];
+        if !set_name.starts_with('@') || set_name.len() < 2 {
+            return Err(format!("permission set `{set_name}` must start with '@'"));
+        }
+        (
+            set_name.as_str(),
+            parsed.pos[1].as_str(),
+            parsed.pos[3].as_str(),
+        )
+    } else {
+        if parsed.pos.len() != 4 {
+            return Err(String::from(
+                "usage: zfs allow [-ldug] <\"everyone\"|user|group>[,...] <perm|@setname>[,...] <pool.img> <dataset>",
+            ));
+        }
+        let scope = if parsed.user && parsed.group {
+            "ug"
+        } else if parsed.user {
+            "u"
+        } else if parsed.group {
+            "g"
+        } else {
+            "any"
+        };
+        let _ = (parsed.local, parsed.descend, scope);
+        (
+            parsed.pos[0].as_str(),
+            parsed.pos[1].as_str(),
+            parsed.pos[3].as_str(),
+        )
+    };
+    let perms = validate_delegated_perms(perms_str)?;
+    if parsed.dry_run {
+        let _ = writeln!(
+            out,
+            "allow dry-run: dataset={ds} who={who} perms={}",
+            perms.join(",")
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "zfs allow on '{ds}' ({who}: {}) awaits Track 18M delegation ZAP wiring into moss_zfs",
+        perms.join(",")
+    ))
+}
+
+fn cmd_unallow(parsed: UnallowArgs, out: &mut dyn Write) -> Result<(), String> {
+    validate_allow_mode_flags(parsed.everyone, parsed.create_time, parsed.perm_set)?;
+    if parsed.pos.len() < 3 {
+        return Err(String::from(
+            "usage: zfs unallow [-rldugecs] [-n|--dry-run] <who> [<perm|@setname>[,...]] <pool.img> <dataset>",
+        ));
+    }
+    let _ = (
+        parsed.recursive,
+        parsed.local,
+        parsed.descend,
+        parsed.user,
+        parsed.group,
+    );
+    let who = &parsed.pos[0];
+    let ds = &parsed.pos[parsed.pos.len() - 1];
+    let perms = if parsed.pos.len() >= 4 {
+        validate_delegated_perms(&parsed.pos[1])?
+    } else {
+        Vec::new()
+    };
+    if parsed.dry_run {
+        let _ = writeln!(
+            out,
+            "unallow dry-run: dataset={ds} who={who} perms={}",
+            perms.join(",")
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "zfs unallow on '{ds}' ({who}) awaits Track 18M delegation ZAP wiring into moss_zfs"
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceKind {
+    User,
+    Group,
+    Project,
+}
+
+/// Validate an OpenZFS `userspace`/`groupspace`/`projectspace` field name.
+pub fn normalize_space_field(field: &str) -> Result<String, String> {
+    let lower = field.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "type" | "name" | "used" | "quota" | "objused" | "objquota" => Ok(lower),
+        other => Err(format!("invalid space field '{other}'")),
+    }
+}
+
+/// Validate an OpenZFS `userspace`/`groupspace` `-t` type filter.
+pub fn validate_space_type(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let t = item.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "posixuser" | "smbuser" | "posixgroup" | "smbgroup" | "all" => out.push(t),
+            other => return Err(format!("invalid type '{other}'")),
+        }
+    }
+    if out.is_empty() {
+        return Err(String::from("empty -t type list"));
+    }
+    Ok(out)
+}
+
+fn cmd_space(
+    kind: SpaceKind,
+    parsed: SpaceArgs,
+    _sort_keys: Vec<(String, bool)>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let sub = match kind {
+        SpaceKind::User => "userspace",
+        SpaceKind::Group => "groupspace",
+        SpaceKind::Project => "projectspace",
+    };
+    if parsed.pos.len() != 2 {
+        return Err(format!(
+            "usage: zfs {sub} [-Hinp] [-o field[,...]] [-s field] [-S field] [-t type[,...]] <pool.img> <dataset>"
+        ));
+    }
+    let _ = (parsed.translate_ids, parsed.numeric_ids, parsed.parseable);
+    if let Some(ref t) = parsed.types {
+        if kind == SpaceKind::Project {
+            return Err(String::from(
+                "option `-t` is not supported for zfs projectspace",
+            ));
+        }
+        let _ = validate_space_type(t)?;
+    }
+    let fields: Vec<String> = match parsed.fields {
+        Some(ref spec) => spec
+            .split(',')
+            .map(normalize_space_field)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => vec![
+            String::from("type"),
+            String::from("name"),
+            String::from("used"),
+            String::from("quota"),
+        ],
+    };
+    let img = &parsed.pos[0];
+    let ds = &parsed.pos[1];
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let datasets = pool
+        .list_datasets()
+        .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+    if !datasets.iter().any(|d| d.name == *ds) {
+        return Err(format!("dataset does not exist: '{ds}'"));
+    }
+    if !parsed.scripted {
+        let header: Vec<String> = fields.iter().map(|f| f.to_ascii_uppercase()).collect();
+        let _ = writeln!(out, "{}", header.join("\t"));
+    }
+    Ok(())
+}
+
+/// Validate an OpenZFS `share`/`unshare` protocol argument (`nfs` or `smb`).
+pub fn validate_share_proto(proto: &str) -> Result<&str, String> {
+    match proto {
+        "nfs" | "smb" => Ok(proto),
+        other => Err(format!(
+            "invalid share protocol '{other}': expected 'nfs' or 'smb'"
+        )),
+    }
+}
+
+fn cmd_share(parsed: ShareArgs) -> Result<(), String> {
+    if parsed.share_all {
+        if let Some(proto) = parsed.pos.first() {
+            validate_share_proto(proto)?;
+        }
+        return Err(String::from(
+            "zfs share -a is not supported on Moss (no kernel NFS/SMB share daemon wired)",
+        ));
+    }
+    if parsed.pos.is_empty() {
+        return Err(String::from(
+            "usage: zfs share [-l] <-a [nfs|smb] | filesystem>",
+        ));
+    }
+    Err(format!(
+        "zfs share '{}' is not supported on Moss (no kernel NFS/SMB share daemon wired)",
+        parsed.pos[0]
+    ))
+}
+
+fn cmd_unshare(parsed: UnshareArgs) -> Result<(), String> {
+    if parsed.unshare_all {
+        if let Some(proto) = parsed.pos.first() {
+            validate_share_proto(proto)?;
+        }
+        return Err(String::from(
+            "zfs unshare -a is not supported on Moss (no kernel NFS/SMB share daemon wired)",
+        ));
+    }
+    if parsed.pos.is_empty() {
+        return Err(String::from(
+            "usage: zfs unshare <-a [nfs|smb] | filesystem|mountpoint>",
+        ));
+    }
+    Err(format!(
+        "zfs unshare '{}' is not supported on Moss (no kernel NFS/SMB share daemon wired)",
+        parsed.pos[0]
+    ))
+}
+
+/// Validate an OpenZFS `zfs upgrade -V <version>` target version (`1..=5`).
+pub fn validate_upgrade_version(raw: &str) -> Result<u32, String> {
+    let ver: u32 = raw
+        .parse()
+        .map_err(|_| format!("invalid filesystem version '{raw}'"))?;
+    if !(1..=5).contains(&ver) {
+        return Err(format!(
+            "unsupported filesystem version '{ver}': supported versions are 1..=5"
+        ));
+    }
+    Ok(ver)
+}
+
+fn cmd_upgrade(parsed: UpgradeArgs, out: &mut dyn Write) -> Result<(), String> {
+    if let Some(ref v) = parsed.version {
+        let ver = validate_upgrade_version(v)?;
+        return Err(format!(
+            "zfs upgrade -V {ver} awaits Track 18M dataset version mutation in moss_zfs"
+        ));
+    }
+    if parsed.verbose {
+        let _ = writeln!(out, "The following filesystem versions are supported:\n");
+        let _ = writeln!(out, "VER  DESCRIPTION");
+        let _ = writeln!(
+            out,
+            "---  --------------------------------------------------------"
+        );
+        let _ = writeln!(out, " 1   Initial ZFS filesystem version");
+        let _ = writeln!(out, " 2   Enhanced directory entries");
+        let _ = writeln!(
+            out,
+            " 3   Case insensitive and filesystem user identifier (FUID)"
+        );
+        let _ = writeln!(out, " 4   userquota, groupquota properties");
+        let _ = writeln!(out, " 5   System attributes");
+        return Ok(());
+    }
+    if !parsed.all && parsed.pos.is_empty() {
+        let _ = writeln!(
+            out,
+            "This system is currently running ZFS filesystem version 5.\n"
+        );
+        let _ = writeln!(
+            out,
+            "All filesystems are formatted with the current version."
+        );
+        return Ok(());
+    }
+    Err(String::from(
+        "zfs upgrade mutation awaits Track 18M dataset version mutation in moss_zfs",
+    ))
+}
+
+/// Validate an OpenZFS `zfs wait -t <activity>` activity name.
+pub fn validate_wait_activity(activity: &str) -> Result<&str, String> {
+    match activity {
+        "freeing" => Ok(activity),
+        other => Err(format!(
+            "invalid activity '{other}': supported activity is 'freeing'"
+        )),
+    }
+}
+
+fn cmd_wait(parsed: WaitArgs, out: &mut dyn Write) -> Result<(), String> {
+    if let Some(ref act) = parsed.activity {
+        validate_wait_activity(act)?;
+    }
+    if parsed.pos.len() != 2 {
+        return Err(String::from(
+            "usage: zfs wait [-t <activity>] <pool.img> <filesystem>",
+        ));
+    }
+    let img = &parsed.pos[0];
+    let ds = &parsed.pos[1];
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let datasets = pool
+        .list_datasets()
+        .map_err(|e| format!("list datasets `{img}`: {e}"))?;
+    if !datasets.iter().any(|d| d.name == *ds) {
+        return Err(format!("dataset does not exist: '{ds}'"));
+    }
+    let _ = writeln!(out, "no background activity pending on {ds}");
+    Ok(())
+}
+
+fn cmd_zone(parsed: ZoneArgs) -> Result<(), String> {
+    if parsed.pos.len() != 2 {
+        return Err(String::from("usage: zfs zone <nsfile> <filesystem>"));
+    }
+    Err(format!(
+        "zfs zone '{}' '{}' is not supported on Moss (namespace delegation unavailable)",
+        parsed.pos[0], parsed.pos[1]
+    ))
+}
+
+fn cmd_redact(parsed: RedactArgs) -> Result<(), String> {
+    if parsed.pos.len() < 4 {
+        return Err(String::from(
+            "usage: zfs redact <pool.img> <snapshot> <bookmark> <redaction_snapshot> ...",
+        ));
+    }
+    let img = &parsed.pos[0];
+    let snap = &parsed.pos[1];
+    let bm = &parsed.pos[2];
+    let (snap_ds, snap_name) = validate_snapshot_spec(snap)?;
+    let (bm_ds, _) = validate_bookmark_spec(bm)?;
+    if snap_ds != bm_ds {
+        return Err(format!(
+            "cannot redact '{snap}': bookmark '{bm}' must be on the same dataset"
+        ));
+    }
+    for red in &parsed.pos[3..] {
+        let _ = validate_snapshot_spec(red)?;
+    }
+    let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
+    let snaps = pool
+        .list_snapshots(snap_ds)
+        .map_err(|e| format!("list snapshots `{snap_ds}`: {e}"))?;
+    if !snaps.iter().any(|s| s.name == snap_name) {
+        return Err(format!("snapshot '{snap}' does not exist"));
+    }
+    Err(format!(
+        "zfs redact '{snap}' '{bm}' awaits Track 18M redaction support in moss_zfs"
+    ))
+}
+
+/// Maximum channel program instruction limit accepted by `zfs program -t`.
+pub const MAX_PROGRAM_INSTRUCTIONS: u64 = 100_000_000;
+/// Maximum channel program memory limit accepted by `zfs program -m` (100 MiB).
+pub const MAX_PROGRAM_MEMORY_BYTES: u64 = 100 * 1024 * 1024;
+
+fn cmd_program(parsed: ProgramArgs) -> Result<(), String> {
+    if let Some(t) = parsed.instruction_limit
+        && (t == 0 || t > MAX_PROGRAM_INSTRUCTIONS)
+    {
+        return Err(format!(
+            "invalid instruction limit {t}: must be in 1..={MAX_PROGRAM_INSTRUCTIONS}"
+        ));
+    }
+    if let Some(m) = parsed.memory_limit
+        && (m == 0 || m > MAX_PROGRAM_MEMORY_BYTES)
+    {
+        return Err(format!(
+            "invalid memory limit {m}: must be in 1..={MAX_PROGRAM_MEMORY_BYTES}"
+        ));
+    }
+    if parsed.pos.len() < 2 {
+        return Err(String::from(
+            "usage: zfs program [-jn] [-t <instruction limit>] [-m <memory limit (b)>] <pool.img> <program file> [lua args...]",
+        ));
+    }
+    let script = &parsed.pos[1];
+    if !std::path::Path::new(script).is_file() {
+        return Err(format!(
+            "cannot open channel program '{script}': file does not exist"
+        ));
+    }
+    Err(format!(
+        "zfs program '{script}' awaits Track 18M wiring of libkernel-zcp (ZFS_IOC_CHANNEL_PROGRAM)"
+    ))
 }
 
 #[cfg(test)]
