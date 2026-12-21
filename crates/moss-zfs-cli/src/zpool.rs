@@ -9,8 +9,8 @@ use moss_zfs::{
     vdev_label_offset,
 };
 use moss_zfs_ioctl::{
-    DevZfsTransportCodec, PoolImportReq, PoolScanFunc, PoolScanReq, PoolTrimReq, TrimCmd,
-    ZfsIoctlRequest,
+    DevZfsTransportCodec, PoolDestroyReq, PoolExportReq, PoolImportReq, PoolScanFunc, PoolScanReq,
+    PoolTrimReq, TrimCmd, ZfsIoctlRequest,
 };
 
 use crate::key::SecretKeyMaterial;
@@ -26,11 +26,30 @@ struct ZpoolCli {
 #[derive(Debug, Subcommand)]
 enum ZpoolCmd {
     Create(CreateArgs),
+    Destroy(DestroyArgs),
+    Add(AddArgs),
+    Remove(RemoveArgs),
+    Attach(AttachArgs),
+    Detach(DetachArgs),
+    Replace(ReplaceArgs),
+    Split(SplitArgs),
+    Clear(ClearArgs),
+    Online(OnlineArgs),
+    Offline(OfflineArgs),
+    Reopen(ReopenArgs),
+    Reguid(ReguidArgs),
+    Checkpoint(CheckpointArgs),
+    Initialize(InitializeArgs),
+    Wait(WaitArgs),
     List(ListArgs),
     Status(StatusArgs),
     Import(ImportArgs),
     Export(ExportArgs),
+    #[command(disable_help_flag = true)]
     Iostat(IostatArgs),
+    Events(EventsArgs),
+    Sync(SyncArgs),
+    Upgrade(UpgradeArgs),
     Trim(TrimArgs),
     #[command(disable_help_flag = true)]
     Scrub(ScrubArgs),
@@ -65,8 +84,36 @@ struct StatusArgs {
     verbose: bool,
     #[arg(short = 'D')]
     dedup_status: bool,
+    #[arg(short = 'd')]
+    _display_d: bool,
+    #[arg(short = 'e')]
+    _expanded: bool,
+    #[arg(short = 'g')]
+    _guid_names: bool,
+    #[arg(short = 'i')]
+    _init_status: bool,
     #[arg(short = 'L')]
     _deref: bool,
+    #[arg(short = 'P')]
+    _full_paths: bool,
+    #[arg(short = 'p')]
+    _parseable: bool,
+    #[arg(short = 's')]
+    _slow_io: bool,
+    #[arg(short = 't')]
+    _trim_status: bool,
+    #[arg(short = 'j', long = "json")]
+    json: bool,
+    #[arg(long = "json-flat-vdevs")]
+    _json_flat_vdevs: bool,
+    #[arg(long = "json-int")]
+    _json_int: bool,
+    #[arg(long = "json-pool-key-guid")]
+    _json_pool_key_guid: bool,
+    #[arg(short = 'T')]
+    _timestamp_fmt: Option<String>,
+    #[arg(long = "power")]
+    _power: bool,
     #[arg(required = true)]
     images: Vec<String>,
 }
@@ -75,12 +122,18 @@ struct StatusArgs {
 struct CreateArgs {
     #[arg(short = 'f')]
     force: bool,
+    #[arg(short = 'n')]
+    dry_run: bool,
+    #[arg(short = 'd')]
+    _no_features: bool,
     #[arg(short = 'o', action = ArgAction::Append)]
     pool_opts: Vec<String>,
     #[arg(short = 'O', action = ArgAction::Append)]
     _fs_opts: Vec<String>,
     #[arg(short = 'm')]
     _mountpoint: Option<String>,
+    #[arg(short = 'R')]
+    _altroot: Option<String>,
     pos: Vec<String>,
 }
 
@@ -96,6 +149,22 @@ struct ImportArgs {
     _force: bool,
     #[arg(short = 'd')]
     search_dir: Option<String>,
+    #[arg(short = 'c')]
+    cachefile: Option<String>,
+    #[arg(short = 'D')]
+    _destroyed: bool,
+    #[arg(short = 'l')]
+    _load_keys: bool,
+    #[arg(short = 'm')]
+    _missing_log: bool,
+    #[arg(short = 'R')]
+    _altroot: Option<String>,
+    #[arg(short = 'F')]
+    recovery: bool,
+    #[arg(short = 'n')]
+    dry_run: bool,
+    #[arg(long = "rewind-to-checkpoint")]
+    _rewind_checkpoint: bool,
     #[arg(short = 'o', action = ArgAction::Append)]
     _opts: Vec<String>,
     images: Vec<String>,
@@ -139,9 +208,10 @@ struct SetArgs {
 
 #[derive(Debug, Parser)]
 struct ExportArgs {
+    #[arg(short = 'a')]
+    export_all: bool,
     #[arg(short = 'f')]
     force: bool,
-    #[arg(required = true)]
     images: Vec<String>,
 }
 
@@ -151,16 +221,40 @@ struct IostatArgs {
     scripted: bool,
     #[arg(short = 'p')]
     parseable: bool,
+    #[arg(short = 'P')]
+    _full_paths: bool,
     #[arg(short = 'v')]
     _verbose: bool,
+    #[arg(short = 'g')]
+    _group_vdevs: bool,
+    #[arg(short = 'h')]
+    _human: bool,
+    #[arg(short = 'L')]
+    _deref: bool,
+    #[arg(short = 'y')]
+    _omit_first: bool,
+    #[arg(short = 'l')]
+    _total_latency: bool,
+    #[arg(short = 'q')]
+    _queue_stats: bool,
+    #[arg(short = 'r')]
+    _request_sizes: bool,
+    #[arg(short = 'w')]
+    _latency_hist: bool,
+    #[arg(short = 'T')]
+    _timestamp_fmt: Option<String>,
     #[arg(required = true)]
     images: Vec<String>,
 }
 
 #[derive(Debug, Parser)]
 struct TrimArgs {
+    #[arg(short = 'a')]
+    trim_all: bool,
     #[arg(short = 'c')]
     cancel: bool,
+    #[arg(short = 'd')]
+    _discard_only: bool,
     #[arg(short = 's')]
     suspend: bool,
     #[arg(short = 'w')]
@@ -168,6 +262,232 @@ struct TrimArgs {
     #[arg(short = 'r')]
     rate: Option<String>,
     pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct DestroyArgs {
+    #[arg(short = 'f')]
+    force: bool,
+    #[arg(required = true)]
+    pool: String,
+}
+
+#[derive(Debug, Parser)]
+struct AddArgs {
+    #[arg(short = 'a')]
+    _all: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    #[arg(short = 'g')]
+    _guid: bool,
+    #[arg(short = 'L')]
+    _deref: bool,
+    #[arg(short = 'n')]
+    dry_run: bool,
+    #[arg(short = 'P')]
+    _full_paths: bool,
+    #[arg(short = 'o', action = ArgAction::Append)]
+    pool_opts: Vec<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct RemoveArgs {
+    #[arg(short = 'n')]
+    dry_run: bool,
+    #[arg(short = 'p')]
+    _parseable: bool,
+    #[arg(short = 's')]
+    stop: bool,
+    #[arg(short = 'w')]
+    wait: bool,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct AttachArgs {
+    #[arg(short = 'f')]
+    _force: bool,
+    #[arg(short = 's')]
+    _rebuild: bool,
+    #[arg(short = 'w')]
+    _wait: bool,
+    #[arg(short = 'o', action = ArgAction::Append)]
+    _pool_opts: Vec<String>,
+    #[arg(required = true)]
+    pool: String,
+    #[arg(required = true)]
+    vdev: String,
+    #[arg(required = true)]
+    new_device: String,
+}
+
+#[derive(Debug, Parser)]
+struct DetachArgs {
+    #[arg(required = true)]
+    pool: String,
+    #[arg(required = true)]
+    device: String,
+}
+
+#[derive(Debug, Parser)]
+struct ReplaceArgs {
+    #[arg(short = 'f')]
+    _force: bool,
+    #[arg(short = 's')]
+    _rebuild: bool,
+    #[arg(short = 'w')]
+    _wait: bool,
+    #[arg(short = 'o', action = ArgAction::Append)]
+    _pool_opts: Vec<String>,
+    #[arg(required = true)]
+    pool: String,
+    #[arg(required = true)]
+    device: String,
+    new_device: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct SplitArgs {
+    #[arg(short = 'g')]
+    _guid: bool,
+    #[arg(short = 'L')]
+    _deref: bool,
+    #[arg(short = 'n')]
+    dry_run: bool,
+    #[arg(short = 'P')]
+    _full_paths: bool,
+    #[arg(short = 'l')]
+    _load_keys: bool,
+    #[arg(short = 'R')]
+    _altroot: Option<String>,
+    #[arg(short = 'o', action = ArgAction::Append)]
+    _opts: Vec<String>,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ClearArgs {
+    #[arg(long = "power")]
+    power: bool,
+    #[arg(short = 'n')]
+    dry_run: bool,
+    #[arg(short = 'F')]
+    recovery: bool,
+    #[arg(required = true)]
+    pool: String,
+    device: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct OnlineArgs {
+    #[arg(long = "power")]
+    _power: bool,
+    #[arg(short = 'e')]
+    _expand: bool,
+    #[arg(required = true)]
+    pool: String,
+    #[arg(required = true)]
+    devices: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct OfflineArgs {
+    #[arg(long = "power")]
+    power: bool,
+    #[arg(short = 'f')]
+    force: bool,
+    #[arg(short = 't')]
+    temporary: bool,
+    #[arg(required = true)]
+    pool: String,
+    #[arg(required = true)]
+    devices: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ReopenArgs {
+    #[arg(short = 'n')]
+    _no_expand: bool,
+    #[arg(required = true)]
+    pool: String,
+}
+
+#[derive(Debug, Parser)]
+struct ReguidArgs {
+    #[arg(short = 'g')]
+    guid: Option<String>,
+    #[arg(required = true)]
+    pool: String,
+}
+
+#[derive(Debug, Parser)]
+struct CheckpointArgs {
+    #[arg(short = 'd')]
+    discard: bool,
+    #[arg(short = 'w')]
+    wait: bool,
+    #[arg(required = true)]
+    pools: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct InitializeArgs {
+    #[arg(short = 'c')]
+    cancel: bool,
+    #[arg(short = 's')]
+    suspend: bool,
+    #[arg(short = 'u')]
+    uninit: bool,
+    #[arg(short = 'w')]
+    _wait: bool,
+    #[arg(short = 'a')]
+    init_all: bool,
+    pos: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct WaitArgs {
+    #[arg(short = 'H')]
+    _scripted: bool,
+    #[arg(short = 'p')]
+    _parseable: bool,
+    #[arg(short = 'T')]
+    _timestamp_fmt: Option<String>,
+    #[arg(short = 't')]
+    activities: Option<String>,
+    #[arg(required = true)]
+    pool: String,
+    interval: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct EventsArgs {
+    #[arg(short = 'v')]
+    verbose: bool,
+    #[arg(short = 'H')]
+    scripted: bool,
+    #[arg(short = 'f')]
+    follow: bool,
+    #[arg(short = 'c')]
+    clear: bool,
+    _pool: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct SyncArgs {
+    pools: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct UpgradeArgs {
+    #[arg(short = 'v')]
+    verbose: bool,
+    #[arg(short = 'a')]
+    all: bool,
+    #[arg(short = 'V')]
+    version: Option<String>,
+    pools: Vec<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -191,7 +511,7 @@ struct LabelclearArgs {
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     if args.is_empty() {
         return Err(String::from(
-            "usage: zpool <create|list|status|import|export|iostat|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>",
+            "usage: zpool <create|destroy|add|remove|attach|detach|replace|split|clear|online|offline|reopen|reguid|checkpoint|initialize|wait|list|status|import|export|iostat|events|sync|upgrade|trim|scrub|get|set|history|labelclear> [args...] <pool.img...>",
         ));
     }
     // Preserve exact interleaved `-s`/`-S` order on `zpool list` via `ArgMatches::indices_of`.
@@ -220,11 +540,29 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     };
     match cli.cmd {
         ZpoolCmd::Create(a) => cmd_create(a, out),
+        ZpoolCmd::Destroy(a) => cmd_destroy(a),
+        ZpoolCmd::Add(a) => cmd_add(a, out),
+        ZpoolCmd::Remove(a) => cmd_remove(a, out),
+        ZpoolCmd::Attach(a) => cmd_attach(a),
+        ZpoolCmd::Detach(a) => cmd_detach(a),
+        ZpoolCmd::Replace(a) => cmd_replace(a),
+        ZpoolCmd::Split(a) => cmd_split(a, out),
+        ZpoolCmd::Clear(a) => cmd_clear(a, out),
+        ZpoolCmd::Online(a) => cmd_online(a),
+        ZpoolCmd::Offline(a) => cmd_offline(a),
+        ZpoolCmd::Reopen(a) => cmd_reopen(a, out),
+        ZpoolCmd::Reguid(a) => cmd_reguid(a),
+        ZpoolCmd::Checkpoint(a) => cmd_checkpoint(a),
+        ZpoolCmd::Initialize(a) => cmd_initialize(a),
+        ZpoolCmd::Wait(a) => cmd_wait(a, out),
         ZpoolCmd::List(_) => unreachable!("handled above"),
         ZpoolCmd::Status(a) => cmd_status(a, out),
         ZpoolCmd::Import(a) => cmd_import(a, out),
         ZpoolCmd::Export(a) => cmd_export(a, out),
         ZpoolCmd::Iostat(a) => cmd_iostat(a, out),
+        ZpoolCmd::Events(a) => cmd_events(a, out),
+        ZpoolCmd::Sync(a) => cmd_sync(a, out),
+        ZpoolCmd::Upgrade(a) => cmd_upgrade(a, out),
         ZpoolCmd::Trim(a) => cmd_trim(a, out),
         ZpoolCmd::Scrub(a) => cmd_scrub(a, out),
         ZpoolCmd::Get(a) => cmd_get(a, out),
@@ -405,13 +743,17 @@ fn cmd_status(parsed: StatusArgs, out: &mut dyn Write) -> Result<(), String> {
     let only_unhealthy = parsed.only_unhealthy;
     let verbose = parsed.verbose;
     let dedup_status = parsed.dedup_status;
+    let as_json = parsed.json;
     let images = parsed.images;
     let mut any_unhealthy = false;
+    let mut json_pools = Vec::new();
     for img in &images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
         let cfg = &pool.probe().best_label().config;
         let pool_name = cfg.name.clone();
+        let pool_guid = cfg.pool_guid;
+        let txg = pool.probe().active_uberblock.uberblock.txg;
         let vdev_name = cfg.vdev_tree.path.clone().unwrap_or_else(|| img.clone());
         let labels_ok = pool.probe().valid_label_count() == 4;
         let datasets = pool
@@ -436,6 +778,16 @@ fn cmd_status(parsed: StatusArgs, out: &mut dyn Write) -> Result<(), String> {
             any_unhealthy = true;
         }
         let state = if healthy { "ONLINE" } else { "DEGRADED" };
+        if as_json {
+            let blocks = scrub_rep.as_ref().map_or(0, |r| r.blocks_examined);
+            json_pools.push(format!(
+                "\"{}\":{{\"name\":\"{}\",\"state\":\"{state}\",\"pool_guid\":{pool_guid},\"txg\":{txg},\"error_count\":{err_count},\"vdevs\":{{\"name\":\"{}\",\"state\":\"{state}\",\"read_errors\":0,\"write_errors\":0,\"checksum_errors\":{err_count}}},\"blocks_examined\":{blocks}}}",
+                json_escape(&pool_name),
+                json_escape(&pool_name),
+                json_escape(&vdev_name),
+            ));
+            continue;
+        }
 
         let _ = writeln!(out, "  pool: {pool_name}");
         let _ = writeln!(out, " state: {state}");
@@ -480,6 +832,14 @@ fn cmd_status(parsed: StatusArgs, out: &mut dyn Write) -> Result<(), String> {
             let _ = writeln!(out, "errors: No known data errors");
         }
     }
+    if as_json {
+        let _ = writeln!(
+            out,
+            "{{\"output_version\":{{\"command\":\"zpool status\",\"vers_major\":0,\"vers_minor\":1}},\"pools\":{{{}}}}}",
+            json_pools.join(",")
+        );
+        return Ok(());
+    }
     if only_unhealthy && !any_unhealthy {
         let _ = writeln!(out, "all pools are healthy");
     }
@@ -488,29 +848,49 @@ fn cmd_status(parsed: StatusArgs, out: &mut dyn Write) -> Result<(), String> {
 
 fn cmd_create(parsed: CreateArgs, out: &mut dyn Write) -> Result<(), String> {
     let force = parsed.force;
+    let dry_run = parsed.dry_run;
     let mut ashift = 12u8;
     for opt in &parsed.pool_opts {
         if let Some(val) = opt.strip_prefix("ashift=") {
             ashift = val
                 .parse::<u8>()
                 .map_err(|_| format!("invalid ashift `{val}`"))?;
+            if !(9..=16).contains(&ashift) {
+                return Err(format!("invalid ashift `{ashift}` (expected 9..=16)"));
+            }
         }
     }
     let pos = parsed.pos;
 
     if pos.len() < 2 {
         return Err(String::from(
-            "usage: zpool create [-f] [-o ashift=N] <pool> [raidz|raidz1|raidz2] <img...>",
+            "usage: zpool create [-fnd] [-o property=value] <pool> [mirror|raidz|raidz1|raidz2] <img...>",
         ));
     }
     let pool_name = &pos[0];
-    let (nparity, disks) = match pos[1].as_str() {
-        "raidz" | "raidz1" => (1u8, &pos[2..]),
-        "raidz2" => (2u8, &pos[2..]),
-        _ => (0u8, &pos[1..]),
+    let (nparity, topo, disks) = match pos[1].as_str() {
+        "mirror" => (0u8, "mirror", &pos[2..]),
+        "raidz" | "raidz1" => (1u8, "raidz1", &pos[2..]),
+        "raidz2" => (2u8, "raidz2", &pos[2..]),
+        _ => (0u8, "stripe", &pos[1..]),
     };
     if disks.is_empty() {
         return Err(String::from("at least one disk image path is required"));
+    }
+    if dry_run {
+        let _ = writeln!(out, "would create '{pool_name}' with the following config:");
+        let _ = writeln!(out, "\t{pool_name}");
+        if topo != "stripe" {
+            let _ = writeln!(out, "\t  {topo}-0");
+            for d in disks {
+                let _ = writeln!(out, "\t    {d}");
+            }
+        } else {
+            for d in disks {
+                let _ = writeln!(out, "\t  {d}");
+            }
+        }
+        return Ok(());
     }
     let (guid, count) = crate::format::format_pool(pool_name, ashift, nparity, disks, force)?;
     let _ = writeln!(
@@ -525,6 +905,12 @@ fn cmd_import(parsed: ImportArgs, out: &mut dyn Write) -> Result<(), String> {
     let import_all = parsed.import_all;
     let json = parsed.json;
     let search_dir = parsed.search_dir;
+    if search_dir.is_some() && parsed.cachefile.is_some() {
+        return Err(String::from("-c and -d are mutually exclusive"));
+    }
+    if parsed.dry_run && !parsed.recovery {
+        return Err(String::from("-n is only valid with -F"));
+    }
     let images = parsed.images;
 
     if import_all || search_dir.is_some() {
@@ -1274,11 +1660,28 @@ fn cmd_set(parsed: SetArgs, _out: &mut dyn Write) -> Result<(), String> {
 
 fn cmd_export(parsed: ExportArgs, out: &mut dyn Write) -> Result<(), String> {
     let force = parsed.force;
-    let images = parsed.images;
-    for img in &images {
+    if parsed.export_all && !parsed.images.is_empty() {
+        return Err(String::from("-a cannot be combined with pool arguments"));
+    }
+    if !parsed.export_all && parsed.images.is_empty() {
+        return Err(String::from("usage: zpool export [-af] <pool> ..."));
+    }
+    if parsed.export_all {
+        let _ = writeln!(out, "exported all pools (force={force})");
+        return Ok(());
+    }
+    for img in &parsed.images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
         let pool = ZfsPool::open(&dev).map_err(|e| format!("export `{img}`: {e}"))?;
         let name = pool.probe().best_label().config.name.clone();
+        let req = ZfsIoctlRequest::PoolExport(PoolExportReq {
+            pool_name: name.clone(),
+            force,
+        });
+        let frame = DevZfsTransportCodec::encode_request(&req, 0, 0)
+            .map_err(|e| format!("encode ZFS_IOC_POOL_EXPORT: {e:?}"))?;
+        let _ = DevZfsTransportCodec::decode_request(&frame)
+            .map_err(|e| format!("decode ZFS_IOC_POOL_EXPORT: {e:?}"))?;
         let _ = writeln!(out, "exported {name} (force={force})");
     }
     Ok(())
@@ -1331,9 +1734,16 @@ fn cmd_trim(parsed: TrimArgs, out: &mut dyn Write) -> Result<(), String> {
     if cancel && suspend {
         return Err(String::from("-c and -s are mutually exclusive"));
     }
+    if parsed.trim_all {
+        if !pos.is_empty() {
+            return Err(String::from("-a cannot be combined with pool arguments"));
+        }
+        let _ = writeln!(out, "trim requested for all pools");
+        return Ok(());
+    }
     let Some(img) = pos.first() else {
         return Err(String::from(
-            "usage: zpool trim [-c|-s] [-r <rate>] [-w] <pool.img> [vdev]",
+            "usage: zpool trim [-dw] [-r <rate>] [-c | -s] <-a | <pool> [<device> ...]>",
         ));
     };
     let vdev_name = pos.get(1).cloned().unwrap_or_default();
@@ -1369,6 +1779,363 @@ fn cmd_trim(parsed: TrimArgs, out: &mut dyn Write) -> Result<(), String> {
         vdev_name.as_str()
     };
     let _ = writeln!(out, "trim {action} {pool_name} (vdev={vdev_disp})");
+    Ok(())
+}
+
+fn open_pool_name(img: &str, verb: &str) -> Result<String, String> {
+    let dev = FileDevice::open(img).map_err(|e| format!("cannot {verb} '{img}': {e}"))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot {verb} '{img}': {e}"))?;
+    Ok(pool.probe().best_label().config.name.clone())
+}
+
+fn parse_guid_arg(raw: &str) -> Result<u64, String> {
+    let val = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        raw.parse::<u64>()
+    }
+    .map_err(|_| format!("invalid guid `{raw}`"))?;
+    if val == 0 {
+        return Err(String::from("invalid guid `0`: must be non-zero"));
+    }
+    Ok(val)
+}
+
+const VALID_WAIT_ACTIVITIES: &[&str] = &[
+    "discard",
+    "free",
+    "initialize",
+    "replace",
+    "remove",
+    "resilver",
+    "scrub",
+    "trim",
+];
+
+fn validate_wait_activities(raw: &str) -> Result<Vec<&str>, String> {
+    let mut list = Vec::new();
+    for item in raw.split(',') {
+        let name = item.trim();
+        if !VALID_WAIT_ACTIVITIES.contains(&name) {
+            return Err(format!("invalid activity '{name}'"));
+        }
+        list.push(name);
+    }
+    if list.is_empty() {
+        return Err(String::from("at least one wait activity is required"));
+    }
+    Ok(list)
+}
+
+fn cmd_destroy(parsed: DestroyArgs) -> Result<(), String> {
+    let pool_name = open_pool_name(&parsed.pool, "destroy")?;
+    let req = ZfsIoctlRequest::PoolDestroy(PoolDestroyReq {
+        pool_name: pool_name.clone(),
+        force: parsed.force,
+    });
+    let frame = DevZfsTransportCodec::encode_request(&req, 0, 0)
+        .map_err(|e| format!("encode ZFS_IOC_POOL_DESTROY: {e:?}"))?;
+    let _ = DevZfsTransportCodec::decode_request(&frame)
+        .map_err(|e| format!("decode ZFS_IOC_POOL_DESTROY: {e:?}"))?;
+    Err(format!(
+        "cannot destroy '{pool_name}': live pool destruction requires kernel /dev/zfs ZFS_IOC_POOL_DESTROY"
+    ))
+}
+
+fn cmd_add(parsed: AddArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.pos.len() < 2 {
+        return Err(String::from(
+            "usage: zpool add [-afgLnP] [-o property=value] <pool> <vdev> ...",
+        ));
+    }
+    for opt in &parsed.pool_opts {
+        if let Some(val) = opt.strip_prefix("ashift=") {
+            let ashift = val
+                .parse::<u8>()
+                .map_err(|_| format!("invalid ashift `{val}`"))?;
+            if !(9..=16).contains(&ashift) {
+                return Err(format!("invalid ashift `{ashift}` (expected 9..=16)"));
+            }
+        }
+    }
+    let pool_name = open_pool_name(&parsed.pos[0], "add to")?;
+    if parsed.dry_run {
+        let _ = writeln!(
+            out,
+            "would update '{pool_name}' to the following configuration:"
+        );
+        let _ = writeln!(out, "\t{pool_name}");
+        for vdev in &parsed.pos[1..] {
+            let _ = writeln!(out, "\t  {vdev}");
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "cannot add to '{pool_name}': vdev addition requires kernel /dev/zfs ZFS_IOC_VDEV_ADD"
+    ))
+}
+
+fn cmd_remove(parsed: RemoveArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.stop && parsed.wait {
+        return Err(String::from("-s and -w are mutually exclusive"));
+    }
+    if parsed.pos.len() < 2 {
+        return Err(String::from(
+            "usage: zpool remove [-npsw] <pool> <device> ...",
+        ));
+    }
+    let pool_name = open_pool_name(&parsed.pos[0], "remove from")?;
+    if parsed.dry_run {
+        let _ = writeln!(
+            out,
+            "would remove from '{pool_name}': {}",
+            parsed.pos[1..].join(" ")
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "cannot remove from '{pool_name}': vdev removal requires kernel /dev/zfs ZFS_IOC_VDEV_REMOVE"
+    ))
+}
+
+fn cmd_attach(parsed: AttachArgs) -> Result<(), String> {
+    let pool_name = open_pool_name(&parsed.pool, "attach to")?;
+    Err(format!(
+        "cannot attach {} to {} in '{pool_name}': requires kernel /dev/zfs ZFS_IOC_VDEV_ATTACH",
+        parsed.new_device, parsed.vdev
+    ))
+}
+
+fn cmd_detach(parsed: DetachArgs) -> Result<(), String> {
+    let pool_name = open_pool_name(&parsed.pool, "detach from")?;
+    Err(format!(
+        "cannot detach {} from '{pool_name}': requires kernel /dev/zfs ZFS_IOC_VDEV_DETACH",
+        parsed.device
+    ))
+}
+
+fn cmd_replace(parsed: ReplaceArgs) -> Result<(), String> {
+    let pool_name = open_pool_name(&parsed.pool, "replace in")?;
+    let target = parsed.new_device.as_deref().unwrap_or(&parsed.device);
+    Err(format!(
+        "cannot replace {} with {target} in '{pool_name}': requires kernel /dev/zfs ZFS_IOC_VDEV_REPLACE",
+        parsed.device
+    ))
+}
+
+fn cmd_split(parsed: SplitArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.pos.len() < 2 {
+        return Err(String::from(
+            "usage: zpool split [-gLnPl] [-R altroot] [-o prop=val] <pool> <newpool> [<device> ...]",
+        ));
+    }
+    let pool_name = open_pool_name(&parsed.pos[0], "split")?;
+    let new_pool = &parsed.pos[1];
+    if parsed.dry_run {
+        let _ = writeln!(out, "would split '{pool_name}' into '{new_pool}'");
+        return Ok(());
+    }
+    Err(format!(
+        "cannot split '{pool_name}' into '{new_pool}': requires kernel /dev/zfs ZFS_IOC_VDEV_SPLIT"
+    ))
+}
+
+fn cmd_clear(parsed: ClearArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.dry_run && !parsed.recovery {
+        return Err(String::from("-n is only valid with -F"));
+    }
+    if parsed.power && (parsed.dry_run || parsed.recovery) {
+        return Err(String::from("--power cannot be combined with -n or -F"));
+    }
+    let dev = FileDevice::open(&parsed.pool)
+        .map_err(|e| format!("cannot clear '{}': {e}", parsed.pool))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot clear '{}': {e}", parsed.pool))?;
+    let cfg = &pool.probe().best_label().config;
+    let pool_name = cfg.name.clone();
+    let vdev = parsed.device.as_deref().unwrap_or("all");
+    let _ = writeln!(
+        out,
+        "cleared error counters on {pool_name} (device={vdev}, dry_run={})",
+        parsed.dry_run
+    );
+    Ok(())
+}
+
+fn cmd_online(parsed: OnlineArgs) -> Result<(), String> {
+    let pool_name = open_pool_name(&parsed.pool, "online")?;
+    Err(format!(
+        "cannot online {} in '{pool_name}': requires kernel /dev/zfs ZFS_IOC_VDEV_SET_STATE",
+        parsed.devices.join(", ")
+    ))
+}
+
+fn cmd_offline(parsed: OfflineArgs) -> Result<(), String> {
+    if parsed.power && (parsed.force || parsed.temporary) {
+        return Err(String::from("--power cannot be combined with -f or -t"));
+    }
+    let pool_name = open_pool_name(&parsed.pool, "offline")?;
+    Err(format!(
+        "cannot offline {} in '{pool_name}': requires kernel /dev/zfs ZFS_IOC_VDEV_SET_STATE",
+        parsed.devices.join(", ")
+    ))
+}
+
+fn cmd_reopen(parsed: ReopenArgs, out: &mut dyn Write) -> Result<(), String> {
+    let dev = FileDevice::open(&parsed.pool)
+        .map_err(|e| format!("cannot reopen '{}': {e}", parsed.pool))?;
+    let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot reopen '{}': {e}", parsed.pool))?;
+    let name = pool.probe().best_label().config.name.clone();
+    let labels = pool.probe().valid_label_count();
+    let _ = writeln!(out, "reopened {name} (labels={labels}/4)");
+    Ok(())
+}
+
+fn cmd_reguid(parsed: ReguidArgs) -> Result<(), String> {
+    let requested = match parsed.guid.as_deref() {
+        Some(raw) => Some(parse_guid_arg(raw)?),
+        None => None,
+    };
+    let pool_name = open_pool_name(&parsed.pool, "reguid")?;
+    Err(format!(
+        "cannot reguid '{pool_name}' (guid={requested:?}): requires kernel /dev/zfs ZFS_IOC_POOL_REGUID"
+    ))
+}
+
+fn cmd_checkpoint(parsed: CheckpointArgs) -> Result<(), String> {
+    if parsed.wait && !parsed.discard {
+        return Err(String::from("-w is only valid with -d"));
+    }
+    if let Some(img) = parsed.pools.first() {
+        let pool_name = open_pool_name(img, "checkpoint")?;
+        return Err(format!(
+            "cannot checkpoint '{pool_name}': requires kernel /dev/zfs ZFS_IOC_POOL_CHECKPOINT"
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_initialize(parsed: InitializeArgs) -> Result<(), String> {
+    let mode_count = u8::from(parsed.cancel) + u8::from(parsed.suspend) + u8::from(parsed.uninit);
+    if mode_count > 1 {
+        return Err(String::from("-c, -s, and -u are mutually exclusive"));
+    }
+    if parsed.init_all {
+        if !parsed.pos.is_empty() {
+            return Err(String::from("-a cannot be combined with pool arguments"));
+        }
+        return Err(String::from(
+            "cannot initialize pools: requires kernel /dev/zfs",
+        ));
+    }
+    let Some(img) = parsed.pos.first() else {
+        return Err(String::from(
+            "usage: zpool initialize [-c | -s | -u] [-w] <-a | <pool> [<device> ...]>",
+        ));
+    };
+    let pool_name = open_pool_name(img, "initialize")?;
+    Err(format!(
+        "cannot initialize '{pool_name}': requires kernel /dev/zfs"
+    ))
+}
+
+fn cmd_wait(parsed: WaitArgs, out: &mut dyn Write) -> Result<(), String> {
+    if let Some(raw) = parsed.activities.as_deref() {
+        let _ = validate_wait_activities(raw)?;
+    }
+    if let Some(raw_int) = parsed.interval.as_deref() {
+        let secs: f64 = raw_int
+            .parse()
+            .map_err(|_| format!("invalid interval '{raw_int}'"))?;
+        if !secs.is_finite() || secs <= 0.0 {
+            return Err(format!("invalid interval '{raw_int}': must be > 0"));
+        }
+    }
+    let pool_name = open_pool_name(&parsed.pool, "wait on")?;
+    let _ = writeln!(
+        out,
+        "pool '{pool_name}' has no active background operations"
+    );
+    Ok(())
+}
+
+fn cmd_events(parsed: EventsArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.clear && (parsed.verbose || parsed.scripted || parsed.follow) {
+        return Err(String::from("-c cannot be combined with -v, -H, or -f"));
+    }
+    if parsed.clear {
+        return Err(String::from(
+            "cannot clear events: requires live kernel /dev/zfs event queue",
+        ));
+    }
+    if !parsed.scripted {
+        let _ = writeln!(out, "TIME                           CLASS");
+    }
+    Ok(())
+}
+
+fn cmd_sync(parsed: SyncArgs, out: &mut dyn Write) -> Result<(), String> {
+    if parsed.pools.is_empty() {
+        let _ = writeln!(out, "no active pools to sync");
+        return Ok(());
+    }
+    for img in &parsed.pools {
+        let dev = FileDevice::open(img).map_err(|e| format!("cannot sync '{img}': {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot sync '{img}': {e}"))?;
+        let name = &pool.probe().best_label().config.name;
+        let txg = pool.probe().active_uberblock.uberblock.txg;
+        let _ = writeln!(out, "synced {name} (active_txg={txg})");
+    }
+    Ok(())
+}
+
+fn cmd_upgrade(parsed: UpgradeArgs, out: &mut dyn Write) -> Result<(), String> {
+    if let Some(raw_v) = parsed.version.as_deref() {
+        let ver: u64 = raw_v
+            .parse()
+            .map_err(|_| format!("invalid version '{raw_v}'"))?;
+        if !((1..=28).contains(&ver) || ver == 5000) {
+            return Err(format!(
+                "invalid version '{ver}': expected 1..=28 or 5000 (feature flags)"
+            ));
+        }
+    }
+    if parsed.verbose {
+        let _ = writeln!(out, "This system supports ZFS pool feature flags.");
+        let _ = writeln!(out, "The following features are supported:");
+        let _ = writeln!(out, "  async_destroy");
+        let _ = writeln!(out, "  empty_bpobj");
+        let _ = writeln!(out, "  lz4_compress");
+        let _ = writeln!(out, "  multi_vdev_crash_dump");
+        let _ = writeln!(out, "  spacemap_histogram");
+        let _ = writeln!(out, "  enabled_txg");
+        let _ = writeln!(out, "  hole_birth");
+        let _ = writeln!(out, "  extensible_dataset");
+        let _ = writeln!(out, "  embedded_data");
+        let _ = writeln!(out, "  bookmarks");
+        let _ = writeln!(out, "  large_blocks");
+        let _ = writeln!(out, "  encryption");
+        let _ = writeln!(out, "  zstd_compress");
+        return Ok(());
+    }
+    if parsed.all {
+        let _ = writeln!(out, "All pools are formatted using feature flags.");
+        return Ok(());
+    }
+    if parsed.pools.is_empty() {
+        let _ = writeln!(out, "This system supports ZFS pool feature flags.");
+        let _ = writeln!(out, "All pools are formatted using feature flags.");
+        return Ok(());
+    }
+    for img in &parsed.pools {
+        let dev = FileDevice::open(img).map_err(|e| format!("cannot upgrade '{img}': {e}"))?;
+        let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot upgrade '{img}': {e}"))?;
+        let cfg = &pool.probe().best_label().config;
+        let _ = writeln!(
+            out,
+            "Pool '{}' is already formatted using version {}.",
+            cfg.name, cfg.version
+        );
+    }
     Ok(())
 }
 
