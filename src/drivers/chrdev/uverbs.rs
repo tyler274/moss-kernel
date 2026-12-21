@@ -77,7 +77,7 @@ use crate::{
     },
     kernel_driver,
     memory::uaccess::{copy_from_user_slice, copy_to_user_slice, validate_user_buf},
-    net::{AF_NETLINK, SOCK_RAW, SockAddr, SockAddrNl, SocketOps},
+    net::{AF_NETLINK, SOCK_RAW, SockAddr, SocketOps},
     process::{
         fd_table::{Fd, FdFlags, FileDescriptorTable, ReservedFd},
         partition::partition_for_task,
@@ -791,13 +791,11 @@ impl RdmaNetlinkSocket {
         if n > 0 {
             copy_to_user_slice(&msg[..n], buf).await?;
         }
-        let addr = SockAddr::Nl(SockAddrNl {
-            family: AF_NETLINK as u16,
-            pad: 0,
-            pid: 0,
-            groups: 0,
-        });
-        Ok((n, Some(addr)))
+        // Return `None` for the peer address to match `WireGuard` netlink
+        // sockets (`src/net/wireguard.rs:827`) and avoid the inverted
+        // `addr.is_null()` check in `src/net/syscalls/recv.rs:38` when callers
+        // use `recv(2)` with null `addr`/`addrlen`.
+        Ok((n, None))
     }
 }
 
