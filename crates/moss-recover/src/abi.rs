@@ -8,8 +8,12 @@ use core::mem::{align_of, offset_of, size_of};
 pub const PR_MOSS_SET_FAULT_POLICY: u64 = 0x4D4F_5353;
 /// `prctl(2)` operation querying the active fault-recovery policy.
 pub const PR_MOSS_GET_FAULT_POLICY: u64 = 0x4D4F_5354;
+/// `prctl(2)` operation arming a task recovery checkpoint (`libkernel-prctl`).
+pub const PR_MOSS_SET_CHECKPOINT: u64 = 0x4D4F_5355;
 /// `prctl(2)` operation managing `VMA_CHECKPOINT_COW` scoped dirty-page checkpoints.
-pub const PR_MOSS_CHECKPOINT_COW: u64 = 0x4D4F_5355;
+///
+/// Assigned the next free slot after `PR_MOSS_SET_MEMGUARD` (`0x4D4F_5365`).
+pub const PR_MOSS_CHECKPOINT_COW: u64 = 0x4D4F_5366;
 
 /// Return value when `PR_MOSS_SET_FAULT_POLICY` initially arms a policy.
 pub const MOSS_RECOVER_ARMED: i64 = 0;

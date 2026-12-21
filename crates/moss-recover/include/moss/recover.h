@@ -14,10 +14,12 @@
 extern "C" {
 #endif
 
-/* Moss prctl(2) fault-recovery operations (matches src/process/prctl.rs). */
+/* Moss prctl(2) fault-recovery operations (matches libkernel-prctl). */
 #define PR_MOSS_SET_FAULT_POLICY 0x4D4F5353UL
 #define PR_MOSS_GET_FAULT_POLICY 0x4D4F5354UL
-#define PR_MOSS_CHECKPOINT_COW   0x4D4F5355UL
+#define PR_MOSS_SET_CHECKPOINT   0x4D4F5355UL
+/* Next free slot after PR_MOSS_SET_MEMGUARD (0x4D4F5365UL). */
+#define PR_MOSS_CHECKPOINT_COW   0x4D4F5366UL
 
 /* Opt-in fault recovery policies (default is strictly FAIL_CLOSED). */
 #define MOSS_FAULT_POLICY_FAIL_CLOSED             0U
@@ -94,6 +96,17 @@ _Static_assert(offsetof(struct moss_fault_info, reserved) == 0x38U, "reserved of
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(struct moss_fault_info) == 64U,
               "struct moss_fault_info must be exactly 64 bytes");
+static_assert(offsetof(struct moss_fault_info, version) == 0x00U, "version offset");
+static_assert(offsetof(struct moss_fault_info, struct_size) == 0x04U, "struct_size offset");
+static_assert(offsetof(struct moss_fault_info, fault_kind) == 0x08U, "fault_kind offset");
+static_assert(offsetof(struct moss_fault_info, policy) == 0x0CU, "policy offset");
+static_assert(offsetof(struct moss_fault_info, fault_addr) == 0x10U, "fault_addr offset");
+static_assert(offsetof(struct moss_fault_info, fault_ip) == 0x18U, "fault_ip offset");
+static_assert(offsetof(struct moss_fault_info, fault_sp) == 0x20U, "fault_sp offset");
+static_assert(offsetof(struct moss_fault_info, access_flags) == 0x28U, "access_flags offset");
+static_assert(offsetof(struct moss_fault_info, attempt) == 0x2CU, "attempt offset");
+static_assert(offsetof(struct moss_fault_info, timestamp_ns) == 0x30U, "timestamp_ns offset");
+static_assert(offsetof(struct moss_fault_info, reserved) == 0x38U, "reserved offset");
 #endif
 
 /*

@@ -4,8 +4,8 @@ use moss_recover::{
     CowError, CowVmaRegion, FaultAccessFlags, FaultDisposition, FaultKind, FaultReport,
     MOSS_FAULT_INFO_SIZE, MOSS_FAULT_INFO_VERSION, MOSS_RECOVER_ARMED, MOSS_RECOVER_CHECKPOINT,
     MOSS_RECOVER_RESTART_COLD, MOSS_RECOVER_RESTART_WARM, MossFaultPolicy, PR_MOSS_CHECKPOINT_COW,
-    PR_MOSS_GET_FAULT_POLICY, PR_MOSS_SET_FAULT_POLICY, RecoverController, RecoverError,
-    RecoverOutcome, RecoveryBudget, VMA_CHECKPOINT_ACTIVE, VMA_CHECKPOINT_COMMITTED,
+    PR_MOSS_GET_FAULT_POLICY, PR_MOSS_SET_CHECKPOINT, PR_MOSS_SET_FAULT_POLICY, RecoverController,
+    RecoverError, RecoverOutcome, RecoveryBudget, VMA_CHECKPOINT_ACTIVE, VMA_CHECKPOINT_COMMITTED,
     VMA_CHECKPOINT_COW, catch_segv, catch_segv_with_cow,
 };
 
@@ -13,7 +13,8 @@ use moss_recover::{
 fn fault_report_abi_roundtrip_and_strict_rejection() {
     assert_eq!(PR_MOSS_SET_FAULT_POLICY, 0x4D4F_5353);
     assert_eq!(PR_MOSS_GET_FAULT_POLICY, 0x4D4F_5354);
-    assert_eq!(PR_MOSS_CHECKPOINT_COW, 0x4D4F_5355);
+    assert_eq!(PR_MOSS_SET_CHECKPOINT, 0x4D4F_5355);
+    assert_eq!(PR_MOSS_CHECKPOINT_COW, 0x4D4F_5366);
     assert_eq!(MOSS_RECOVER_ARMED, 0);
     assert_eq!(MOSS_RECOVER_CHECKPOINT, 1);
     assert_eq!(MOSS_RECOVER_RESTART_WARM, 2);
