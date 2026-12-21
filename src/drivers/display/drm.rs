@@ -833,6 +833,7 @@ impl FileOps for DrmFileOps {
                     .get(Fd(req.fd))
                     .ok_or(KernelError::BadFd)?;
                 let buf = dma_buf::lookup(&file).ok_or(KernelError::InvalidValue)?;
+                dma_buf::validate_import_for_drm(&buf, MAX_DUMB_BUFFER_BYTES)?;
                 drop(file);
                 // Importing the same pages again returns the existing handle.
                 let existing = self

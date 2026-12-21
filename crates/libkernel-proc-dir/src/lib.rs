@@ -20,6 +20,7 @@ pub const PROC_STATIC_ENTRIES: &[&str] = &[
     "moss_trace",
     "moss_perf",
     "moss_wire",
+    "driver",
 ];
 
 /// Classified `/proc/<name>` root lookup target.
@@ -47,6 +48,8 @@ pub enum ProcRootEntry {
     MossPerf,
     /// `/proc/moss_wire`.
     MossWire,
+    /// `/proc/driver`.
+    Driver,
     /// Numeric PID directory (`/proc/<pid>`).
     Pid(i32),
 }
@@ -73,6 +76,7 @@ pub fn parse_proc_root_entry_bytes(name: &[u8]) -> Option<ProcRootEntry> {
         b"moss_trace" => ProcRootEntry::MossTrace,
         b"moss_perf" => ProcRootEntry::MossPerf,
         b"moss_wire" => ProcRootEntry::MossWire,
+        b"driver" => ProcRootEntry::Driver,
         other => ProcRootEntry::Pid(parse_ascii_pid(other)?),
     })
 }

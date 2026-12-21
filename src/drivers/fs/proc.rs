@@ -6,6 +6,7 @@ mod kdebug;
 mod kmsg;
 mod meminfo;
 mod moss_trace;
+mod nvidia;
 mod root;
 mod stat;
 mod task;

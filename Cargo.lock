@@ -948,6 +948,10 @@ name = "libkernel-itimer"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-linuxkpi"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-media"
 version = "0.1.0"
 
@@ -1396,6 +1400,7 @@ dependencies = [
  "libkernel-iommu",
  "libkernel-irq-core",
  "libkernel-itimer",
+ "libkernel-linuxkpi",
  "libkernel-media",
  "libkernel-mount",
  "libkernel-nested-svm",
@@ -1441,6 +1446,7 @@ dependencies = [
  "log",
  "moss-fw-tables",
  "moss-macros",
+ "moss-nv-shim",
  "moss-ostd",
  "moss-zfs",
  "moss-zfs-ioctl",
@@ -1476,6 +1482,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "moss-nv-shim"
+version = "0.1.0"
+dependencies = [
+ "libkernel-linuxkpi",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@ use crate::drivers::fs::proc::meminfo::ProcMeminfoInode;
 use crate::drivers::fs::proc::moss_trace::{
     ProcMossPerfInode, ProcMossTraceInode, ProcMossWireInode,
 };
+use crate::drivers::fs::proc::nvidia::ProcDriverDirInode;
 use crate::drivers::fs::proc::stat::ProcStatInode;
 use crate::drivers::fs::proc::task::ProcTaskInode;
 use crate::process::thread_group::pid::PidT;
@@ -99,6 +100,11 @@ impl Inode for ProcRootInode {
             ProcRootEntry::MossWire => {
                 return Ok(Arc::new(ProcMossWireInode::new(
                     InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["moss_wire"])),
+                )));
+            }
+            ProcRootEntry::Driver => {
+                return Ok(Arc::new(ProcDriverDirInode::new(
+                    InodeId::from_fsid_and_inodeid(self.id.fs_id(), get_inode_id(&["driver"])),
                 )));
             }
             ProcRootEntry::Pid(pid) => find_task_by_tid(Tid::from_pid_t(pid as PidT))
@@ -211,6 +217,12 @@ impl Inode for ProcRootInode {
             "moss_wire".to_string(),
             InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&["moss_wire"])),
             FileType::File,
+            (entries.len() + 1) as u64,
+        ));
+        entries.push(Dirent::new(
+            "driver".to_string(),
+            InodeId::from_fsid_and_inodeid(PROCFS_ID, get_inode_id(&["driver"])),
+            FileType::Directory,
             (entries.len() + 1) as u64,
         ));
 

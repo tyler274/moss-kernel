@@ -21,6 +21,7 @@ members = [
     "crates/libkernel-input",
     "crates/libkernel-irq-core",
     "crates/libkernel-itimer",
+    "crates/libkernel-linuxkpi",
     "crates/libkernel-mount",
     "crates/libkernel-net-msg",
     "crates/libkernel-net-sockopt",
@@ -87,6 +88,7 @@ members = [
     "crates/libkernel-zswap",
     "crates/moss-bhyve",
     "crates/moss-fw-tables",
+    "crates/moss-nv-shim",
     "crates/moss-ttd",
     "crates/moss-ostd",
     "libkernel",
@@ -122,6 +124,7 @@ libkernel-futex = { path = "crates/libkernel-futex" }
 libkernel-input = { path = "crates/libkernel-input" }
 libkernel-irq-core = { path = "crates/libkernel-irq-core" }
 libkernel-itimer = { path = "crates/libkernel-itimer" }
+libkernel-linuxkpi = { path = "crates/libkernel-linuxkpi" }
 libkernel-mount = { path = "crates/libkernel-mount" }
 libkernel-net-msg = { path = "crates/libkernel-net-msg" }
 libkernel-net-sockopt = { path = "crates/libkernel-net-sockopt" }
@@ -172,6 +175,7 @@ libkernel-usb = { path = "crates/libkernel-usb" }
 libkernel-vmm = { path = "crates/libkernel-vmm" }
 libkernel-zswap = { path = "crates/libkernel-zswap" }
 moss-fw-tables = { path = "crates/moss-fw-tables" }
+moss-nv-shim = { path = "crates/moss-nv-shim" }
 moss-ostd = { path = "crates/moss-ostd" }
 
 [workspace.lints.rust]
@@ -205,6 +209,7 @@ libkernel-futex = { workspace = true }
 libkernel-input = { workspace = true }
 libkernel-irq-core = { workspace = true }
 libkernel-itimer = { workspace = true }
+libkernel-linuxkpi = { workspace = true }
 libkernel-mount = { workspace = true }
 libkernel-net-msg = { workspace = true }
 libkernel-net-sockopt = { workspace = true }
@@ -270,6 +275,7 @@ tock-registers = "0.10.1"
 virtio-drivers = "0.13.0"
 atomic_enum = "0.3.0"
 moss-fw-tables = { workspace = true }
+moss-nv-shim = { workspace = true }
 moss-ostd = { workspace = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]

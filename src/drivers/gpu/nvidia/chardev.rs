@@ -1,6 +1,7 @@
 //! Character device nodes for NVIDIA GPU userspace discovery and telemetry:
 //! `/dev/nvidiactl` (major `195`, minor `255`), `/dev/nvidia-modeset` (minor
-//! `254`), and `/dev/nvidia0` (minor `0`, published when a GPU attaches).
+//! `254`), `/dev/nvidia-uvm` (minor `253`), and `/dev/nvidia0` (minor `0`,
+//! published when a GPU attaches).
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use async_trait::async_trait;
@@ -16,6 +17,10 @@ use libkernel::memory::address::{TUA, UA};
 use libkernel_security::{
     SecurityError,
     toctou::{CopyOnceSlice, SingleFetchGuard},
+};
+
+use moss_nv_shim::uvm::{
+    UVM_DEINITIALIZE, UVM_DEV_MINOR_DEFAULT, UVM_INITIALIZE, UvmInitializeParams, UvmSession,
 };
 
 use crate::drivers::fs::dev::devfs;
@@ -102,6 +107,14 @@ struct NvOs00FreeParams {
     status: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvUvmInitIoctl {
+    flags: u64,
+    rm_status: u32,
+    _pad: u32,
+}
+
 const _: () = {
     assert!(size_of::<NvIoctlCardInfo>() == 64);
     assert!(align_of::<NvIoctlCardInfo>() == 8);
@@ -110,6 +123,8 @@ const _: () = {
     assert!(size_of::<NvOs21AllocParams>() == 32);
     assert!(align_of::<NvOs21AllocParams>() == 8);
     assert!(size_of::<NvOs00FreeParams>() == 16);
+    assert!(size_of::<NvUvmInitIoctl>() == size_of::<UvmInitializeParams>());
+    assert!(align_of::<NvUvmInitIoctl>() == align_of::<UvmInitializeParams>());
 };
 
 // SAFETY: All NVIDIA escape UAPI structures above are `#[repr(C)]` plain POD data.
@@ -118,11 +133,14 @@ unsafe impl UserCopyable for NvRmApiVersion {}
 unsafe impl UserCopyable for NvOs54ControlParams {}
 unsafe impl UserCopyable for NvOs21AllocParams {}
 unsafe impl UserCopyable for NvOs00FreeParams {}
+unsafe impl UserCopyable for NvUvmInitIoctl {}
 
 /// Linux NVIDIA character-device minor for `/dev/nvidiactl`.
 pub const NVIDIA_CTL_MINOR: u64 = 255;
 /// Linux NVIDIA character-device minor for `/dev/nvidia-modeset`.
 pub const NVIDIA_MODESET_MINOR: u64 = 254;
+/// Moss character-device minor for `/dev/nvidia-uvm` (on major `195`).
+pub const NVIDIA_UVM_MINOR: u64 = UVM_DEV_MINOR_DEFAULT;
 /// Linux NVIDIA character-device minor for `/dev/nvidia0`.
 pub const NVIDIA_GPU0_MINOR: u64 = 0;
 
@@ -204,6 +222,7 @@ fn format_ctl_status() -> String {
 
 struct NvidiaFileOps {
     minor: u64,
+    uvm: UvmSession<4, 16>,
 }
 
 #[async_trait]
@@ -220,6 +239,19 @@ impl FileOps for NvidiaFileOps {
                     kms.connected_count(),
                     kms.commits
                 )
+            }
+            NVIDIA_UVM_MINOR => {
+                let n = attached_gpus().len();
+                if n == 0 {
+                    String::from("nvidia-uvm: dormant (gpus=0)\n")
+                } else {
+                    format!(
+                        "nvidia-uvm: active (gpus={n}) init={} registered={} vas={}\n",
+                        self.uvm.is_initialized(),
+                        self.uvm.registered_gpu_count(),
+                        self.uvm.va_range_count()
+                    )
+                }
             }
             NVIDIA_GPU0_MINOR => {
                 let gpus = attached_gpus();
@@ -255,6 +287,36 @@ impl FileOps for NvidiaFileOps {
     }
 
     async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        if self.minor == NVIDIA_UVM_MINOR {
+            let req = u32::try_from(request).map_err(|_| KernelError::NotATty)?;
+            return match req {
+                UVM_INITIALIZE => {
+                    let params = SingleFetchGuard::from_single_copy(
+                        copy_from_user(TUA::<NvUvmInitIoctl>::from_value(argp)).await?,
+                    )
+                    .validate(|p| {
+                        if (p.flags & !moss_nv_shim::uvm::UVM_INIT_FLAGS_VALID_MASK) != 0 {
+                            Err(SecurityError::Einval)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map_err(|_| KernelError::InvalidValue)?
+                    .consume();
+                    if attached_gpus().is_empty() {
+                        return Err(FsError::NoDevice.into());
+                    }
+                    let _ = params.flags;
+                    // Live UVM execution requires authenticated GSP-RM INIT_DONE.
+                    Err(KernelError::OpNotSupported)
+                }
+                UVM_DEINITIALIZE => {
+                    self.uvm.deinitialize();
+                    Ok(0)
+                }
+                _ => Err(KernelError::OpNotSupported),
+            };
+        }
         if self.minor == NVIDIA_GPU0_MINOR && attached_gpus().is_empty() {
             return Err(FsError::NotFound.into());
         }
@@ -419,7 +481,10 @@ impl OpenableDevice for NvidiaOpenable {
             return Err(FsError::NotFound.into());
         }
         Ok(Arc::new(OpenFile::new(
-            Box::new(NvidiaFileOps { minor: self.minor }),
+            Box::new(NvidiaFileOps {
+                minor: self.minor,
+                uvm: UvmSession::new(),
+            }),
             flags,
         )))
     }
@@ -428,6 +493,7 @@ impl OpenableDevice for NvidiaOpenable {
 struct NvidiaCharDriver {
     ctl: Arc<dyn OpenableDevice>,
     modeset: Arc<dyn OpenableDevice>,
+    uvm: Arc<dyn OpenableDevice>,
     gpu0: Arc<dyn OpenableDevice>,
 }
 
@@ -436,6 +502,7 @@ impl CharDriver for NvidiaCharDriver {
         match minor {
             NVIDIA_CTL_MINOR => Some(self.ctl.clone()),
             NVIDIA_MODESET_MINOR => Some(self.modeset.clone()),
+            NVIDIA_UVM_MINOR => Some(self.uvm.clone()),
             NVIDIA_GPU0_MINOR => Some(self.gpu0.clone()),
             _ => None,
         }
@@ -464,6 +531,9 @@ pub fn nvidia_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Re
         modeset: Arc::new(NvidiaOpenable {
             minor: NVIDIA_MODESET_MINOR,
         }),
+        uvm: Arc::new(NvidiaOpenable {
+            minor: NVIDIA_UVM_MINOR,
+        }),
         gpu0: Arc::new(NvidiaOpenable {
             minor: NVIDIA_GPU0_MINOR,
         }),
@@ -483,6 +553,14 @@ pub fn nvidia_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Re
         CharDevDescriptor {
             major: ReservedMajors::Nvidia as _,
             minor: NVIDIA_MODESET_MINOR,
+        },
+        FilePermissions::from_bits_retain(0o666),
+    );
+    let _ = devfs().mknod(
+        String::from("nvidia-uvm"),
+        CharDevDescriptor {
+            major: ReservedMajors::Nvidia as _,
+            minor: NVIDIA_UVM_MINOR,
         },
         FilePermissions::from_bits_retain(0o666),
     );

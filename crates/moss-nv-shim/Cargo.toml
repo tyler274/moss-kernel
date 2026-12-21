@@ -1,0 +1,12 @@
+[package]
+name = "moss-nv-shim"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std NVIDIA open-gpu-kernel-modules shim ABI and state models (UVM, PRIME dma-buf, /proc/driver/nvidia, nv_state_t BAR/SG contracts)"
+license = "MIT"
+
+[dependencies]
+libkernel-linuxkpi = { workspace = true }
+
+[lints]
+workspace = true
