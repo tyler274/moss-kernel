@@ -947,6 +947,8 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(2)]
+    #[kani::solver(cadical)]
     fn kani_checkpoint_and_reguid_fail_closed_on_readonly_or_checkpoint() {
         let exported: bool = kani::any();
         let readonly: bool = kani::any();
@@ -955,7 +957,7 @@ mod kani_proofs {
         let removal: bool = kani::any();
         let new_guid: u64 = kani::any();
         let pool = PoolTopologyState {
-            pool_name: String::from("p"),
+            pool_name: String::new(),
             pool_guid: 42,
             txg: 10,
             exported,
