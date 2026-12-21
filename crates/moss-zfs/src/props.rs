@@ -204,7 +204,18 @@ pub fn is_supported_dataset_prop(name: &str) -> bool {
     let canon = canonical_dataset_prop(name);
     matches!(
         canon,
-        "compression" | "atime" | "readonly" | "setuid" | "zoned" | "xattr" | "mountpoint"
+        "compression"
+            | "atime"
+            | "readonly"
+            | "setuid"
+            | "zoned"
+            | "xattr"
+            | "mountpoint"
+            | "copies"
+            | "quota"
+            | "refquota"
+            | "reservation"
+            | "refreservation"
     ) || is_valid_user_prop_name(canon)
 }
 
@@ -272,6 +283,20 @@ pub fn encode_dataset_prop(prop_name: &str, value: &str) -> Result<DatasetPropVa
             };
             Ok(DatasetPropValue::U64(v))
         }
+        "copies" => match value {
+            "1" => Ok(DatasetPropValue::U64(1)),
+            "2" => Ok(DatasetPropValue::U64(2)),
+            "3" => Ok(DatasetPropValue::U64(3)),
+            _ => Err(ZfsError::InvalidDmuObject(
+                "copies property value must be 1, 2, or 3",
+            )),
+        },
+        "quota" | "refquota" | "reservation" | "refreservation" => {
+            let bytes = crate::quota::parse_quota_value(value).map_err(|_| {
+                ZfsError::InvalidDmuObject("invalid quota or reservation property value")
+            })?;
+            Ok(DatasetPropValue::U64(bytes))
+        }
         "mountpoint" => {
             if value.is_empty()
                 || value.len() > MAX_MOUNTPOINT_LEN
@@ -327,6 +352,14 @@ pub fn format_prop_entry(entry: &ZapEntry) -> Result<String, ZfsError> {
                 ZFS_XATTR_SA => "sa",
                 _ => return Ok(alloc::format!("{v}")),
             },
+            "quota" | "refquota" | "reservation" | "refreservation" => {
+                if v == 0 {
+                    "none"
+                } else {
+                    return Ok(alloc::format!("{v}"));
+                }
+            }
+            "copies" => return Ok(alloc::format!("{v}")),
             "checksum" => match v {
                 ZIO_CHECKSUM_ON => "on",
                 ZIO_CHECKSUM_OFF => "off",
@@ -571,8 +604,27 @@ mod tests {
         assert!(encode_dataset_prop("atime", "maybe").is_err());
         assert!(encode_dataset_prop("mountpoint", "relative").is_err());
         assert!(encode_dataset_prop("mountpoint", "/bad\0path").is_err());
-        assert!(encode_dataset_prop("quota", "1G").is_err());
-        assert!(!is_supported_dataset_prop("quota"));
+        assert_eq!(
+            encode_dataset_prop("quota", "1G"),
+            Ok(DatasetPropValue::U64(1 << 30))
+        );
+        assert!(is_supported_dataset_prop("quota"));
+        assert_eq!(
+            encode_dataset_prop("reservation", "16M"),
+            Ok(DatasetPropValue::U64(16 << 20))
+        );
+        assert_eq!(
+            encode_dataset_prop("reservation", "none"),
+            Ok(DatasetPropValue::U64(0))
+        );
+        assert_eq!(
+            encode_dataset_prop("copies", "2"),
+            Ok(DatasetPropValue::U64(2))
+        );
+        assert!(encode_dataset_prop("copies", "9").is_err());
+        assert!(encode_dataset_prop("copies", "0").is_err());
+        assert!(encode_dataset_prop("unsupported_prop", "1").is_err());
+        assert!(!is_supported_dataset_prop("unsupported_prop"));
         assert!(is_supported_dataset_prop("org.curie:role"));
 
         let mz = encode_micro_zap(

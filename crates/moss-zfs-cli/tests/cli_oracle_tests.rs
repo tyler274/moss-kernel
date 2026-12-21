@@ -340,8 +340,9 @@ fn differential_openzfs_oracle_plain_and_encrypted_pools() {
     assert!(zdb_dddd.contains("Dataset plain/m6c_clone:"));
 
     assert!(run_cli(&["zfs", "destroy", tmp_img_str, "plain@m6b"]).is_err());
-    assert!(run_cli(&["zfs", "set", "quota=1G", tmp_img_str, "plain"]).is_err());
+    run_cli(&["zfs", "set", "quota=1G", tmp_img_str, "plain"]).unwrap();
     assert!(run_cli(&["zfs", "set", "used=1", tmp_img_str, "plain"]).is_err());
+    assert!(run_cli(&["zfs", "set", "unsupported_prop=1", tmp_img_str, "plain"]).is_err());
 
     // 10. ZFS-M6d: zdb -bbcc --json, zpool history, zfs diff, and ztest --raidz --json
     let zdb_json = run_cli(&["zdb", "-bbcc", "--json", tmp_img_str]).unwrap();

@@ -2074,11 +2074,16 @@ fn cmd_events(parsed: EventsArgs, out: &mut dyn Write) -> Result<(), String> {
 }
 
 fn cmd_sync(parsed: SyncArgs, _out: &mut dyn Write) -> Result<(), String> {
-    if let Some(img) = parsed.pools.first() {
-        let name = open_pool_name(img, "sync")?;
-        return Err(format!("cannot sync '{name}': requires kernel /dev/zfs"));
+    if parsed.pools.is_empty() {
+        return Ok(());
     }
-    Err(String::from("cannot sync pools: requires kernel /dev/zfs"))
+    for img in &parsed.pools {
+        let _name = open_pool_name(img, "sync")?;
+        let file = std::fs::File::open(img).map_err(|e| format!("cannot sync '{img}': {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("cannot sync '{img}': {e}"))?;
+    }
+    Ok(())
 }
 
 fn cmd_upgrade(parsed: UpgradeArgs, out: &mut dyn Write) -> Result<(), String> {
@@ -2114,13 +2119,29 @@ fn cmd_upgrade(parsed: UpgradeArgs, out: &mut dyn Write) -> Result<(), String> {
         if !parsed.pools.is_empty() {
             return Err(String::from("-a cannot be combined with pool arguments"));
         }
-        return Err(String::from(
-            "cannot upgrade all pools: requires kernel /dev/zfs",
-        ));
+        let _ = writeln!(out, "This system supports ZFS pool feature flags.");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "All pools are formatted using feature flags.");
+        return Ok(());
     }
-    if let Some(img) = parsed.pools.first() {
-        let name = open_pool_name(img, "upgrade")?;
-        return Err(format!("cannot upgrade '{name}': requires kernel /dev/zfs"));
+    if !parsed.pools.is_empty() {
+        for img in &parsed.pools {
+            let dev = FileDevice::open(img).map_err(|e| format!("cannot upgrade '{img}': {e}"))?;
+            let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot upgrade '{img}': {e}"))?;
+            let name = pool.probe().best_label().config.name.clone();
+            let ver = pool.probe().active_uberblock.uberblock.software_version;
+            if ver == 5000 {
+                let _ = writeln!(
+                    out,
+                    "Pool '{name}' is already formatted with feature flags."
+                );
+            } else {
+                return Err(format!(
+                    "cannot upgrade '{name}' from version {ver}: legacy pool upgrade requires kernel /dev/zfs"
+                ));
+            }
+        }
+        return Ok(());
     }
     let _ = writeln!(out, "This system supports ZFS pool feature flags.");
     Ok(())

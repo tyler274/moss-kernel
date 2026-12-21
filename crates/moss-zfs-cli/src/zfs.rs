@@ -789,7 +789,11 @@ fn validate_get_props(prop_arg: &str) -> Result<(), String> {
         "origin",
         "volsize",
         "quota",
+        "refquota",
         "reservation",
+        "refreservation",
+        "copies",
+        "written",
         "sharenfs",
         "checksum",
         "compress",
@@ -1145,6 +1149,21 @@ fn cmd_get(parsed: ZfsGetArgs, out: &mut dyn Write) -> Result<(), String> {
         let (setuid_val, setuid_src) = resolve_prop("setuid", String::from("on"));
         let (zoned_val, zoned_src) = resolve_prop("zoned", String::from("off"));
         let (snapdir_val, snapdir_src) = resolve_prop("snapdir", String::from("hidden"));
+        let (copies_val, copies_src) = resolve_prop("copies", String::from("1"));
+        let resolve_size_prop = |name: &str| -> (String, String) {
+            let (raw, src) = resolve_prop(name, String::from("none"));
+            if raw == "none" || raw == "0" {
+                (String::from("none"), src)
+            } else if let Ok(bytes) = raw.parse::<u64>() {
+                (format_bytes(bytes, parseable), src)
+            } else {
+                (raw, src)
+            }
+        };
+        let (quota_val, quota_src) = resolve_size_prop("quota");
+        let (refquota_val, refquota_src) = resolve_size_prop("refquota");
+        let (resv_val, resv_src) = resolve_size_prop("reservation");
+        let (refresv_val, refresv_src) = resolve_size_prop("refreservation");
         let zero_bytes = format_bytes(0, parseable);
         let mut props: Vec<(String, String, String)> = vec![
             (
@@ -1188,15 +1207,15 @@ fn cmd_get(parsed: ZfsGetArgs, out: &mut dyn Write) -> Result<(), String> {
                 String::from("-"),
                 String::from("-"),
             ),
+            (String::from("quota"), quota_val, quota_src),
+            (String::from("refquota"), refquota_val, refquota_src),
+            (String::from("reservation"), resv_val, resv_src),
+            (String::from("refreservation"), refresv_val, refresv_src),
+            (String::from("copies"), copies_val, copies_src),
             (
-                String::from("quota"),
-                String::from("none"),
-                String::from("default"),
-            ),
-            (
-                String::from("reservation"),
-                String::from("none"),
-                String::from("default"),
+                String::from("written"),
+                format_bytes(ds.referenced_bytes, parseable),
+                String::from("-"),
             ),
             (
                 String::from("sharenfs"),
@@ -2703,32 +2722,31 @@ fn cmd_bookmark(parsed: BookmarkArgs, _out: &mut dyn Write) -> Result<(), String
     let src = &pos[1];
     let dst = &pos[2];
 
-    let src_ds = if src.contains('@') {
+    let (src_ds, src_snap) = if src.contains('@') {
         let (ds, snap) = validate_snapshot_spec(src)?;
-        let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
-        let pool = ZfsPool::open(&dev).map_err(|e| format!("open pool `{img}`: {e}"))?;
-        let snaps = pool
-            .list_snapshots(ds)
-            .map_err(|e| format!("list snapshots `{ds}`: {e}"))?;
-        if !snaps.iter().any(|s| s.name == snap) {
-            return Err(format!(
-                "cannot create bookmark '{dst}': snapshot '{src}' does not exist"
-            ));
-        }
-        ds
+        (ds, Some(snap))
     } else {
         let (ds, _) = validate_bookmark_spec(src)?;
-        ds
+        (ds, None)
     };
-    let (dst_ds, _) = validate_bookmark_spec(dst)?;
+    let (dst_ds, dst_bm) = validate_bookmark_spec(dst)?;
     if src_ds != dst_ds {
         return Err(format!(
             "cannot create bookmark '{dst}': bookmark must be on the same dataset as '{src}'"
         ));
     }
-    Err(format!(
-        "zfs bookmark '{src}' -> '{dst}' awaits Track 18M wiring of ZFS_IOC_BOOKMARK into moss_zfs"
-    ))
+    let Some(snap) = src_snap else {
+        return Err(format!(
+            "cannot create bookmark '{dst}': bookmark-to-bookmark copy from '{src}' is not yet supported"
+        ));
+    };
+    let dev = FileDeviceMut::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
+    let mut writer =
+        ZfsDatasetWriter::open(dev, dst_ds).map_err(|e| format!("open dataset `{dst_ds}`: {e}"))?;
+    writer
+        .create_bookmark(snap, dst_bm)
+        .map_err(|e| format!("cannot create bookmark '{dst}': {e}"))?;
+    Ok(())
 }
 
 /// OpenZFS `2.4.5` delegated permission names accepted by `zfs allow` / `zfs unallow`.

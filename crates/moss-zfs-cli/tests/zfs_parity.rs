@@ -230,13 +230,15 @@ fn zfs_cli_parity_subcommands_against_real_pool_image() {
     assert!(!ok);
     assert!(err.contains("read-only"));
 
-    // bookmark (validates source snapshot & same dataset)
+    // bookmark (persists bookmark; rejects missing snapshot, duplicate, & cross-dataset)
+    let (ok, _, err) = run_zfs(&["bookmark", &img_s, "tank/data@s1", "tank/data#bm1"]);
+    assert!(ok, "zfs bookmark failed: {err}");
     let (ok, _, err) = run_zfs(&["bookmark", &img_s, "tank/data@s1", "tank/data#bm1"]);
     assert!(!ok);
-    assert!(err.contains("Track 18M"));
-    let (ok, _, err) = run_zfs(&["bookmark", &img_s, "tank/data@missing", "tank/data#bm1"]);
+    assert!(err.contains("cannot create bookmark"), "{err}");
+    let (ok, _, err) = run_zfs(&["bookmark", &img_s, "tank/data@missing", "tank/data#bm2"]);
     assert!(!ok);
-    assert!(err.contains("does not exist"));
+    assert!(err.contains("cannot create bookmark"), "{err}");
     let (ok, _, err) = run_zfs(&["bookmark", &img_s, "tank/data@s1", "tank#bm1"]);
     assert!(!ok);
     assert!(err.contains("same dataset"));

@@ -140,13 +140,8 @@ fn zpool_create_dry_run_and_all_subcommands_against_real_pool_image() {
     assert!(run_zpool(&["clear", "-n", img_s]).is_err());
     assert!(run_zpool(&["clear", "--power", "-F", img_s]).is_err());
 
-    let (_, _, sync_err) = run_zpool(&["sync", img_s]).unwrap_err();
-    assert!(sync_err.contains("requires kernel /dev/zfs"), "{sync_err}");
-    let (_, _, sync_empty_err) = run_zpool(&["sync"]).unwrap_err();
-    assert!(
-        sync_empty_err.contains("requires kernel /dev/zfs"),
-        "{sync_empty_err}"
-    );
+    run_zpool(&["sync", img_s]).expect("zpool sync img");
+    run_zpool(&["sync"]).expect("zpool sync all");
 
     let (waited, _) = run_zpool(&["wait", "-t", "scrub,trim", img_s, "1"]).unwrap();
     assert!(
@@ -165,16 +160,16 @@ fn zpool_create_dry_run_and_all_subcommands_against_real_pool_image() {
 
     let (up_v, _) = run_zpool(&["upgrade", "-v"]).unwrap();
     assert!(up_v.contains("lz4_compress"), "{up_v}");
-    let (_, _, up_pool_err) = run_zpool(&["upgrade", img_s]).unwrap_err();
+    let (up_pool, _) = run_zpool(&["upgrade", img_s]).expect("zpool upgrade img");
     assert!(
-        up_pool_err.contains("requires kernel /dev/zfs"),
-        "{up_pool_err}"
+        up_pool.contains("already formatted with feature flags"),
+        "{up_pool}"
     );
     assert!(run_zpool(&["upgrade", "-V", "99", img_s]).is_err());
-    let (_, _, up_all_err) = run_zpool(&["upgrade", "-V", "5000", "-a"]).unwrap_err();
+    let (up_all, _) = run_zpool(&["upgrade", "-V", "5000", "-a"]).expect("zpool upgrade -a");
     assert!(
-        up_all_err.contains("requires kernel /dev/zfs"),
-        "{up_all_err}"
+        up_all.contains("All pools are formatted using feature flags"),
+        "{up_all}"
     );
     assert!(run_zpool(&["upgrade", "-a", img_s]).is_err());
 
