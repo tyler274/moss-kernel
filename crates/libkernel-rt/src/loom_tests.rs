@@ -73,3 +73,54 @@ fn loom_mif_barrier_releases_exactly_once() {
         assert_eq!(barrier.generation(), 1);
     });
 }
+
+#[test]
+fn loom_mif_dispatcher_advances_generation_and_counts_overrun() {
+    use crate::multicore::{
+        BarrierArrival, CoreBinding, CoreMask, CoreWindow, MifDispatcher, MultiCoreSchedule,
+    };
+    use crate::partition::PartitionId;
+
+    loom::model(|| {
+        let sched = MultiCoreSchedule::new(
+            1000,
+            2,
+            &[0, 500],
+            &[
+                CoreWindow {
+                    partition: PartitionId(1),
+                    binding: CoreBinding::Amp,
+                    cores: CoreMask::single(0).unwrap(),
+                    start_ns: 0,
+                    end_ns: 400,
+                },
+                CoreWindow {
+                    partition: PartitionId(2),
+                    binding: CoreBinding::Amp,
+                    cores: CoreMask::single(1).unwrap(),
+                    start_ns: 0,
+                    end_ns: 400,
+                },
+            ],
+        )
+        .unwrap();
+        let disp = Arc::new(MifDispatcher::new(sched, 100).unwrap());
+        let d0 = Arc::clone(&disp);
+        let d1 = Arc::clone(&disp);
+
+        let t0 = thread::spawn(move || d0.enter_barrier(0, 0, 620, 600));
+        let t1 = thread::spawn(move || d1.enter_barrier(1, 0, 590, 600));
+
+        let r0 = t0.join().unwrap();
+        let r1 = t1.join().unwrap();
+        assert_eq!(
+            [r0, r1]
+                .iter()
+                .filter(|r| **r == BarrierArrival::Released)
+                .count(),
+            1
+        );
+        assert_eq!(disp.barrier_generation(), 1);
+        assert_eq!(disp.overrun_count(), 1);
+    });
+}

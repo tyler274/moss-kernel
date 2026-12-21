@@ -360,6 +360,111 @@ impl MifBarrier {
     }
 }
 
+/// Dispatch decision computed for a single core at a given monotonic timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MifDispatchSlot {
+    /// Major-frame index since `epoch_ns`.
+    pub frame: u64,
+    /// Minor-frame index inside `frame`.
+    pub mif: usize,
+    /// Offset in nanoseconds within the current major frame.
+    pub offset_ns: u64,
+    /// Active partition assigned to this core at `offset_ns`, if any.
+    pub partition: Option<PartitionId>,
+    /// Absolute timestamp of the next MIF synchronization barrier.
+    pub next_barrier_ns: u64,
+    /// Current barrier generation expected when entering that boundary.
+    pub barrier_generation: u32,
+}
+
+/// Live MAF/MIF schedule dispatcher coupling [`MultiCoreSchedule`] with [`MifBarrier`].
+pub struct MifDispatcher {
+    schedule: MultiCoreSchedule,
+    barrier: MifBarrier,
+    epoch_ns: u64,
+    overruns: AtomicU64,
+}
+
+impl MifDispatcher {
+    /// Creates a dispatcher anchored at `epoch_ns` across all cores in `schedule`.
+    pub fn new(schedule: MultiCoreSchedule, epoch_ns: u64) -> Result<Self, RtError> {
+        let participants = CoreMask::first(schedule.num_cores());
+        let barrier = MifBarrier::new(participants)?;
+        Ok(Self {
+            schedule,
+            barrier,
+            epoch_ns,
+            overruns: AtomicU64::new(0),
+        })
+    }
+
+    /// Reference to the validated underlying schedule.
+    #[inline]
+    pub const fn schedule(&self) -> &MultiCoreSchedule {
+        &self.schedule
+    }
+
+    /// Common major-frame epoch timestamp in nanoseconds.
+    #[inline]
+    pub const fn epoch_ns(&self) -> u64 {
+        self.epoch_ns
+    }
+
+    /// Current global [`MifBarrier`] generation.
+    #[inline]
+    pub fn barrier_generation(&self) -> u32 {
+        self.barrier.generation()
+    }
+
+    /// Total number of recorded MIF deadline overruns.
+    #[inline]
+    pub fn overrun_count(&self) -> u64 {
+        self.overruns.load(Ordering::Acquire)
+    }
+
+    /// Computes the active dispatch slot for `core` at monotonic timestamp `now_ns`.
+    ///
+    /// Returns `None` if `core >= num_cores` or `now_ns < epoch_ns`.
+    pub fn dispatch_at(&self, core: usize, now_ns: u64) -> Option<MifDispatchSlot> {
+        if core >= self.schedule.num_cores() {
+            return None;
+        }
+        let elapsed = now_ns.checked_sub(self.epoch_ns)?;
+        let maf = self.schedule.major_frame_ns();
+        let frame = elapsed / maf;
+        let offset_ns = elapsed % maf;
+        let mif = self.schedule.minor_frame_at(offset_ns);
+        let partition = self.schedule.active_on(core, offset_ns);
+        let next_barrier_ns = frame
+            .checked_mul(maf)?
+            .checked_add(self.schedule.minor_end(mif))?
+            .checked_add(self.epoch_ns)?;
+        Some(MifDispatchSlot {
+            frame,
+            mif,
+            offset_ns,
+            partition,
+            next_barrier_ns,
+            barrier_generation: self.barrier.generation(),
+        })
+    }
+
+    /// Records `core`'s arrival at MIF barrier `generation`, counting an overrun
+    /// if `now_ns` exceeded `deadline_ns`.
+    pub fn enter_barrier(
+        &self,
+        core: usize,
+        generation: u32,
+        now_ns: u64,
+        deadline_ns: u64,
+    ) -> BarrierArrival {
+        if now_ns > deadline_ns {
+            self.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+        self.barrier.arrive(core, generation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +583,38 @@ mod tests {
         assert_eq!(b.arrive(1, 0), BarrierArrival::Stale);
         assert_eq!(b.arrive(1, 1), BarrierArrival::Waiting);
         assert!(MifBarrier::new(CoreMask(0)).is_err());
+    }
+
+    #[test]
+    fn dispatcher_computes_slots_and_counts_overruns() {
+        let windows = [
+            w(1, CoreBinding::Amp, 0b01, 0, 400),
+            w(2, CoreBinding::Amp, 0b10, 500, 900),
+        ];
+        let sched = MultiCoreSchedule::new(1000, 2, &[0, 500], &windows).unwrap();
+        let disp = MifDispatcher::new(sched, 100).unwrap();
+
+        assert!(disp.dispatch_at(0, 99).is_none());
+        assert!(disp.dispatch_at(2, 200).is_none());
+
+        let s0 = disp.dispatch_at(0, 250).unwrap();
+        assert_eq!(s0.frame, 0);
+        assert_eq!(s0.mif, 0);
+        assert_eq!(s0.offset_ns, 150);
+        assert_eq!(s0.partition, Some(PartitionId(1)));
+        assert_eq!(s0.next_barrier_ns, 600);
+        assert_eq!(s0.barrier_generation, 0);
+
+        let s1 = disp.dispatch_at(1, 1650).unwrap();
+        assert_eq!(s1.frame, 1);
+        assert_eq!(s1.mif, 1);
+        assert_eq!(s1.offset_ns, 550);
+        assert_eq!(s1.partition, Some(PartitionId(2)));
+        assert_eq!(s1.next_barrier_ns, 2100);
+
+        assert_eq!(disp.enter_barrier(0, 0, 610, 600), BarrierArrival::Waiting);
+        assert_eq!(disp.enter_barrier(1, 0, 595, 600), BarrierArrival::Released);
+        assert_eq!(disp.barrier_generation(), 1);
+        assert_eq!(disp.overrun_count(), 1);
     }
 }

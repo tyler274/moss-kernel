@@ -62,3 +62,40 @@ fn loom_reader_never_observes_rank_increase() {
         assert_eq!(shared.snapshot().1, QuorumMode::FailSafe);
     });
 }
+
+#[test]
+fn loom_replica_ring_spsc_preserves_fifo_order() {
+    use crate::replica_ring::ChannelReplicaRing;
+
+    loom::model(|| {
+        let ring = Arc::new(ChannelReplicaRing::<u32, 2>::new().unwrap());
+        let prod = Arc::clone(&ring);
+
+        let t = thread::spawn(move || {
+            prod.push(0xAA).unwrap();
+            prod.push(0xBB).unwrap();
+        });
+
+        let mut out = [0u32; 2];
+        let mut got = 0usize;
+        for _ in 0..4 {
+            if let Some(v) = ring.pop() {
+                out[got] = v;
+                got += 1;
+                if got == 2 {
+                    break;
+                }
+            } else {
+                thread::yield_now();
+            }
+        }
+        t.join().unwrap();
+        while got < 2 {
+            if let Some(v) = ring.pop() {
+                out[got] = v;
+                got += 1;
+            }
+        }
+        assert_eq!(out, [0xAA, 0xBB]);
+    });
+}

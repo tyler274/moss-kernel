@@ -823,4 +823,83 @@ mod sched_ext_proofs {
             assert!(child.is_bounded_by(&parent, safety_mask));
         }
     }
+
+    #[kani::proof]
+    fn kani_zen5_qos_pqr_assoc_and_cdp_index_roundtrip() {
+        use crate::cache_partition::CatCapabilities;
+        use crate::zen5_qos::{
+            MSR_IA32_L3_CBM_BASE, Zen5QosCaps, decode_pqr_assoc, encode_amd_mba_bw,
+            encode_pqr_assoc, l3_cbm_msr_index,
+        };
+
+        let cbm_len: u8 = kani::any();
+        let num_clos: u8 = kani::any();
+        let max_rmid: u32 = kani::any();
+        let clos_id: u16 = kani::any();
+        let rmid: u32 = kani::any();
+        let cdp_enabled: bool = kani::any();
+        let mba_bw: bool = kani::any();
+        let mba_limit: u32 = kani::any();
+        let mba_max: u32 = kani::any();
+        let mba_num_clos: u16 = kani::any();
+
+        let caps = Zen5QosCaps {
+            cat: CatCapabilities {
+                cbm_len,
+                num_clos,
+                contiguous_cbm: false,
+                cdp: true,
+            },
+            max_rmid,
+            amd_mba_bw: mba_bw,
+            intel_mba_thrtl: false,
+            mba_num_clos,
+            mba_max_value: mba_max,
+        };
+
+        if let Ok(op) = encode_pqr_assoc(clos_id, rmid, cdp_enabled, caps) {
+            let (dec_clos, dec_rmid) = decode_pqr_assoc(op.value);
+            assert_eq!(dec_clos, u32::from(clos_id));
+            assert_eq!(dec_rmid, rmid);
+            assert!(clos_id < caps.effective_cat_clos(cdp_enabled));
+            assert!(rmid <= max_rmid);
+            if cdp_enabled {
+                let data = l3_cbm_msr_index(clos_id, true, false).expect("cdp data msr");
+                let code = l3_cbm_msr_index(clos_id, true, true).expect("cdp code msr");
+                assert_eq!(data, MSR_IA32_L3_CBM_BASE + u32::from(clos_id) * 2);
+                assert_eq!(code, data + 1);
+            } else {
+                let unified = l3_cbm_msr_index(clos_id, false, false).expect("unified msr");
+                assert_eq!(unified, MSR_IA32_L3_CBM_BASE + u32::from(clos_id));
+                assert!(l3_cbm_msr_index(clos_id, false, true).is_none());
+            }
+        }
+
+        if let Ok(op) = encode_amd_mba_bw(clos_id, mba_limit, caps) {
+            assert!(mba_bw);
+            assert!(clos_id < mba_num_clos);
+            assert!(mba_limit > 0 && mba_limit <= mba_max);
+            assert_eq!(op.value, u64::from(mba_limit));
+        }
+    }
+
+    #[kani::proof]
+    fn kani_zen5_qm_ctr_flags_fail_closed() {
+        use crate::zen5_qos::{
+            QM_CTR_ERROR, QM_CTR_UNAVAILABLE, QM_CTR_VALUE_MASK, QmReadError, decode_qm_ctr,
+        };
+
+        let raw: u64 = kani::any();
+        match decode_qm_ctr(raw) {
+            Ok(v) => {
+                assert_eq!(raw & (QM_CTR_ERROR | QM_CTR_UNAVAILABLE), 0);
+                assert_eq!(v, raw & QM_CTR_VALUE_MASK);
+            }
+            Err(QmReadError::HardwareError) => assert_ne!(raw & QM_CTR_ERROR, 0),
+            Err(QmReadError::Unavailable) => {
+                assert_eq!(raw & QM_CTR_ERROR, 0);
+                assert_ne!(raw & QM_CTR_UNAVAILABLE, 0);
+            }
+        }
+    }
 }

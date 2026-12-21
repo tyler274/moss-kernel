@@ -10,6 +10,8 @@
 //!   (`RT-M8.3`).
 //! - [`bus_guardian`]: per-channel arrival-window and byte-budget ingress
 //!   policing that records faults for the voter (`RT-M8.3`).
+//! - [`replica_ring`]: wait-free typed replica rings bridging `COM/MON`,
+//!   `2oo3` TMR, and Byzantine `OM(1)` voting (`RT-M8`).
 //!
 //! Every transition and vote is a pure function of its inputs, so replicas
 //! that see the same inputs reach the same decision. Nothing here talks to
@@ -26,6 +28,7 @@ pub mod consensus;
 pub mod exact;
 pub mod inexact;
 pub mod quorum;
+pub mod replica_ring;
 
 #[cfg(kani)]
 mod kani_proofs;

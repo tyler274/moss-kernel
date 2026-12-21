@@ -448,3 +448,40 @@ fn kani_admitted_frames_respect_window_and_budget() {
     }
     assert!(g.channel(ch).unwrap().used() <= slot.budget);
 }
+
+#[kani::proof]
+fn kani_replica_word_roundtrip_lossless() {
+    use crate::replica_ring::ReplicaWord;
+
+    let a: i64 = kani::any();
+    assert_eq!(i64::from_word(a.to_word()), a);
+    let b: i32 = kani::any();
+    assert_eq!(i32::from_word(b.to_word()), b);
+    let c: u32 = kani::any();
+    assert_eq!(u32::from_word(c.to_word()), c);
+    let d: u16 = kani::any();
+    assert_eq!(u16::from_word(d.to_word()), d);
+    let e: u8 = kani::any();
+    assert_eq!(u8::from_word(e.to_word()), e);
+    let f: bool = kani::any();
+    assert_eq!(bool::from_word(f.to_word()), f);
+}
+
+#[kani::proof]
+fn kani_replica_ring_push_pop_preserves_bounded_fifo() {
+    use crate::replica_ring::{ChannelReplicaRing, ReplicaRingError};
+
+    let ring = ChannelReplicaRing::<u64, 2>::new().expect("power-of-two capacity");
+    let v1: u64 = kani::any();
+    let v2: u64 = kani::any();
+    let v3: u64 = kani::any();
+    assert_eq!(ring.pop(), None);
+    assert_eq!(ring.push(v1), Ok(()));
+    assert_eq!(ring.push(v2), Ok(()));
+    assert_eq!(ring.push(v3), Err(ReplicaRingError::Full));
+    assert_eq!(ring.pop(), Some(v1));
+    assert_eq!(ring.push(v3), Ok(()));
+    assert_eq!(ring.pop(), Some(v2));
+    assert_eq!(ring.pop(), Some(v3));
+    assert_eq!(ring.pop(), None);
+}

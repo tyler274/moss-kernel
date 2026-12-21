@@ -17,6 +17,7 @@ use sched_task::{RunnableTask, Work};
 use syscall_ctx::ProcessCtx;
 use waker::create_waker;
 
+pub mod rt_maf;
 mod runqueue;
 pub mod sched_task;
 pub mod syscall_ctx;
