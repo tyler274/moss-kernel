@@ -87,6 +87,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-rdma"
     "crates/libkernel-zcp"
     "crates/libkernel-zswap"
+    "crates/moss-atg-cyrene-sim"
     "crates/moss-fw-tables"
     "crates/moss-nv-shim"
     "crates/moss-recover"

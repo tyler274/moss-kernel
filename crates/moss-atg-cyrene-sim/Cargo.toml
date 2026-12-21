@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "moss-atg-cyrene-sim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Offline Cyrene 9950X3D + 4xNVMe + RTX 4090 ATG placement simulator, RAIDZ MDS cut-rank verifier, and certificate checker (zero kernel TCB impact)"
+
+[dependencies]
+moss-zfs = { path = "../moss-zfs", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+
+[lints.clippy]
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
