@@ -103,6 +103,13 @@ fn zpool_create_dry_run_and_all_subcommands_against_real_pool_image() {
     assert!(dry.contains("would create 'tank'"), "{dry}");
     assert!(dry.contains("mirror-0"), "{dry}");
     assert!(run_zpool(&["create", "-n", "-o", "ashift=3", "tank", img_s]).is_err());
+    // Non-dry-run `mirror` creation must fail closed rather than formatting nparity=0.
+    let (_, _, mirror_err) =
+        run_zpool(&["create", "-f", "tank", "mirror", img_s, img2_s]).unwrap_err();
+    assert!(
+        mirror_err.contains("mirror vdev formatting is not yet implemented"),
+        "{mirror_err}"
+    );
 
     // Real pool creation on sparse 64 MiB image.
     let (created, _) = run_zpool(&["create", "-f", "tank", img_s]).unwrap();
@@ -125,18 +132,21 @@ fn zpool_create_dry_run_and_all_subcommands_against_real_pool_image() {
     let (reopen, _) = run_zpool(&["reopen", "-n", img_s]).unwrap();
     assert!(reopen.contains("reopened tank"), "{reopen}");
 
-    let (cleared, _) = run_zpool(&["clear", img_s]).unwrap();
+    let (_, _, clear_err) = run_zpool(&["clear", img_s]).unwrap_err();
     assert!(
-        cleared.contains("cleared error counters on tank"),
-        "{cleared}"
+        clear_err.contains("requires kernel /dev/zfs"),
+        "{clear_err}"
     );
     assert!(run_zpool(&["clear", "-n", img_s]).is_err());
     assert!(run_zpool(&["clear", "--power", "-F", img_s]).is_err());
 
-    let (synced, _) = run_zpool(&["sync", img_s]).unwrap();
-    assert!(synced.contains("synced tank (active_txg="), "{synced}");
-    let (synced_empty, _) = run_zpool(&["sync"]).unwrap();
-    assert!(synced_empty.contains("no active pools"), "{synced_empty}");
+    let (_, _, sync_err) = run_zpool(&["sync", img_s]).unwrap_err();
+    assert!(sync_err.contains("requires kernel /dev/zfs"), "{sync_err}");
+    let (_, _, sync_empty_err) = run_zpool(&["sync"]).unwrap_err();
+    assert!(
+        sync_empty_err.contains("requires kernel /dev/zfs"),
+        "{sync_empty_err}"
+    );
 
     let (waited, _) = run_zpool(&["wait", "-t", "scrub,trim", img_s, "1"]).unwrap();
     assert!(
@@ -155,19 +165,33 @@ fn zpool_create_dry_run_and_all_subcommands_against_real_pool_image() {
 
     let (up_v, _) = run_zpool(&["upgrade", "-v"]).unwrap();
     assert!(up_v.contains("lz4_compress"), "{up_v}");
-    let (up_pool, _) = run_zpool(&["upgrade", img_s]).unwrap();
-    assert!(up_pool.contains("Pool 'tank'"), "{up_pool}");
+    let (_, _, up_pool_err) = run_zpool(&["upgrade", img_s]).unwrap_err();
+    assert!(
+        up_pool_err.contains("requires kernel /dev/zfs"),
+        "{up_pool_err}"
+    );
     assert!(run_zpool(&["upgrade", "-V", "99", img_s]).is_err());
-    assert!(run_zpool(&["upgrade", "-V", "5000", "-a"]).is_ok());
+    let (_, _, up_all_err) = run_zpool(&["upgrade", "-V", "5000", "-a"]).unwrap_err();
+    assert!(
+        up_all_err.contains("requires kernel /dev/zfs"),
+        "{up_all_err}"
+    );
+    assert!(run_zpool(&["upgrade", "-a", img_s]).is_err());
 
-    let (exp_a, _) = run_zpool(&["export", "-a"]).unwrap();
-    assert!(exp_a.contains("exported all pools"), "{exp_a}");
+    let (_, _, exp_all_err) = run_zpool(&["export", "-a"]).unwrap_err();
+    assert!(
+        exp_all_err.contains("requires kernel /dev/zfs"),
+        "{exp_all_err}"
+    );
     assert!(run_zpool(&["export", "-a", img_s]).is_err());
     let (exp_one, _) = run_zpool(&["export", "-f", img_s]).unwrap();
     assert!(exp_one.contains("exported tank (force=true)"), "{exp_one}");
 
-    let (trim_a, _) = run_zpool(&["trim", "-a"]).unwrap();
-    assert!(trim_a.contains("trim requested for all pools"), "{trim_a}");
+    let (_, _, trim_all_err) = run_zpool(&["trim", "-a"]).unwrap_err();
+    assert!(
+        trim_all_err.contains("requires kernel /dev/zfs"),
+        "{trim_all_err}"
+    );
     assert!(run_zpool(&["trim", "-a", img_s]).is_err());
 
     assert!(run_zpool(&["import", "-d", "/tmp", "-c", "/tmp/cache"]).is_err());
@@ -197,6 +221,7 @@ fn zpool_create_dry_run_and_all_subcommands_against_real_pool_image() {
         vec!["reguid", img_s],
         vec!["reguid", "-g", "0", img_s],
         vec!["reguid", "-g", "0xdeadbeef", img_s],
+        vec!["checkpoint"],
         vec!["checkpoint", img_s],
         vec!["checkpoint", "-w", img_s],
         vec!["initialize", img_s],

@@ -892,6 +892,11 @@ fn cmd_create(parsed: CreateArgs, out: &mut dyn Write) -> Result<(), String> {
         }
         return Ok(());
     }
+    if topo == "mirror" {
+        return Err(format!(
+            "cannot create '{pool_name}': mirror vdev formatting is not yet implemented (use -n for dry-run)"
+        ));
+    }
     let (guid, count) = crate::format::format_pool(pool_name, ashift, nparity, disks, force)?;
     let _ = writeln!(
         out,
@@ -1667,8 +1672,9 @@ fn cmd_export(parsed: ExportArgs, out: &mut dyn Write) -> Result<(), String> {
         return Err(String::from("usage: zpool export [-af] <pool> ..."));
     }
     if parsed.export_all {
-        let _ = writeln!(out, "exported all pools (force={force})");
-        return Ok(());
+        return Err(String::from(
+            "cannot export all pools: requires kernel /dev/zfs",
+        ));
     }
     for img in &parsed.images {
         let dev = FileDevice::open(img).map_err(|e| format!("open `{img}`: {e}"))?;
@@ -1738,8 +1744,9 @@ fn cmd_trim(parsed: TrimArgs, out: &mut dyn Write) -> Result<(), String> {
         if !pos.is_empty() {
             return Err(String::from("-a cannot be combined with pool arguments"));
         }
-        let _ = writeln!(out, "trim requested for all pools");
-        return Ok(());
+        return Err(String::from(
+            "cannot trim all pools: requires kernel /dev/zfs",
+        ));
     }
     let Some(img) = pos.first() else {
         return Err(String::from(
@@ -1940,25 +1947,18 @@ fn cmd_split(parsed: SplitArgs, out: &mut dyn Write) -> Result<(), String> {
     ))
 }
 
-fn cmd_clear(parsed: ClearArgs, out: &mut dyn Write) -> Result<(), String> {
+fn cmd_clear(parsed: ClearArgs, _out: &mut dyn Write) -> Result<(), String> {
     if parsed.dry_run && !parsed.recovery {
         return Err(String::from("-n is only valid with -F"));
     }
     if parsed.power && (parsed.dry_run || parsed.recovery) {
         return Err(String::from("--power cannot be combined with -n or -F"));
     }
-    let dev = FileDevice::open(&parsed.pool)
-        .map_err(|e| format!("cannot clear '{}': {e}", parsed.pool))?;
-    let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot clear '{}': {e}", parsed.pool))?;
-    let cfg = &pool.probe().best_label().config;
-    let pool_name = cfg.name.clone();
+    let pool_name = open_pool_name(&parsed.pool, "clear")?;
     let vdev = parsed.device.as_deref().unwrap_or("all");
-    let _ = writeln!(
-        out,
-        "cleared error counters on {pool_name} (device={vdev}, dry_run={})",
-        parsed.dry_run
-    );
-    Ok(())
+    Err(format!(
+        "cannot clear '{pool_name}' (device={vdev}): requires kernel /dev/zfs"
+    ))
 }
 
 fn cmd_online(parsed: OnlineArgs) -> Result<(), String> {
@@ -2005,13 +2005,13 @@ fn cmd_checkpoint(parsed: CheckpointArgs) -> Result<(), String> {
     if parsed.wait && !parsed.discard {
         return Err(String::from("-w is only valid with -d"));
     }
-    if let Some(img) = parsed.pools.first() {
-        let pool_name = open_pool_name(img, "checkpoint")?;
-        return Err(format!(
-            "cannot checkpoint '{pool_name}': requires kernel /dev/zfs ZFS_IOC_POOL_CHECKPOINT"
-        ));
-    }
-    Ok(())
+    let Some(img) = parsed.pools.first() else {
+        return Err(String::from("usage: zpool checkpoint [-d [-w]] <pool> ..."));
+    };
+    let pool_name = open_pool_name(img, "checkpoint")?;
+    Err(format!(
+        "cannot checkpoint '{pool_name}': requires kernel /dev/zfs ZFS_IOC_POOL_CHECKPOINT"
+    ))
 }
 
 fn cmd_initialize(parsed: InitializeArgs) -> Result<(), String> {
@@ -2073,19 +2073,12 @@ fn cmd_events(parsed: EventsArgs, out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_sync(parsed: SyncArgs, out: &mut dyn Write) -> Result<(), String> {
-    if parsed.pools.is_empty() {
-        let _ = writeln!(out, "no active pools to sync");
-        return Ok(());
+fn cmd_sync(parsed: SyncArgs, _out: &mut dyn Write) -> Result<(), String> {
+    if let Some(img) = parsed.pools.first() {
+        let name = open_pool_name(img, "sync")?;
+        return Err(format!("cannot sync '{name}': requires kernel /dev/zfs"));
     }
-    for img in &parsed.pools {
-        let dev = FileDevice::open(img).map_err(|e| format!("cannot sync '{img}': {e}"))?;
-        let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot sync '{img}': {e}"))?;
-        let name = &pool.probe().best_label().config.name;
-        let txg = pool.probe().active_uberblock.uberblock.txg;
-        let _ = writeln!(out, "synced {name} (active_txg={txg})");
-    }
-    Ok(())
+    Err(String::from("cannot sync pools: requires kernel /dev/zfs"))
 }
 
 fn cmd_upgrade(parsed: UpgradeArgs, out: &mut dyn Write) -> Result<(), String> {
@@ -2118,24 +2111,18 @@ fn cmd_upgrade(parsed: UpgradeArgs, out: &mut dyn Write) -> Result<(), String> {
         return Ok(());
     }
     if parsed.all {
-        let _ = writeln!(out, "All pools are formatted using feature flags.");
-        return Ok(());
+        if !parsed.pools.is_empty() {
+            return Err(String::from("-a cannot be combined with pool arguments"));
+        }
+        return Err(String::from(
+            "cannot upgrade all pools: requires kernel /dev/zfs",
+        ));
     }
-    if parsed.pools.is_empty() {
-        let _ = writeln!(out, "This system supports ZFS pool feature flags.");
-        let _ = writeln!(out, "All pools are formatted using feature flags.");
-        return Ok(());
+    if let Some(img) = parsed.pools.first() {
+        let name = open_pool_name(img, "upgrade")?;
+        return Err(format!("cannot upgrade '{name}': requires kernel /dev/zfs"));
     }
-    for img in &parsed.pools {
-        let dev = FileDevice::open(img).map_err(|e| format!("cannot upgrade '{img}': {e}"))?;
-        let pool = ZfsPool::open(&dev).map_err(|e| format!("cannot upgrade '{img}': {e}"))?;
-        let cfg = &pool.probe().best_label().config;
-        let _ = writeln!(
-            out,
-            "Pool '{}' is already formatted using version {}.",
-            cfg.name, cfg.version
-        );
-    }
+    let _ = writeln!(out, "This system supports ZFS pool feature flags.");
     Ok(())
 }
 
