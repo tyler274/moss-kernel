@@ -343,12 +343,27 @@ fn ddt_entry_codec_histogram_and_accounting() {
     assert_eq!(DDT_PHYS_SIZE, 64);
     assert_eq!(DDT_ENTRY_SIZE, 296);
 
-    let key = DdtKey::new(
+    let key = DdtKey::from_byte_sizes(
         ZioCksum::new([1, 2, 3, 4]),
         4096,
         1024,
         CompressionAlgo::Zstd,
         true,
+    )
+    .unwrap();
+    // OpenZFS include/sys/ddt.h:111-125 exact bit layout verification.
+    assert_eq!(key.prop & 0xffff, (4096 >> 9) - 1);
+    assert_eq!((key.prop >> 16) & 0xffff, (1024 >> 9) - 1);
+    assert_eq!((key.prop >> 32) & 0x7f, CompressionAlgo::Zstd as u64);
+    assert_eq!((key.prop >> 39) & 1, 1);
+    assert_eq!(key.prop >> 40, 0);
+    assert_eq!(key.compression(), Some(CompressionAlgo::Zstd));
+    assert!(key.encrypted());
+    assert!(
+        DdtKey::from_byte_sizes(ZioCksum::zero(), 0, 512, CompressionAlgo::Off, false).is_err()
+    );
+    assert!(
+        DdtKey::from_byte_sizes(ZioCksum::zero(), 513, 512, CompressionAlgo::Off, false).is_err()
     );
     let mut entry = DdtEntry {
         key,
@@ -371,6 +386,8 @@ fn ddt_entry_codec_histogram_and_accounting() {
         assert_eq!(decoded, entry);
         assert_eq!(decoded.key.lsize(), 4096);
         assert_eq!(decoded.key.psize(), 1024);
+        assert_eq!(decoded.key.compression(), Some(CompressionAlgo::Zstd));
+        assert!(decoded.key.encrypted());
     }
     assert!(DdtEntry::from_bytes(&[0u8; 16], Endianness::Little).is_err());
 

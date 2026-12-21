@@ -1403,7 +1403,7 @@ impl DdtPhysSlot {
     }
 }
 
-/// OpenZFS `ddt_key_t` (40 bytes on disk).
+/// OpenZFS `ddt_key_t` (40 bytes on disk, `include/sys/ddt.h:95-125`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DdtKey {
     pub cksum_words: [u64; 4],
@@ -1411,24 +1411,63 @@ pub struct DdtKey {
 }
 
 impl DdtKey {
-    /// Construct a `DdtKey` from checksum, logical size, physical size,
-    /// compression algorithm, and encryption bit.
+    /// Minimum block size shift (`SPA_MINBLOCKSHIFT = 9`, 512-byte sectors).
+    const MIN_BLOCK_SHIFT: u32 = 9;
+    /// Maximum encodable block size in `ddk_prop` (`65536 * 512 = 32 MiB`).
+    const MAX_BLOCK_BYTES: u64 = 0x1_0000u64 << Self::MIN_BLOCK_SHIFT;
+
+    /// Construct a `DdtKey` matching OpenZFS `2.4.5` `DDK_SET_*` macros:
+    /// - bits `0..16`: `(lsize_bytes >> 9) - 1` (`BF64_SET_SB(..., 0, 16, 9, 1, x)`)
+    /// - bits `16..32`: `(psize_bytes >> 9) - 1` (`BF64_SET_SB(..., 16, 16, 9, 1, x)`)
+    /// - bits `32..39`: `compression & 0x7f`
+    /// - bit `39`: `encrypted` (`DDK_SET_CRYPT`)
     #[must_use]
     pub const fn new(
         cksum: ZioCksum,
-        lsize: u16,
-        psize: u16,
+        lsize_bytes: u32,
+        psize_bytes: u32,
         compression: CompressionAlgo,
         encrypted: bool,
     ) -> Self {
-        let prop = (lsize as u64)
-            | ((psize as u64) << 16)
-            | (((compression as u8) as u64) << 32)
-            | (if encrypted { 1u64 << 61 } else { 0 });
+        let l_enc = ((lsize_bytes >> Self::MIN_BLOCK_SHIFT) as u64).saturating_sub(1) & 0xffff;
+        let p_enc = ((psize_bytes >> Self::MIN_BLOCK_SHIFT) as u64).saturating_sub(1) & 0xffff;
+        let prop = l_enc
+            | (p_enc << 16)
+            | ((((compression as u8) as u64) & 0x7f) << 32)
+            | (if encrypted { 1u64 << 39 } else { 0 });
         Self {
             cksum_words: cksum.words,
             prop,
         }
+    }
+
+    /// Validated constructor rejecting zero, unaligned, or oversized block sizes.
+    pub const fn from_byte_sizes(
+        cksum: ZioCksum,
+        lsize_bytes: u64,
+        psize_bytes: u64,
+        compression: CompressionAlgo,
+        encrypted: bool,
+    ) -> Result<Self, ZfsError> {
+        let mask = (1u64 << Self::MIN_BLOCK_SHIFT) - 1;
+        if lsize_bytes == 0
+            || lsize_bytes > Self::MAX_BLOCK_BYTES
+            || (lsize_bytes & mask) != 0
+            || psize_bytes == 0
+            || psize_bytes > Self::MAX_BLOCK_BYTES
+            || (psize_bytes & mask) != 0
+        {
+            return Err(ZfsError::InvalidDmuObject(
+                "ddt_key_t size must be 512-byte aligned in 512..=32 MiB",
+            ));
+        }
+        Ok(Self::new(
+            cksum,
+            lsize_bytes as u32,
+            psize_bytes as u32,
+            compression,
+            encrypted,
+        ))
     }
 
     /// Extract the 256-bit checksum.
@@ -1437,16 +1476,28 @@ impl DdtKey {
         ZioCksum::new(self.cksum_words)
     }
 
-    /// Encoded logical block size (`lsize`).
+    /// Decoded logical block size in bytes (`DDK_GET_LSIZE`).
     #[must_use]
     pub const fn lsize(self) -> u64 {
-        self.prop & 0xffff
+        ((self.prop & 0xffff) + 1) << Self::MIN_BLOCK_SHIFT
     }
 
-    /// Encoded physical block size (`psize`).
+    /// Decoded physical block size in bytes (`DDK_GET_PSIZE`).
     #[must_use]
     pub const fn psize(self) -> u64 {
-        (self.prop >> 16) & 0xffff
+        (((self.prop >> 16) & 0xffff) + 1) << Self::MIN_BLOCK_SHIFT
+    }
+
+    /// Decoded compression algorithm (`DDK_GET_COMPRESS`, bits `32..39`).
+    #[must_use]
+    pub const fn compression(self) -> Option<CompressionAlgo> {
+        CompressionAlgo::from_u8(((self.prop >> 32) & 0x7f) as u8)
+    }
+
+    /// Decoded encryption flag (`DDK_GET_CRYPT`, bit `39`).
+    #[must_use]
+    pub const fn encrypted(self) -> bool {
+        ((self.prop >> 39) & 1) != 0
     }
 
     /// Encode `ddt_key_t` into 40 bytes.
@@ -2068,8 +2119,9 @@ mod kani_proofs {
     fn kani_ddt_entry_codec_roundtrip() {
         let w0: u64 = kani::any();
         let w1: u64 = kani::any();
-        let lsize: u16 = kani::any();
-        let psize: u16 = kani::any();
+        let lsize = (u32::from(kani::any::<u16>()) + 1) << 9;
+        let psize = (u32::from(kani::any::<u16>()) + 1) << 9;
+        let encrypted: bool = kani::any();
         let refcnt: u64 = kani::any();
         let birth: u64 = kani::any();
         let endian = if kani::any::<bool>() {
@@ -2083,13 +2135,17 @@ mod kani_proofs {
             lsize,
             psize,
             CompressionAlgo::Lz4,
-            false,
+            encrypted,
         );
         let key_bytes = key.to_bytes(endian);
         let key_dec = DdtKey::from_bytes(key_bytes, endian);
         assert_eq!(key_dec, key);
         assert_eq!(key_dec.lsize(), lsize as u64);
         assert_eq!(key_dec.psize(), psize as u64);
+        assert_eq!(key_dec.compression(), Some(CompressionAlgo::Lz4));
+        assert_eq!(key_dec.encrypted(), encrypted);
+        assert_eq!((key_dec.prop >> 39) & 1, u64::from(encrypted));
+        assert_eq!(key_dec.prop >> 40, 0);
 
         let phys = DdtPhys {
             dvas: [
