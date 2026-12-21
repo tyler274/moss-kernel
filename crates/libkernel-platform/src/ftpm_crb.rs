@@ -94,15 +94,34 @@ pub const TPM2_CC_GET_RANDOM: u32 = 0x0000_017B;
 pub const TPM2_CC_PCR_READ: u32 = 0x0000_017E;
 /// `TPM2_PCR_Extend` ordinal.
 pub const TPM2_CC_PCR_EXTEND: u32 = 0x0000_0182;
+/// `TPM2_Unseal` ordinal (TPM 2.0 Part 3 §12.7).
+pub const TPM2_CC_UNSEAL: u32 = 0x0000_015E;
+
+/// Password authorization session handle (`TPM2_RS_PW`).
+pub const TPM2_RS_PW: u32 = 0x4000_0009;
 
 /// TPM 2.0 success return code.
 pub const TPM2_RC_SUCCESS: u32 = 0x0000_0000;
+/// TPM 2.0 handle-not-found / invalid handle error code (`TPM2_RC_HANDLE`).
+pub const TPM2_RC_HANDLE: u32 = 0x0000_008B;
+
+/// Exact byte length of an empty-password `TPM2_Unseal` command frame:
+/// 10B header + 4B itemHandle + 4B authorizationSize (9) + 4B sessionHandle (`TPM2_RS_PW`)
+/// + 2B nonce (0) + 1B sessionAttributes (0) + 2B hmac (0) = 27 bytes.
+pub const TPM2_UNSEAL_CMD_LEN: usize = 27;
+/// Minimum byte length of a successful `TPM2_Unseal` response frame:
+/// 10B header + 4B parameterSize + 2B `TPM2B_SENSITIVE_DATA.size` = 16 bytes.
+pub const TPM2_UNSEAL_RSP_MIN_LEN: usize = 16;
+/// Maximum `TPM2_Unseal` secret payload bytes accepted by `decode_tpm2_unseal_rsp`.
+pub const TPM2_UNSEAL_MAX_SECRET_LEN: usize = 256;
 
 /// Error returned by CRB or TPM 2.0 header helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrbError {
     /// Input slice is shorter than required.
     Truncated,
+    /// Caller-provided output buffer is too small.
+    OutputTooSmall,
     /// Invalid TPM 2.0 tag (expected `0x8001` or `0x8002`).
     InvalidTag,
     /// Declared command/response size is smaller than 10 or exceeds buffer limit.
@@ -117,6 +136,8 @@ pub enum CrbError {
     HardwareFault,
     /// Command wait exceeded poll/timeout budget.
     Timeout,
+    /// TPM returned a non-zero `TPM2_RC_*` response code.
+    TpmError(u32),
 }
 
 /// Validated CRB command/response buffer geometry from control area registers.
@@ -394,6 +415,199 @@ impl FtpmCrbMachine {
     }
 }
 
+/// Best-effort volatile-equivalent zeroization for transient secret slices.
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = core::hint::black_box(0u8);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Encodes an empty-password `TPM2_Unseal` command (`TPM2_ST_SESSIONS`) for a
+/// persistent or transient object handle into `out`.
+///
+/// Returns `Ok(TPM2_UNSEAL_CMD_LEN)` (`27`) on success.
+pub fn encode_tpm2_unseal_cmd(handle: u32, out: &mut [u8]) -> Result<usize, CrbError> {
+    if out.len() < TPM2_UNSEAL_CMD_LEN {
+        return Err(CrbError::OutputTooSmall);
+    }
+    let hdr = Tpm2Header {
+        tag: TPM2_ST_SESSIONS,
+        size: TPM2_UNSEAL_CMD_LEN as u32,
+        code: TPM2_CC_UNSEAL,
+    }
+    .encode_be()?;
+    out[0..10].copy_from_slice(&hdr);
+    out[10..14].copy_from_slice(&handle.to_be_bytes());
+    // authorizationSize = 9 (sessionHandle 4B + nonce 2B + sessionAttributes 1B + hmac 2B)
+    out[14..18].copy_from_slice(&9u32.to_be_bytes());
+    out[18..22].copy_from_slice(&TPM2_RS_PW.to_be_bytes());
+    out[22..24].copy_from_slice(&0u16.to_be_bytes());
+    out[24] = 0;
+    out[25..27].copy_from_slice(&0u16.to_be_bytes());
+    Ok(TPM2_UNSEAL_CMD_LEN)
+}
+
+/// Decodes and validates a `TPM2_Unseal` response frame, copying the unsealed
+/// `TPM2B_SENSITIVE_DATA` bytes into `out`.
+///
+/// On any failure after partial parsing, `out` is untouched; if `out` is too
+/// small for the returned secret, returns [`CrbError::OutputTooSmall`].
+pub fn decode_tpm2_unseal_rsp(rsp: &[u8], out: &mut [u8]) -> Result<usize, CrbError> {
+    let hdr = Tpm2Header::decode_be(rsp, TPM2_MAX_CRB_BUFFER_SIZE)?;
+    if hdr.code != TPM2_RC_SUCCESS {
+        return Err(CrbError::TpmError(hdr.code));
+    }
+    if hdr.tag != TPM2_ST_SESSIONS {
+        return Err(CrbError::InvalidTag);
+    }
+    let total = hdr.size as usize;
+    if total < TPM2_UNSEAL_RSP_MIN_LEN || total > rsp.len() {
+        return Err(CrbError::InvalidSize);
+    }
+    let param_size = u32::from_be_bytes([rsp[10], rsp[11], rsp[12], rsp[13]]) as usize;
+    let params_end = 14usize
+        .checked_add(param_size)
+        .ok_or(CrbError::InvalidSize)?;
+    if param_size < 2 || params_end > total {
+        return Err(CrbError::InvalidSize);
+    }
+    let secret_len = u16::from_be_bytes([rsp[14], rsp[15]]) as usize;
+    if secret_len > TPM2_UNSEAL_MAX_SECRET_LEN {
+        return Err(CrbError::InvalidSize);
+    }
+    if secret_len + 2 != param_size {
+        return Err(CrbError::InvalidSize);
+    }
+    let secret_end = 16usize
+        .checked_add(secret_len)
+        .ok_or(CrbError::InvalidSize)?;
+    if secret_end > params_end {
+        return Err(CrbError::InvalidSize);
+    }
+    if out.len() < secret_len {
+        return Err(CrbError::OutputTooSmall);
+    }
+    out[..secret_len].copy_from_slice(&rsp[16..secret_end]);
+    Ok(secret_len)
+}
+
+/// Abstract MMIO transport for a `MSFT0101` fTPM 2.0 CRB device.
+///
+/// Implemented in `src/drivers/platform.rs` on top of `MmioRegion`, and mocked
+/// in host unit tests with zero `unsafe`.
+pub trait CrbMmio {
+    /// Reads a 32-bit register at `offset` within the CRB control area.
+    fn read_reg32(&self, offset: usize) -> Result<u32, CrbError>;
+    /// Writes a 32-bit register at `offset` within the CRB control area.
+    fn write_reg32(&mut self, offset: usize, val: u32) -> Result<(), CrbError>;
+    /// Reads a 64-bit register at `offset` within the CRB control area.
+    fn read_reg64(&self, offset: usize) -> Result<u64, CrbError>;
+    /// Writes `bytes` into the CRB command buffer at offset `0`.
+    fn write_cmd(&mut self, layout: &CrbBufferLayout, bytes: &[u8]) -> Result<(), CrbError>;
+    /// Reads `dst.len()` bytes from the CRB response buffer starting at offset `0`.
+    fn read_rsp(&mut self, layout: &CrbBufferLayout, dst: &mut [u8]) -> Result<(), CrbError>;
+    /// Zeroizes transient command/response data inside the CRB buffers if supported.
+    fn scrub_buffers(&mut self, _layout: &CrbBufferLayout) {}
+    /// Optional spin-pause hook invoked between polls.
+    fn pause(&mut self) {}
+}
+
+/// Executes a bounded `TPM2_Unseal` transaction against a `MSFT0101` CRB device.
+///
+/// Always scrubs local command/response buffers and returns the CRB locality to
+/// idle before returning (whether the unseal succeeded or failed).
+pub fn crb_unseal_persistent_handle<M: CrbMmio>(
+    mmio: &mut M,
+    locality: u8,
+    handle: u32,
+    poll_budget: u32,
+    out: &mut [u8],
+) -> Result<usize, CrbError> {
+    if locality > 4 || poll_budget == 0 {
+        return Err(CrbError::InvalidControlArea);
+    }
+
+    let mut crb = FtpmCrbMachine::new(locality);
+    let mut cmd_buf = [0u8; TPM2_UNSEAL_CMD_LEN];
+    let mut rsp_buf = [0u8; TPM2_UNSEAL_RSP_MIN_LEN + TPM2_UNSEAL_MAX_SECRET_LEN + 64];
+    let mut layout_opt: Option<CrbBufferLayout> = None;
+
+    let res = (|| -> Result<usize, CrbError> {
+        let cmd_size = mmio.read_reg32(CRB_CTRL_CMD_SIZE)?;
+        let cmd_laddr = mmio.read_reg32(CRB_CTRL_CMD_LADDR)?;
+        let cmd_haddr = mmio.read_reg32(CRB_CTRL_CMD_HADDR)?;
+        let rsp_size = mmio.read_reg32(CRB_CTRL_RSP_SIZE)?;
+        let rsp_addr = mmio.read_reg64(CRB_CTRL_RSP_ADDR)?;
+        let layout = CrbBufferLayout::new(cmd_laddr, cmd_haddr, cmd_size, rsp_addr, rsp_size)?;
+        layout_opt = Some(layout);
+
+        // Request locality access and wait for grant + valid register status.
+        mmio.write_reg32(CRB_LOC_CTRL, CRB_LOC_CTRL_REQUEST_ACCESS)?;
+        let mut ready = false;
+        for _ in 0..poll_budget {
+            let loc_state = mmio.read_reg32(CRB_LOC_STATE)?;
+            let loc_sts = mmio.read_reg32(CRB_LOC_STS)?;
+            let ctrl_sts = mmio.read_reg32(CRB_CTRL_STS)?;
+            if (loc_sts & CRB_LOC_STS_BEEN_SEIZED) != 0 {
+                return Err(CrbError::LocalityDenied);
+            }
+            if (loc_sts & CRB_LOC_STS_GRANTED) != 0 {
+                mmio.write_reg32(CRB_CTRL_REQ, CRB_CTRL_REQ_CMD_READY)?;
+                let req = mmio.read_reg32(CRB_CTRL_REQ)?;
+                if (req & CRB_CTRL_REQ_CMD_READY) == 0 {
+                    crb.mark_ready(loc_state, ctrl_sts)?;
+                    ready = true;
+                    break;
+                }
+            }
+            mmio.pause();
+        }
+        if !ready {
+            return Err(CrbError::Timeout);
+        }
+
+        let cmd_len = encode_tpm2_unseal_cmd(handle, &mut cmd_buf)?;
+        let hdr = Tpm2Header::decode_be(&cmd_buf[..cmd_len], layout.cmd_size)?;
+        crb.submit_command(&hdr, &layout)?;
+        mmio.write_cmd(&layout, &cmd_buf[..cmd_len])?;
+        mmio.write_reg32(CRB_CTRL_CANCEL, 0)?;
+        mmio.write_reg32(CRB_CTRL_START, CRB_CTRL_START_BIT)?;
+
+        let mut done = false;
+        for _ in 0..poll_budget {
+            let start = mmio.read_reg32(CRB_CTRL_START)?;
+            let sts = mmio.read_reg32(CRB_CTRL_STS)?;
+            if crb.poll_completion(start, sts)? {
+                done = true;
+                break;
+            }
+            mmio.pause();
+        }
+        if !done {
+            let _ = crb.request_cancel();
+            let _ = mmio.write_reg32(CRB_CTRL_CANCEL, CRB_CTRL_CANCEL_BIT);
+            return Err(CrbError::Timeout);
+        }
+
+        let read_len = rsp_buf.len().min(layout.rsp_size as usize);
+        mmio.read_rsp(&layout, &mut rsp_buf[..read_len])?;
+        decode_tpm2_unseal_rsp(&rsp_buf[..read_len], out)
+    })();
+
+    // Always scrub transient secret bytes and relinquish locality.
+    zeroize_bytes(&mut cmd_buf);
+    zeroize_bytes(&mut rsp_buf);
+    if let Some(ref layout) = layout_opt {
+        mmio.scrub_buffers(layout);
+    }
+    let _ = mmio.write_reg32(CRB_CTRL_REQ, CRB_CTRL_REQ_GO_IDLE);
+    let _ = mmio.write_reg32(CRB_LOC_CTRL, CRB_LOC_CTRL_RELINQUISH);
+    crb.go_idle();
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +676,178 @@ mod tests {
         assert_eq!(crb.state(), CrbState::Faulted);
         crb.go_idle();
         assert_eq!(crb.state(), CrbState::Idle);
+    }
+
+    struct MockCrbMmio {
+        cmd_size: u32,
+        cmd_phys: u64,
+        rsp_size: u32,
+        rsp_phys: u64,
+        loc_state: u32,
+        loc_sts: u32,
+        ctrl_sts: u32,
+        ctrl_req: u32,
+        ctrl_start: u32,
+        busy_polls: u32,
+        last_cmd: [u8; TPM2_UNSEAL_CMD_LEN],
+        rsp: [u8; 64],
+        scrubbed: bool,
+        relinquished: bool,
+    }
+
+    impl CrbMmio for MockCrbMmio {
+        fn read_reg32(&self, offset: usize) -> Result<u32, CrbError> {
+            Ok(match offset {
+                CRB_LOC_STATE => self.loc_state,
+                CRB_LOC_STS => self.loc_sts,
+                CRB_CTRL_REQ => self.ctrl_req,
+                CRB_CTRL_STS => self.ctrl_sts,
+                CRB_CTRL_START => self.ctrl_start,
+                CRB_CTRL_CMD_SIZE => self.cmd_size,
+                CRB_CTRL_CMD_LADDR => self.cmd_phys as u32,
+                CRB_CTRL_CMD_HADDR => (self.cmd_phys >> 32) as u32,
+                CRB_CTRL_RSP_SIZE => self.rsp_size,
+                _ => 0,
+            })
+        }
+
+        fn write_reg32(&mut self, offset: usize, val: u32) -> Result<(), CrbError> {
+            match offset {
+                CRB_LOC_CTRL if (val & CRB_LOC_CTRL_REQUEST_ACCESS) != 0 => {
+                    self.loc_sts |= CRB_LOC_STS_GRANTED;
+                    self.loc_state |= CRB_LOC_STATE_TPM_REG_VALID_STS | CRB_LOC_STATE_LOC_ASSIGNED;
+                }
+                CRB_LOC_CTRL if (val & CRB_LOC_CTRL_RELINQUISH) != 0 => {
+                    self.relinquished = true;
+                    self.loc_sts = 0;
+                }
+                CRB_CTRL_REQ if (val & CRB_CTRL_REQ_CMD_READY) != 0 => {
+                    self.ctrl_req = 0;
+                }
+                CRB_CTRL_START if (val & CRB_CTRL_START_BIT) != 0 => {
+                    self.ctrl_start = CRB_CTRL_START_BIT;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn read_reg64(&self, offset: usize) -> Result<u64, CrbError> {
+            Ok(match offset {
+                CRB_CTRL_RSP_ADDR => self.rsp_phys,
+                _ => 0,
+            })
+        }
+
+        fn write_cmd(&mut self, _layout: &CrbBufferLayout, bytes: &[u8]) -> Result<(), CrbError> {
+            self.last_cmd.copy_from_slice(&bytes[..TPM2_UNSEAL_CMD_LEN]);
+            Ok(())
+        }
+
+        fn read_rsp(&mut self, _layout: &CrbBufferLayout, dst: &mut [u8]) -> Result<(), CrbError> {
+            let n = dst.len().min(self.rsp.len());
+            dst[..n].copy_from_slice(&self.rsp[..n]);
+            Ok(())
+        }
+
+        fn scrub_buffers(&mut self, _layout: &CrbBufferLayout) {
+            self.scrubbed = true;
+            self.last_cmd.fill(0);
+            self.rsp.fill(0);
+        }
+
+        fn pause(&mut self) {
+            if self.busy_polls > 0 {
+                self.busy_polls -= 1;
+            }
+            if self.busy_polls == 0 {
+                self.ctrl_start = 0;
+            }
+        }
+    }
+
+    fn build_unseal_ok_rsp(secret: &[u8]) -> [u8; 64] {
+        let param_size = (2 + secret.len()) as u32;
+        let total = 14 + param_size;
+        let mut rsp = [0u8; 64];
+        rsp[0..2].copy_from_slice(&TPM2_ST_SESSIONS.to_be_bytes());
+        rsp[2..6].copy_from_slice(&total.to_be_bytes());
+        rsp[6..10].copy_from_slice(&TPM2_RC_SUCCESS.to_be_bytes());
+        rsp[10..14].copy_from_slice(&param_size.to_be_bytes());
+        rsp[14..16].copy_from_slice(&(secret.len() as u16).to_be_bytes());
+        rsp[16..16 + secret.len()].copy_from_slice(secret);
+        rsp
+    }
+
+    #[test]
+    fn tpm2_unseal_codec_and_crb_transaction() {
+        let mut cmd = [0u8; TPM2_UNSEAL_CMD_LEN];
+        assert_eq!(encode_tpm2_unseal_cmd(0x8100_0001, &mut cmd), Ok(27));
+        assert_eq!(u16::from_be_bytes([cmd[0], cmd[1]]), TPM2_ST_SESSIONS);
+        assert_eq!(u32::from_be_bytes([cmd[2], cmd[3], cmd[4], cmd[5]]), 27);
+        assert_eq!(
+            u32::from_be_bytes([cmd[6], cmd[7], cmd[8], cmd[9]]),
+            TPM2_CC_UNSEAL
+        );
+        assert_eq!(
+            u32::from_be_bytes([cmd[10], cmd[11], cmd[12], cmd[13]]),
+            0x8100_0001
+        );
+        assert_eq!(
+            u32::from_be_bytes([cmd[18], cmd[19], cmd[20], cmd[21]]),
+            TPM2_RS_PW
+        );
+
+        let secret = [0xA5u8; 32];
+        let mut mock = MockCrbMmio {
+            cmd_size: 3968,
+            cmd_phys: 0xFED4_0080,
+            rsp_size: 3968,
+            rsp_phys: 0xFED4_0080,
+            loc_state: 0,
+            loc_sts: 0,
+            ctrl_sts: 0,
+            ctrl_req: CRB_CTRL_REQ_CMD_READY,
+            ctrl_start: 0,
+            busy_polls: 2,
+            last_cmd: [0u8; TPM2_UNSEAL_CMD_LEN],
+            rsp: build_unseal_ok_rsp(&secret),
+            scrubbed: false,
+            relinquished: false,
+        };
+        let mut out = [0u8; 32];
+        assert_eq!(
+            crb_unseal_persistent_handle(&mut mock, 0, 0x8100_0001, 8, &mut out),
+            Ok(32)
+        );
+        assert_eq!(out, secret);
+        assert!(mock.scrubbed);
+        assert!(mock.relinquished);
+
+        // Missing handle returns TpmError(TPM2_RC_HANDLE) and still scrubs/relinquishes.
+        let mut err_rsp = [0u8; 64];
+        err_rsp[0..2].copy_from_slice(&TPM2_ST_NO_SESSIONS.to_be_bytes());
+        err_rsp[2..6].copy_from_slice(&10u32.to_be_bytes());
+        err_rsp[6..10].copy_from_slice(&TPM2_RC_HANDLE.to_be_bytes());
+        mock.rsp = err_rsp;
+        mock.scrubbed = false;
+        mock.relinquished = false;
+        mock.busy_polls = 1;
+        out.fill(0);
+        assert_eq!(
+            crb_unseal_persistent_handle(&mut mock, 0, 0x8100_0001, 8, &mut out),
+            Err(CrbError::TpmError(TPM2_RC_HANDLE))
+        );
+        assert_eq!(out, [0u8; 32]);
+        assert!(mock.scrubbed);
+        assert!(mock.relinquished);
+
+        // Output buffer too small fails closed without copying.
+        let mut small = [0u8; 16];
+        assert_eq!(
+            decode_tpm2_unseal_rsp(&build_unseal_ok_rsp(&secret), &mut small),
+            Err(CrbError::OutputTooSmall)
+        );
+        assert_eq!(small, [0u8; 16]);
     }
 }

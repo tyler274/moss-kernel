@@ -96,8 +96,14 @@ impl NvmePlatform for KernelNvmePlatform {
 
 type NvmeController = core_nvme::NvmeController<KernelNvmePlatform>;
 
+/// Host-wide HMB DMA budget across all attached NVMe controllers (128 MiB).
+const NVME_TOTAL_HMB_BUDGET_PAGES: u64 = (128 * 1024 * 1024) / PAGE_SIZE as u64;
+/// Per-drive HMB budget ceiling (64 MiB, matching Crucial P310 `HMPRE`).
+const NVME_PER_DRIVE_HMB_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
 static NVME_DEVICES: SpinLock<Vec<Arc<NvmeDevice>>> = SpinLock::new(Vec::new());
 static NVME_PARTITIONS: SpinLock<Vec<Arc<NvmePartitionHandle>>> = SpinLock::new(Vec::new());
+static NVME_HMB_PAGES_USED: AtomicU64 = AtomicU64::new(0);
 static NVME_MSI_HOOK_HITS: AtomicU64 = AtomicU64::new(0);
 
 fn on_nvme_msi(_vec: u8) {
@@ -209,16 +215,26 @@ impl NvmeDevice {
         })?;
         let model = core_nvme::parse_identify_controller_model(id_buf.as_slice());
 
-        // Optional Host Memory Buffer setup (no-op when HMPRE == 0).
-        let hmb_alloc = ctrl.try_enable_hmb(
+        // Optional Host Memory Buffer setup (no-op when HMPRE == 0), bounded
+        // by both per-drive and remaining host-wide multi-drive HMB budget.
+        let used_pages = NVME_HMB_PAGES_USED.load(Ordering::Relaxed);
+        let remaining_bytes = NVME_TOTAL_HMB_BUDGET_PAGES
+            .saturating_sub(used_pages)
+            .saturating_mul(PAGE_SIZE as u64);
+        let drive_budget = remaining_bytes.min(NVME_PER_DRIVE_HMB_BUDGET_BYTES);
+        let hmb_alloc = ctrl.try_enable_hmb_with_budget(
             pci_dev.vendor_id,
             pci_dev.device_id,
             pci_dev.bdf.bus,
             pci_dev.bdf.device,
             pci_dev.bdf.function,
             id_buf.as_slice(),
+            drive_budget,
         );
         let hmb_pages = hmb_alloc.as_ref().map_or(0, |h| h.total_pages);
+        if hmb_pages > 0 {
+            NVME_HMB_PAGES_USED.fetch_add(hmb_pages as u64, Ordering::Relaxed);
+        }
         ctrl.hmb = hmb_alloc;
 
         // Admin Identify Namespace 1 (opcode 0x06, NSID=1, CNS=0).
@@ -621,6 +637,21 @@ pub fn nvme_partition_names() -> Vec<String> {
 /// Returns the number of attached NVMe controllers in the registry.
 pub fn nvme_device_count() -> usize {
     NVME_DEVICES.lock_save_irq().len()
+}
+
+/// Returns total active Host Memory Buffer pages allocated across all attached
+/// NVMe controllers.
+pub fn total_hmb_pages() -> u64 {
+    NVME_HMB_PAGES_USED.load(Ordering::Relaxed)
+}
+
+/// Returns `(device_name, hmb_pages)` telemetry for every attached NVMe drive.
+pub fn nvme_hmb_summary() -> Vec<(String, u32)> {
+    NVME_DEVICES
+        .lock_save_irq()
+        .iter()
+        .map(|dev| (dev.dev_name.clone(), dev.hmb_pages))
+        .collect()
 }
 
 /// Probes all discovered PCIe devices for NVM Express controllers (`01:08:02`),

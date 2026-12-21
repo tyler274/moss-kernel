@@ -32,7 +32,7 @@
 #       [--pool-img <path> [--pool-img-2 <path>] --key-file <path> --dataset <rpool/root>] \
 #       [--unenc-img <path> --unenc-dataset <pool/ds>] \
 #       [--tpm-handle <0x81000001>] \
-#       [--bus <virtio|nvme>] [--gpt] [--mirror] \
+#       [--bus <virtio|nvme>] [--gpt] [--mirror] [--switch-topology] \
 #       [--timeout <sec>] [--accel <auto|kvm|tcg>]
 set -euo pipefail
 
@@ -48,6 +48,7 @@ TPM_HANDLE="0x81000001"
 POOL_BUS="virtio"
 GPT_MODE=0
 MIRROR_MODE=0
+SWITCH_TOPOLOGY=0
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-60}"
 QEMU_ACCEL="${QEMU_ACCEL:-auto}"
 
@@ -65,6 +66,7 @@ while [ "$#" -gt 0 ]; do
         --bus) POOL_BUS="$2"; shift 2 ;;
         --gpt) GPT_MODE=1; shift ;;
         --mirror) MIRROR_MODE=1; shift ;;
+        --switch-topology) SWITCH_TOPOLOGY=1; shift ;;
         --timeout) QEMU_TIMEOUT="$2"; shift 2 ;;
         --accel) QEMU_ACCEL="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -139,6 +141,7 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/moss-enc-rpool.XXXXXX")"
 chmod 700 "${WORK_DIR}"
 SWTPM_PID=""
 QEMU_PID=""
+HOST_IMPORTED_POOL=""
 
 wipe_file() {
     local f="$1"
@@ -153,6 +156,10 @@ wipe_file() {
 }
 
 cleanup() {
+    if [ -n "${HOST_IMPORTED_POOL}" ] && command -v zpool >/dev/null 2>&1; then
+        zpool export "${HOST_IMPORTED_POOL}" >/dev/null 2>&1 || true
+        HOST_IMPORTED_POOL=""
+    fi
     [ -n "${QEMU_PID}" ] && kill "${QEMU_PID}" 2>/dev/null || true
     [ -n "${SWTPM_PID}" ] && kill "${SWTPM_PID}" 2>/dev/null || true
     wipe_file "${WORK_DIR}/good.key"
@@ -199,7 +206,8 @@ else
     else
         zpool create -f -o ashift=12 -O mountpoint=none -R "${WORK_DIR}/mnt" "${POOL_NAME}" "${WORK_DIR}/rpool.img"
     fi
-    zfs create -o encryption=aes-256-gcm -o keyformat=raw -o "keylocation=file://${WORK_DIR}/good.key" \
+    # `-p` ensures nested datasets such as `rpool/nixos/root` create parent datasets cleanly.
+    zfs create -p -o encryption=aes-256-gcm -o keyformat=raw -o "keylocation=file://${WORK_DIR}/good.key" \
         -o mountpoint=/ "${DATASET}"
     cat >"${WORK_DIR}/init.c" <<'EOF'
 typedef unsigned long usize;
@@ -424,14 +432,26 @@ run_vm_case() {
         -device "virtio-blk-pci,drive=esp,bootindex=1"
         -drive "if=none,id=rpool,format=raw,file=${disk_img}"
     )
-    if [ "${POOL_BUS}" = "nvme" ]; then
+    if [ "${POOL_BUS}" = "nvme" ] && [ "${SWITCH_TOPOLOGY}" -eq 1 ]; then
+        qemu_args+=(
+            -device "pcie-root-port,id=rp0,slot=1,bus=pcie.0"
+            -device "x3130-upstream,id=sw_up,bus=rp0"
+            -device "xio3130-downstream,id=sw_dn0,bus=sw_up,chassis=1,slot=0"
+            -device "nvme,bus=sw_dn0,drive=rpool,serial=MOSSENC0"
+        )
+    elif [ "${POOL_BUS}" = "nvme" ]; then
         qemu_args+=(-device "nvme,drive=rpool,serial=MOSSENC0")
     else
         qemu_args+=(-device "virtio-blk-pci,drive=rpool")
     fi
     if [ -n "${disk_img_2}" ]; then
         qemu_args+=(-drive "if=none,id=rpool2,format=raw,file=${disk_img_2}")
-        if [ "${POOL_BUS}" = "nvme" ]; then
+        if [ "${POOL_BUS}" = "nvme" ] && [ "${SWITCH_TOPOLOGY}" -eq 1 ]; then
+            qemu_args+=(
+                -device "xio3130-downstream,id=sw_dn1,bus=sw_up,chassis=2,slot=1"
+                -device "nvme,bus=sw_dn1,drive=rpool2,serial=MOSSENC1"
+            )
+        elif [ "${POOL_BUS}" = "nvme" ]; then
             qemu_args+=(-device "nvme,drive=rpool2,serial=MOSSENC1")
         else
             qemu_args+=(-device "virtio-blk-pci,drive=rpool2")
@@ -656,19 +676,25 @@ if command -v zdb >/dev/null 2>&1; then
     zdb -e -bbcc -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
     zdb -e -d -U /dev/null -p "${WORK_DIR}/zdb-dir" "${POOL_NAME}" >/dev/null
     echo "  PASS: zdb -e -bbcc and zdb -e -d exited 0"
+else
+    echo "[case 6] SKIP: zdb not installed on host"
 fi
 
 if [ "$(id -u)" -eq 0 ] && command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
     POOL_NAME="${DATASET%%/*}"
-    echo "[case 7] OpenZFS host import + zfs load-key readback"
+    echo "[case 7] OpenZFS host import + zfs load-key readback (${DATASET})"
     mkdir -p "${WORK_DIR}/verify-mnt"
     zpool import -f -N -d "${WORK_DIR}/zdb-dir" -R "${WORK_DIR}/verify-mnt" "${POOL_NAME}"
+    HOST_IMPORTED_POOL="${POOL_NAME}"
     zfs load-key -L "file://${WORK_DIR}/good.key" "${DATASET}"
     zfs mount "${DATASET}"
     got="$(cat "${WORK_DIR}/verify-mnt/boot_rw_test.txt")"
-    [ "${got}" = "encrypted-rpool-rw-ok" ] || { echo "FAIL: unexpected readback: ${got}" >&2; zpool export "${POOL_NAME}" || true; exit 1; }
+    [ "${got}" = "encrypted-rpool-rw-ok" ] || { echo "FAIL: unexpected readback: ${got}" >&2; exit 1; }
     zpool export "${POOL_NAME}"
+    HOST_IMPORTED_POOL=""
     echo "  PASS: host zfs load-key readback verified"
+else
+    echo "[case 7] SKIP: host zpool import + zfs load-key readback requires root and zpool/zfs (uid=$(id -u))"
 fi
 
-echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED (bus=${POOL_BUS}, gpt=${GPT_MODE}, mirror=${MIRROR_MODE})"
+echo "ALL OVMF + SWTPM ENCRYPTED RPOOL CHECKS PASSED (bus=${POOL_BUS}, gpt=${GPT_MODE}, mirror=${MIRROR_MODE}, switch=${SWITCH_TOPOLOGY}, dataset=${DATASET})"

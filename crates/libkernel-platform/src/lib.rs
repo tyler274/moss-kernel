@@ -27,8 +27,11 @@ pub mod smbus_tco;
 mod kani_proofs;
 
 pub use ftpm_crb::{
-    CrbBufferLayout, CrbError, CrbLocState, CrbState, FTPM_ACPI_HID, FtpmCrbMachine,
-    TPM2_HEADER_LEN, TPM2_MAX_CRB_BUFFER_SIZE, TPM2_ST_NO_SESSIONS, TPM2_ST_SESSIONS, Tpm2Header,
+    CrbBufferLayout, CrbError, CrbLocState, CrbMmio, CrbState, FTPM_ACPI_HID, FtpmCrbMachine,
+    TPM2_CC_UNSEAL, TPM2_HEADER_LEN, TPM2_MAX_CRB_BUFFER_SIZE, TPM2_RC_HANDLE, TPM2_RC_SUCCESS,
+    TPM2_RS_PW, TPM2_ST_NO_SESSIONS, TPM2_ST_SESSIONS, TPM2_UNSEAL_CMD_LEN,
+    TPM2_UNSEAL_MAX_SECRET_LEN, TPM2_UNSEAL_RSP_MIN_LEN, Tpm2Header, crb_unseal_persistent_handle,
+    decode_tpm2_unseal_rsp, encode_tpm2_unseal_cmd, zeroize_bytes,
 };
 pub use hwmon::{
     AMD_K10TEMP_ZEN5_DEVICE_ID, SPD5118_DEVICE_TYPE_ID, Spd5118Status, decode_k10temp_tccd_mc,

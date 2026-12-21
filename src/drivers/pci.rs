@@ -801,6 +801,42 @@ pub fn bridges_for_bus(bus: u8) -> Vec<PciDevice> {
         .collect()
 }
 
+/// Returns all discovered AMD Promontory21 (`1022:43F4` upstream / `1022:43F5`
+/// downstream) PCIe switch ports in enumeration order.
+pub fn prom21_switch_ports() -> Vec<PciDevice> {
+    PCI_DEVICES
+        .lock_save_irq()
+        .iter()
+        .filter(|d| d.vendor_id == 0x1022 && matches!(d.device_id, 0x43F4 | 0x43F5))
+        .cloned()
+        .collect()
+}
+
+/// Returns all discovered non-bridge endpoints residing beneath any switch
+/// bridge matching `(vendor_id, device_id)` (using its `[secondary, subordinate]`
+/// bus window).
+pub fn devices_under_switch(vendor_id: u16, device_id: u16) -> Vec<PciDevice> {
+    let devs = PCI_DEVICES.lock_save_irq();
+    let ranges: Vec<(u16, switch::BusRange)> = devs
+        .iter()
+        .filter(|d| d.vendor_id == vendor_id && d.device_id == device_id)
+        .filter_map(|d| {
+            d.bridge_header
+                .and_then(|h| h.bus_range())
+                .map(|r| (d.bdf.segment, r))
+        })
+        .collect();
+    devs.iter()
+        .filter(|d| {
+            d.bridge_header.is_none()
+                && ranges
+                    .iter()
+                    .any(|(seg, range)| *seg == d.bdf.segment && range.contains_bus(d.bdf.bus))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Maps a PCIe memory BAR using `MemoryType::WC` when prefetchable (`gpu` BAR1)
 /// or `MemoryType::UC` otherwise (`NVMe` / control registers).
 pub fn map_bar(bar: PciBar) -> Result<(VA, usize)> {

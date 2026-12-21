@@ -16,14 +16,23 @@ mod live {
     use alloc::{format, string::String, vec::Vec};
 
     use libkernel::error::{KernelError, Result};
+    use libkernel::memory::address::PA;
     use libkernel::pci::PciBdf;
     use libkernel_platform::{
-        CYRENE_SPD5118_ADDRS, FTPM_ACPI_HID, PHILIA_HANDOFF_GUID_BYTES, ParsedPhiliaHandoff,
-        PhiliaHandoffError, PlatformRole, lookup_cyrene_platform_pci, parse_philia_handoff_v1,
+        CYRENE_SPD5118_ADDRS, CrbBufferLayout, CrbError, CrbMmio, FTPM_ACPI_HID,
+        PHILIA_HANDOFF_GUID_BYTES, ParsedPhiliaHandoff, PhiliaHandoffError, PlatformRole,
+        crb_unseal_persistent_handle, lookup_cyrene_platform_pci, parse_philia_handoff_v1,
     };
     use log::{debug, info, warn};
 
-    use crate::{arch::x86_64::acpi, drivers::pci, sync::SpinLock};
+    use crate::{
+        arch::x86_64::{acpi, cpu_ops},
+        drivers::{
+            mmio::{MmioRegion, map_mmio_region},
+            pci,
+        },
+        sync::SpinLock,
+    };
 
     /// Discovered ACPI `TPM2` / fTPM 2.0 CRB platform descriptor.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +315,204 @@ mod live {
         snap
     }
 
+    /// Default poll budget for `MSFT0101` fTPM 2.0 CRB unseal transactions.
+    const FTPM_CRB_POLL_BUDGET: u32 = 200_000;
+    /// Minimum CRB control-area register block length starting at `ctrl_area_addr`.
+    const CRB_CTRL_AREA_MIN_LEN: usize = 0x80;
+
+    /// Maps an arbitrary physical MMIO slice `(phys, len)` by page-aligning the
+    /// underlying window and returning `(region, intra_page_offset)`.
+    fn map_unaligned_mmio(phys: u64, len: usize) -> Result<(MmioRegion, usize)> {
+        let base_phys = phys & !0xFFF;
+        let intra = (phys & 0xFFF) as usize;
+        let total = intra
+            .checked_add(len)
+            .ok_or(KernelError::InvalidValue)?
+            .next_multiple_of(4096);
+        let region = map_mmio_region(PA::from_value(base_phys as usize), total)?;
+        Ok((region, intra))
+    }
+
+    struct KernelCrbMmio {
+        /// Page-aligned window covering locality 0 (`0xFED4_0000`) through `ctrl_area`.
+        ctrl_base_phys: u64,
+        ctrl_win: MmioRegion,
+        ctrl_off: usize,
+        cmd_win: Option<(u64, MmioRegion, usize)>,
+        rsp_win: Option<(u64, MmioRegion, usize)>,
+    }
+
+    impl KernelCrbMmio {
+        fn open(ctrl_area_addr: u64) -> Result<Self> {
+            // ACPI TPM2 `control_area_addr` points at `CRB_CTRL_REQ` (+0x40).
+            // Locality registers live at `ctrl_area_addr - 0x40`.
+            let loc_base = ctrl_area_addr
+                .checked_sub(0x40)
+                .ok_or(KernelError::InvalidValue)?;
+            let (ctrl_win, ctrl_off) = map_unaligned_mmio(loc_base, CRB_CTRL_AREA_MIN_LEN)?;
+            Ok(Self {
+                ctrl_base_phys: loc_base,
+                ctrl_win,
+                ctrl_off,
+                cmd_win: None,
+                rsp_win: None,
+            })
+        }
+
+        fn ensure_buf_window(
+            slot: &mut Option<(u64, MmioRegion, usize)>,
+            phys: u64,
+            size: u32,
+        ) -> core::result::Result<(), CrbError> {
+            if let Some((cached, _, _)) = slot
+                && *cached == phys
+            {
+                return Ok(());
+            }
+            let (win, off) = map_unaligned_mmio(phys, size as usize)
+                .map_err(|_| CrbError::InvalidControlArea)?;
+            *slot = Some((phys, win, off));
+            Ok(())
+        }
+    }
+
+    impl CrbMmio for KernelCrbMmio {
+        fn read_reg32(&self, offset: usize) -> core::result::Result<u32, CrbError> {
+            self.ctrl_win
+                .read::<u32>(self.ctrl_off + offset)
+                .map_err(|_| CrbError::InvalidControlArea)
+        }
+
+        fn write_reg32(&mut self, offset: usize, val: u32) -> core::result::Result<(), CrbError> {
+            self.ctrl_win
+                .write::<u32>(self.ctrl_off + offset, val)
+                .map_err(|_| CrbError::InvalidControlArea)
+        }
+
+        fn read_reg64(&self, offset: usize) -> core::result::Result<u64, CrbError> {
+            let lo = self.read_reg32(offset)? as u64;
+            let hi = self.read_reg32(offset + 4)? as u64;
+            Ok(lo | (hi << 32))
+        }
+
+        fn write_cmd(
+            &mut self,
+            layout: &CrbBufferLayout,
+            bytes: &[u8],
+        ) -> core::result::Result<(), CrbError> {
+            if bytes.len() > layout.cmd_size as usize {
+                return Err(CrbError::InvalidSize);
+            }
+            if layout.cmd_phys >= self.ctrl_base_phys
+                && layout.cmd_phys + bytes.len() as u64
+                    <= self.ctrl_base_phys + CRB_CTRL_AREA_MIN_LEN as u64
+            {
+                let base = self.ctrl_off + (layout.cmd_phys - self.ctrl_base_phys) as usize;
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.ctrl_win
+                        .write::<u8>(base + i, b)
+                        .map_err(|_| CrbError::InvalidControlArea)?;
+                }
+                return Ok(());
+            }
+            Self::ensure_buf_window(&mut self.cmd_win, layout.cmd_phys, layout.cmd_size)?;
+            let (_, win, off) = self.cmd_win.as_ref().ok_or(CrbError::InvalidControlArea)?;
+            for (i, &b) in bytes.iter().enumerate() {
+                win.write::<u8>(off + i, b)
+                    .map_err(|_| CrbError::InvalidControlArea)?;
+            }
+            Ok(())
+        }
+
+        fn read_rsp(
+            &mut self,
+            layout: &CrbBufferLayout,
+            dst: &mut [u8],
+        ) -> core::result::Result<(), CrbError> {
+            if dst.len() > layout.rsp_size as usize {
+                return Err(CrbError::InvalidSize);
+            }
+            if layout.rsp_phys >= self.ctrl_base_phys
+                && layout.rsp_phys + dst.len() as u64
+                    <= self.ctrl_base_phys + CRB_CTRL_AREA_MIN_LEN as u64
+            {
+                let base = self.ctrl_off + (layout.rsp_phys - self.ctrl_base_phys) as usize;
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = self
+                        .ctrl_win
+                        .read::<u8>(base + i)
+                        .map_err(|_| CrbError::InvalidControlArea)?;
+                }
+                return Ok(());
+            }
+            Self::ensure_buf_window(&mut self.rsp_win, layout.rsp_phys, layout.rsp_size)?;
+            let (_, win, off) = self.rsp_win.as_ref().ok_or(CrbError::InvalidControlArea)?;
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = win
+                    .read::<u8>(off + i)
+                    .map_err(|_| CrbError::InvalidControlArea)?;
+            }
+            Ok(())
+        }
+
+        fn scrub_buffers(&mut self, layout: &CrbBufferLayout) {
+            if let Some((cached, ref win, off)) = self.cmd_win
+                && cached == layout.cmd_phys
+            {
+                for i in 0..(layout.cmd_size as usize).min(256) {
+                    let _ = win.write::<u8>(off + i, 0);
+                }
+            }
+            if let Some((cached, ref win, off)) = self.rsp_win
+                && cached == layout.rsp_phys
+            {
+                for i in 0..(layout.rsp_size as usize).min(256) {
+                    let _ = win.write::<u8>(off + i, 0);
+                }
+            }
+        }
+
+        fn pause(&mut self) {
+            cpu_ops::pause();
+        }
+    }
+
+    fn map_crb_error(err: CrbError) -> KernelError {
+        match err {
+            CrbError::LocalityDenied | CrbError::TpmError(_) => KernelError::NotPermitted,
+            CrbError::Timeout => KernelError::TryAgain,
+            CrbError::HardwareFault => KernelError::InvalidValue,
+            CrbError::Truncated
+            | CrbError::OutputTooSmall
+            | CrbError::InvalidTag
+            | CrbError::InvalidSize
+            | CrbError::InvalidControlArea
+            | CrbError::InvalidState => KernelError::InvalidValue,
+        }
+    }
+
+    /// Unseals a persistent TPM 2.0 object handle directly through the discovered
+    /// ACPI `MSFT0101` fTPM 2.0 CRB control area.
+    ///
+    /// Never logs or prints secret bytes. Returns `Err(KernelError::NotSupported)`
+    /// when no CRB `TPM2` ACPI table has been discovered.
+    pub fn ftpm_crb_unseal_handle(handle: u32, out: &mut [u8]) -> Result<usize> {
+        let Some(ftpm) = snapshot().and_then(|s| s.ftpm) else {
+            return Err(KernelError::NotSupported);
+        };
+        if !ftpm.is_crb || ftpm.control_area_addr == 0 {
+            return Err(KernelError::NotSupported);
+        }
+        let mut mmio = KernelCrbMmio::open(ftpm.control_area_addr)?;
+        let n = crb_unseal_persistent_handle(&mut mmio, 0, handle, FTPM_CRB_POLL_BUDGET, out)
+            .map_err(|e| {
+                warn!("platform: fTPM2 CRB unseal failed for handle 0x{handle:08x}: {e:?}");
+                map_crb_error(e)
+            })?;
+        info!("platform: fTPM2 CRB unseal OK for handle 0x{handle:08x} ({n} bytes)");
+        Ok(n)
+    }
+
     /// Returns the most recent platform discovery snapshot, if probed.
     pub fn snapshot() -> Option<PlatformProbeSnapshot> {
         PLATFORM_SNAPSHOT.lock_save_irq().clone()
@@ -336,8 +543,9 @@ mod live {
 #[cfg(target_arch = "x86_64")]
 pub use live::{
     FtpmDiscovery, PlatformProbeSnapshot, PlatformSensorDevice, PlatformTelemetry,
-    find_and_ingest_philia_efi_table, format_summary, ingest_philia_handoff, philia_handoff,
-    probe_platform_sensors, register_platform_telemetry, snapshot, telemetry,
+    find_and_ingest_philia_efi_table, format_summary, ftpm_crb_unseal_handle,
+    ingest_philia_handoff, philia_handoff, probe_platform_sensors, register_platform_telemetry,
+    snapshot, telemetry,
 };
 
 #[cfg(not(target_arch = "x86_64"))]

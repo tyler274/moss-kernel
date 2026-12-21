@@ -355,7 +355,7 @@ impl<P: NvmePlatform> NvmeController<P> {
     }
 
     /// Negotiates and enables Host Memory Buffer (`FID = 0x0D`) when the
-    /// controller advertises `HMPRE > 0`.
+    /// controller advertises `HMPRE > 0`, bounded by `hmb::DEFAULT_HMB_BUDGET_BYTES`.
     pub fn try_enable_hmb(
         &mut self,
         vendor_id: u16,
@@ -365,6 +365,34 @@ impl<P: NvmePlatform> NvmeController<P> {
         function: u8,
         identify_ctrl: &[u8],
     ) -> Option<HmbAllocation<P::Dma>> {
+        self.try_enable_hmb_with_budget(
+            vendor_id,
+            device_id,
+            bus,
+            device,
+            function,
+            identify_ctrl,
+            hmb::DEFAULT_HMB_BUDGET_BYTES,
+        )
+    }
+
+    /// Negotiates and enables Host Memory Buffer (`FID = 0x0D`) bounded by an
+    /// explicit caller-supplied `host_budget_bytes` (used to share a host-wide
+    /// DMA budget fairly across multiple DRAM-less NVMe drives).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_enable_hmb_with_budget(
+        &mut self,
+        vendor_id: u16,
+        device_id: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+        identify_ctrl: &[u8],
+        host_budget_bytes: u64,
+    ) -> Option<HmbAllocation<P::Dma>> {
+        if host_budget_bytes == 0 {
+            return None;
+        }
         let caps = match hmb::HmbCapabilities::parse_identify_controller(identify_ctrl) {
             Ok(c) => c,
             Err(e) => {
@@ -375,7 +403,7 @@ impl<P: NvmePlatform> NvmeController<P> {
         if !caps.is_supported() {
             return None;
         }
-        let target_pages = match hmb::negotiate_hmb_pages(caps, hmb::DEFAULT_HMB_BUDGET_BYTES) {
+        let target_pages = match hmb::negotiate_hmb_pages(caps, host_budget_bytes) {
             Ok(hmb::HmbPlan::Enabled { pages, .. }) => pages,
             Ok(hmb::HmbPlan::Disabled) => return None,
             Err(e) => {
@@ -808,6 +836,42 @@ mod tests {
         assert!(
             ctrl.try_enable_hmb(0x15b7, 0x5017, 1, 0, 0, &id_ctrl)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn hmb_with_zero_budget_is_disabled_and_explicit_budget_caps() {
+        let mut ctrl = make_ctrl(1);
+        let mut id_ctrl = vec![0u8; PAGE_SIZE];
+        // HMPRE = 16 pages (64 KiB), HMMIN = 4 pages (16 KiB).
+        id_ctrl[hmb::NVME_ID_CTRL_HMPRE_OFFSET..hmb::NVME_ID_CTRL_HMPRE_OFFSET + 4]
+            .copy_from_slice(&16u32.to_le_bytes());
+        id_ctrl[hmb::NVME_ID_CTRL_HMMIN_OFFSET..hmb::NVME_ID_CTRL_HMMIN_OFFSET + 4]
+            .copy_from_slice(&4u32.to_le_bytes());
+        assert!(
+            ctrl.try_enable_hmb_with_budget(
+                hmb::CRUCIAL_P310_VENDOR_ID,
+                hmb::CRUCIAL_P310_DEVICE_ID,
+                2,
+                0,
+                0,
+                &id_ctrl,
+                0,
+            )
+            .is_none()
+        );
+        // Budget smaller than HMMIN skips HMB cleanly.
+        assert!(
+            ctrl.try_enable_hmb_with_budget(
+                hmb::CRUCIAL_P310_VENDOR_ID,
+                hmb::CRUCIAL_P310_DEVICE_ID,
+                2,
+                0,
+                0,
+                &id_ctrl,
+                (2 * PAGE_SIZE) as u64,
+            )
+            .is_none()
         );
     }
 }

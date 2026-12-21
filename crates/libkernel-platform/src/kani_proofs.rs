@@ -4,8 +4,10 @@
 //! repository proof ratchet remains escape-free for this crate.
 
 use crate::ftpm_crb::{
-    CrbBufferLayout, CrbState, FtpmCrbMachine, TPM2_HEADER_LEN, TPM2_MAX_CRB_BUFFER_SIZE,
-    TPM2_ST_NO_SESSIONS, TPM2_ST_SESSIONS, Tpm2Header,
+    CrbBufferLayout, CrbState, FtpmCrbMachine, TPM2_CC_UNSEAL, TPM2_HEADER_LEN,
+    TPM2_MAX_CRB_BUFFER_SIZE, TPM2_RC_SUCCESS, TPM2_RS_PW, TPM2_ST_NO_SESSIONS, TPM2_ST_SESSIONS,
+    TPM2_UNSEAL_CMD_LEN, TPM2_UNSEAL_MAX_SECRET_LEN, Tpm2Header, decode_tpm2_unseal_rsp,
+    encode_tpm2_unseal_cmd,
 };
 use crate::hwmon::{
     decode_k10temp_tccd_mc, decode_k10temp_tctl_mc, decode_spd5118_temp_mc, k10temp_tccd_smn_addr,
@@ -265,4 +267,32 @@ fn philia_handoff_parser_detects_single_bit_tamper() {
     let bit_idx = kani::any::<u8>() & 7;
     raw[byte_idx] ^= 1u8 << bit_idx;
     assert!(parse_philia_handoff_v1(&raw).is_err());
+}
+
+#[kani::proof]
+fn ftpm_unseal_cmd_encode_invariants() {
+    let handle: u32 = kani::any();
+    let mut cmd = [0u8; TPM2_UNSEAL_CMD_LEN];
+    let len = encode_tpm2_unseal_cmd(handle, &mut cmd).unwrap();
+    assert!(len == TPM2_UNSEAL_CMD_LEN);
+    let hdr = Tpm2Header::decode_be(&cmd, TPM2_MAX_CRB_BUFFER_SIZE).unwrap();
+    assert!(hdr.tag == TPM2_ST_SESSIONS);
+    assert!(hdr.size == TPM2_UNSEAL_CMD_LEN as u32);
+    assert!(hdr.code == TPM2_CC_UNSEAL);
+    assert!(u32::from_be_bytes([cmd[10], cmd[11], cmd[12], cmd[13]]) == handle);
+    assert!(u32::from_be_bytes([cmd[18], cmd[19], cmd[20], cmd[21]]) == TPM2_RS_PW);
+}
+
+#[kani::proof]
+fn ftpm_unseal_rsp_decode_bounded_and_fail_closed() {
+    let rsp: [u8; 24] = kani::any();
+    let mut out = [0u8; 16];
+    if let Ok(secret_len) = decode_tpm2_unseal_rsp(&rsp, &mut out) {
+        assert!(secret_len <= TPM2_UNSEAL_MAX_SECRET_LEN);
+        assert!(secret_len <= out.len());
+        let rc = u32::from_be_bytes([rsp[6], rsp[7], rsp[8], rsp[9]]);
+        assert!(rc == TPM2_RC_SUCCESS);
+        let tag = u16::from_be_bytes([rsp[0], rsp[1]]);
+        assert!(tag == TPM2_ST_SESSIONS);
+    }
 }
