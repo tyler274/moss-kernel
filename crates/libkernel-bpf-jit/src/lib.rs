@@ -34,7 +34,7 @@ pub use backend::{
 use libkernel_bpf::VerifiedProgram;
 pub use policy::{
     BpfJitPolicy, DEFAULT_MAX_JIT_BYTES, DEFAULT_MAX_JIT_STACK_SIZE, JitArch, JitConfig, JitError,
-    JitImage, JitMetadata, WxPermissions, WxSealState,
+    JitImage, JitMetadata, WxExecPageBackend, WxJitSlot, WxPermissions, WxSealState,
 };
 pub use riscv64::Riscv64JitBackend;
 pub use x86_64::{ENDBR64_BYTES, LFENCE_BYTES, X86_64JitBackend};

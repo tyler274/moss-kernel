@@ -33,6 +33,10 @@ pub const BPF_OBJ_ATTR_SIZE_V1: usize = 24;
 pub const BPF_PROG_TEST_RUN_ATTR_SIZE_V1: usize = 64;
 /// Base v1 byte size of `BPF_PROG_STREAM_READ_BY_FD` attributes.
 pub const BPF_PROG_STREAM_READ_ATTR_SIZE_V1: usize = 24;
+/// Base v1 byte size of Linux 7.4 `BPF_PROG_STREAM_OPEN` attributes (`prog_fd`, `stream_id`, `flags`).
+pub const BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1: usize = 12;
+/// Linux 7.4 `BPF_PROG_STREAM_OPEN` flag: non-blocking stream FD (`BPF_F_STREAM_NONBLOCK`).
+pub const BPF_F_STREAM_NONBLOCK: u32 = 1 << 0;
 /// Maximum single `BPF_PROG_STREAM_READ_BY_FD` read length (64 KiB).
 pub const MAX_BPF_STREAM_READ_LEN: u32 = 64 * 1024;
 /// Linux `BPF_PROG_TYPE_STRUCT_OPS` discriminant (`27`, used by `sched_ext`).
@@ -72,6 +76,15 @@ pub const BPF_F_RDONLY_PROG: u32 = 1 << 7;
 pub const BPF_F_WRONLY_PROG: u32 = 1 << 8;
 /// Map flag: map is `mmap`-able (`BPF_F_MMAPABLE`).
 pub const BPF_F_MMAPABLE: u32 = 1 << 10;
+/// Linux 7.4 map flag: send `SIGSEGV` instead of inserting a page on arena fault (`BPF_F_SEGV_ON_FAULT`).
+pub const BPF_F_SEGV_ON_FAULT: u32 = 1 << 17;
+/// Linux 7.4 map flag: do not translate kernel `bpf_arena` pointers to user pointers (`BPF_F_NO_USER_CONV`).
+pub const BPF_F_NO_USER_CONV: u32 = 1 << 18;
+/// Linux 7.4 map flag: enable BPF ringbuf overwrite mode (`BPF_F_RB_OVERWRITE`).
+pub const BPF_F_RB_OVERWRITE: u32 = 1 << 19;
+// Note: Linux v7.4 (`include/uapi/linux/bpf.h` at tag `v7.4` / `87b69755cfd3`)
+// does not define a `BPF_F_ARENA_SCALAR` flag; unknown map flag bits remain
+// rejected fail-closed by `BPF_MAP_FLAGS_KNOWN_MASK`.
 
 /// Bitmask of map flags currently recognized by `libkernel-bpf`.
 pub const BPF_MAP_FLAGS_KNOWN_MASK: u32 =
@@ -168,8 +181,10 @@ pub enum BpfCmd {
     LinkCreate = 28,
     /// `BPF_TOKEN_CREATE` (36).
     TokenCreate = 36,
-    /// `BPF_PROG_STREAM_READ_BY_FD` (39).
-    ProgStreamReadByFd = 39,
+    /// `BPF_PROG_STREAM_READ_BY_FD` (37, Linux v7.4 `enum bpf_cmd`).
+    ProgStreamReadByFd = 37,
+    /// `BPF_PROG_STREAM_OPEN` (39, Linux v7.4 `enum bpf_cmd`).
+    ProgStreamOpen = 39,
 }
 
 impl BpfCmd {
@@ -188,7 +203,8 @@ impl BpfCmd {
             10 => Ok(Self::ProgRun),
             28 => Ok(Self::LinkCreate),
             36 => Ok(Self::TokenCreate),
-            39 => Ok(Self::ProgStreamReadByFd),
+            37 => Ok(Self::ProgStreamReadByFd),
+            39 => Ok(Self::ProgStreamOpen),
             _ => Err(BpfError::InvalidArg),
         }
     }
@@ -1190,6 +1206,63 @@ impl BpfProgStreamReadAttr {
         let mut i = 0;
         while i < 8 {
             out[16 + i] = buf[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Decoded Linux v7.4 `BPF_PROG_STREAM_OPEN` attribute prefix (`12` bytes).
+///
+/// Layout matching `include/uapi/linux/bpf.h` (`prog_stream_open`):
+/// - `0..4`: `prog_fd` (`u32`)
+/// - `4..8`: `stream_id` (`u32`: `1` stdout or `2` stderr)
+/// - `8..12`: `flags` (`u32`: subset of [`BPF_F_STREAM_NONBLOCK`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfProgStreamOpenAttr {
+    /// Verified BPF program FD owning the stream pair.
+    pub prog_fd: u32,
+    /// Target stream identifier (`1` stdout, `2` stderr).
+    pub stream_id: u32,
+    /// Stream open flags (only [`BPF_F_STREAM_NONBLOCK`] is recognized).
+    pub flags: u32,
+}
+
+impl BpfProgStreamOpenAttr {
+    /// Decode and validate a `BPF_PROG_STREAM_OPEN` attribute buffer.
+    pub fn decode(raw: &[u8]) -> Result<Self, BpfError> {
+        let prefix = validate_extensible_attr(raw, BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1)?;
+        let attr = Self {
+            prog_fd: read_u32_le_zero_ext(prefix, 0),
+            stream_id: read_u32_le_zero_ext(prefix, 4),
+            flags: read_u32_le_zero_ext(prefix, 8),
+        };
+        attr.validate()?;
+        Ok(attr)
+    }
+
+    /// Validate `stream_id` and recognized `flags` bits fail-closed.
+    pub const fn validate(&self) -> Result<(), BpfError> {
+        if self.stream_id != 1 && self.stream_id != 2 {
+            return Err(BpfError::InvalidArg);
+        }
+        if (self.flags & !BPF_F_STREAM_NONBLOCK) != 0 {
+            return Err(BpfError::InvalidArg);
+        }
+        Ok(())
+    }
+
+    /// Encode this attribute into its 12-byte little-endian v1 wire representation.
+    pub const fn encode_le(&self) -> [u8; BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1] {
+        let mut out = [0u8; BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1];
+        let pfd = self.prog_fd.to_le_bytes();
+        let sid = self.stream_id.to_le_bytes();
+        let fl = self.flags.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            out[i] = pfd[i];
+            out[4 + i] = sid[i];
+            out[8 + i] = fl[i];
             i += 1;
         }
         out

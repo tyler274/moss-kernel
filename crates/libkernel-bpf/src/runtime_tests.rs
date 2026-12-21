@@ -1036,3 +1036,124 @@ fn test_arena_mmap_range_and_external_quota() {
     }
     assert_eq!(quota.live_bytes(), 0);
 }
+
+#[test]
+fn linux74_stream_open_btf_loc_and_arena_fetch_atomics() {
+    use crate::btf::{BTF_LOC_ENTRY_SIZE, BtfKind, BtfLocEntry};
+    use crate::interp::{ExecContext, ExecResult, NoopDispatcher, execute};
+    use crate::isa::{
+        BPF_ATOMIC, BPF_ATOMIC_AND, BPF_ATOMIC_FETCH, BPF_ATOMIC_OR, BPF_ATOMIC_XOR, BPF_DW,
+        BPF_EXIT, BPF_JMP, BPF_REG_0, BPF_REG_1, BPF_REG_2, BPF_STX, BPF_W, BpfInsn,
+    };
+    use crate::uapi::{
+        BPF_F_STREAM_NONBLOCK, BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1, BpfProgStreamOpenAttr,
+    };
+
+    // Linux v7.4 enum bpf_cmd values.
+    assert_eq!(BpfCmd::from_raw(37), Ok(BpfCmd::ProgStreamReadByFd));
+    assert_eq!(BpfCmd::from_raw(39), Ok(BpfCmd::ProgStreamOpen));
+
+    let open = BpfProgStreamOpenAttr {
+        prog_fd: 5,
+        stream_id: 1,
+        flags: BPF_F_STREAM_NONBLOCK,
+    };
+    let raw = open.encode_le();
+    assert_eq!(BpfProgStreamOpenAttr::decode(&raw), Ok(open));
+    let mut bad_ext = [0u8; BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1 + 1];
+    bad_ext[..BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1].copy_from_slice(&raw);
+    bad_ext[BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1] = 1;
+    assert_eq!(
+        BpfProgStreamOpenAttr::decode(&bad_ext),
+        Err(BpfError::TooBig)
+    );
+    let bad_flag = BpfProgStreamOpenAttr {
+        prog_fd: 5,
+        stream_id: 2,
+        flags: 2,
+    };
+    assert_eq!(
+        BpfProgStreamOpenAttr::decode(&bad_flag.encode_le()),
+        Err(BpfError::InvalidArg)
+    );
+
+    // Linux v7.4 BTF_KIND_LOC_{PARAM,PROTO,SEC}.
+    assert_eq!(BtfKind::from_raw(20), Some(BtfKind::LocParam));
+    assert_eq!(BtfKind::from_raw(21), Some(BtfKind::LocProto));
+    assert_eq!(BtfKind::from_raw(22), Some(BtfKind::LocSec));
+    assert_eq!(BtfKind::LocParam.payload_len(3), Some(16));
+    assert_eq!(BtfKind::LocProto.payload_len(3), Some(12));
+    assert_eq!(BtfKind::LocSec.payload_len(2), Some(24));
+    let mut loc_raw = [0u8; BTF_LOC_ENTRY_SIZE];
+    loc_raw[0..4].copy_from_slice(&7u32.to_le_bytes());
+    loc_raw[4..8].copy_from_slice(&21u32.to_le_bytes());
+    loc_raw[8..12].copy_from_slice(&0x100u32.to_le_bytes());
+    assert_eq!(
+        BtfLocEntry::decode_le(&loc_raw),
+        Some(BtfLocEntry {
+            func: 7,
+            loc_proto: 21,
+            offset: 0x100,
+        })
+    );
+
+    // Fetch AND/OR/XOR atomics (64-bit DW and 32-bit W) via execute() on CtxPtr
+    // (same `apply_atomic` helper used by CtxPtr, ArenaPtr, and StackPtr in interp.rs).
+    for (size_flag, imm_op, init, arg, expected_old, expected_new) in [
+        (
+            BPF_DW,
+            BPF_ATOMIC_OR | BPF_ATOMIC_FETCH,
+            0x0F0F_u64,
+            0x00FF_u64,
+            0x0F0F_u64,
+            0x0FFF_u64,
+        ),
+        (
+            BPF_DW,
+            BPF_ATOMIC_AND | BPF_ATOMIC_FETCH,
+            0x0FFF_u64,
+            0x00FF_u64,
+            0x0FFF_u64,
+            0x00FF_u64,
+        ),
+        (
+            BPF_DW,
+            BPF_ATOMIC_XOR | BPF_ATOMIC_FETCH,
+            0x00FF_u64,
+            0x0F0F_u64,
+            0x00FF_u64,
+            0x0FF0_u64,
+        ),
+        (
+            BPF_W,
+            BPF_ATOMIC_OR | BPF_ATOMIC_FETCH,
+            0x0000_00F0_u64,
+            0x0000_000F_u64,
+            0x0000_00F0_u64,
+            0x0000_00FF_u64,
+        ),
+    ] {
+        let mut ctx = [0u8; 16];
+        ctx[0..8].copy_from_slice(&init.to_le_bytes());
+        let mut arena = [0u8; 0];
+        let prog = [
+            BpfInsn::new(0xB7, BPF_REG_2, 0, 0, arg as i32), // mov64 r2, arg
+            BpfInsn::new(
+                BPF_STX | BPF_ATOMIC | size_flag,
+                BPF_REG_1,
+                BPF_REG_2,
+                0,
+                imm_op,
+            ),
+            BpfInsn::new(0xBF, BPF_REG_0, BPF_REG_2, 0, 0), // mov64 r0, r2
+            BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let mut env = ExecContext::new(&mut ctx, &mut arena);
+        assert_eq!(
+            execute(&prog, &mut env, &mut NoopDispatcher),
+            Ok(ExecResult::Returned(expected_old))
+        );
+        let stored = u64::from_le_bytes(ctx[0..8].try_into().unwrap());
+        assert_eq!(stored, expected_new);
+    }
+}

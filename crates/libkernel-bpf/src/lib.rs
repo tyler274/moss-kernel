@@ -51,7 +51,11 @@ pub use arena::{
 pub use bpffs::{
     BPFFS_MAX_COMPONENT_LEN, BPFFS_MAX_PATH_LEN, BpffsObject, BpffsTable, validate_pin_path,
 };
-pub use btf::{Btf, BtfError, BtfHeader, BtfIndex, BtfKind, BtfTypeRef};
+pub use btf::{
+    BTF_LOC_ENTRY_SIZE, BTF_LOC_PARAM_ADDR, BTF_LOC_PARAM_CONST, BTF_LOC_PARAM_DEREF,
+    BTF_LOC_PARAM_FBREG, BTF_LOC_PARAM_OFFSET, BTF_LOC_PARAM_REG, BTF_LOC_PARAM_SIGNED, Btf,
+    BtfError, BtfHeader, BtfIndex, BtfKind, BtfLocEntry, BtfTypeRef,
+};
 pub use hooks::{
     BPF_HOOKS_CMDLINE_KEY, BpfHookProfile, HidFixupRule, HidRewriteTarget, HookError,
     MAX_HID_FIXUP_RULES, MAX_HID_REPORT_LEN, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
@@ -84,17 +88,18 @@ pub use stream::{
 pub use tnum::{RegBounds, Tnum};
 pub use uapi::{
     BPF_ANY, BPF_COMMON_ATTR_SIZE_V1, BPF_EXIST, BPF_F_MMAPABLE, BPF_F_NO_PREALLOC,
-    BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG, BPF_LINK_CREATE_ATTR_SIZE_V1,
+    BPF_F_NO_USER_CONV, BPF_F_RB_OVERWRITE, BPF_F_RDONLY_PROG, BPF_F_SEGV_ON_FAULT,
+    BPF_F_STREAM_NONBLOCK, BPF_F_WRONLY_PROG, BPF_LINK_CREATE_ATTR_SIZE_V1,
     BPF_MAP_CREATE_ATTR_SIZE_V1, BPF_MAP_ELEM_ATTR_SIZE_V1, BPF_NOEXIST, BPF_OBJ_ATTR_SIZE_V1,
-    BPF_OBJ_NAME_LEN, BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_PROG_STREAM_READ_ATTR_SIZE_V1,
-    BPF_PROG_TEST_RUN_ATTR_SIZE_V1, BPF_PROG_TYPE_LSM, BPF_PROG_TYPE_STRUCT_OPS,
-    BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd, BpfCommonAttr, BpfError, BpfJitGateMode,
-    BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType, BpfObjAttr, BpfProgLoadAttr,
-    BpfProgStreamReadAttr, BpfProgTestRunAttr, BpfSyscallRequest, BpfTokenCreateAttr,
-    MAX_BPF_ATTR_SIZE, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS, MAX_BPF_STREAM_READ_LEN,
-    MAX_BPF_TEST_RUN_CTX_SIZE, MAX_BPF_TEST_RUN_DATA_SIZE, MAX_BPF_TEST_RUN_REPEAT,
-    MAX_SCX_SLICE_NS, SCX_OPS_KNOWN_FLAGS, ScxDispatchRequest, check_jit_exec_gate,
-    check_lsm_attach_policy, check_scx_rt_isolation, validate_extensible_attr,
+    BPF_OBJ_NAME_LEN, BPF_PROG_LOAD_ATTR_SIZE_V1, BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1,
+    BPF_PROG_STREAM_READ_ATTR_SIZE_V1, BPF_PROG_TEST_RUN_ATTR_SIZE_V1, BPF_PROG_TYPE_LSM,
+    BPF_PROG_TYPE_STRUCT_OPS, BPF_TOKEN_CREATE_ATTR_SIZE_V1, BpfCmd, BpfCommonAttr, BpfError,
+    BpfJitGateMode, BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType, BpfObjAttr,
+    BpfProgLoadAttr, BpfProgStreamOpenAttr, BpfProgStreamReadAttr, BpfProgTestRunAttr,
+    BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, MAX_BPF_LOG_SIZE, MAX_BPF_PROG_INSNS,
+    MAX_BPF_STREAM_READ_LEN, MAX_BPF_TEST_RUN_CTX_SIZE, MAX_BPF_TEST_RUN_DATA_SIZE,
+    MAX_BPF_TEST_RUN_REPEAT, MAX_SCX_SLICE_NS, SCX_OPS_KNOWN_FLAGS, ScxDispatchRequest,
+    check_jit_exec_gate, check_lsm_attach_policy, check_scx_rt_isolation, validate_extensible_attr,
 };
 pub use verifier::{
     HeldResource, KfuncArgKind, KfuncFlags, KfuncMeta, RegSnapshot, RegType, ResourceKind,

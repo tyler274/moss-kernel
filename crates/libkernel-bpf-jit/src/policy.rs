@@ -545,3 +545,83 @@ impl JitImage {
         Ok(())
     }
 }
+
+/// Trait implemented by `moss-ostd` executable page allocators to back sealed JIT images.
+///
+/// Enforces a strict two-phase `W^X` protocol: bytes are written while mapped `RW`
+/// (`Writable`), then sealed `RO+X` (`SealedRx`) before execution can be queried.
+/// Implementations must never expose simultaneous write and execute permissions.
+pub trait WxExecPageBackend {
+    /// Handle identifying a page-aligned executable code slot.
+    type Handle;
+
+    /// Allocate a writable non-executable slot large enough for `len` bytes.
+    fn alloc_writable(&mut self, len: usize) -> Result<Self::Handle, JitError>;
+    /// Transition an allocated slot strictly from `Writable` to `SealedRx`.
+    fn seal_rx(&mut self, handle: &Self::Handle, code: &[u8]) -> Result<(), JitError>;
+    /// Permanently revoke and release a slot (`Writable|SealedRx -> Rejected`).
+    fn revoke(&mut self, handle: Self::Handle);
+}
+
+/// Kernel-side `W^X` slot state wrapping a [`JitImage`] before `moss-ostd` mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WxJitSlot {
+    seal: WxSealState,
+    code_len: usize,
+    vtl1_attested: bool,
+}
+
+impl WxJitSlot {
+    /// Create a slot descriptor from a [`JitImage`], failing closed if `W^X` is violated.
+    pub const fn from_image_state(
+        seal: WxSealState,
+        code_len: usize,
+        vtl1_attested: bool,
+    ) -> Result<Self, JitError> {
+        if !seal.permissions().is_wx_safe() {
+            return Err(JitError::InvalidSealTransition {
+                from: seal,
+                to: WxSealState::Rejected,
+            });
+        }
+        Ok(Self {
+            seal,
+            code_len,
+            vtl1_attested,
+        })
+    }
+
+    /// Current `W^X` seal state.
+    #[inline]
+    pub const fn seal_state(self) -> WxSealState {
+        self.seal
+    }
+
+    /// Byte length of the code buffer.
+    #[inline]
+    pub const fn code_len(self) -> usize {
+        self.code_len
+    }
+
+    /// Evaluate whether `policy` allows executing this slot under `hvci_enforced`.
+    #[inline]
+    pub const fn check_exec(
+        self,
+        policy: BpfJitPolicy,
+        hvci_enforced: bool,
+    ) -> Result<bool, JitError> {
+        policy.evaluate_hvci_gate(hvci_enforced, self.seal, self.vtl1_attested)
+    }
+
+    /// Permanently revoke this slot (`Writable|SealedRx -> Rejected`).
+    pub const fn revoke(&mut self) -> Result<(), JitError> {
+        match self.seal.transition(WxSealState::Rejected) {
+            Ok(next) => {
+                self.seal = next;
+                self.vtl1_attested = false;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}

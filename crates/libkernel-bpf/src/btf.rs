@@ -11,6 +11,48 @@ pub const BTF_VERSION: u8 = 1;
 pub const BTF_HEADER_MIN_LEN: usize = 24;
 /// Byte size of a fixed `btf_type` record header.
 pub const BTF_TYPE_SIZE: usize = 12;
+/// Byte size of a Linux v7.4 `struct btf_loc` entry inside `BTF_KIND_LOCSEC`.
+pub const BTF_LOC_ENTRY_SIZE: usize = 12;
+
+/// Linux v7.4 `BTF_LOC_PARAM_SIGNED` flag (`0x01`).
+pub const BTF_LOC_PARAM_SIGNED: u32 = 0x1;
+/// Linux v7.4 `BTF_LOC_PARAM_CONST` flag (`0x02`).
+pub const BTF_LOC_PARAM_CONST: u32 = 0x2;
+/// Linux v7.4 `BTF_LOC_PARAM_ADDR` flag (`0x04`).
+pub const BTF_LOC_PARAM_ADDR: u32 = 0x4;
+/// Linux v7.4 `BTF_LOC_PARAM_REG` flag (`0x08`).
+pub const BTF_LOC_PARAM_REG: u32 = 0x8;
+/// Linux v7.4 `BTF_LOC_PARAM_DEREF` flag (`0x10`).
+pub const BTF_LOC_PARAM_DEREF: u32 = 0x10;
+/// Linux v7.4 `BTF_LOC_PARAM_OFFSET` flag (`0x20`).
+pub const BTF_LOC_PARAM_OFFSET: u32 = 0x20;
+/// Linux v7.4 `BTF_LOC_PARAM_FBREG` sentinel frame-base register number.
+pub const BTF_LOC_PARAM_FBREG: u32 = 0xffff_ffff;
+
+/// Decoded Linux v7.4 `struct btf_loc` location-site provenance entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BtfLocEntry {
+    /// Function BTF type ID.
+    pub func: u32,
+    /// Associated `BTF_KIND_LOC_PROTO` type ID.
+    pub loc_proto: u32,
+    /// Byte offset relative to the runtime base address of the section.
+    pub offset: u32,
+}
+
+impl BtfLocEntry {
+    /// Decode a 12-byte little-endian `struct btf_loc` entry.
+    pub fn decode_le(raw: &[u8]) -> Option<Self> {
+        if raw.len() < BTF_LOC_ENTRY_SIZE {
+            return None;
+        }
+        Some(Self {
+            func: u32::from_le_bytes(raw[0..4].try_into().ok()?),
+            loc_proto: u32::from_le_bytes(raw[4..8].try_into().ok()?),
+            offset: u32::from_le_bytes(raw[8..12].try_into().ok()?),
+        })
+    }
+}
 
 /// Parsed BTF section header (`struct btf_header`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +117,12 @@ pub enum BtfKind {
     TypeTag = 18,
     /// 64-bit enum (`BTF_KIND_ENUM64`).
     Enum64 = 19,
+    /// Linux v7.4 location parameter information (`BTF_KIND_LOC_PARAM`).
+    LocParam = 20,
+    /// Linux v7.4 location prototype for a site (`BTF_KIND_LOC_PROTO`).
+    LocProto = 21,
+    /// Linux v7.4 location section (`BTF_KIND_LOCSEC`).
+    LocSec = 22,
 }
 
 impl BtfKind {
@@ -100,6 +148,9 @@ impl BtfKind {
             17 => Some(Self::DeclTag),
             18 => Some(Self::TypeTag),
             19 => Some(Self::Enum64),
+            20 => Some(Self::LocParam),
+            21 => Some(Self::LocProto),
+            22 => Some(Self::LocSec),
             _ => None,
         }
     }
@@ -110,8 +161,15 @@ impl BtfKind {
         match self {
             Self::Int | Self::Var | Self::DeclTag => Some(4),
             Self::Array => Some(12),
-            Self::Struct | Self::Union | Self::Datasec | Self::Enum64 => v.checked_mul(12),
+            Self::Struct | Self::Union | Self::Datasec | Self::Enum64 | Self::LocSec => {
+                v.checked_mul(12)
+            }
             Self::Enum | Self::FuncProto => v.checked_mul(8),
+            Self::LocProto => v.checked_mul(4),
+            Self::LocParam => match v.checked_mul(4) {
+                Some(n) => n.checked_add(4),
+                None => None,
+            },
             Self::Ptr
             | Self::Fwd
             | Self::Typedef

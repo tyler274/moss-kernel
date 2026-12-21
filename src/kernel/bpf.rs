@@ -27,14 +27,16 @@ use libkernel_bpf::{
     uapi::{
         BPF_OBJ_NAME_LEN, BPF_PROG_TYPE_LSM, BPF_PROG_TYPE_STRUCT_OPS, BpfCmd, BpfCommonAttr,
         BpfError, BpfJitGateMode, BpfLinkCreateAttr, BpfMapCreateAttr, BpfMapElemAttr, BpfMapType,
-        BpfObjAttr, BpfProgLoadAttr, BpfProgStreamReadAttr, BpfProgTestRunAttr, BpfSyscallRequest,
-        BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE, MAX_SCX_SLICE_NS, ScxDispatchRequest,
-        check_jit_exec_gate, check_lsm_attach_policy, check_scx_rt_isolation,
+        BpfObjAttr, BpfProgLoadAttr, BpfProgStreamOpenAttr, BpfProgStreamReadAttr,
+        BpfProgTestRunAttr, BpfSyscallRequest, BpfTokenCreateAttr, MAX_BPF_ATTR_SIZE,
+        MAX_SCX_SLICE_NS, ScxDispatchRequest, check_jit_exec_gate, check_lsm_attach_policy,
+        check_scx_rt_isolation,
     },
     verifier::{VerifiedProgram, VerifierConfig, verify},
 };
 use libkernel_bpf_jit::{
-    BpfJitPolicy, DispatchPlan, JitArch, JitConfig, JitError, WxSealState, compile_for_arch,
+    BpfJitPolicy, DispatchPlan, JitArch, JitConfig, JitError, WxJitSlot, WxSealState,
+    compile_for_arch,
 };
 use libkernel_security::{
     SecurityError,
@@ -592,6 +594,7 @@ async fn dispatch_bpf(
         BpfCmd::TokenCreate => handle_token_create(ctx, raw),
         BpfCmd::LinkCreate => handle_link_create(ctx, raw),
         BpfCmd::ProgStreamReadByFd => handle_prog_stream_read_by_fd(ctx, raw).await,
+        BpfCmd::ProgStreamOpen => handle_prog_stream_open(ctx, raw),
     }
 }
 
@@ -940,6 +943,88 @@ async fn handle_prog_stream_read_by_fd(ctx: &ProcessCtx, raw: &[u8]) -> Result<u
     Ok(read_res.bytes_read)
 }
 
+/// Anonymous read-only FD created by Linux v7.4 `BPF_PROG_STREAM_OPEN` (cmd `39`).
+struct BpfStreamFileOps {
+    prog_id: u64,
+    stream_id: u32,
+}
+
+#[async_trait]
+impl FileOps for BpfStreamFileOps {
+    fn anonymous_name(&self) -> Option<&'static str> {
+        Some("bpf-stream")
+    }
+
+    async fn readat(&mut self, buf: UA, count: usize, _offset: u64) -> Result<usize> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let max_len = count.min(libkernel_bpf::MAX_BPF_STREAM_READ_LEN as usize);
+        let mut out = Vec::new();
+        out.try_reserve_exact(max_len)
+            .map_err(|_| KernelError::NoMemory)?;
+        out.resize(max_len, 0);
+        let read_res = {
+            let state = BPF_STATE.lock_save_irq();
+            let streams = state.streams.get(&self.prog_id).ok_or(KernelError::BadFd)?;
+            streams
+                .prog_stream_read(self.stream_id, &mut out, 0)
+                .map_err(bpf_err_to_kernel)?
+        };
+        if read_res.bytes_read > 0 {
+            copy_to_user_slice(&out[..read_res.bytes_read], buf).await?;
+        }
+        Ok(read_res.bytes_read)
+    }
+
+    async fn writeat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::BadFd)
+    }
+}
+
+fn handle_prog_stream_open(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
+    let has_perfmon = {
+        let caller = current_work();
+        let creds = caller.creds.lock_save_irq();
+        let euid: u32 = creds.euid().into();
+        euid == 0
+            || creds.caps().is_capable(CapabilitiesFlags::CAP_PERFMON)
+            || creds.caps().is_capable(CapabilitiesFlags::CAP_SYS_ADMIN)
+    };
+    if !has_perfmon {
+        return Err(KernelError::NotPermitted);
+    }
+    let decoded = BpfProgStreamOpenAttr::decode(raw).map_err(bpf_err_to_kernel)?;
+    let attr = validate_single_fetch(decoded, BpfProgStreamOpenAttr::validate)?;
+    let prog_id = match resolve_bpf_fd(ctx, attr.prog_fd)? {
+        BpfObjectRef::Prog(id) => id,
+        _ => return Err(KernelError::InvalidValue),
+    };
+    {
+        let state = BPF_STATE.lock_save_irq();
+        if !state.streams.contains_key(&prog_id) {
+            return Err(KernelError::BadFd);
+        }
+    }
+    let mut open_flags = OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC;
+    if (attr.flags & libkernel_bpf::BPF_F_STREAM_NONBLOCK) != 0 {
+        open_flags |= OpenFlags::O_NONBLOCK;
+    }
+    let file = Arc::new(OpenFile::new(
+        Box::new(BpfStreamFileOps {
+            prog_id,
+            stream_id: attr.stream_id,
+        }),
+        open_flags,
+    ));
+    let fd = ctx
+        .shared()
+        .fd_table
+        .lock_save_irq()
+        .insert_with_flags(file, FdFlags::CLOEXEC)?;
+    Ok(fd.as_raw() as usize)
+}
+
 async fn handle_obj_pin(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
     let decoded = BpfObjAttr::decode_pin(raw).map_err(bpf_err_to_kernel)?;
     let attr = validate_single_fetch(decoded, |_| Ok(()))?;
@@ -986,8 +1071,10 @@ async fn handle_obj_get(ctx: &ProcessCtx, raw: &[u8]) -> Result<usize> {
 async fn handle_prog_run(ctx: &ProcessCtx, attr_ua: UA, raw: &[u8]) -> Result<usize> {
     require_bpf_privilege(ctx, BpfCapRights::CAP_BPF_LOAD)?;
     // Enforce OpenBSD-style interpreter-only / HVCI W^X gate before executing.
-    let jit_hvci_ok = ACTIVE_JIT_POLICY
-        .evaluate_hvci_gate(true, WxSealState::Writable, false)
+    let jit_slot =
+        WxJitSlot::from_image_state(WxSealState::Writable, 0, false).map_err(jit_err_to_kernel)?;
+    let jit_hvci_ok = jit_slot
+        .check_exec(ACTIVE_JIT_POLICY, true)
         .map_err(jit_err_to_kernel)?;
     let use_jit =
         check_jit_exec_gate(ACTIVE_JIT_GATE_MODE, true, false, false).map_err(bpf_err_to_kernel)?;

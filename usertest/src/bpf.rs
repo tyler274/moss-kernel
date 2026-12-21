@@ -20,7 +20,9 @@ const BPF_PROG_LOAD: u32 = 5;
 const BPF_OBJ_PIN: u32 = 6;
 const BPF_OBJ_GET: u32 = 7;
 const BPF_PROG_RUN: u32 = 10;
-const BPF_PROG_STREAM_READ_BY_FD: u32 = 39;
+const BPF_PROG_STREAM_READ_BY_FD: u32 = 37;
+const BPF_PROG_STREAM_OPEN: u32 = 39;
+const BPF_F_STREAM_NONBLOCK: u32 = 1 << 0;
 
 const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_ARENA: u32 = 33;
@@ -163,11 +165,34 @@ fn test_bpf_prog_load_verify_and_test_run() {
     );
     assert_eq!(get_u32(&run_attr, 4), 77);
 
-    // Zero-length stream read succeeds and returns 0.
+    // Zero-length stream read (cmd 37) succeeds and returns 0.
     let mut sr_attr = [0u8; 24];
     put_u32(&mut sr_attr, 0, BPF_STREAM_STDOUT);
     put_u32(&mut sr_attr, 4, prog_fd as u32);
     assert_eq!(sys_bpf(BPF_PROG_STREAM_READ_BY_FD, &sr_attr), 0);
+
+    // Linux v7.4 BPF_PROG_STREAM_OPEN (cmd 39): valid open + read 0 + close,
+    // plus bad stream_id and reserved flag rejections.
+    let mut open_attr = [0u8; 12];
+    put_u32(&mut open_attr, 0, prog_fd as u32);
+    put_u32(&mut open_attr, 4, BPF_STREAM_STDOUT);
+    put_u32(&mut open_attr, 8, BPF_F_STREAM_NONBLOCK);
+    let sfd = sys_bpf(BPF_PROG_STREAM_OPEN, &open_attr);
+    assert!(sfd >= 0, "BPF_PROG_STREAM_OPEN failed: errno={}", errno());
+    let mut sbuf = [0u8; 16];
+    let nread = unsafe { libc::read(sfd as i32, sbuf.as_mut_ptr().cast(), sbuf.len()) };
+    assert_eq!(nread, 0);
+    assert_eq!(unsafe { libc::close(sfd as i32) }, 0);
+
+    let mut bad_open = open_attr;
+    put_u32(&mut bad_open, 4, 99);
+    assert_eq!(sys_bpf(BPF_PROG_STREAM_OPEN, &bad_open), -1);
+    assert_eq!(errno(), libc::EINVAL);
+
+    let mut bad_flags = open_attr;
+    put_u32(&mut bad_flags, 8, 1 << 5);
+    assert_eq!(sys_bpf(BPF_PROG_STREAM_OPEN, &bad_flags), -1);
+    assert_eq!(errno(), libc::EINVAL);
 
     // Unterminated / invalid program (no exit) must fail verification and populate log_buf.
     let bad_prog = encode_insn(0xb7, 0, 0, 0, 1);

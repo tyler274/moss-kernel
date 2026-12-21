@@ -1013,3 +1013,54 @@ fn kani_validate_arena_mmap_range_sound() {
         Err(_) => panic!("unexpected error from validate_arena_mmap_range"),
     }
 }
+
+#[kani::proof]
+fn kani_prog_stream_open_attr_roundtrip_and_strict_bounds() {
+    use crate::uapi::{
+        BPF_F_STREAM_NONBLOCK, BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1, BpfProgStreamOpenAttr,
+    };
+    let prog_fd: u32 = kani::any();
+    let stream_id: u32 = kani::any();
+    let flags: u32 = kani::any();
+    let tail_byte: u8 = kani::any();
+
+    let mut buf = [0u8; BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1 + 1];
+    buf[0..4].copy_from_slice(&prog_fd.to_le_bytes());
+    buf[4..8].copy_from_slice(&stream_id.to_le_bytes());
+    buf[8..12].copy_from_slice(&flags.to_le_bytes());
+    buf[BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1] = tail_byte;
+
+    let res = BpfProgStreamOpenAttr::decode(&buf);
+    if tail_byte != 0 {
+        assert_eq!(res, Err(BpfError::TooBig));
+    } else if (stream_id != 1 && stream_id != 2) || (flags & !BPF_F_STREAM_NONBLOCK) != 0 {
+        assert_eq!(res, Err(BpfError::InvalidArg));
+    } else {
+        let decoded = res.unwrap();
+        assert_eq!(decoded.prog_fd, prog_fd);
+        assert_eq!(decoded.stream_id, stream_id);
+        assert_eq!(decoded.flags, flags);
+        assert_eq!(
+            decoded.encode_le(),
+            buf[..BPF_PROG_STREAM_OPEN_ATTR_SIZE_V1]
+        );
+    }
+}
+
+#[kani::proof]
+fn kani_btf_loc_kind_payload_len_overflow_free() {
+    let raw_kind: u32 = match kani::any::<u8>() {
+        0 => 20,
+        1 => 21,
+        _ => 22,
+    };
+    let vlen: u16 = kani::any();
+    let kind = crate::btf::BtfKind::from_raw(raw_kind).unwrap();
+    let len = kind.payload_len(vlen).unwrap();
+    match kind {
+        crate::btf::BtfKind::LocParam => assert_eq!(len, (vlen as usize) * 4 + 4),
+        crate::btf::BtfKind::LocProto => assert_eq!(len, (vlen as usize) * 4),
+        crate::btf::BtfKind::LocSec => assert_eq!(len, (vlen as usize) * 12),
+        _ => unreachable!(),
+    }
+}
