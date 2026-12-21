@@ -114,26 +114,27 @@ impl XattrMode {
     }
 }
 
-/// OpenZFS `zfs_acltype_t` (`acltype=off|nfsv4|posix`).
+/// OpenZFS `zfs_acltype_t` (`acltype=off|posix|nfsv4`).
+/// Matches `include/sys/zfs_ioctl.h` (`ZFS_ACLTYPE_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u64)]
 pub enum AclType {
-    /// ACLs disabled (`off` / `noacl`, code `0`).
+    /// ACLs disabled (`off` / `disabled` / `noacl`, code `0`).
     Off = 0,
-    /// NFSv4 / ZFS ACLs (`nfsv4` / `nfsv4acl`, code `1`).
-    Nfsv4 = 1,
-    /// POSIX.1e ACLs stored in `system.posix_acl_*` xattrs (`posix`, code `2`).
+    /// POSIX.1e ACLs stored in `system.posix_acl_*` xattrs (`posix` / `posixacl`, code `1`).
     #[default]
-    Posix = 2,
+    Posix = 1,
+    /// NFSv4 / ZFS ACLs (`nfsv4` / `nfsv4acl`, code `2`).
+    Nfsv4 = 2,
 }
 
 impl AclType {
     /// Parses an OpenZFS `acltype` property string.
     pub fn parse(s: &str) -> Result<Self, AclXattrError> {
         match s {
-            "off" | "noacl" => Ok(Self::Off),
-            "nfsv4" | "nfsv4acl" => Ok(Self::Nfsv4),
+            "off" | "disabled" | "noacl" => Ok(Self::Off),
             "posix" | "posixacl" => Ok(Self::Posix),
+            "nfsv4" | "nfsv4acl" => Ok(Self::Nfsv4),
             _ => Err(AclXattrError::InvalidProperty),
         }
     }
@@ -142,8 +143,8 @@ impl AclType {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Nfsv4 => "nfsv4",
             Self::Posix => "posix",
+            Self::Nfsv4 => "nfsv4",
         }
     }
 
@@ -156,26 +157,27 @@ impl AclType {
     pub const fn from_code(code: u64) -> Option<Self> {
         match code {
             0 => Some(Self::Off),
-            1 => Some(Self::Nfsv4),
-            2 => Some(Self::Posix),
+            1 => Some(Self::Posix),
+            2 => Some(Self::Nfsv4),
             _ => None,
         }
     }
 }
 
 /// OpenZFS `zfs_acl_mode_t` (`aclmode=discard|groupmask|passthrough|restricted`).
+/// Matches `include/sys/zfs_acl.h` (`ZFS_ACL_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u64)]
 pub enum AclMode {
     /// Discard ACL entries on `chmod` (`discard`, code `0`).
     #[default]
     Discard = 0,
-    /// Mask non-owner/everyone allow ACEs with group mode bits (`groupmask`, code `1`).
-    Groupmask = 1,
-    /// Preserve non-trivial ACL entries across `chmod` (`passthrough`, code `2`).
-    Passthrough = 2,
-    /// Reject `chmod` on objects with non-trivial ACLs (`restricted`, code `3`).
-    Restricted = 3,
+    /// Mask non-owner/everyone allow ACEs with group mode bits (`groupmask`, code `2`).
+    Groupmask = 2,
+    /// Preserve non-trivial ACL entries across `chmod` (`passthrough`, code `3`).
+    Passthrough = 3,
+    /// Reject `chmod` on objects with non-trivial ACLs (`restricted`, code `4`).
+    Restricted = 4,
 }
 
 impl AclMode {
@@ -209,15 +211,16 @@ impl AclMode {
     pub const fn from_code(code: u64) -> Option<Self> {
         match code {
             0 => Some(Self::Discard),
-            1 => Some(Self::Groupmask),
-            2 => Some(Self::Passthrough),
-            3 => Some(Self::Restricted),
+            2 => Some(Self::Groupmask),
+            3 => Some(Self::Passthrough),
+            4 => Some(Self::Restricted),
             _ => None,
         }
     }
 }
 
 /// OpenZFS `zfs_acl_inherit_t` (`aclinherit`).
+/// Matches `include/sys/zfs_acl.h` (`ZFS_ACL_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u64)]
 pub enum AclInherit {
@@ -225,13 +228,13 @@ pub enum AclInherit {
     Discard = 0,
     /// Inherit only `DENY` ACEs (`noallow`, code `1`).
     NoAllow = 1,
-    /// Inherit ACEs with `WRITE_ACL` and `WRITE_OWNER` stripped (`restricted`, code `2`).
-    #[default]
-    Restricted = 2,
     /// Inherit inheritable ACEs verbatim (`passthrough`, code `3`).
     Passthrough = 3,
-    /// Like `passthrough`, granting execute on files only when mode allows (`passthrough-x`, code `4`).
-    PassthroughX = 4,
+    /// Inherit ACEs with `WRITE_ACL` and `WRITE_OWNER` stripped (`restricted` / `secure`, code `4`).
+    #[default]
+    Restricted = 4,
+    /// Like `passthrough`, granting execute on files only when mode allows (`passthrough-x`, code `5`).
+    PassthroughX = 5,
 }
 
 impl AclInherit {
@@ -240,8 +243,8 @@ impl AclInherit {
         match s {
             "discard" => Ok(Self::Discard),
             "noallow" => Ok(Self::NoAllow),
-            "restricted" => Ok(Self::Restricted),
             "passthrough" => Ok(Self::Passthrough),
+            "restricted" | "secure" => Ok(Self::Restricted),
             "passthrough-x" => Ok(Self::PassthroughX),
             _ => Err(AclXattrError::InvalidProperty),
         }
@@ -252,8 +255,8 @@ impl AclInherit {
         match self {
             Self::Discard => "discard",
             Self::NoAllow => "noallow",
-            Self::Restricted => "restricted",
             Self::Passthrough => "passthrough",
+            Self::Restricted => "restricted",
             Self::PassthroughX => "passthrough-x",
         }
     }
@@ -268,9 +271,9 @@ impl AclInherit {
         match code {
             0 => Some(Self::Discard),
             1 => Some(Self::NoAllow),
-            2 => Some(Self::Restricted),
             3 => Some(Self::Passthrough),
-            4 => Some(Self::PassthroughX),
+            4 => Some(Self::Restricted),
+            5 => Some(Self::PassthroughX),
             _ => None,
         }
     }
@@ -326,20 +329,21 @@ impl CaseSensitivity {
 }
 
 /// OpenZFS `normalization` property (`U8_TEXTPREP_*` forms).
+/// Matches `include/sys/u8_textprep.h` and `module/zcommon/zfs_prop.c`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u64)]
 pub enum UnicodeNormalization {
     /// No Unicode normalization (`none`, code `0`).
     #[default]
     None = 0,
-    /// Canonical composition (`formC`, code `1`).
-    FormC = 1,
-    /// Canonical decomposition (`formD`, code `2`).
-    FormD = 2,
-    /// Compatibility composition (`formKC`, code `3`).
-    FormKc = 3,
-    /// Compatibility decomposition (`formKD`, code `4`).
-    FormKd = 4,
+    /// Canonical decomposition (`formD`, `U8_TEXTPREP_NFD`, code `0x10`).
+    FormD = 0x10,
+    /// Compatibility decomposition (`formKD`, `U8_TEXTPREP_NFKD`, code `0x20`).
+    FormKd = 0x20,
+    /// Canonical composition (`formC`, `U8_TEXTPREP_NFC`, code `0x50`).
+    FormC = 0x50,
+    /// Compatibility composition (`formKC`, `U8_TEXTPREP_NFKC`, code `0x60`).
+    FormKc = 0x60,
 }
 
 impl UnicodeNormalization {
@@ -347,10 +351,10 @@ impl UnicodeNormalization {
     pub fn parse(s: &str) -> Result<Self, AclXattrError> {
         match s {
             "none" => Ok(Self::None),
-            "formC" => Ok(Self::FormC),
             "formD" => Ok(Self::FormD),
-            "formKC" => Ok(Self::FormKc),
             "formKD" => Ok(Self::FormKd),
+            "formC" => Ok(Self::FormC),
+            "formKC" => Ok(Self::FormKc),
             _ => Err(AclXattrError::InvalidProperty),
         }
     }
@@ -359,10 +363,10 @@ impl UnicodeNormalization {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::FormC => "formC",
             Self::FormD => "formD",
-            Self::FormKc => "formKC",
             Self::FormKd => "formKD",
+            Self::FormC => "formC",
+            Self::FormKc => "formKC",
         }
     }
 
@@ -375,10 +379,10 @@ impl UnicodeNormalization {
     pub const fn from_code(code: u64) -> Option<Self> {
         match code {
             0 => Some(Self::None),
-            1 => Some(Self::FormC),
-            2 => Some(Self::FormD),
-            3 => Some(Self::FormKc),
-            4 => Some(Self::FormKd),
+            0x10 => Some(Self::FormD),
+            0x20 => Some(Self::FormKd),
+            0x50 => Some(Self::FormC),
+            0x60 => Some(Self::FormKc),
             _ => None,
         }
     }
@@ -1494,17 +1498,60 @@ mod tests {
     fn dataset_policy_roundtrip_and_immutability() {
         assert_eq!(XattrMode::parse("on"), Ok(XattrMode::Sa));
         assert_eq!(XattrMode::parse("dir"), Ok(XattrMode::Dir));
+        assert_eq!(AclType::parse("disabled"), Ok(AclType::Off));
+        assert_eq!(AclType::parse("posix"), Ok(AclType::Posix));
         assert_eq!(AclType::parse("nfsv4acl"), Ok(AclType::Nfsv4));
+        assert_eq!(AclType::from_code(0), Some(AclType::Off));
+        assert_eq!(AclType::from_code(1), Some(AclType::Posix));
+        assert_eq!(AclType::from_code(2), Some(AclType::Nfsv4));
+        assert_eq!(AclType::Posix.to_code(), 1);
+        assert_eq!(AclType::Nfsv4.to_code(), 2);
+
         assert_eq!(AclMode::parse("restricted"), Ok(AclMode::Restricted));
+        assert_eq!(AclMode::from_code(0), Some(AclMode::Discard));
+        assert_eq!(AclMode::from_code(1), None);
+        assert_eq!(AclMode::from_code(2), Some(AclMode::Groupmask));
+        assert_eq!(AclMode::from_code(3), Some(AclMode::Passthrough));
+        assert_eq!(AclMode::from_code(4), Some(AclMode::Restricted));
+
+        assert_eq!(AclInherit::parse("secure"), Ok(AclInherit::Restricted));
         assert_eq!(
             AclInherit::parse("passthrough-x"),
             Ok(AclInherit::PassthroughX)
         );
+        assert_eq!(AclInherit::from_code(0), Some(AclInherit::Discard));
+        assert_eq!(AclInherit::from_code(1), Some(AclInherit::NoAllow));
+        assert_eq!(AclInherit::from_code(2), None);
+        assert_eq!(AclInherit::from_code(3), Some(AclInherit::Passthrough));
+        assert_eq!(AclInherit::from_code(4), Some(AclInherit::Restricted));
+        assert_eq!(AclInherit::from_code(5), Some(AclInherit::PassthroughX));
+
         assert_eq!(CaseSensitivity::parse("mixed"), Ok(CaseSensitivity::Mixed));
         assert_eq!(
             UnicodeNormalization::parse("formKC"),
             Ok(UnicodeNormalization::FormKc)
         );
+        assert_eq!(
+            UnicodeNormalization::from_code(0),
+            Some(UnicodeNormalization::None)
+        );
+        assert_eq!(
+            UnicodeNormalization::from_code(0x10),
+            Some(UnicodeNormalization::FormD)
+        );
+        assert_eq!(
+            UnicodeNormalization::from_code(0x20),
+            Some(UnicodeNormalization::FormKd)
+        );
+        assert_eq!(
+            UnicodeNormalization::from_code(0x50),
+            Some(UnicodeNormalization::FormC)
+        );
+        assert_eq!(
+            UnicodeNormalization::from_code(0x60),
+            Some(UnicodeNormalization::FormKc)
+        );
+        assert_eq!(UnicodeNormalization::from_code(1), None);
 
         let base = AclXattrDatasetPolicy {
             xattr: XattrMode::Sa,
