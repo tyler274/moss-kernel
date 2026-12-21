@@ -805,6 +805,10 @@ name = "libkernel-cpufreq"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-cpufreq-amd"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-cpufreq-arm"
 version = "0.1.0"
 
@@ -1423,6 +1427,7 @@ dependencies = [
  "libkernel-caps",
  "libkernel-clone",
  "libkernel-copy-range",
+ "libkernel-cpufreq-amd",
  "libkernel-dm-crypt",
  "libkernel-epoll",
  "libkernel-exit-state",

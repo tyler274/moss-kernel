@@ -86,6 +86,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-wait"
     "crates/libkernel-wireless"
     "crates/libkernel-xattr"
+    "crates/libkernel-cpufreq-amd"
     "crates/libkernel-perf"
     "crates/libkernel-platform"
     "crates/libkernel-rdma"

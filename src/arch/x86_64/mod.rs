@@ -31,6 +31,7 @@ pub mod acpi;
 pub mod apic;
 pub mod boot;
 pub mod cpu_ops;
+pub mod cpufreq;
 pub mod debug;
 pub mod exceptions;
 pub mod gdt;
