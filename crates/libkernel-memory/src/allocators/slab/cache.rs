@@ -123,7 +123,7 @@ impl SlabCache {
     pub unsafe fn from_page<CPU: CpuOps, G: PageAllocGetter<CPU>, T: AddressTranslator<()>>(
         page: ClaimedPage<CPU, G, T>,
     ) -> *mut Self {
-        let ptr = page.va().cast::<SlabCache>().as_ptr_mut();
+        let ptr = page.as_ptr_mut().cast::<SlabCache>();
 
         // SAFETY: `page` is freshly allocated, mapped, and exclusively owned
         // here; `&raw mut` avoids forming an intermediate `&mut` to uninit data.
@@ -179,19 +179,19 @@ mod kani_proofs {
 
         let mut i = 0usize;
         while i < PTRS_PER_SZ_CLASS {
-            let ptr = (base_addr + i * 64) as *mut u8;
+            let ptr = core::ptr::without_provenance_mut(base_addr + i * 64);
             assert!(cache.free(ptr).is_ok());
             i += 1;
         }
         assert!(cache.is_full());
 
-        let extra = (base_addr + PTRS_PER_SZ_CLASS * 64) as *mut u8;
+        let extra = core::ptr::without_provenance_mut(base_addr + PTRS_PER_SZ_CLASS * 64);
         assert_eq!(cache.free(extra), Err(extra));
 
         let mut drained = PTRS_PER_SZ_CLASS;
         while drained > 0 {
             drained -= 1;
-            let expected = (base_addr + drained * 64) as *mut u8;
+            let expected = core::ptr::without_provenance_mut(base_addr + drained * 64);
             assert_eq!(cache.alloc(), Some(expected));
         }
         assert!(cache.is_empty());
@@ -209,7 +209,7 @@ mod kani_proofs {
         while step < 8 {
             let do_free: bool = kani::any();
             if do_free {
-                let p = (0x10000 + step * 64) as *mut u8;
+                let p = core::ptr::without_provenance_mut(0x10000 + step * 64);
                 let res = cache.free(p);
                 assert!(res.is_ok());
                 shadow[shadow_len] = p;

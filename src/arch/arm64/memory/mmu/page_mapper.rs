@@ -1,6 +1,6 @@
 use libkernel::{
     error::Result,
-    memory::address::{TPA, TVA},
+    memory::address::TPA,
     memory::paging::{PageTableMapper, PgTable, PgTableArray},
 };
 
@@ -12,8 +12,8 @@ impl PageTableMapper for PageOffsetPgTableMapper {
     unsafe fn with_page_table<T: PgTable, R>(
         &mut self,
         pa: TPA<PgTableArray<T>>,
-        f: impl FnOnce(TVA<PgTableArray<T>>) -> R,
+        f: impl FnOnce(*mut PgTableArray<T>) -> R,
     ) -> Result<R> {
-        Ok(f(pa.to_va::<PageOffsetTranslator>()))
+        Ok(f(pa.to_va::<PageOffsetTranslator>().as_ptr_mut()))
     }
 }

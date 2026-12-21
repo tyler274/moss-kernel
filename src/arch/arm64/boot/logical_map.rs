@@ -11,7 +11,7 @@ use libkernel::{
     },
     error::Result,
     memory::{
-        address::{TPA, TVA},
+        address::TPA,
         paging::{
             NullTlbInvalidator, PageTableMapper, PagingContext, PgTable, PgTableArray,
             permissions::PtePermissions,
@@ -27,12 +27,12 @@ impl PageTableMapper for FixmapMapper<'_> {
     unsafe fn with_page_table<T: PgTable, R>(
         &mut self,
         pa: TPA<PgTableArray<T>>,
-        f: impl FnOnce(TVA<PgTableArray<T>>) -> R,
+        f: impl FnOnce(*mut PgTableArray<T>) -> R,
     ) -> Result<R> {
         let guard = self.fixmaps.temp_remap_page_table(pa)?;
 
         // SAFETY: The guard will live for the lifetime of the closure.
-        Ok(f(unsafe { guard.get_va() }))
+        Ok(f(unsafe { guard.get_va().as_ptr_mut() }))
     }
 }
 

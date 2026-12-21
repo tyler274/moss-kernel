@@ -583,7 +583,6 @@ pub trait ArchCounter: Send + Sync {
 mod tests {
     use super::*;
     use crate::mmio::MmioRegion;
-    use libkernel_memory::address::VA;
     use std::sync::Mutex;
 
     mmio_regs! {
@@ -738,10 +737,10 @@ mod tests {
     #[test]
     fn mmio_region_backend_works_under_miri() {
         let mut backing = [0u64; 2];
-        let base = backing.as_mut_ptr().expose_provenance();
         // SAFETY: `backing` outlives `regs`, is exclusively accessed via `regs`,
         // and this test is single-threaded.
-        let region = unsafe { MmioRegion::new(VA::from_value(base), size_of_val(&backing)) };
+        let region =
+            unsafe { MmioRegion::from_ptr(backing.as_mut_ptr().cast(), size_of_val(&backing)) };
         let regs = TestDevRegs::new(region).unwrap();
         regs.write_ctrl(0xDEAD_BEEF).unwrap();
         assert_eq!(regs.read_ctrl().unwrap(), 0xDEAD_BEEF);

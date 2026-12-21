@@ -233,20 +233,28 @@ pub type GVA = Address<GuestVirtual, ()>;
 pub type HPA = PA;
 
 impl<T> TPA<T> {
-    /// Convert to a raw const pointer.
+    /// Convert to a raw const pointer using exposed provenance.
+    ///
+    /// Prefer `to_va` with [`TVA::with_provenance`] or
+    /// [`TVA::without_provenance`] outside explicit hardware/direct-map
+    /// boundaries.
     ///
     /// # Safety
     /// Caller must ensure memory is accessible and valid for read.
     pub unsafe fn as_ptr(self) -> *const T {
-        self.value() as _
+        core::ptr::with_exposed_provenance(self.value())
     }
 
-    /// Convert to a raw mutable pointer.
+    /// Convert to a raw mutable pointer using exposed provenance.
+    ///
+    /// Prefer `to_va` with [`TVA::with_provenance_mut`] or
+    /// [`TVA::without_provenance_mut`] outside explicit hardware/direct-map
+    /// boundaries.
     ///
     /// # Safety
     /// Caller must ensure memory is accessible and valid for read/write.
     pub unsafe fn as_ptr_mut(self) -> *mut T {
-        self.value() as _
+        core::ptr::with_exposed_provenance_mut(self.value())
     }
 
     /// Convert to an untyped physical address.
@@ -281,14 +289,44 @@ impl<T> Display for TPA<T> {
 }
 
 impl<T> TVA<T> {
-    /// Convert to a raw const pointer.
-    pub fn as_ptr(self) -> *const T {
-        self.value() as _
+    /// Convert to a raw const pointer with no provenance.
+    pub const fn without_provenance(self) -> *const T {
+        core::ptr::without_provenance(self.inner)
     }
 
-    /// Convert to a raw mutable pointer.
+    /// Convert to a raw mutable pointer with no provenance.
+    pub const fn without_provenance_mut(self) -> *mut T {
+        core::ptr::without_provenance_mut(self.inner)
+    }
+
+    /// Convert to a raw const pointer inheriting provenance from `provenance`.
+    pub fn with_provenance(self, provenance: *const ()) -> *const T {
+        provenance.with_addr(self.inner).cast()
+    }
+
+    /// Convert to a raw mutable pointer inheriting provenance from `provenance`.
+    pub fn with_provenance_mut(self, provenance: *mut ()) -> *mut T {
+        provenance.with_addr(self.inner).cast()
+    }
+
+    /// Convert to a raw const pointer using exposed provenance.
+    ///
+    /// Explicit hardware/direct-map boundary; prefer
+    /// [`TVA::with_provenance`] or [`TVA::without_provenance`] when a
+    /// provenance-bearing base pointer is available or dereference is not
+    /// intended.
+    pub fn as_ptr(self) -> *const T {
+        core::ptr::with_exposed_provenance(self.value())
+    }
+
+    /// Convert to a raw mutable pointer using exposed provenance.
+    ///
+    /// Explicit hardware/direct-map boundary; prefer
+    /// [`TVA::with_provenance_mut`] or [`TVA::without_provenance_mut`] when a
+    /// provenance-bearing base pointer is available or dereference is not
+    /// intended.
     pub fn as_ptr_mut(self) -> *mut T {
-        self.value() as _
+        core::ptr::with_exposed_provenance_mut(self.value())
     }
 
     /// Convert a raw pointer to a TVA.
@@ -475,14 +513,28 @@ mod tests {
     #[test]
     fn test_va_pointer_conversion() {
         let va = VA::from_value(0x1000);
-        let ptr: *const u8 = va.as_ptr() as *const _;
-        assert_eq!(ptr as usize, 0x1000);
+        let ptr: *const u8 = va.without_provenance().cast();
+        assert_eq!(ptr.addr(), 0x1000);
     }
 
     #[test]
     fn test_va_mut_pointer_conversion() {
         let va = VA::from_value(0x1000);
-        let ptr: *mut u8 = va.as_ptr_mut() as *mut _;
-        assert_eq!(ptr as usize, 0x1000);
+        let ptr: *mut u8 = va.without_provenance_mut().cast();
+        assert_eq!(ptr.addr(), 0x1000);
+    }
+
+    #[test]
+    fn test_va_with_provenance_roundtrip() {
+        let mut val: u64 = 0x1122_3344_5566_7788;
+        let base: *mut u64 = &mut val;
+        let va = TVA::<u64>::from_ptr_mut(base);
+        let rptr = va.with_provenance(base.cast_const().cast());
+        // SAFETY: `rptr` inherits provenance and address directly from `&mut val`.
+        assert_eq!(unsafe { rptr.read() }, 0x1122_3344_5566_7788);
+        let wptr = va.with_provenance_mut(base.cast());
+        // SAFETY: `wptr` inherits provenance and address directly from `&mut val`.
+        unsafe { wptr.write(0xDEAD_BEEF_CAFE_BABE) };
+        assert_eq!(val, 0xDEAD_BEEF_CAFE_BABE);
     }
 }

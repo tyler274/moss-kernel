@@ -12,7 +12,15 @@ pub struct Slab {
     num_free: usize,
     next_free: Option<u16>,
     base: VA,
+    base_ptr: *mut u8,
 }
+
+// SAFETY: `Slab` is always stored inside `FrameState::Slab` under the frame
+// allocator's `SpinLockIrq` or exclusively owned by a single `SlabManager`.
+unsafe impl Send for Slab {}
+// SAFETY: Shared access never mutates slot storage; allocation and freeing
+// require `&mut self`.
+unsafe impl Sync for Slab {}
 
 #[derive(PartialEq, Eq, Debug)]
 pub enum SlabState {
@@ -38,8 +46,8 @@ impl Slab {
 
         // Write free list at object slots.
         let va = alloc.region().start_address().to_va::<T>();
-
-        let base = va.cast::<u16>().as_ptr_mut();
+        let base_ptr = alloc.va_ptr_mut::<T>();
+        let base = base_ptr.cast::<u16>();
 
         for i in 0..num_objs {
             // SAFETY: `i * (1 << obj_shift)` is strictly within the mapped
@@ -61,11 +69,15 @@ impl Slab {
             num_free: num_objs,
             next_free: Some(0),
             base: va,
+            base_ptr,
         }
     }
 
-    fn calc_obj_idx(&mut self, idx: u16) -> VA {
-        self.base.add_bytes(idx as usize * (1 << self.obj_shift))
+    fn calc_obj_ptr(&self, idx: u16) -> *mut u8 {
+        // SAFETY: Callers pass a free-list index `< SLAB_SIZE_BYTES >> obj_shift`,
+        // so `idx << obj_shift` stays within the `SLAB_SIZE_BYTES` allocation
+        // referenced by `self.base_ptr`.
+        unsafe { self.base_ptr.byte_add(idx as usize * (1 << self.obj_shift)) }
     }
 
     pub fn alloc_object(&mut self) -> Option<*mut u8> {
@@ -73,11 +85,11 @@ impl Slab {
             return None;
         }
 
-        let va = self.calc_obj_idx(self.next_free.unwrap());
+        let ptr = self.calc_obj_ptr(self.next_free.unwrap());
 
-        // SAFETY: `va` is a free slot within this slab initialized with a `u16`
+        // SAFETY: `ptr` is a free slot within this slab initialized with a `u16`
         // next-free index, and `&mut self` guarantees exclusive access.
-        let next_free = unsafe { va.cast::<u16>().as_ptr().read() };
+        let next_free = unsafe { ptr.cast::<u16>().read() };
 
         self.next_free = if next_free == u16::MAX {
             None
@@ -87,7 +99,7 @@ impl Slab {
 
         self.num_free -= 1;
 
-        Some(va.cast::<u8>().as_ptr_mut())
+        Some(ptr)
     }
 
     pub fn put_object(&mut self, ptr: *mut u8) {
@@ -158,7 +170,7 @@ mod tests {
         assert_eq!(slab.next_free, Some(0));
 
         // Verify the linked list construction.
-        let base_ptr = alloc.region().start_address().value() as *const u16;
+        let base_ptr = alloc.va_ptr::<IdentityTranslator>().cast::<u16>();
 
         // SAFETY: `Slab::new` initialized the 512 32-byte object freelist links in `alloc`'s region starting at `base_ptr`.
         unsafe {
@@ -196,7 +208,7 @@ mod tests {
         assert_eq!(slab.num_free, (SLAB_SIZE_BYTES >> 6) - 1);
         assert_eq!(slab.next_free, Some(0));
         // SAFETY: `put_object` just wrote the `u16` freelist link at `ptr1`, which is aligned for `u16`.
-        assert_eq!(unsafe { *(ptr1 as *const u16) }, 2);
+        assert_eq!(unsafe { *ptr1.cast::<u16>() }, 2);
 
         // Re-allocate. Should get Index 0 back.
         let ptr3 = slab.alloc_object().unwrap();
@@ -346,9 +358,10 @@ mod tests {
         let mut slab = Slab::new::<IdentityTranslator, MockCpuOps>(&alloc, 8);
 
         // Manually create a pointer that corresponds to Index 3
-        // Base + 3 * 256
-        let ptr_val = base_addr + (3 * 256);
-        let ptr = ptr_val as *mut u8;
+        // Base + 3 * 256, retaining provenance from `alloc`.
+        let _ = base_addr;
+        // SAFETY: `3 * 256` lies inside the `SLAB_SIZE_BYTES` allocation owned by `alloc`.
+        let ptr = unsafe { alloc.va_ptr_mut::<IdentityTranslator>().byte_add(3 * 256) };
 
         // Force the internal state to look like we allocated everything
         while slab.alloc_object().is_some() {}
@@ -361,7 +374,7 @@ mod tests {
 
         // Re-allocating should return exactly that pointer
         let new_ptr = slab.alloc_object().unwrap();
-        assert_eq!(new_ptr, ptr);
+        assert_eq!(new_ptr.addr(), ptr.addr());
     }
 
     #[cfg(not(target_os = "none"))]

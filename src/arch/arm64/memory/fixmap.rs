@@ -86,22 +86,22 @@ impl Fixmap {
     }
 
     pub fn setup_fixmaps(&mut self, l0_base: TPA<PgTableArray<L0Table>>) {
-        let l0_table = L0Table::from_ptr(l0_base.to_va::<IdentityTranslator>());
+        let l0_table = L0Table::from_ptr(l0_base.to_va::<IdentityTranslator>().as_ptr_mut());
         let invalidator = AllEl1TlbInvalidator::new();
 
-        L1Table::from_ptr(TVA::from_ptr(&raw mut self.l1)).set_desc(
+        L1Table::from_ptr(&raw mut self.l1).set_desc(
             FIXMAP_BASE,
             L1Descriptor::new_next_table(ksym_pa!(self.l2).cast()),
             &invalidator,
         );
 
-        L2Table::from_ptr(TVA::from_ptr(&raw mut self.l2)).set_desc(
+        L2Table::from_ptr(&raw mut self.l2).set_desc(
             FIXMAP_BASE,
             L2Descriptor::new_next_table(ksym_pa!(self.l3[0]).cast()),
             &invalidator,
         );
 
-        L2Table::from_ptr(TVA::from_ptr(&raw mut self.l2)).set_desc(
+        L2Table::from_ptr(&raw mut self.l2).set_desc(
             VA::from_value(
                 FIXMAP_BASE.value() + (1 << <L2Table as PgTable>::Descriptor::MAP_SHIFT),
             ),
@@ -134,7 +134,7 @@ impl Fixmap {
         let invalidator = AllEl1TlbInvalidator::new();
 
         while phys_region.size() > 0 {
-            L3Table::from_ptr(TVA::from_ptr_mut(&raw mut self.l3[0])).set_desc(
+            L3Table::from_ptr(&raw mut self.l3[0]).set_desc(
                 va,
                 L3Descriptor::new_map_pa(
                     phys_region.start_address(),
@@ -158,7 +158,7 @@ impl Fixmap {
         let va = Self::va_for_slot(FixmapSlot::PgTableTmp);
         let invalidator = AllEl1TlbInvalidator::new();
 
-        L3Table::from_ptr(TVA::from_ptr_mut(&raw mut self.l3[1])).set_desc(
+        L3Table::from_ptr(&raw mut self.l3[1]).set_desc(
             va,
             L3Descriptor::new_map_pa(
                 pa.to_untyped(),
@@ -178,11 +178,7 @@ impl Fixmap {
         let va = Self::va_for_slot(FixmapSlot::PgTableTmp);
         let invalidator = AllEl1TlbInvalidator::new();
 
-        L3Table::from_ptr(TVA::from_ptr_mut(&raw mut self.l3[1])).set_desc(
-            va,
-            L3Descriptor::invalid(),
-            &invalidator,
-        );
+        L3Table::from_ptr(&raw mut self.l3[1]).set_desc(va, L3Descriptor::invalid(), &invalidator);
     }
 
     fn va_for_slot(slot: FixmapSlot) -> VA {

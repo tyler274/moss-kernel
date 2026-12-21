@@ -22,7 +22,7 @@
 //!   are made before potentially reallocating region list memory.
 use crate::{PAGE_SHIFT, PAGE_SIZE};
 use crate::{
-    address::{AddressTranslator, PA},
+    address::{AddressTranslator, PA, VA},
     page::PageFrame,
     region::PhysMemoryRegion,
 };
@@ -179,6 +179,7 @@ pub struct Smalloc<T: AddressTranslator<()>> {
     /// Reserved memory regions (e.g. ACPI tables, device memory).
     pub res: RegionList,
     permit_region_realloc: bool,
+    provenance_base: Option<*mut u8>,
     _phantom: PhantomData<T>,
 }
 
@@ -198,7 +199,25 @@ impl<T: AddressTranslator<()>> Smalloc<T> {
             memory,
             res: reserved_list,
             permit_region_realloc: false,
+            provenance_base: None,
             _phantom: PhantomData,
+        }
+    }
+
+    /// Records a backing provenance pointer for host/Miri strict-provenance
+    /// tests so addresses derived from `VA`s inherit valid provenance.
+    pub fn set_provenance_base(&mut self, base: *mut u8) {
+        self.provenance_base = Some(base);
+    }
+
+    pub(crate) fn provenance_base(&self) -> Option<*mut u8> {
+        self.provenance_base
+    }
+
+    pub(crate) fn va_to_ptr_mut<U>(&self, va: VA) -> *mut U {
+        match self.provenance_base {
+            Some(base) => base.with_addr(va.value()).cast(),
+            None => va.as_ptr_mut().cast(),
         }
     }
 
@@ -347,7 +366,7 @@ impl<T: AddressTranslator<()>> Smalloc<T> {
 
         if let Some(addr) = self.find_allocation_location(new_size, align) {
             let va = addr.to_va::<T>();
-            let new_ptr: *mut PhysMemoryRegion = va.as_ptr_mut().cast();
+            let new_ptr: *mut PhysMemoryRegion = self.va_to_ptr_mut(va);
 
             // SAFETY: `find_allocation_location` returned a non-overlapping
             // physical region of `new_size` bytes aligned for `PhysMemoryRegion`,
@@ -357,7 +376,7 @@ impl<T: AddressTranslator<()>> Smalloc<T> {
             }
 
             let old_size = old_max * core::mem::size_of::<PhysMemoryRegion>();
-            let old_ptr = PA::from_value(list.regions.expose_provenance());
+            let old_ptr = PA::from_value(list.regions.addr());
 
             list.regions = new_ptr;
             list.max = new_max;
@@ -372,7 +391,7 @@ impl<T: AddressTranslator<()>> Smalloc<T> {
 
             // Allocate the new buffer.
             self.res.insert_region(PhysMemoryRegion::new(
-                PA::from_value(new_ptr.expose_provenance()),
+                PA::from_value(new_ptr.addr()),
                 new_size,
             ));
 
@@ -628,6 +647,7 @@ mod tests {
                 memory: RegionList::new(16, mem_ptr),
                 res: RegionList::new(16, res_ptr),
                 permit_region_realloc: false,
+                provenance_base: None,
                 _phantom: PhantomData,
             },
             mem_ptr,
@@ -1156,10 +1176,11 @@ mod tests {
         let big_buf_ptr =
             // SAFETY: `layout` has non-zero size (128 `MaybeUninit<PhysMemoryRegion>` elements).
             unsafe { std::alloc::alloc(layout) } as *mut MaybeUninit<PhysMemoryRegion>;
+        smalloc.set_provenance_base(big_buf_ptr.cast());
 
         smalloc
             .add_memory(PhysMemoryRegion::new(
-                PA::from_value(big_buf_ptr.expose_provenance()),
+                PA::from_value(big_buf_ptr.addr()),
                 len * core::mem::size_of::<MaybeUninit<PhysMemoryRegion>>(),
             ))
             .unwrap();
@@ -1168,7 +1189,7 @@ mod tests {
             assert!(
                 smalloc
                     .add_memory(PhysMemoryRegion::new(
-                        PA::from_value(big_buf_ptr.expose_provenance() + (i * 0x1000)),
+                        PA::from_value(big_buf_ptr.addr() + (i * 0x1000)),
                         0x50,
                     ))
                     .is_ok()
@@ -1179,7 +1200,7 @@ mod tests {
         assert!(
             smalloc
                 .add_memory(PhysMemoryRegion::new(
-                    PA::from_value(big_buf_ptr.expose_provenance() + (15 * 0x1000)),
+                    PA::from_value(big_buf_ptr.addr() + (15 * 0x1000)),
                     0x50,
                 ))
                 .is_err()
@@ -1191,7 +1212,7 @@ mod tests {
         assert!(
             smalloc
                 .add_memory(PhysMemoryRegion::new(
-                    PA::from_value(big_buf_ptr.expose_provenance() + (15 * 0x1000)),
+                    PA::from_value(big_buf_ptr.addr() + (15 * 0x1000)),
                     0x50,
                 ))
                 .is_ok()
@@ -1609,6 +1630,7 @@ mod kani_proofs {
                 regions: res_buf.as_mut_ptr(),
             },
             permit_region_realloc: false,
+            provenance_base: None,
             _phantom: PhantomData,
         };
 

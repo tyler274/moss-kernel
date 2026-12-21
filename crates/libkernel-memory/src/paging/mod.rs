@@ -2,7 +2,7 @@
 
 use super::{
     PAGE_SIZE,
-    address::{Address, MemKind, PA, Physical, TPA, TVA, VA},
+    address::{Address, MemKind, PA, Physical, TPA, VA},
     region::PhysMemoryRegion,
 };
 use permissions::PtePermissions;
@@ -127,8 +127,8 @@ pub trait PgTable: Clone + Copy {
     /// The descriptor (page table entry) type for this level.
     type Descriptor: PageTableEntry;
 
-    /// Constructs this table handle from a typed virtual pointer to its backing array.
-    fn from_ptr(ptr: TVA<PgTableArray<Self>>) -> Self;
+    /// Constructs this table handle from a provenance-bearing pointer to its backing array.
+    fn from_ptr(ptr: *mut PgTableArray<Self>) -> Self;
 
     /// Returns the raw mutable pointer to the underlying descriptor array.
     fn to_raw_ptr(self) -> *mut u64;
@@ -212,7 +212,7 @@ pub trait PageTableMapper<K: MemKind = Physical> {
     unsafe fn with_page_table<T: PgTable, R>(
         &mut self,
         pa: Address<K, PgTableArray<T>>,
-        f: impl FnOnce(TVA<PgTableArray<T>>) -> R,
+        f: impl FnOnce(*mut PgTableArray<T>) -> R,
     ) -> libkernel_core::error::Result<R>;
 }
 

@@ -5,7 +5,7 @@ use aarch64_cpu::registers::{MAIR_EL1, SCTLR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1}
 use libkernel::arch::arm64::memory::pg_descriptors::MemoryType;
 use libkernel::arch::arm64::memory::pg_tables::{L0Table, MapAttributes, map_range};
 use libkernel::error::{KernelError, Result};
-use libkernel::memory::address::{IdentityTranslator, PA, TPA, TVA, VA};
+use libkernel::memory::address::{IdentityTranslator, PA, TPA, VA};
 use libkernel::memory::paging::permissions::PtePermissions;
 use libkernel::memory::paging::{
     NullTlbInvalidator, PageAllocator, PageTableMapper, PagingContext, PgTable, PgTableArray,
@@ -77,9 +77,9 @@ impl PageTableMapper for IdmapTranslator {
     unsafe fn with_page_table<T: PgTable, R>(
         &mut self,
         pa: TPA<PgTableArray<T>>,
-        f: impl FnOnce(TVA<PgTableArray<T>>) -> R,
+        f: impl FnOnce(*mut PgTableArray<T>) -> R,
     ) -> Result<R> {
-        Ok(f(pa.to_va::<IdentityTranslator>()))
+        Ok(f(pa.to_va::<IdentityTranslator>().as_ptr_mut()))
     }
 }
 

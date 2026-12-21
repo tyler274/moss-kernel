@@ -112,14 +112,12 @@ where
         let Some(cache_line) = cache.get_cache(layout) else {
             // Allocation is too big for SLAB. Defer to using the frame
             // allocator directly.
-            return PG::global_page_alloc()
+            let frames = PG::global_page_alloc()
                 .alloc_frames(Self::calculate_huge_order(layout) as _)
-                .unwrap()
-                .leak()
-                .start_address()
-                .to_va::<T>()
-                .cast::<u8>()
-                .as_ptr_mut();
+                .unwrap();
+            let ptr = frames.va_ptr_mut::<T>();
+            frames.leak();
+            return ptr;
         };
 
         if let Some(ptr) = cache_line.alloc() {

@@ -419,7 +419,7 @@ mod tests {
         // memory is still valid to read even after "freeing".
         for &table_pa in &table_pas {
             for idx in 0..512_usize {
-                let slot = unsafe { (table_pa as *const u64).add(idx).read_volatile() };
+                let slot = harness.inner.read_table_slot(table_pa, idx);
                 assert_eq!(
                     slot, 0,
                     "table frame {table_pa:#x} slot {idx} should be zeroed after FreeAndClear"
@@ -467,11 +467,11 @@ mod tests {
         let pt_pa = pt_pa.expect("PT frame must have been observed");
 
         // The cleared slot (slot 0 in PT) must be zero.
-        let slot0 = unsafe { (pt_pa as *const u64).add(0).read_volatile() };
+        let slot0 = harness.inner.read_table_slot(pt_pa, 0);
         assert_eq!(slot0, 0, "PT slot 0 should be zeroed after FreeAndClear");
 
         // The un-cleared slot (slot 1 in PT) must remain non-zero.
-        let slot1 = unsafe { (pt_pa as *const u64).add(1).read_volatile() };
+        let slot1 = harness.inner.read_table_slot(pt_pa, 1);
         assert_ne!(slot1, 0, "PT slot 1 should remain non-zero after Free");
     }
 

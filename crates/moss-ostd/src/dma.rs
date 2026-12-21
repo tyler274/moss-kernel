@@ -20,7 +20,7 @@ use libkernel_core::{
 };
 use libkernel_memory::{
     PAGE_SIZE,
-    address::{AddressTranslator, VA},
+    address::AddressTranslator,
     allocators::phys::{PageAllocGetter, PageAllocation},
 };
 use libkernel_pci::dma_page_count;
@@ -32,9 +32,22 @@ use libkernel_pci::dma_page_count;
 /// address the kernel uses to reach it.
 pub struct DmaBuffer<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> {
     frames: PageAllocation<'static, C>,
-    va: VA,
+    ptr: *mut u8,
     len: usize,
     _marker: PhantomData<(G, T)>,
+}
+
+// SAFETY: `DmaBuffer` exclusively owns its backing `PageAllocation` and `ptr`
+// points solely into that allocation for the lifetime of `self`.
+unsafe impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> Send
+    for DmaBuffer<C, G, T>
+{
+}
+// SAFETY: Shared references only expose immutable slices or volatile reads
+// through `ptr`; mutation requires `&mut self`.
+unsafe impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> Sync
+    for DmaBuffer<C, G, T>
+{
 }
 
 impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> DmaBuffer<C, G, T> {
@@ -52,10 +65,10 @@ impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> DmaBuffer<C, G,
         let order =
             u8::try_from(pages.next_power_of_two().ilog2()).map_err(|_| KernelError::TooLarge)?;
         let frames = G::global_page_alloc().alloc_frames(order)?;
-        let va = frames.region().start_address().to_va::<T>();
+        let ptr = frames.va_ptr_mut::<T>();
         let mut buf = Self {
             frames,
-            va,
+            ptr,
             len,
             _marker: PhantomData,
         };
@@ -88,16 +101,16 @@ impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> DmaBuffer<C, G,
     /// [`write_volatile`](Self::write_volatile).
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.va.as_ptr_mut().cast()
+        self.ptr
     }
 
     /// Shared byte view over `self.len()` bytes.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `va` maps the `frames.region().size() >= len` bytes owned by
+        // SAFETY: `ptr` maps the `frames.region().size() >= len` bytes owned by
         // `frames`, which lives as long as `self`; `&self` forbids mutation
         // through the safe API for the slice's lifetime.
-        unsafe { core::slice::from_raw_parts(self.va.as_ptr().cast(), self.len) }
+        unsafe { core::slice::from_raw_parts(self.ptr.cast_const(), self.len) }
     }
 
     /// Mutable byte view over `self.len()` bytes.
@@ -110,9 +123,9 @@ impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> DmaBuffer<C, G,
     /// Mutable byte view over the whole allocation, including rounding.
     fn capacity_slice_mut(&mut self) -> &mut [u8] {
         let size = self.frames.region().size();
-        // SAFETY: `va` maps the `size` bytes owned by `frames` for the lifetime
+        // SAFETY: `ptr` maps the `size` bytes owned by `frames` for the lifetime
         // of `self`, and `&mut self` guarantees exclusive access.
-        unsafe { core::slice::from_raw_parts_mut(self.va.as_ptr_mut().cast(), size) }
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, size) }
     }
 
     /// Checks that a `V` at `offset` lies inside the buffer and is aligned.
@@ -134,11 +147,16 @@ impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> DmaBuffer<C, G,
     #[inline]
     pub fn read_volatile<V: Pod>(&self, offset: usize) -> Result<V> {
         self.check_access::<V>(offset)?;
-        let ptr = self.va.add_bytes(offset).as_ptr().cast::<V>();
         // SAFETY: `check_access` proved `offset..offset + size_of::<V>()` lies
         // within the owned buffer and is aligned for `V` (the buffer is page
         // aligned); `V: Pod` makes every bit pattern a valid `V`.
-        Ok(unsafe { ptr.read_volatile() })
+        Ok(unsafe {
+            self.ptr
+                .byte_add(offset)
+                .cast::<V>()
+                .cast_const()
+                .read_volatile()
+        })
     }
 
     /// Volatile store of `val` at byte `offset`.
@@ -148,10 +166,9 @@ impl<C: CpuOps, G: PageAllocGetter<C>, T: AddressTranslator<()>> DmaBuffer<C, G,
     #[inline]
     pub fn write_volatile<V: Pod>(&mut self, offset: usize, val: V) -> Result<()> {
         self.check_access::<V>(offset)?;
-        let ptr = self.va.add_bytes(offset).as_ptr_mut().cast::<V>();
         // SAFETY: `check_access` proved the store is in bounds and aligned, and
         // `&mut self` guarantees no other reference to the buffer exists.
-        unsafe { ptr.write_volatile(val) };
+        unsafe { self.ptr.byte_add(offset).cast::<V>().write_volatile(val) };
         Ok(())
     }
 

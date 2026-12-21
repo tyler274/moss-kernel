@@ -78,13 +78,13 @@ impl<A: CpuOps, G: PageAllocGetter<A>, T: AddressTranslator<()>> ClaimedPage<A, 
     /// Returns a raw pointer to the page's content.
     #[inline(always)]
     pub fn as_ptr(&self) -> *const u8 {
-        self.va().as_ptr() as *const _
+        self.0.va_ptr::<T>()
     }
 
     /// Returns a mutable raw pointer to the page's content.
     #[inline(always)]
     pub fn as_ptr_mut(&self) -> *mut u8 {
-        self.va().as_ptr_mut() as *mut _
+        self.0.va_ptr_mut::<T>()
     }
 
     /// Returns a slice representing the page's content.

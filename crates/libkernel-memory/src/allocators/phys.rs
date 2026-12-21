@@ -202,7 +202,16 @@ impl FrameAllocatorInner {
 /// Thread-safe wrapper around the buddy frame allocator.
 pub struct FrameAllocator<CPU: CpuOps> {
     pub(super) inner: SpinLockIrq<FrameAllocatorInner, CPU>,
+    provenance_base: Option<*mut u8>,
 }
+
+// SAFETY: `provenance_base` is set once during allocator initialization and
+// never dereferenced on its own (only used as a provenance carrier via
+// `with_addr`); all mutable state lives behind `SpinLockIrq`.
+unsafe impl<CPU: CpuOps> Send for FrameAllocator<CPU> {}
+// SAFETY: `provenance_base` is immutable after initialization and all mutable
+// allocator state is synchronized by `SpinLockIrq`.
+unsafe impl<CPU: CpuOps> Sync for FrameAllocator<CPU> {}
 
 /// An RAII guard for a contiguous allocation of physical page frames.
 ///
@@ -210,7 +219,16 @@ pub struct FrameAllocator<CPU: CpuOps> {
 pub struct PageAllocation<'a, CPU: CpuOps> {
     region: PhysMemoryRegion,
     inner: &'a SpinLockIrq<FrameAllocatorInner, CPU>,
+    provenance_base: Option<*mut u8>,
 }
+
+// SAFETY: `PageAllocation` uniquely represents a refcounted physical frame
+// span; `provenance_base` is an immutable provenance carrier and `inner` is
+// synchronized by `SpinLockIrq`.
+unsafe impl<CPU: CpuOps> Send for PageAllocation<'_, CPU> {}
+// SAFETY: Shared references only read the immutable `region`/`provenance_base`
+// and synchronize frame metadata access via `SpinLockIrq`.
+unsafe impl<CPU: CpuOps> Sync for PageAllocation<'_, CPU> {}
 
 impl<CPU: CpuOps> PageAllocation<'_, CPU> {
     /// Consumes the allocation without freeing it, returning the underlying region.
@@ -223,6 +241,26 @@ impl<CPU: CpuOps> PageAllocation<'_, CPU> {
     /// Returns a reference to the physical memory region backing this allocation.
     pub fn region(&self) -> &PhysMemoryRegion {
         &self.region
+    }
+
+    /// Returns a const pointer to the mapped base of this allocation, preserving
+    /// strict provenance when a backing provenance base was supplied.
+    pub fn va_ptr<T: AddressTranslator<()>>(&self) -> *const u8 {
+        let va = self.region.start_address().to_va::<T>();
+        match self.provenance_base {
+            Some(base) => base.with_addr(va.value()).cast_const(),
+            None => va.as_ptr().cast(),
+        }
+    }
+
+    /// Returns a mutable pointer to the mapped base of this allocation,
+    /// preserving strict provenance when a backing provenance base was supplied.
+    pub fn va_ptr_mut<T: AddressTranslator<()>>(&self) -> *mut u8 {
+        let va = self.region.start_address().to_va::<T>();
+        match self.provenance_base {
+            Some(base) => base.with_addr(va.value()),
+            None => va.as_ptr_mut().cast(),
+        }
     }
 
     /// Leak the allocation as a slab allocation, for it to be picked back up
@@ -262,6 +300,7 @@ impl<CPU: CpuOps> Clone for PageAllocation<'_, CPU> {
         Self {
             region: self.region,
             inner: self.inner,
+            provenance_base: self.provenance_base,
         }
     }
 }
@@ -332,6 +371,7 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
         Ok(PageAllocation {
             region: PhysMemoryRegion::new(block_pfn.pa(), num_pages_in_block << PAGE_SHIFT),
             inner: &self.inner,
+            provenance_base: self.provenance_base,
         })
     }
 
@@ -347,6 +387,7 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
         PageAllocation {
             region,
             inner: &self.inner,
+            provenance_base: self.provenance_base,
         }
     }
 
@@ -407,6 +448,7 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
             .expect("No memory regions in smalloc")
             .end_address();
 
+        let provenance_base = smalloc.provenance_base();
         let (mut inner, frame_list) = Self::setup(
             &mut smalloc,
             PhysMemoryRegion::from_start_end_address(start, end),
@@ -416,7 +458,7 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
             inner.populate_free_region(region);
         }
 
-        Self::finalize(inner, frame_list)
+        Self::finalize(inner, frame_list, provenance_base)
     }
 
     /// Initializes the frame allocator over a specific sub-region of physical
@@ -437,9 +479,10 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
         smalloc
             .claim_region(region)
             .expect("init_from_region: region must be a free, memory-backed region");
+        let provenance_base = smalloc.provenance_base();
         let (mut inner, frame_list) = Self::setup(smalloc, region);
         inner.populate_free_region(region);
-        Self::finalize(inner, frame_list)
+        Self::finalize(inner, frame_list, provenance_base)
     }
 
     /// Returns the size, in bytes, of memory required to managed the given
@@ -472,7 +515,8 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
         // during single-threaded boot initialization.
         let pages_list_uninit: &mut [MaybeUninit<Frame>] = unsafe {
             core::slice::from_raw_parts_mut(
-                metadata_addr.to_untyped().to_va::<T>().cast().as_ptr_mut(),
+                smalloc
+                    .va_to_ptr_mut::<MaybeUninit<Frame>>(metadata_addr.to_untyped().to_va::<T>()),
                 total_pages,
             )
         };
@@ -519,7 +563,11 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
 
     // Wraps a fully-populated `FrameAllocatorInner` into a `FrameAllocator`,
     // emitting a log line summarising the resulting state.
-    fn finalize(allocator: FrameAllocatorInner, frame_list: FrameList) -> (Self, FrameList) {
+    fn finalize(
+        allocator: FrameAllocatorInner,
+        frame_list: FrameList,
+        provenance_base: Option<*mut u8>,
+    ) -> (Self, FrameList) {
         info!(
             "Buddy allocator initialized. Managing {} pages, {} free.",
             frame_list.total_pages(),
@@ -529,6 +577,7 @@ impl<CPU: CpuOps> FrameAllocator<CPU> {
         (
             FrameAllocator {
                 inner: SpinLockIrq::new(allocator),
+                provenance_base,
             },
             frame_list,
         )
@@ -607,7 +656,8 @@ pub mod tests {
                 RegionList::new(16, res_region_list.as_mut_ptr().cast()),
             );
 
-            let base_addr = base_ptr as usize;
+            let base_addr = base_ptr.addr();
+            smalloc.set_provenance_base(base_ptr);
 
             for &(start, size) in mem_regions {
                 smalloc
@@ -692,7 +742,8 @@ pub mod tests {
                 RegionList::new(16, res_region_list.as_mut_ptr().cast()),
             );
 
-            let base_addr = base_ptr as usize;
+            let base_addr = base_ptr.addr();
+            smalloc.set_provenance_base(base_ptr);
 
             for &(start, size) in mem_regions {
                 smalloc

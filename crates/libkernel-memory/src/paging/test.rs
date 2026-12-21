@@ -1,6 +1,6 @@
 //! Test harness for paging unit-tests.
 
-use crate::address::{IdentityTranslator, TPA, TVA};
+use crate::{PAGE_SIZE, address::TPA};
 use libkernel_core::error::KernelError;
 
 use super::{
@@ -16,16 +16,18 @@ impl TLBInvalidator for MockTLBInvalidator {
     fn publish(&self, _change: &TranslationChange) {}
 }
 
-/// Mock page allocator that allocates on the host heap and uses a counter
-/// to simulate memory limits.
+/// Mock page allocator that hands out pages from a single contiguous test arena
+/// and enforces `max_pages`.
 pub struct MockPageAllocator {
+    arena_base: *mut u8,
     pub pages_allocated: usize,
     pub max_pages: usize,
 }
 
 impl MockPageAllocator {
-    fn new(max_pages: usize) -> Self {
+    fn new(arena_base: *mut u8, max_pages: usize) -> Self {
         Self {
+            arena_base,
             pages_allocated: 0,
             max_pages,
         }
@@ -39,37 +41,37 @@ impl PageAllocator for MockPageAllocator {
         if self.pages_allocated >= self.max_pages {
             Err(KernelError::NoMemory)
         } else {
+            let idx = self.pages_allocated;
             self.pages_allocated += 1;
-            // Allocate a page-aligned table on the host heap.
-            let layout = alloc::alloc::Layout::new::<PgTableArray<T>>();
-
-            // SAFETY: `PgTableArray<T>` is non-zero-sized (one page, asserted in `PgTableArray::new`).
-            let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
-            if ptr.is_null() {
-                panic!("Host failed to allocate memory for test");
-            }
-
-            // Return the raw pointer value as our "physical address".
-            Ok(TPA::from_value(ptr as usize))
+            Ok(TPA::from_value(self.arena_base.addr() + idx * PAGE_SIZE))
         }
     }
 }
 
-/// A mock mapper for host-based testing. It assumes that the "physical
-/// address" (TPA) is just a raw pointer from the host's virtual address
-/// space, which is true for tests using heap allocation. It performs a
-/// direct cast.
-pub struct PassthroughMapper;
+/// A mock mapper for host-based testing that validates page-table addresses
+/// against the owning [`TestHarness`] arena and re-attaches arena provenance.
+pub struct PassthroughMapper {
+    arena_base: *mut u8,
+    arena_len: usize,
+}
 
 impl PageTableMapper for PassthroughMapper {
     unsafe fn with_page_table<T: PgTable, R>(
         &mut self,
         pa: TPA<PgTableArray<T>>,
-        f: impl FnOnce(TVA<PgTableArray<T>>) -> R,
+        f: impl FnOnce(*mut PgTableArray<T>) -> R,
     ) -> libkernel_core::error::Result<R> {
-        // The "physical address" in our test is the raw pointer from the heap.
-        // Just cast it back and use it.
-        Ok(f(pa.to_va::<IdentityTranslator>()))
+        let addr = pa.value();
+        let base = self.arena_base.addr();
+        let end = addr
+            .checked_add(PAGE_SIZE)
+            .expect("page table address overflow");
+        assert!(
+            addr >= base && end <= base + self.arena_len && (addr - base).is_multiple_of(PAGE_SIZE),
+            "page table PA {addr:#x} out of bounds for arena [{base:#x}, {:#x})",
+            base + self.arena_len
+        );
+        Ok(f(self.arena_base.with_addr(addr).cast::<PgTableArray<T>>()))
     }
 }
 
@@ -78,18 +80,56 @@ pub struct TestHarness<R: PgTable> {
     pub mapper: PassthroughMapper,
     pub invalidator: MockTLBInvalidator,
     pub root_table: TPA<PgTableArray<R>>,
+    arena_base: *mut u8,
+    arena_layout: alloc::alloc::Layout,
 }
 
 impl<R: PgTable> TestHarness<R> {
     pub fn new(max_pages: usize) -> Self {
-        let mut allocator = MockPageAllocator::new(max_pages);
+        let arena_len = max_pages.max(1) * PAGE_SIZE;
+        let arena_layout = alloc::alloc::Layout::from_size_align(arena_len, PAGE_SIZE).unwrap();
+        // SAFETY: `arena_len` is non-zero (`>= PAGE_SIZE`) and page-aligned.
+        let arena_base = unsafe { alloc::alloc::alloc_zeroed(arena_layout) };
+        if arena_base.is_null() {
+            panic!("Host failed to allocate memory for test");
+        }
+
+        let mut allocator = MockPageAllocator::new(arena_base, max_pages);
         let root_table = allocator.allocate_page_table::<R>().unwrap();
 
         Self {
             allocator,
-            mapper: PassthroughMapper,
+            mapper: PassthroughMapper {
+                arena_base,
+                arena_len,
+            },
             invalidator: MockTLBInvalidator,
             root_table,
+            arena_base,
+            arena_layout,
+        }
+    }
+
+    pub fn read_table_slot(&self, table_pa: usize, idx: usize) -> u64 {
+        assert!(idx < 512, "page table slot index {idx} out of bounds");
+        let base = self.arena_base.addr();
+        let end = table_pa
+            .checked_add(PAGE_SIZE)
+            .expect("page table address overflow");
+        assert!(
+            table_pa >= base
+                && end <= base + self.arena_layout.size()
+                && (table_pa - base).is_multiple_of(PAGE_SIZE),
+            "table PA {table_pa:#x} out of bounds for arena"
+        );
+        // SAFETY: Bounds and alignment checks above guarantee `table_pa` lies
+        // within this harness's live zero-initialized arena and `idx < 512`.
+        unsafe {
+            self.arena_base
+                .with_addr(table_pa)
+                .cast::<u64>()
+                .add(idx)
+                .read_volatile()
         }
     }
 
@@ -97,6 +137,16 @@ impl<R: PgTable> TestHarness<R> {
         WalkContext {
             mapper: &mut self.mapper,
             invalidator: &self.invalidator,
+        }
+    }
+}
+
+impl<R: PgTable> Drop for TestHarness<R> {
+    fn drop(&mut self) {
+        // SAFETY: `arena_base` was allocated with `arena_layout` in
+        // `TestHarness::new` and all arena pointers are confined to `self`.
+        unsafe {
+            alloc::alloc::dealloc(self.arena_base, self.arena_layout);
         }
     }
 }

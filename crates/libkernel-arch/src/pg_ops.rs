@@ -35,14 +35,8 @@ macro_rules! define_pgtable {
         impl ::libkernel_memory::paging::PgTable for $table {
             type Descriptor = $desc_type;
 
-            fn from_ptr(
-                ptr: ::libkernel_memory::address::TVA<
-                    ::libkernel_memory::paging::PgTableArray<Self>,
-                >,
-            ) -> Self {
-                Self {
-                    base: ptr.as_ptr_mut().cast(),
-                }
+            fn from_ptr(ptr: *mut ::libkernel_memory::paging::PgTableArray<Self>) -> Self {
+                Self { base: ptr.cast() }
             }
 
             fn to_raw_ptr(self) -> *mut u64 {
@@ -224,7 +218,7 @@ where
 
         // Zero the newly allocated table before publishing the link.
         ctx.mapper.with_page_table(new_pa, |new_pgtable| {
-            core::ptr::write_bytes(new_pgtable.as_ptr_mut().cast::<u8>(), 0, PAGE_SIZE);
+            core::ptr::write_bytes(new_pgtable.cast::<u8>(), 0, PAGE_SIZE);
         })?;
 
         ctx.mapper.with_page_table(table, |pgtable| {

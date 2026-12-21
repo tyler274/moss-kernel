@@ -41,11 +41,36 @@ impl MmioValue for u64 {}
 /// [`KernelError::InvalidValue`] instead of touching unrelated memory.
 #[derive(Clone, Debug)]
 pub struct MmioRegion {
-    base: VA,
+    base: *mut u8,
     len: usize,
 }
 
+// SAFETY: `MmioRegion::new` / `from_ptr` require that `base..base + len` be
+// mapped device memory (or unaliased exclusive memory in host tests) that is
+// safe for unsynchronized volatile access across threads.
+unsafe impl Send for MmioRegion {}
+// SAFETY: Shared access only performs bounds- and alignment-checked volatile
+// loads/stores through `base` per the constructor's safety contract.
+unsafe impl Sync for MmioRegion {}
+
 impl MmioRegion {
+    /// Wraps an existing mapping of `len` bytes of device registers from a
+    /// provenance-bearing pointer `base`.
+    ///
+    /// # Safety
+    ///
+    /// For as long as this region or any region derived from it exists:
+    ///
+    /// - `base..base + len` must stay mapped, valid for reads and writes, and
+    ///   carry provenance covering all `len` bytes.
+    /// - The range must be device memory, or memory that no other code
+    ///   accesses concurrently. Volatile accesses through a shared region
+    ///   are not synchronised, which is only sound for device registers.
+    /// - No Rust reference may point into the range.
+    pub const unsafe fn from_ptr(base: *mut u8, len: usize) -> Self {
+        Self { base, len }
+    }
+
     /// Wraps an existing mapping of `len` bytes of device registers at `base`.
     ///
     /// # Safety
@@ -59,14 +84,15 @@ impl MmioRegion {
     ///   accesses concurrently. Volatile accesses through a shared region
     ///   are not synchronised, which is only sound for device registers.
     /// - No Rust reference may point into the range.
-    pub const unsafe fn new(base: VA, len: usize) -> Self {
-        Self { base, len }
+    pub unsafe fn new(base: VA, len: usize) -> Self {
+        // SAFETY: Forwarded preconditions from `MmioRegion::new`.
+        unsafe { Self::from_ptr(core::ptr::with_exposed_provenance_mut(base.value()), len) }
     }
 
     /// Virtual address of the first register.
     #[inline]
     pub fn base(&self) -> VA {
-        self.base
+        VA::from_value(self.base.addr())
     }
 
     /// Length of the window in bytes.
@@ -90,20 +116,22 @@ impl MmioRegion {
             return Err(KernelError::InvalidValue);
         }
         // SAFETY: `offset..end` lies inside `self`, whose contract covers it.
-        Ok(unsafe { Self::new(self.base.add_bytes(offset), len) })
+        Ok(unsafe { Self::from_ptr(self.base.byte_add(offset), len) })
     }
 
     /// Checks that a `V` at `offset` lies inside the window and is aligned,
-    /// and returns its address.
-    fn checked_addr<V: MmioValue>(&self, offset: usize) -> Result<usize> {
+    /// and returns a provenance-preserving pointer to it.
+    fn checked_ptr<V: MmioValue>(&self, offset: usize) -> Result<*mut V> {
         let end = offset
             .checked_add(size_of::<V>())
             .ok_or(KernelError::InvalidValue)?;
-        let addr = self.base.value().wrapping_add(offset);
+        let addr = self.base.addr().wrapping_add(offset);
         if end > self.len || !addr.is_multiple_of(align_of::<V>()) {
             return Err(KernelError::InvalidValue);
         }
-        Ok(addr)
+        // SAFETY: `end <= self.len` guarantees `offset` stays within the
+        // `self.len`-byte allocation referenced by `self.base`.
+        Ok(unsafe { self.base.byte_add(offset).cast::<V>() })
     }
 
     /// Volatile load of the `V`-wide register at byte `offset`.
@@ -111,13 +139,12 @@ impl MmioRegion {
     /// Fails if the register is out of bounds or misaligned.
     #[inline]
     pub fn read<V: MmioValue>(&self, offset: usize) -> Result<V> {
-        let addr = self.checked_addr::<V>(offset)?;
-        let ptr = core::ptr::with_exposed_provenance::<V>(addr);
-        // SAFETY: `checked_addr` proved the access lies inside the window and
-        // is aligned for `V`; `new`'s contract makes the window mapped, valid
-        // for unsynchronised volatile access and free of Rust references. `V`
-        // is a primitive integer, so every bit pattern is valid.
-        Ok(unsafe { ptr.read_volatile() })
+        let ptr = self.checked_ptr::<V>(offset)?;
+        // SAFETY: `checked_ptr` proved the access lies inside the window and
+        // is aligned for `V`; `new`/`from_ptr`'s contract makes the window
+        // mapped, valid for unsynchronised volatile access and free of Rust
+        // references. `V` is a primitive integer, so every bit pattern is valid.
+        Ok(unsafe { ptr.cast_const().read_volatile() })
     }
 
     /// Volatile store of `val` to the `V`-wide register at byte `offset`.
@@ -125,9 +152,8 @@ impl MmioRegion {
     /// Fails if the register is out of bounds or misaligned.
     #[inline]
     pub fn write<V: MmioValue>(&self, offset: usize, val: V) -> Result<()> {
-        let addr = self.checked_addr::<V>(offset)?;
-        let ptr = core::ptr::with_exposed_provenance_mut::<V>(addr);
-        // SAFETY: as in `read`; the window is writable by `new`'s contract.
+        let ptr = self.checked_ptr::<V>(offset)?;
+        // SAFETY: as in `read`; the window is writable by constructor contract.
         unsafe { ptr.write_volatile(val) };
         Ok(())
     }
@@ -140,10 +166,9 @@ mod tests {
     /// Backs a region with ordinary memory; the tests are single-threaded,
     /// which satisfies the "no concurrent access" arm of `new`'s contract.
     fn region(buf: &mut [u64]) -> MmioRegion {
-        let base = buf.as_mut_ptr().expose_provenance();
         // SAFETY: `buf` outlives every use in the test that created it, is
         // only reached through this region, and is accessed from one thread.
-        unsafe { MmioRegion::new(VA::from_value(base), size_of_val(buf)) }
+        unsafe { MmioRegion::from_ptr(buf.as_mut_ptr().cast(), size_of_val(buf)) }
     }
 
     #[test]

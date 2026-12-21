@@ -9,7 +9,7 @@ use libkernel::{
     error::{KernelError, Result},
     memory::{
         PAGE_SIZE,
-        address::{IdentityTranslator, PA, TPA, TVA, VA},
+        address::{IdentityTranslator, PA, TPA, VA},
         paging::{
             NullTlbInvalidator, PageAllocator, PageTableMapper, PagingContext, PgTable,
             PgTableArray, permissions::PtePermissions,
@@ -89,9 +89,9 @@ impl PageTableMapper for IdentityPgTableMapper {
     unsafe fn with_page_table<T: PgTable, R>(
         &mut self,
         pa: TPA<PgTableArray<T>>,
-        f: impl FnOnce(TVA<PgTableArray<T>>) -> R,
+        f: impl FnOnce(*mut PgTableArray<T>) -> R,
     ) -> Result<R> {
-        Ok(f(pa.to_va::<IdentityTranslator>()))
+        Ok(f(pa.to_va::<IdentityTranslator>().as_ptr_mut()))
     }
 }
 
