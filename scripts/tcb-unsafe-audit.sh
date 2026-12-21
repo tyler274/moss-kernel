@@ -88,6 +88,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-zswap"
     "crates/moss-fw-tables"
     "crates/moss-nv-shim"
+    "crates/moss-recover"
     "crates/moss-ttd"
     "crates/moss-zfs"
     "crates/moss-zfs-cli"

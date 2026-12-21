@@ -93,6 +93,7 @@ members = [
     "crates/moss-bhyve",
     "crates/moss-fw-tables",
     "crates/moss-nv-shim",
+    "crates/moss-recover",
     "crates/moss-ttd",
     "crates/moss-ostd",
     "libkernel",

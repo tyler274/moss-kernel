@@ -1524,6 +1524,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "moss-recover"
+version = "0.1.0"
+
+[[package]]
 name = "moss-ttd"
 version = "0.2.2"
 dependencies = [
