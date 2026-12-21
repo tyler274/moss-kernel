@@ -88,7 +88,7 @@ fn amd_x3d_mode_and_cas_rank_no_overflow() {
 
 #[kani::proof]
 fn amd_hfi_header_and_bitmap_fail_closed() {
-    let buf: [u8; 32] = kani::any();
+    let buf: [u8; 36] = kani::any();
     if let Ok(hdr) = parse_amd_hfi_header(&buf) {
         assert!(hdr.version_number >= AMD_HETERO_RANKING_TABLE_MIN_VER);
         assert!(hdr.version_number <= AMD_HETERO_RANKING_TABLE_MAX_VER);

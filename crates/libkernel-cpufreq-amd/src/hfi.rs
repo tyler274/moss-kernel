@@ -13,8 +13,10 @@ pub const AMD_HETERO_RANKING_TABLE_MIN_VER: u8 = 2;
 pub const AMD_HETERO_RANKING_TABLE_MAX_VER: u8 = 3;
 /// ACPI PCCT extended shared-memory signature (`"PCC\0"` in LE).
 pub const PCC_SIGNATURE: u32 = 0x5043_4300;
-/// Size of `struct acpi_pcct_ext_pcc_shared_memory` (12 bytes) + 8 metadata bytes.
-pub const AMD_HFI_HEADER_LEN: usize = 20;
+/// Size of `struct acpi_pcct_ext_pcc_shared_memory` (16 bytes: signature,
+/// flags, length, command) + 8 metadata bytes (`version`, `n_logical_processors`,
+/// `n_capabilities`, `table_update_context`, `n_bitmaps`, `reserved[3]`).
+pub const AMD_HFI_HEADER_LEN: usize = 24;
 
 /// Errors returned while validating an AMD HFI PCC ranking table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,16 +67,16 @@ pub fn parse_amd_hfi_header(shmem: &[u8]) -> Result<AmdHfiHeader, AmdHfiError> {
     if sig != PCC_SIGNATURE {
         return Err(AmdHfiError::InvalidSignature);
     }
-    let version_number = shmem[12];
+    let version_number = shmem[16];
     if !(AMD_HETERO_RANKING_TABLE_MIN_VER..=AMD_HETERO_RANKING_TABLE_MAX_VER)
         .contains(&version_number)
     {
         return Err(AmdHfiError::UnsupportedVersion(version_number));
     }
-    let n_logical_processors = shmem[13];
-    let n_capabilities = shmem[14];
-    let table_update_context = shmem[15];
-    let n_bitmaps = shmem[16];
+    let n_logical_processors = shmem[17];
+    let n_capabilities = shmem[18];
+    let table_update_context = shmem[19];
+    let n_bitmaps = shmem[20];
 
     let bitmap_bytes = (n_bitmaps as usize)
         .checked_mul(4)
@@ -160,22 +162,26 @@ mod tests {
 
     #[test]
     fn parse_valid_and_reject_bad_hfi_tables() {
-        let mut buf = [0u8; 40];
+        let mut buf = [0u8; 44];
         buf[0..4].copy_from_slice(&PCC_SIGNATURE.to_le_bytes());
-        buf[12] = 3; // version
-        buf[13] = 2; // n_logical_processors
-        buf[14] = 1; // n_capabilities
-        buf[16] = 1; // n_bitmaps
-        // Bitmap word 0: APIC IDs 0 and 2 enabled
-        buf[20..24].copy_from_slice(&0b0101u32.to_le_bytes());
+        // Bytes 4..16: flags, length, command (must not be parsed as metadata).
+        buf[12..16].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        buf[16] = 3; // version
+        buf[17] = 2; // n_logical_processors
+        buf[18] = 1; // n_capabilities
+        buf[19] = 7; // table_update_context
+        buf[20] = 1; // n_bitmaps
+        // Bitmap word 0 at offset 24: APIC IDs 0 and 2 enabled
+        buf[24..28].copy_from_slice(&0b0101u32.to_le_bytes());
         // Slot 0 class 0: perf=180, eff=120
-        buf[24..28].copy_from_slice(&180u32.to_le_bytes());
-        buf[28..32].copy_from_slice(&120u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&180u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&120u32.to_le_bytes());
         // Slot 1 class 0: perf=110, eff=200
-        buf[32..36].copy_from_slice(&110u32.to_le_bytes());
-        buf[36..40].copy_from_slice(&200u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&110u32.to_le_bytes());
+        buf[40..44].copy_from_slice(&200u32.to_le_bytes());
 
         let hdr = parse_amd_hfi_header(&buf).unwrap();
+        assert_eq!(hdr.table_update_context, 7);
         assert_eq!(hfi_apic_enabled(&buf, hdr, 0), Ok(true));
         assert_eq!(hfi_apic_enabled(&buf, hdr, 1), Ok(false));
         assert_eq!(hfi_apic_enabled(&buf, hdr, 2), Ok(true));
@@ -193,11 +199,11 @@ mod tests {
         );
 
         // Corrupt n_bitmaps beyond buffer fails closed.
-        buf[16] = 20;
+        buf[20] = 20;
         assert_eq!(parse_amd_hfi_header(&buf), Err(AmdHfiError::BoundsOverflow));
         // Wrong version fails closed.
+        buf[20] = 1;
         buf[16] = 1;
-        buf[12] = 1;
         assert_eq!(
             parse_amd_hfi_header(&buf),
             Err(AmdHfiError::UnsupportedVersion(1))
