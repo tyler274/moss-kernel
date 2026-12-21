@@ -1571,7 +1571,17 @@ fn cmd_send(parsed: SendArgs, out: &mut dyn Write) -> Result<(), String> {
     let verbose = parsed.verbose;
     let parseable = parsed.parseable || parsed.parsable_upper;
     let replicate = parsed.replicate;
-    let from_snap_arg = parsed.from_snap.or(parsed.from_snap_intermediary);
+    if parsed.from_snap.is_some() && parsed.from_snap_intermediary.is_some() {
+        return Err(String::from(
+            "options `-i` and `-I` are mutually exclusive for zfs send",
+        ));
+    }
+    if parsed.from_snap_intermediary.is_some() {
+        return Err(String::from(
+            "zfs send `-I` (intermediary snapshots) awaits Track 18M wiring into moss_zfs",
+        ));
+    }
+    let from_snap_arg = parsed.from_snap;
     let out_path = parsed.out_path;
     if let Some(ref token) = parsed.resume_token {
         if token.trim().is_empty() {
@@ -2798,10 +2808,10 @@ fn cmd_allow(parsed: AllowArgs, out: &mut dyn Write) -> Result<(), String> {
     validate_allow_mode_flags(parsed.everyone, parsed.create_time, parsed.perm_set)?;
     if parsed.pos.is_empty() {
         return Err(String::from(
-            "usage: zfs allow [-ldugecs] [-n|--dry-run] <pool.img> [<who>] [<perm|@setname>[,...]] <dataset>",
+            "usage: zfs allow [-ldugecs] [-n|--dry-run] [<who>] [<perm|@setname>[,...]] <pool.img> <dataset>",
         ));
     }
-    if parsed.pos.len() == 2 {
+    if parsed.pos.len() == 2 && !parsed.everyone && !parsed.create_time && !parsed.perm_set {
         // Query delegated permissions on <pool.img> <dataset>.
         let img = &parsed.pos[0];
         let ds = &parsed.pos[1];
@@ -2822,7 +2832,7 @@ fn cmd_allow(parsed: AllowArgs, out: &mut dyn Write) -> Result<(), String> {
     let (who, perms_str, ds) = if parsed.everyone || parsed.create_time {
         if parsed.pos.len() != 3 {
             return Err(String::from(
-                "usage: zfs allow [-ld] -e|-c <perm|@setname>[,...] <dataset>",
+                "usage: zfs allow [-ld] -e|-c <perm|@setname>[,...] <pool.img> <dataset>",
             ));
         }
         (
@@ -2832,7 +2842,7 @@ fn cmd_allow(parsed: AllowArgs, out: &mut dyn Write) -> Result<(), String> {
                 "create"
             },
             parsed.pos[0].as_str(),
-            parsed.pos[1].as_str(),
+            parsed.pos[2].as_str(),
         )
     } else if parsed.perm_set {
         if parsed.pos.len() != 4 {
@@ -2888,11 +2898,6 @@ fn cmd_allow(parsed: AllowArgs, out: &mut dyn Write) -> Result<(), String> {
 
 fn cmd_unallow(parsed: UnallowArgs, out: &mut dyn Write) -> Result<(), String> {
     validate_allow_mode_flags(parsed.everyone, parsed.create_time, parsed.perm_set)?;
-    if parsed.pos.len() < 3 {
-        return Err(String::from(
-            "usage: zfs unallow [-rldugecs] [-n|--dry-run] <who> [<perm|@setname>[,...]] <pool.img> <dataset>",
-        ));
-    }
     let _ = (
         parsed.recursive,
         parsed.local,
@@ -2900,12 +2905,68 @@ fn cmd_unallow(parsed: UnallowArgs, out: &mut dyn Write) -> Result<(), String> {
         parsed.user,
         parsed.group,
     );
-    let who = &parsed.pos[0];
-    let ds = &parsed.pos[parsed.pos.len() - 1];
-    let perms = if parsed.pos.len() >= 4 {
-        validate_delegated_perms(&parsed.pos[1])?
+    let (who, perms, ds) = if parsed.everyone || parsed.create_time {
+        if parsed.pos.len() == 2 {
+            (
+                if parsed.everyone {
+                    "everyone"
+                } else {
+                    "create"
+                },
+                Vec::new(),
+                parsed.pos[1].as_str(),
+            )
+        } else if parsed.pos.len() == 3 {
+            (
+                if parsed.everyone {
+                    "everyone"
+                } else {
+                    "create"
+                },
+                validate_delegated_perms(&parsed.pos[0])?,
+                parsed.pos[2].as_str(),
+            )
+        } else {
+            return Err(String::from(
+                "usage: zfs unallow [-rld] -e|-c [<perm|@setname>[,...]] <pool.img> <dataset>",
+            ));
+        }
+    } else if parsed.perm_set {
+        if parsed.pos.len() != 3 && parsed.pos.len() != 4 {
+            return Err(String::from(
+                "usage: zfs unallow [-r] -s @setname [<perm|@setname>[,...]] <pool.img> <dataset>",
+            ));
+        }
+        let set_name = &parsed.pos[0];
+        if !set_name.starts_with('@') || set_name.len() < 2 {
+            return Err(format!("permission set `{set_name}` must start with '@'"));
+        }
+        let perms = if parsed.pos.len() == 4 {
+            validate_delegated_perms(&parsed.pos[1])?
+        } else {
+            Vec::new()
+        };
+        (
+            set_name.as_str(),
+            perms,
+            parsed.pos[parsed.pos.len() - 1].as_str(),
+        )
     } else {
-        Vec::new()
+        if parsed.pos.len() != 3 && parsed.pos.len() != 4 {
+            return Err(String::from(
+                "usage: zfs unallow [-rldug] <\"everyone\"|user|group>[,...] [<perm|@setname>[,...]] <pool.img> <dataset>",
+            ));
+        }
+        let perms = if parsed.pos.len() == 4 {
+            validate_delegated_perms(&parsed.pos[1])?
+        } else {
+            Vec::new()
+        };
+        (
+            parsed.pos[0].as_str(),
+            perms,
+            parsed.pos[parsed.pos.len() - 1].as_str(),
+        )
     };
     if parsed.dry_run {
         let _ = writeln!(
@@ -2956,7 +3017,7 @@ fn cmd_space(
     kind: SpaceKind,
     parsed: SpaceArgs,
     _sort_keys: Vec<(String, bool)>,
-    out: &mut dyn Write,
+    _out: &mut dyn Write,
 ) -> Result<(), String> {
     let sub = match kind {
         SpaceKind::User => "userspace",
@@ -2999,11 +3060,10 @@ fn cmd_space(
     if !datasets.iter().any(|d| d.name == *ds) {
         return Err(format!("dataset does not exist: '{ds}'"));
     }
-    if !parsed.scripted {
-        let header: Vec<String> = fields.iter().map(|f| f.to_ascii_uppercase()).collect();
-        let _ = writeln!(out, "{}", header.join("\t"));
-    }
-    Ok(())
+    let _ = (parsed.scripted, fields);
+    Err(format!(
+        "zfs {sub} accounting on '{ds}' awaits Track 18M wiring of quota.rs into moss_zfs"
+    ))
 }
 
 /// Validate an OpenZFS `share`/`unshare` protocol argument (`nfs` or `smb`).

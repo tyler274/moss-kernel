@@ -192,12 +192,13 @@ fn zfs_cli_parity_subcommands_against_real_pool_image() {
     let (ok, _, err) = run_zfs(&["diff", "-F", "-H", "-t", &img_s, "tank/data@s1"]);
     assert!(ok, "diff -FHt failed: {err}");
 
-    // send new flags (fail closed cleanly)
+    // send new flags (fail closed cleanly, never conflate -I with -i)
     for extra in [
         &["send", "-w", &img_s, "tank/data@s1"][..],
         &["send", "-t", "abc123"][..],
         &["send", "--saved", "tank/data"][..],
         &["send", "--redact", "tank/data#r1", &img_s, "tank/data@s1"][..],
+        &["send", "-I", "tank/data@s0", &img_s, "tank/data@s1"][..],
     ] {
         let (ok, _, err) = run_zfs(extra);
         assert!(!ok, "expected fail-closed for {extra:?}");
@@ -206,6 +207,17 @@ fn zfs_cli_parity_subcommands_against_real_pool_image() {
             "expected honest wiring message for {extra:?}, got: {err}"
         );
     }
+    let (ok, _, err) = run_zfs(&[
+        "send",
+        "-i",
+        "tank/data@s0",
+        "-I",
+        "tank/data@s0",
+        &img_s,
+        "tank/data@s1",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("mutually exclusive"));
 
     // receive new flags (-d and -e mutually exclusive, -A validates target, -o validates prop)
     let (ok, _, err) = run_zfs(&["receive", "-d", "-e", "x.zfs"]);
@@ -242,21 +254,47 @@ fn zfs_cli_parity_subcommands_against_real_pool_image() {
         "tank/data",
     ]);
     assert!(ok, "zfs allow -n failed: {err}");
-    assert!(out.contains("alice") && out.contains("create,snapshot"));
+    assert!(out.contains("dataset=tank/data who=alice perms=create,snapshot"));
+    let (ok, out, err) = run_zfs(&["allow", "-n", "-e", "snapshot", &img_s, "tank/data"]);
+    assert!(ok, "zfs allow -n -e failed: {err}");
+    assert!(out.contains("dataset=tank/data who=everyone perms=snapshot"));
+    let (ok, out, err) = run_zfs(&["allow", "-n", "-c", "destroy", &img_s, "tank/data"]);
+    assert!(ok, "zfs allow -n -c failed: {err}");
+    assert!(out.contains("dataset=tank/data who=create perms=destroy"));
+    let (ok, out, err) = run_zfs(&[
+        "allow",
+        "-n",
+        "-s",
+        "@ops",
+        "send,receive",
+        &img_s,
+        "tank/data",
+    ]);
+    assert!(ok, "zfs allow -n -s failed: {err}");
+    assert!(out.contains("dataset=tank/data who=@ops perms=send,receive"));
     let (ok, _, _) = run_zfs(&["allow", "-e", "-c", "snapshot", &img_s, "tank/data"]);
     assert!(!ok);
     let (ok, out, err) = run_zfs(&["unallow", "-n", "alice", "snapshot", &img_s, "tank/data"]);
     assert!(ok, "zfs unallow -n failed: {err}");
-    assert!(out.contains("unallow dry-run"));
+    assert!(out.contains("dataset=tank/data who=alice perms=snapshot"));
+    let (ok, out, err) = run_zfs(&["unallow", "-n", "-e", "snapshot", &img_s, "tank/data"]);
+    assert!(ok, "zfs unallow -n -e failed: {err}");
+    assert!(out.contains("dataset=tank/data who=everyone perms=snapshot"));
+    let (ok, out, err) = run_zfs(&["unallow", "-n", "-c", &img_s, "tank/data"]);
+    assert!(ok, "zfs unallow -n -c failed: {err}");
+    assert!(out.contains("dataset=tank/data who=create perms="));
+    let (ok, out, err) = run_zfs(&["unallow", "-n", "-s", "@ops", &img_s, "tank/data"]);
+    assert!(ok, "zfs unallow -n -s failed: {err}");
+    assert!(out.contains("dataset=tank/data who=@ops perms="));
 
-    // userspace / groupspace / projectspace
-    let (ok, out, err) = run_zfs(&["userspace", &img_s, "tank/data"]);
-    assert!(ok, "userspace failed: {err}");
-    assert_eq!(out.trim(), "TYPE\tNAME\tUSED\tQUOTA");
-    let (ok, out, _) = run_zfs(&["groupspace", "-H", &img_s, "tank/data"]);
-    assert!(ok);
-    assert!(out.is_empty());
-    let (ok, out, _) = run_zfs(&[
+    // userspace / groupspace / projectspace (validate args, then fail closed until Track 18M)
+    let (ok, _, err) = run_zfs(&["userspace", &img_s, "tank/data"]);
+    assert!(!ok);
+    assert!(err.contains("Track 18M"));
+    let (ok, _, err) = run_zfs(&["groupspace", "-H", &img_s, "tank/data"]);
+    assert!(!ok);
+    assert!(err.contains("Track 18M"));
+    let (ok, _, err) = run_zfs(&[
         "projectspace",
         "-o",
         "name,used,objused",
@@ -267,8 +305,8 @@ fn zfs_cli_parity_subcommands_against_real_pool_image() {
         &img_s,
         "tank/data",
     ]);
-    assert!(ok);
-    assert_eq!(out.trim(), "NAME\tUSED\tOBJUSED");
+    assert!(!ok);
+    assert!(err.contains("Track 18M"));
     let (ok, _, _) = run_zfs(&["projectspace", "-t", "posixuser", &img_s, "tank/data"]);
     assert!(!ok);
 
