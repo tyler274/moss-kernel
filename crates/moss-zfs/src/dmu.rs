@@ -682,6 +682,8 @@ pub enum FatZapValue<'a> {
     U64(u64),
     /// Raw byte array (`int_size = 1`, `num_ints = bytes.len()`).
     Bytes(&'a [u8]),
+    /// Array of 64-bit unsigned integers (`int_size = 8`, `num_ints = vals.len()`).
+    U64Array(&'a [u64]),
 }
 
 /// Encode `(name, FatZapValue)` entries into a 2-block FatZAP (`header_block`, `leaf_block`)
@@ -796,6 +798,13 @@ pub fn encode_fat_zap(
         let (int_size, val_numints, val_bytes): (u8, u16, Vec<u8>) = match val {
             FatZapValue::U64(v) => (8, 1, v.to_be_bytes().to_vec()),
             FatZapValue::Bytes(b) => (1, b.len() as u16, b.to_vec()),
+            FatZapValue::U64Array(vals) => {
+                let mut buf = Vec::with_capacity(vals.len() * 8);
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_be_bytes());
+                }
+                (8, vals.len() as u16, buf)
+            }
         };
         let value_chunk = alloc_chain(&mut leaf, &mut next_free, &val_bytes)?;
 

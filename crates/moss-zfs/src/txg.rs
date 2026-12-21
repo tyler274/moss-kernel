@@ -21,6 +21,10 @@ use crate::blkptr::{
     BLKPTR_SIZE, Blkptr, CompressionAlgo, DMU_OT_DNODE, DMU_OT_INTENT_LOG, DMU_OT_OBJSET, Dva,
     SPA_MINBLOCKSIZE, dmu_ot_is_encrypted,
 };
+use crate::bookmark::{
+    BookmarkRecord, BookmarkSummary, DS_FIELD_BOOKMARK_NAMES, ZfsBookmarkPhys,
+    validate_bookmark_short_name,
+};
 use crate::checksum::{ChecksumAlgorithm, Endianness, ZioCksum, compute_block_checksum_with_accel};
 use crate::concurrent::{MetaslabTxgGuard, TxgCoordinator};
 use crate::crypto::{
@@ -35,9 +39,11 @@ use crate::dmu::{
 };
 use crate::error::ZfsError;
 use crate::label::{VdevProbe, probe_vdev, vdev_label_bases};
+use crate::mos;
 use crate::pool::{DatasetKey, ZfsPool};
 use crate::props::{DatasetPropValue, encode_dataset_prop, encode_pool_prop};
 use crate::sa::{DMU_OT_SA, SA_MAGIC, SaTable, ZplSaAttrs};
+use crate::send_recv::{SendOptions, SendPlan, emit_objset_send_stream};
 use crate::spacemap::{MetaslabAllocator, SpaceMapPhys};
 use crate::uberblock::{Uberblock, uberblock_count_for_ashift, uberblock_size_for_ashift};
 use crate::zil::{
@@ -726,6 +732,13 @@ enum CommitAction {
     ReleaseSnapshot {
         snap_name: String,
         tag: String,
+    },
+    CreateBookmark {
+        snap_name: String,
+        bookmark_name: String,
+    },
+    DestroyBookmark {
+        bookmark_name: String,
     },
     ChangeKey {
         new_wkey: WrappingKey,
@@ -2375,6 +2388,170 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         })
     }
 
+    /// Atomically create a persistent OpenZFS bookmark `<dataset>#<bookmark_name>`
+    /// referencing `<dataset>@<snap_name>` (`com.delphix:bookmarks` ZAP on the head dataset).
+    pub fn create_bookmark(
+        &mut self,
+        snap_name: &str,
+        bookmark_name: &str,
+    ) -> Result<BookmarkSummary, ZfsError> {
+        if !is_valid_zfs_leaf_name(snap_name) {
+            return Err(ZfsError::InvalidDmuObject("invalid snapshot name"));
+        }
+        validate_bookmark_short_name(bookmark_name)?;
+        let mos_ctx = ZioReadContext::default();
+        let snap_zap_dn = read_dnode(
+            &self.dev,
+            &self.mos.meta_dnode,
+            self.dsl_dataset.snapnames_zapobj,
+            &mos_ctx,
+        )?;
+        let snap_obj = zap_lookup(&self.dev, &snap_zap_dn, snap_name, &mos_ctx)
+            .map_err(|e| match e {
+                ZfsError::ZapKeyNotFound => ZfsError::SnapshotNotFound,
+                other => other,
+            })?
+            .as_u64()?;
+        let snap_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_obj, &mos_ctx)?;
+        let snap_phys = DslDatasetPhys::parse(&snap_dn.bonus, snap_dn.endian)?;
+
+        let (txg_summary, _, _, bm_info) =
+            self.commit_txg_with_action(CommitAction::CreateBookmark {
+                snap_name: String::from(snap_name),
+                bookmark_name: String::from(bookmark_name),
+            })?;
+        let (bookmarks_obj, bookmark_count, _) =
+            bm_info.expect("CreateBookmark always produces bookmark metadata");
+        Ok(BookmarkSummary {
+            bookmarks_obj,
+            guid: snap_phys.guid,
+            creation_txg: snap_phys.creation_txg,
+            bookmark_count,
+            txg: txg_summary.committed_txg,
+        })
+    }
+
+    /// Atomically remove a persistent OpenZFS bookmark `<dataset>#<bookmark_name>`.
+    pub fn destroy_bookmark(&mut self, bookmark_name: &str) -> Result<BookmarkSummary, ZfsError> {
+        validate_bookmark_short_name(bookmark_name)?;
+        let (txg_summary, _, _, bm_info) =
+            self.commit_txg_with_action(CommitAction::DestroyBookmark {
+                bookmark_name: String::from(bookmark_name),
+            })?;
+        let (bookmarks_obj, bookmark_count, _) =
+            bm_info.expect("DestroyBookmark always produces bookmark metadata");
+        Ok(BookmarkSummary {
+            bookmarks_obj,
+            guid: 0,
+            creation_txg: 0,
+            bookmark_count,
+            txg: txg_summary.committed_txg,
+        })
+    }
+
+    /// Read all persistent OpenZFS bookmarks attached to this head dataset.
+    pub fn read_bookmarks(&self) -> Result<Vec<BookmarkRecord>, ZfsError> {
+        let mos_ctx = ZioReadContext::default();
+        let ds_dn = read_dnode(&self.dev, &self.mos.meta_dnode, self.dataset_obj, &mos_ctx)?;
+        if ds_dn.dn_type != DMU_OTN_ZAP_METADATA {
+            return Ok(Vec::new());
+        }
+        let bm_obj = match zap_lookup(&self.dev, &ds_dn, DS_FIELD_BOOKMARK_NAMES, &mos_ctx) {
+            Ok(ent) => ent.as_u64()?,
+            Err(ZfsError::ZapKeyNotFound) => return Ok(Vec::new()),
+            Err(other) => return Err(other),
+        };
+        if bm_obj == 0 {
+            return Ok(Vec::new());
+        }
+        let bm_dn = read_dnode(&self.dev, &self.mos.meta_dnode, bm_obj, &mos_ctx)?;
+        let entries = read_zap_entries(&self.dev, &bm_dn, &mos_ctx)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for ent in entries {
+            let phys = ZfsBookmarkPhys::decode_from_zap_entry(&ent)?;
+            out.push(BookmarkRecord {
+                name: ent.name,
+                phys,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Emit an OpenZFS `2.4.5` DRR send stream for the current head dataset objset.
+    pub fn export_send_stream(
+        &self,
+        tosnap: &str,
+        from_txg: u64,
+        fromguid: u64,
+    ) -> Result<Vec<u8>, ZfsError> {
+        let plan = SendPlan::new(
+            String::from(tosnap),
+            self.dsl_dataset.guid,
+            fromguid,
+            from_txg,
+            SendOptions::default(),
+        )?;
+        let ds_ctx = ZioReadContext {
+            checksum_salt: None,
+            crypt_key: self.crypt_key.as_ref(),
+        };
+        emit_objset_send_stream(
+            &self.dev,
+            &self.ds_objset,
+            &ds_ctx,
+            &plan,
+            self.dsl_dataset.creation_time,
+        )
+    }
+
+    /// Emit an OpenZFS `2.4.5` DRR send stream for a named snapshot of this dataset.
+    pub fn export_snapshot_send_stream(
+        &self,
+        snap_name: &str,
+        tosnap: &str,
+        from_txg: u64,
+        fromguid: u64,
+    ) -> Result<Vec<u8>, ZfsError> {
+        if !is_valid_zfs_leaf_name(snap_name) || self.dsl_dataset.snapnames_zapobj == 0 {
+            return Err(ZfsError::SnapshotNotFound);
+        }
+        let mos_ctx = ZioReadContext::default();
+        let snap_zap_dn = read_dnode(
+            &self.dev,
+            &self.mos.meta_dnode,
+            self.dsl_dataset.snapnames_zapobj,
+            &mos_ctx,
+        )?;
+        let snap_obj = zap_lookup(&self.dev, &snap_zap_dn, snap_name, &mos_ctx)
+            .map_err(|e| match e {
+                ZfsError::ZapKeyNotFound => ZfsError::SnapshotNotFound,
+                other => other,
+            })?
+            .as_u64()?;
+        let snap_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_obj, &mos_ctx)?;
+        let snap_phys = DslDatasetPhys::parse(&snap_dn.bonus, snap_dn.endian)?;
+        let ds_ctx = ZioReadContext {
+            checksum_salt: None,
+            crypt_key: self.crypt_key.as_ref(),
+        };
+        let os_res = read_block_with_accel(&self.dev, &snap_phys.bp, &ds_ctx, &self.accel)?;
+        let snap_objset = ObjsetPhys::parse(&os_res.data, snap_phys.bp.byte_order())?;
+        let plan = SendPlan::new(
+            String::from(tosnap),
+            snap_phys.guid,
+            fromguid,
+            from_txg,
+            SendOptions::default(),
+        )?;
+        emit_objset_send_stream(
+            &self.dev,
+            &snap_objset,
+            &ds_ctx,
+            &plan,
+            snap_phys.creation_time,
+        )
+    }
+
     /// Re-wrap this encrypted dataset's master and HMAC keys under `new_key` with a strictly
     /// fresh 96-bit `DSL_CRYPTO_IV`, atomically committing the updated `DSL_CRYPTO_KEY` FatZAP
     /// and advancing [`Self::key_epoch`].
@@ -2625,6 +2802,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let mut rename_plan: Option<RenameZapPreflight> = None;
         let mut promote_plan: Option<PromoteClonePreflight> = None;
         let mut hold_plan: Option<HoldPreflight> = None;
+        let mut bookmark_plan: Option<BookmarkPreflight> = None;
 
         // Preflight validate snapshot/clone/rollback preconditions before mutating dataset
         // state or writing Phase 1 blocks so failures remain 100% atomic.
@@ -3464,6 +3642,93 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     is_hold,
                 });
             }
+            CommitAction::CreateBookmark {
+                snap_name,
+                bookmark_name,
+            } => {
+                if self.dsl_dataset.snapnames_zapobj == 0 {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                let snap_zap_dn = read_dnode(
+                    &self.dev,
+                    &self.mos.meta_dnode,
+                    self.dsl_dataset.snapnames_zapobj,
+                    &mos_ctx,
+                )?;
+                let snap_obj = zap_lookup(&self.dev, &snap_zap_dn, snap_name, &mos_ctx)
+                    .map_err(|e| match e {
+                        ZfsError::ZapKeyNotFound => ZfsError::SnapshotNotFound,
+                        other => other,
+                    })?
+                    .as_u64()?;
+                let snap_dn = read_dnode(&self.dev, &self.mos.meta_dnode, snap_obj, &mos_ctx)?;
+                let snap_phys = DslDatasetPhys::parse(&snap_dn.bonus, snap_dn.endian)?;
+                let ds_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dataset_obj, &mos_ctx)?;
+                let existing_bm_obj = if ds_dn.dn_type == DMU_OTN_ZAP_METADATA {
+                    match zap_lookup(&self.dev, &ds_dn, DS_FIELD_BOOKMARK_NAMES, &mos_ctx) {
+                        Ok(ent) => Some(ent.as_u64()?),
+                        Err(ZfsError::ZapKeyNotFound) => None,
+                        Err(other) => return Err(other),
+                    }
+                } else {
+                    None
+                };
+                let mut entries = Vec::new();
+                if let Some(bm_obj) = existing_bm_obj
+                    && bm_obj != 0
+                {
+                    let bm_dn = read_dnode(&self.dev, &self.mos.meta_dnode, bm_obj, &mos_ctx)?;
+                    for ent in read_zap_entries(&self.dev, &bm_dn, &mos_ctx)? {
+                        if ent.name == *bookmark_name {
+                            return Err(ZfsError::AlreadyExists);
+                        }
+                        let phys = ZfsBookmarkPhys::decode_from_zap_entry(&ent)?;
+                        entries.push((ent.name, phys));
+                    }
+                }
+                entries.push((
+                    bookmark_name.clone(),
+                    ZfsBookmarkPhys::from_snapshot_phys(&snap_phys),
+                ));
+                bookmark_plan = Some(BookmarkPreflight {
+                    ds_dn,
+                    existing_bm_obj,
+                    entries,
+                });
+            }
+            CommitAction::DestroyBookmark { bookmark_name } => {
+                let ds_dn =
+                    read_dnode(&self.dev, &self.mos.meta_dnode, self.dataset_obj, &mos_ctx)?;
+                if ds_dn.dn_type != DMU_OTN_ZAP_METADATA {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                let bm_obj = zap_lookup(&self.dev, &ds_dn, DS_FIELD_BOOKMARK_NAMES, &mos_ctx)
+                    .map_err(|e| match e {
+                        ZfsError::ZapKeyNotFound => ZfsError::SnapshotNotFound,
+                        other => other,
+                    })?
+                    .as_u64()?;
+                let bm_dn = read_dnode(&self.dev, &self.mos.meta_dnode, bm_obj, &mos_ctx)?;
+                let mut entries = Vec::new();
+                let mut found = false;
+                for ent in read_zap_entries(&self.dev, &bm_dn, &mos_ctx)? {
+                    if ent.name == *bookmark_name {
+                        found = true;
+                        continue;
+                    }
+                    let phys = ZfsBookmarkPhys::decode_from_zap_entry(&ent)?;
+                    entries.push((ent.name, phys));
+                }
+                if !found {
+                    return Err(ZfsError::SnapshotNotFound);
+                }
+                bookmark_plan = Some(BookmarkPreflight {
+                    ds_dn,
+                    existing_bm_obj: Some(bm_obj),
+                    entries,
+                });
+            }
         }
 
         // -------------------------------------------------------------------
@@ -3473,6 +3738,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let is_destroy_snap = destroy_snap_plan.is_some();
         let is_promote = promote_plan.is_some();
         let is_hold_op = hold_plan.is_some();
+        let is_bookmark_op = bookmark_plan.is_some();
         let active_zil = ZilHeader::parse(
             &self.ds_raw[OBJSET_ZIL_HEADER_OFFSET..OBJSET_ZIL_HEADER_OFFSET + ZIL_HEADER_SIZE],
             self.ds_endian,
@@ -3483,6 +3749,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             && !is_destroy_snap
             && !is_promote
             && !is_hold_op
+            && !is_bookmark_op
             && (!self.dirty_blocks.is_empty()
                 || !self.dirty_dnodes.is_empty()
                 || !self.freed_dnodes.is_empty()
@@ -3801,34 +4068,54 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         // Helper closures for MOS staging during Snapshot / Clone creation
         let mos_meta_blk_sz = self.mos.meta_dnode.data_block_size();
         let mos_dnodes_per_blk = (mos_meta_blk_sz / DNODE_SIZE) as u64;
+        let mos_max_blkid_limit = if self.mos.meta_dnode.dn_indblkshift >= 8 {
+            mos::max_blkid_for_levels(
+                mos::MOS_MAX_DNODE_LEVELS,
+                self.mos.meta_dnode.dn_nblkptr,
+                self.mos.meta_dnode.dn_indblkshift,
+            )?
+        } else {
+            u64::from(self.mos.meta_dnode.dn_nblkptr).saturating_sub(1)
+        };
         let alloc_mos_obj = |dirty_dnodes: &BTreeMap<u64, DnodePhys>,
                              allocated_objs: &mut BTreeSet<u64>|
          -> Result<u64, ZfsError> {
             let max_blkid = self.mos.meta_dnode.dn_maxblkid;
+            // First reuse free slots in existing non-hole MOS meta_dnode blocks.
             for blkid in 0..=max_blkid {
                 let bp = resolve_dnode_blkptr(&self.dev, &self.mos.meta_dnode, blkid, &mos_ctx)?;
                 if bp.is_hole() {
                     continue;
                 }
                 let blk = read_dnode_block(&self.dev, &self.mos.meta_dnode, blkid, &mos_ctx)?;
-                let mut slot = 0usize;
-                while slot < mos_dnodes_per_blk as usize {
-                    let obj = blkid * mos_dnodes_per_blk + slot as u64;
-                    let off = slot * DNODE_SIZE;
-                    let on_disk_type = blk[off];
-                    if on_disk_type != 0 {
-                        let extra = blk[off + 12] as usize;
-                        slot += 1 + extra;
+                if let Some(obj) = mos::first_free_dnode_slot_in_block(
+                    &blk,
+                    blkid,
+                    mos_dnodes_per_blk,
+                    mos::MOS_RESERVED_OBJ_START,
+                    |o| dirty_dnodes.contains_key(&o) || allocated_objs.contains(&o),
+                ) {
+                    allocated_objs.insert(obj);
+                    return Ok(obj);
+                }
+            }
+            // Grow into hole blocks (first within 0..=max_blkid, then extending upward to L3).
+            for blkid in 0..=mos_max_blkid_limit {
+                if blkid <= max_blkid {
+                    let bp =
+                        resolve_dnode_blkptr(&self.dev, &self.mos.meta_dnode, blkid, &mos_ctx)?;
+                    if !bp.is_hole() {
                         continue;
                     }
-                    if obj >= 64
-                        && !dirty_dnodes.contains_key(&obj)
-                        && !allocated_objs.contains(&obj)
-                    {
-                        allocated_objs.insert(obj);
-                        return Ok(obj);
-                    }
-                    slot += 1;
+                }
+                if let Some(obj) = mos::first_free_slot_in_hole_block(
+                    blkid,
+                    mos_dnodes_per_blk,
+                    mos::MOS_RESERVED_OBJ_START,
+                    |o| dirty_dnodes.contains_key(&o) || allocated_objs.contains(&o),
+                ) {
+                    allocated_objs.insert(obj);
+                    return Ok(obj);
                 }
             }
             Err(ZfsError::NoSpace)
@@ -4849,6 +5136,7 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                         );
                         if plan.snap_dn.bonus.len() < 280 {
                             plan.snap_dn.bonus.resize(320, 0);
+                            plan.snap_dn.dn_bonuslen = plan.snap_dn.dn_bonuslen.max(320);
                         }
                         let se = plan.snap_dn.endian;
                         plan.snap_dn.bonus[272..280].copy_from_slice(&se.write_u64(obj));
@@ -4857,6 +5145,86 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                     }
                 };
                 rollback_out = Some((plan.snap_obj, hold_count, ur_obj as usize));
+            }
+            CommitAction::CreateBookmark { .. } | CommitAction::DestroyBookmark { .. } => {
+                let mut plan = bookmark_plan
+                    .take()
+                    .expect("Bookmark preflight must succeed before Phase 2");
+                let bm_obj = match plan.existing_bm_obj {
+                    Some(obj) if obj != 0 => obj,
+                    _ => {
+                        let obj = alloc_mos_obj(&mos_dirty_dnodes, &mut mos_allocated_objs)?;
+                        let mut ds_entries: Vec<(String, u64)> = Vec::new();
+                        let mut ds_salt = 0x5a46_5337_0002 ^ self.dataset_obj;
+                        if plan.ds_dn.dn_type == DMU_OTN_ZAP_METADATA
+                            && plan.ds_dn.blkptrs.first().is_some_and(|bp| !bp.is_hole())
+                        {
+                            let old_state = read_micro_zap_state(
+                                &self.dev,
+                                &self.mos,
+                                self.dataset_obj,
+                                &mos_ctx,
+                            )?;
+                            ds_salt = old_state.salt;
+                            ds_entries = old_state.entries;
+                        }
+                        ds_entries.retain(|(k, _)| k != DS_FIELD_BOOKMARK_NAMES);
+                        ds_entries.push((String::from(DS_FIELD_BOOKMARK_NAMES), obj));
+                        plan.ds_dn.dn_type = DMU_OTN_ZAP_METADATA;
+                        write_micro_zap_single_block(
+                            &mut self.allocator,
+                            &mut mos_dirty_dnodes,
+                            &mut mos_dirty_blocks,
+                            self.dataset_obj,
+                            plan.ds_dn,
+                            ds_salt,
+                            &ds_entries,
+                        )?;
+                        obj
+                    }
+                };
+                let bm_count = plan.entries.len();
+                let words_vec: Vec<Vec<u64>> =
+                    plan.entries.iter().map(|(_, p)| p.to_u64_vec()).collect();
+                let fat_entries: Vec<(&str, FatZapValue<'_>)> = plan
+                    .entries
+                    .iter()
+                    .zip(words_vec.iter())
+                    .map(|((name, _), words)| (name.as_str(), ZfsBookmarkPhys::as_zap_value(words)))
+                    .collect();
+                let (hdr_blk, leaf_blk) = encode_fat_zap(
+                    &fat_entries,
+                    0x5a46_5337_0003 ^ bm_obj,
+                    16384,
+                    self.mos_endian,
+                )?;
+                mos_dirty_blocks.insert((bm_obj, 0), hdr_blk);
+                mos_dirty_blocks.insert((bm_obj, 1), leaf_blk);
+                let bm_dn = if plan.existing_bm_obj.is_some_and(|o| o != 0) {
+                    read_dnode(&self.dev, &self.mos.meta_dnode, bm_obj, &mos_ctx)?
+                } else {
+                    DnodePhys {
+                        dn_type: DMU_OTN_ZAP_METADATA,
+                        dn_indblkshift: 17,
+                        dn_nlevels: 1,
+                        dn_nblkptr: 2,
+                        dn_bonustype: 0,
+                        dn_checksum: 0,
+                        dn_compress: 0,
+                        dn_flags: DNODE_FLAG_USED_BYTES,
+                        dn_datablkszsec: 32,
+                        dn_bonuslen: 0,
+                        dn_extra_slots: 0,
+                        dn_maxblkid: 1,
+                        dn_used: 0,
+                        blkptrs: vec![Blkptr::zero(); 2],
+                        bonus: Vec::new(),
+                        spill_bp: None,
+                        endian: self.mos_endian,
+                    }
+                };
+                mos_dirty_dnodes.insert(bm_obj, bm_dn);
+                rollback_out = Some((bm_obj, bm_count, 0));
             }
             CommitAction::Rollback { .. } => {
                 let mut rb = rollback_plan
@@ -6129,11 +6497,24 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             dirty_mos_blkids.insert(plan.sm_obj / mos_dnodes_per_blk);
         }
 
-        if self.mos.meta_dnode.dn_nlevels > 2 {
+        let old_nlevels = self.mos.meta_dnode.dn_nlevels;
+        if old_nlevels == 0 || old_nlevels > mos::MOS_MAX_DNODE_LEVELS {
             return Err(ZfsError::InvalidDmuObject(
-                "MOS meta_dnode with >2 levels not supported in ZFS-M4a",
+                "MOS meta_dnode with >3 levels not supported",
             ));
         }
+        let max_dirty_blkid = dirty_mos_blkids
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.mos.meta_dnode.dn_maxblkid);
+        let target_max_blkid = self.mos.meta_dnode.dn_maxblkid.max(max_dirty_blkid);
+        let target_nlevels = mos::required_nlevels(
+            target_max_blkid,
+            self.mos.meta_dnode.dn_nblkptr,
+            self.mos.meta_dnode.dn_indblkshift,
+        )?
+        .max(old_nlevels);
 
         struct MosBlkPlan {
             meta_blkid: u64,
@@ -6141,7 +6522,6 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
             new_dvas: [Dva; 3],
         }
         let mut mos_blk_plans: Vec<MosBlkPlan> = Vec::with_capacity(dirty_mos_blkids.len());
-        let mut mos_ind_top_idxs: BTreeSet<usize> = BTreeSet::new();
         for &meta_blkid in &dirty_mos_blkids {
             let old_bp =
                 resolve_dnode_blkptr(&self.dev, &self.mos.meta_dnode, meta_blkid, &mos_ctx)?;
@@ -6152,21 +6532,40 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
                 old_bp,
                 new_dvas,
             });
-            if self.mos.meta_dnode.dn_nlevels == 2 {
-                let shift = (self.mos.meta_dnode.dn_indblkshift as u32) - 7;
-                mos_ind_top_idxs.insert((meta_blkid >> shift) as usize);
-            }
         }
 
-        // Pre-allocate any dirty L1 indirect blocks of MOS meta_dnode
-        let mut mos_ind_plans: BTreeMap<usize, (Blkptr, [Dva; 3])> = BTreeMap::new();
-        if self.mos.meta_dnode.dn_nlevels == 2 {
+        // Pre-allocate dirty indirect blocks across levels `1..target_nlevels` (handling
+        // both existing levels and upward tree promotions `1->2`, `2->3`, `1->3`).
+        let mut mos_ind_plans_by_lvl: BTreeMap<u8, BTreeMap<u64, (Option<Blkptr>, [Dva; 3])>> =
+            BTreeMap::new();
+        if target_nlevels > 1 {
+            let ind_shift = mos::epb_shift(self.mos.meta_dnode.dn_indblkshift)?;
             let ind_sz = 1u64 << self.mos.meta_dnode.dn_indblkshift;
-            for top_idx in mos_ind_top_idxs {
-                let old_ibp = self.mos.meta_dnode.blkptrs[top_idx];
-                let copies = bp_copy_count(&old_ibp, 3);
-                let new_dvas = alloc_dva_array(&mut self.allocator, ind_sz, copies)?;
-                mos_ind_plans.insert(top_idx, (old_ibp, new_dvas));
+            let mut dirty_children = dirty_mos_blkids.clone();
+            for lvl in 1..target_nlevels {
+                let ensure_root_zero = lvl >= old_nlevels;
+                let parents =
+                    mos::compute_dirty_parent_indices(&dirty_children, ind_shift, ensure_root_zero);
+                let mut lvl_map: BTreeMap<u64, (Option<Blkptr>, [Dva; 3])> = BTreeMap::new();
+                for &parent_idx in &parents {
+                    let old_disk_bp = if lvl < old_nlevels {
+                        let bp = mos::resolve_indirect_bp_at_level(
+                            &self.dev,
+                            &self.mos.meta_dnode,
+                            lvl,
+                            parent_idx,
+                            &mos_ctx,
+                        )?;
+                        Some(bp)
+                    } else {
+                        None
+                    };
+                    let copies = old_disk_bp.as_ref().map_or(3, |bp| bp_copy_count(bp, 3));
+                    let new_dvas = alloc_dva_array(&mut self.allocator, ind_sz, copies)?;
+                    lvl_map.insert(parent_idx, (old_disk_bp, new_dvas));
+                }
+                dirty_children = parents;
+                mos_ind_plans_by_lvl.insert(lvl, lvl_map);
             }
         }
 
@@ -6186,8 +6585,12 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         for mplan in &mos_blk_plans {
             queue_free_bp_dvas(&mut self.allocator, &mplan.old_bp)?;
         }
-        for (old_ibp, _) in mos_ind_plans.values() {
-            queue_free_bp_dvas(&mut self.allocator, old_ibp)?;
+        for lvl_map in mos_ind_plans_by_lvl.values() {
+            for (old_ibp_opt, _) in lvl_map.values() {
+                if let Some(old_ibp) = old_ibp_opt {
+                    queue_free_bp_dvas(&mut self.allocator, old_ibp)?;
+                }
+            }
         }
         queue_free_bp_dvas(&mut self.allocator, &old_rootbp)?;
 
@@ -6359,56 +6762,84 @@ impl<D: BlockDeviceMut, A: ZfsAccel> ZfsDatasetWriter<D, A> {
         let mut mos_used_added = 0u64;
         let mut mos_used_freed = 0u64;
 
-        if self.mos.meta_dnode.dn_nlevels == 1 {
-            for (meta_blkid, (old_bp, new_bp)) in updated_mos_leaf_bps {
-                mos_used_added += bp_asize_total(&new_bp);
-                mos_used_freed += bp_asize_total(&old_bp);
+        let mut curr_level_bps: BTreeMap<u64, Blkptr> = BTreeMap::new();
+        for (meta_blkid, (old_bp, new_bp)) in updated_mos_leaf_bps {
+            mos_used_added += bp_asize_total(&new_bp);
+            mos_used_freed += bp_asize_total(&old_bp);
+            curr_level_bps.insert(meta_blkid, new_bp);
+        }
+
+        let old_root_blkptrs = self.mos.meta_dnode.blkptrs.clone();
+        if target_nlevels == 1 {
+            for (meta_blkid, new_bp) in curr_level_bps {
                 self.mos.meta_dnode.blkptrs[meta_blkid as usize] = new_bp;
             }
         } else {
-            let shift = (self.mos.meta_dnode.dn_indblkshift as u32) - 7;
+            let shift = mos::epb_shift(self.mos.meta_dnode.dn_indblkshift)?;
             let epb_mask = (1u64 << shift) - 1;
             let ind_sz = 1usize << self.mos.meta_dnode.dn_indblkshift;
-            for (top_idx, (old_ibp, new_idvas)) in mos_ind_plans {
-                let mut ind_bytes = if old_ibp.is_hole() {
-                    vec![0u8; ind_sz]
-                } else {
-                    read_block_with_accel(&self.dev, &old_ibp, &mos_ctx, &self.accel)?.data
-                };
-                for (&meta_blkid, &(old_bp, new_bp)) in &updated_mos_leaf_bps {
-                    if (meta_blkid >> shift) as usize == top_idx {
-                        let slot = (meta_blkid & epb_mask) as usize;
-                        ind_bytes[slot * BLKPTR_SIZE..(slot + 1) * BLKPTR_SIZE]
-                            .copy_from_slice(&new_bp.to_bytes(self.mos_endian));
-                        mos_used_added += bp_asize_total(&new_bp);
-                        mos_used_freed += bp_asize_total(&old_bp);
+            for lvl in 1..target_nlevels {
+                let lvl_plans = mos_ind_plans_by_lvl
+                    .remove(&lvl)
+                    .expect("pre-allocated MOS indirect level plan missing");
+                let mut next_level_bps: BTreeMap<u64, Blkptr> = BTreeMap::new();
+                for (parent_idx, (old_disk_bp_opt, new_idvas)) in lvl_plans {
+                    let mut ind_bytes = if let Some(old_ibp) = old_disk_bp_opt {
+                        if old_ibp.is_hole() {
+                            vec![0u8; ind_sz]
+                        } else {
+                            read_block_with_accel(&self.dev, &old_ibp, &mos_ctx, &self.accel)?.data
+                        }
+                    } else if lvl == old_nlevels && parent_idx == 0 {
+                        mos::build_promoted_indirect_block(
+                            &old_root_blkptrs,
+                            ind_sz,
+                            self.mos_endian,
+                        )?
+                    } else {
+                        vec![0u8; ind_sz]
+                    };
+                    let fill_sum = mos::patch_indirect_block_and_sum_fill(
+                        &mut ind_bytes,
+                        epb_mask,
+                        curr_level_bps
+                            .iter()
+                            .filter(|&(&child_idx, _)| (child_idx >> shift) == parent_idx)
+                            .map(|(&child_idx, &bp)| (child_idx, bp)),
+                        self.mos_endian,
+                    )?;
+                    write_payload_to_dvas(&mut self.dev, &new_idvas, &ind_bytes)?;
+                    let new_ibp = build_blkptr(
+                        new_idvas,
+                        &ind_bytes,
+                        DMU_OT_DNODE,
+                        lvl,
+                        self.mos_cksum_algo,
+                        txg,
+                        fill_sum,
+                        self.mos_endian,
+                        None,
+                        &self.accel,
+                    )?;
+                    mos_used_added += bp_asize_total(&new_ibp);
+                    if let Some(old_ibp) = old_disk_bp_opt {
+                        mos_used_freed += bp_asize_total(&old_ibp);
                     }
+                    next_level_bps.insert(parent_idx, new_ibp);
                 }
-                let mut fill_sum = 0u64;
-                for chunk in ind_bytes.as_chunks::<BLKPTR_SIZE>().0 {
-                    let cbp = Blkptr::from_bytes(chunk, self.mos_endian);
-                    if !cbp.is_hole() {
-                        fill_sum += cbp.fill;
-                    }
-                }
-                write_payload_to_dvas(&mut self.dev, &new_idvas, &ind_bytes)?;
-                let new_ibp = build_blkptr(
-                    new_idvas,
-                    &ind_bytes,
-                    DMU_OT_DNODE,
-                    1,
-                    self.mos_cksum_algo,
-                    txg,
-                    fill_sum,
-                    self.mos_endian,
-                    None,
-                    &self.accel,
-                )?;
-                mos_used_added += bp_asize_total(&new_ibp);
-                mos_used_freed += bp_asize_total(&old_ibp);
-                self.mos.meta_dnode.blkptrs[top_idx] = new_ibp;
+                curr_level_bps = next_level_bps;
             }
+            if target_nlevels > old_nlevels {
+                for slot in &mut self.mos.meta_dnode.blkptrs {
+                    *slot = Blkptr::zero();
+                }
+            }
+            for (top_idx, new_top_bp) in curr_level_bps {
+                self.mos.meta_dnode.blkptrs[top_idx as usize] = new_top_bp;
+            }
+            self.mos.meta_dnode.dn_nlevels = target_nlevels;
         }
+        self.mos.meta_dnode.dn_maxblkid = target_max_blkid;
 
         if (self.mos.meta_dnode.dn_flags & DNODE_FLAG_USED_BYTES) != 0 {
             self.mos.meta_dnode.dn_used = self
@@ -6618,6 +7049,12 @@ struct HoldPreflight {
     is_hold: bool,
 }
 
+struct BookmarkPreflight {
+    ds_dn: DnodePhys,
+    existing_bm_obj: Option<u64>,
+    entries: Vec<(String, ZfsBookmarkPhys)>,
+}
+
 fn is_valid_hold_tag(tag: &str) -> bool {
     is_valid_zfs_leaf_name(tag)
 }
@@ -6779,7 +7216,7 @@ fn find_pool_origin_snap<D: BlockDevice>(
         origin_head_phys.snapnames_zapobj,
         mos_ctx,
     )?;
-    let origin_snap_obj = match zap_lookup(dev, &snap_zap_dn, "origin", mos_ctx) {
+    let origin_snap_obj = match zap_lookup(dev, &snap_zap_dn, "$ORIGIN", mos_ctx) {
         Ok(ent) => ent.as_u64()?,
         Err(ZfsError::ZapKeyNotFound) => return Ok(None),
         Err(e) => return Err(e),
