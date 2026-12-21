@@ -17,9 +17,8 @@ fn test_landlock_make_dir() {
     // SAFETY: all buffers cover the corresponding ABI structures. The suite
     // runs this test in its own process; the fork child exits without unwinding.
     unsafe {
-        assert_eq!(libc::syscall(444, 0usize, 0usize, 1), -1);
-        assert_eq!(errno(), libc::ENOSYS);
-        assert_eq!(libc::syscall(444, &(1u64 << 13), 8usize, 0), -1);
+        assert_eq!(libc::syscall(444, 0usize, 0usize, 1), 2);
+        assert_eq!(libc::syscall(444, &(1u64 << 14), 8usize, 0), -1);
         assert_eq!(errno(), libc::EINVAL);
         let fd = libc::syscall(444, &MAKE_DIR, 8usize, 0);
         assert!(fd >= 0);
@@ -53,7 +52,7 @@ fn test_landlock_make_dir() {
             ),
             -1
         );
-        assert_eq!(errno(), libc::EPERM);
+        assert_eq!(errno(), libc::EACCES);
         let child = libc::fork();
         assert!(child >= 0);
         if child == 0 {
