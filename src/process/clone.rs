@@ -204,6 +204,16 @@ pub async fn sys_clone(
                         .load(core::sync::atomic::Ordering::Acquire),
                 ),
                 pi_boost_priority: core::sync::atomic::AtomicU8::new(0),
+                uclamp_min: core::sync::atomic::AtomicU16::new(
+                    current_task
+                        .uclamp_min
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
+                uclamp_max: core::sync::atomic::AtomicU16::new(
+                    current_task
+                        .uclamp_max
+                        .load(core::sync::atomic::Ordering::Acquire),
+                ),
                 deadline_params: SpinLock::new(None),
                 robust_list: SpinLock::new(None),
                 seccomp_mode: core::sync::atomic::AtomicU8::new(

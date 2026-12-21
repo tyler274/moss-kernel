@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod uclamp;
+
 /// Synthetic `rt_priority` assigned to `SCHED_DEADLINE` tasks (above RT 1..=99).
 pub const DEADLINE_RT_PRIO: u8 = 100;
 

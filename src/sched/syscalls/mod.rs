@@ -12,6 +12,11 @@ use core::time::Duration;
 use libkernel::error::{KernelError, Result};
 use libkernel::memory::address::{TUA, UA};
 
+use libkernel_sched_policy::uclamp::{
+    SCHED_ATTR_SIZE_VER0, SCHED_ATTR_SIZE_VER1, SCHED_FLAG_ALL_SUPPORTED, SCHED_FLAG_KEEP_PARAMS,
+    SCHED_FLAG_KEEP_POLICY, UclampPair,
+};
+
 /// Linux scheduling policy constants (`<linux/sched.h>`).
 pub const SCHED_OTHER: i32 = 0;
 pub const SCHED_FIFO: i32 = 1;
@@ -20,10 +25,8 @@ pub const SCHED_BATCH: i32 = 3;
 pub const SCHED_IDLE: i32 = 5;
 pub const SCHED_DEADLINE: i32 = 6;
 const SCHED_RESET_ON_FORK: i32 = 0x4000_0000;
-const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
-const SCHED_ATTR_SIZE_VER0: u32 = 48;
 
-/// Linux `struct sched_attr` (`VER0`, 48 bytes).
+/// Linux `struct sched_attr` (`VER1`, 56 bytes, including `uclamp` fields).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SchedAttr {
@@ -35,6 +38,8 @@ pub struct SchedAttr {
     pub sched_runtime: u64,
     pub sched_deadline: u64,
     pub sched_period: u64,
+    pub sched_util_min: u32,
+    pub sched_util_max: u32,
 }
 
 unsafe impl UserCopyable for SchedAttr {}
@@ -171,13 +176,64 @@ pub async fn sys_sched_setattr(
         return Err(KernelError::InvalidValue);
     }
 
-    let attr = copy_from_user(attr_ptr).await?;
-    if (attr.sched_flags & !SCHED_FLAG_RESET_ON_FORK) != 0 {
+    // Linux v7.4 `sched_copy_attr` ABI quirk: `size == 0` means `SCHED_ATTR_SIZE_VER0`.
+    let copy_len = if size_val >= SCHED_ATTR_SIZE_VER1 {
+        SCHED_ATTR_SIZE_VER1 as usize
+    } else {
+        SCHED_ATTR_SIZE_VER0 as usize
+    };
+    let mut raw = [0u8; SCHED_ATTR_SIZE_VER1 as usize];
+    copy_from_user_slice(UA::from_value(attr_ptr.value()), &mut raw[..copy_len]).await?;
+    let attr = SchedAttr {
+        size: u32::from_ne_bytes(raw[0..4].try_into().unwrap()),
+        sched_policy: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+        sched_flags: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+        sched_nice: i32::from_ne_bytes(raw[16..20].try_into().unwrap()),
+        sched_priority: u32::from_ne_bytes(raw[20..24].try_into().unwrap()),
+        sched_runtime: u64::from_ne_bytes(raw[24..32].try_into().unwrap()),
+        sched_deadline: u64::from_ne_bytes(raw[32..40].try_into().unwrap()),
+        sched_period: u64::from_ne_bytes(raw[40..48].try_into().unwrap()),
+        sched_util_min: u32::from_ne_bytes(raw[48..52].try_into().unwrap()),
+        sched_util_max: u32::from_ne_bytes(raw[52..56].try_into().unwrap()),
+    };
+    if (attr.sched_flags & !SCHED_FLAG_ALL_SUPPORTED) != 0 {
         return Err(KernelError::InvalidValue);
     }
 
-    let policy = attr.sched_policy as i32;
     let task = resolve_target_task(pid)?;
+    let cur_uclamp = UclampPair {
+        min: task.uclamp_min.load(Ordering::Acquire) as u32,
+        max: task.uclamp_max.load(Ordering::Acquire) as u32,
+    };
+    let next_uclamp = if copy_len >= SCHED_ATTR_SIZE_VER1 as usize {
+        UclampPair::apply_sched_attr(
+            cur_uclamp,
+            attr.sched_flags,
+            attr.sched_util_min,
+            attr.sched_util_max,
+        )
+        .map_err(|_| KernelError::InvalidValue)?
+    } else if (attr.sched_flags & libkernel_sched_policy::uclamp::SCHED_FLAG_UTIL_CLAMP) != 0 {
+        return Err(KernelError::InvalidValue);
+    } else {
+        cur_uclamp
+    };
+
+    let keep_policy = (attr.sched_flags & SCHED_FLAG_KEEP_POLICY) != 0;
+    let keep_params = (attr.sched_flags & SCHED_FLAG_KEEP_PARAMS) != 0;
+    if keep_policy && keep_params {
+        task.uclamp_min
+            .store(next_uclamp.min as u16, Ordering::Release);
+        task.uclamp_max
+            .store(next_uclamp.max as u16, Ordering::Release);
+        return Ok(0);
+    }
+
+    let policy = if keep_policy {
+        task.sched_policy.load(Ordering::Acquire) as i32
+    } else {
+        attr.sched_policy as i32
+    };
 
     if policy == SCHED_DEADLINE {
         if attr.sched_priority != 0 {
@@ -248,15 +304,27 @@ pub async fn sys_sched_setattr(
         task.rt_priority.store(0, Ordering::Release);
         task.sched_policy
             .store(SCHED_DEADLINE as u8, Ordering::Release);
+        task.uclamp_min
+            .store(next_uclamp.min as u16, Ordering::Release);
+        task.uclamp_max
+            .store(next_uclamp.max as u16, Ordering::Release);
         super::recheck_cbs(waiters);
         return Ok(0);
     }
 
-    let prio = i32::try_from(attr.sched_priority).map_err(|_| KernelError::InvalidValue)?;
+    let prio = if keep_params {
+        task.rt_priority.load(Ordering::Acquire) as i32
+    } else {
+        i32::try_from(attr.sched_priority).map_err(|_| KernelError::InvalidValue)?
+    };
     let rt_prio = validate_policy_priority(policy, prio)?;
     *task.deadline_params.lock_save_irq() = None;
     task.sched_policy.store(policy as u8, Ordering::Release);
     task.rt_priority.store(rt_prio, Ordering::Release);
+    task.uclamp_min
+        .store(next_uclamp.min as u16, Ordering::Release);
+    task.uclamp_max
+        .store(next_uclamp.max as u16, Ordering::Release);
     Ok(0)
 }
 
@@ -275,9 +343,17 @@ pub async fn sys_sched_getattr(
     let policy = task.sched_policy.load(Ordering::Acquire) as u32;
     let prio = task.rt_priority.load(Ordering::Acquire) as u32;
     let dl = *task.deadline_params.lock_save_irq();
+    let uclamp_min = task.uclamp_min.load(Ordering::Acquire) as u32;
+    let uclamp_max = task.uclamp_max.load(Ordering::Acquire) as u32;
 
+    let write_ver1 = size >= SCHED_ATTR_SIZE_VER1;
+    let reported_size = if write_ver1 {
+        SCHED_ATTR_SIZE_VER1
+    } else {
+        SCHED_ATTR_SIZE_VER0
+    };
     let attr = SchedAttr {
-        size: SCHED_ATTR_SIZE_VER0,
+        size: reported_size,
         sched_policy: policy,
         sched_flags: 0,
         sched_nice: 0,
@@ -285,9 +361,24 @@ pub async fn sys_sched_getattr(
         sched_runtime: dl.map_or(0, |d| d.runtime_ns),
         sched_deadline: dl.map_or(0, |d| d.deadline_ns),
         sched_period: dl.map_or(0, |d| d.period_ns),
+        sched_util_min: uclamp_min,
+        sched_util_max: uclamp_max,
     };
 
-    copy_to_user(attr_ptr, attr).await?;
+    if write_ver1 {
+        copy_to_user(attr_ptr, attr).await?;
+    } else {
+        let mut raw = [0u8; SCHED_ATTR_SIZE_VER0 as usize];
+        raw[0..4].copy_from_slice(&attr.size.to_ne_bytes());
+        raw[4..8].copy_from_slice(&attr.sched_policy.to_ne_bytes());
+        raw[8..16].copy_from_slice(&attr.sched_flags.to_ne_bytes());
+        raw[16..20].copy_from_slice(&attr.sched_nice.to_ne_bytes());
+        raw[20..24].copy_from_slice(&attr.sched_priority.to_ne_bytes());
+        raw[24..32].copy_from_slice(&attr.sched_runtime.to_ne_bytes());
+        raw[32..40].copy_from_slice(&attr.sched_deadline.to_ne_bytes());
+        raw[40..48].copy_from_slice(&attr.sched_period.to_ne_bytes());
+        copy_to_user_slice(&raw, UA::from_value(attr_ptr.value())).await?;
+    }
     Ok(0)
 }
 

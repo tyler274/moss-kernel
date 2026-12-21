@@ -67,6 +67,8 @@ enum CgroupFileKind {
     Stat,
     Freeze,
     Kill,
+    CpuUclampMin,
+    CpuUclampMax,
 }
 
 impl CgroupFileKind {
@@ -83,12 +85,16 @@ impl CgroupFileKind {
             Self::Stat => "cgroup.stat",
             Self::Freeze => "cgroup.freeze",
             Self::Kill => "cgroup.kill",
+            Self::CpuUclampMin => "cpu.uclamp.min",
+            Self::CpuUclampMax => "cpu.uclamp.max",
         }
     }
 
     const fn all_for_root() -> &'static [Self] {
         &[
             Self::Controllers,
+            Self::CpuUclampMax,
+            Self::CpuUclampMin,
             Self::MaxDepth,
             Self::MaxDescendants,
             Self::Procs,
@@ -101,6 +107,8 @@ impl CgroupFileKind {
     const fn all_for_non_root() -> &'static [Self] {
         &[
             Self::Controllers,
+            Self::CpuUclampMax,
+            Self::CpuUclampMin,
             Self::Events,
             Self::Freeze,
             Self::Kill,
@@ -126,7 +134,9 @@ impl CgroupFileKind {
             | Self::SubtreeControl
             | Self::MaxDescendants
             | Self::MaxDepth
-            | Self::Freeze => FilePermissions::from_bits_retain(0o644),
+            | Self::Freeze
+            | Self::CpuUclampMin
+            | Self::CpuUclampMax => FilePermissions::from_bits_retain(0o644),
         }
     }
 }
@@ -174,12 +184,30 @@ impl CgroupLimit {
     }
 }
 
-#[derive(Default)]
 struct CgroupNodeState {
     frozen: bool,
     max_descendants: CgroupLimit,
     max_depth: CgroupLimit,
     subtree_control: BTreeSet<&'static str>,
+    uclamp_min_scale: u32,
+    uclamp_min_bps: u32,
+    uclamp_max_scale: u32,
+    uclamp_max_bps: u32,
+}
+
+impl Default for CgroupNodeState {
+    fn default() -> Self {
+        Self {
+            frozen: false,
+            max_descendants: CgroupLimit::default(),
+            max_depth: CgroupLimit::default(),
+            subtree_control: BTreeSet::new(),
+            uclamp_min_scale: 0,
+            uclamp_min_bps: 0,
+            uclamp_max_scale: libkernel_sched_policy::uclamp::SCHED_CAPACITY_SCALE,
+            uclamp_max_bps: libkernel_sched_policy::uclamp::UCLAMP_PERCENT_SCALE,
+        }
+    }
 }
 
 struct CgroupDirInode<C: CpuOps, H: CgroupHost> {
@@ -498,6 +526,26 @@ impl<C: CpuOps + Send + Sync + 'static, H: CgroupHost> CgroupControlInode<C, H> 
                 format!("{}\n", u8::from(fs.is_effectively_frozen(&self.node))).into_bytes()
             }
             CgroupFileKind::Kill => return Err(KernelError::NotSupported),
+            CgroupFileKind::CpuUclampMin => {
+                let state = self.node.state.lock_save_irq();
+                let mut buf = [0u8; 8];
+                let n = libkernel_sched_policy::uclamp::format_uclamp_percent_into(
+                    state.uclamp_min_scale,
+                    state.uclamp_min_bps,
+                    &mut buf,
+                );
+                buf[..n].to_vec()
+            }
+            CgroupFileKind::CpuUclampMax => {
+                let state = self.node.state.lock_save_irq();
+                let mut buf = [0u8; 8];
+                let n = libkernel_sched_policy::uclamp::format_uclamp_percent_into(
+                    state.uclamp_max_scale,
+                    state.uclamp_max_bps,
+                    &mut buf,
+                );
+                buf[..n].to_vec()
+            }
         };
 
         Ok(data)
@@ -627,6 +675,26 @@ impl<C: CpuOps + Send + Sync + 'static, H: CgroupHost> Inode for CgroupControlIn
                 for tgid in victims {
                     fs.host.kill_tgid(tgid);
                 }
+            }
+            CgroupFileKind::CpuUclampMin => {
+                let (scale, bps) = libkernel_sched_policy::uclamp::parse_uclamp_percent(value)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                let mut state = self.node.state.lock_save_irq();
+                if scale > state.uclamp_max_scale {
+                    return Err(KernelError::InvalidValue);
+                }
+                state.uclamp_min_scale = scale;
+                state.uclamp_min_bps = bps;
+            }
+            CgroupFileKind::CpuUclampMax => {
+                let (scale, bps) = libkernel_sched_policy::uclamp::parse_uclamp_percent(value)
+                    .map_err(|_| KernelError::InvalidValue)?;
+                let mut state = self.node.state.lock_save_irq();
+                if scale < state.uclamp_min_scale {
+                    return Err(KernelError::InvalidValue);
+                }
+                state.uclamp_max_scale = scale;
+                state.uclamp_max_bps = bps;
             }
             CgroupFileKind::Controllers | CgroupFileKind::Events | CgroupFileKind::Stat => {
                 return Err(KernelError::NotSupported);
@@ -1167,5 +1235,39 @@ mod tests {
             .write_at(0, b"domain")
             .await
             .expect("domain ok");
+    }
+
+    #[tokio::test]
+    async fn cpu_uclamp_min_max_read_write_and_bounds() {
+        let host = Arc::new(MockHost::new());
+        let fs = CgroupFs::<MockCpuOps, _>::new(host);
+        let root = fs.root_inode().await.expect("root");
+        let grp = root
+            .create("rt", FileType::Directory, FilePermissions::empty(), None)
+            .await
+            .expect("rt");
+
+        let min_f = grp.lookup("cpu.uclamp.min").await.expect("uclamp.min");
+        let max_f = grp.lookup("cpu.uclamp.max").await.expect("uclamp.max");
+
+        assert_eq!(read_string(&min_f).await, "0.00\n");
+        assert_eq!(read_string(&max_f).await, "max\n");
+
+        max_f.write_at(0, b"75.00\n").await.expect("set max 75.00");
+        assert_eq!(read_string(&max_f).await, "75.00\n");
+
+        min_f.write_at(0, b"25.5\n").await.expect("set min 25.5");
+        assert_eq!(read_string(&min_f).await, "25.50\n");
+
+        // Reject min > max, max < min, out-of-range, and malformed strings.
+        assert!(min_f.write_at(0, b"80").await.is_err());
+        assert!(max_f.write_at(0, b"10").await.is_err());
+        assert!(max_f.write_at(0, b"100.01").await.is_err());
+        assert!(min_f.write_at(0, b"bad").await.is_err());
+
+        // Resetting max back to "max" works and preserves min.
+        max_f.write_at(0, b"max\n").await.expect("reset max");
+        assert_eq!(read_string(&max_f).await, "max\n");
+        assert_eq!(read_string(&min_f).await, "25.50\n");
     }
 }

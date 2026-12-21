@@ -91,6 +91,7 @@ impl SysfsClassProvider for EmptyClassProvider {
 
 struct ClassDirInode {
     id: InodeId,
+    root_name: &'static str,
     path: Vec<String>,
     provider: Arc<dyn SysfsClassProvider>,
 }
@@ -114,7 +115,7 @@ impl Inode for ClassDirInode {
         let mut child_path = self.path.clone();
         child_path.push(name.to_string());
         let mut segs = Vec::with_capacity(child_path.len() + 1);
-        segs.push("class");
+        segs.push(self.root_name);
         for p in &child_path {
             segs.push(p.as_str());
         }
@@ -125,6 +126,7 @@ impl Inode for ClassDirInode {
         if self.provider.children(&child_path).is_some() {
             return Ok(Arc::new(ClassDirInode {
                 id: inode_id,
+                root_name: self.root_name,
                 path: child_path,
                 provider: Arc::clone(&self.provider),
             }));
@@ -140,7 +142,7 @@ impl Inode for ClassDirInode {
         let mut entries = Vec::with_capacity(children.len());
         for (name, kind) in children {
             let mut segs = Vec::with_capacity(self.path.len() + 2);
-            segs.push("class");
+            segs.push(self.root_name);
             for p in &self.path {
                 segs.push(p.as_str());
             }
@@ -469,11 +471,6 @@ static_dir! {
 }
 
 static_dir! {
-    DevicesInode,
-    "devices",
-}
-
-static_dir! {
     FirmwareInode,
     "firmware",
 }
@@ -499,6 +496,8 @@ struct RootInode {
     attr: FileAttr,
     block_provider: Arc<dyn SysfsBlockProvider>,
     class_provider: Arc<dyn SysfsClassProvider>,
+    devices_provider: Arc<dyn SysfsClassProvider>,
+    bus_provider: Arc<dyn SysfsClassProvider>,
 }
 
 impl RootInode {
@@ -506,6 +505,8 @@ impl RootInode {
         id: InodeId,
         block_provider: Arc<dyn SysfsBlockProvider>,
         class_provider: Arc<dyn SysfsClassProvider>,
+        devices_provider: Arc<dyn SysfsClassProvider>,
+        bus_provider: Arc<dyn SysfsClassProvider>,
     ) -> Self {
         Self {
             id,
@@ -517,6 +518,8 @@ impl RootInode {
             },
             block_provider,
             class_provider,
+            devices_provider,
+            bus_provider,
         }
     }
 }
@@ -538,13 +541,25 @@ impl Inode for RootInode {
                 inode_id,
                 Arc::clone(&self.block_provider),
             ))),
+            "bus" => Ok(Arc::new(ClassDirInode {
+                id: inode_id,
+                root_name: "bus",
+                path: Vec::new(),
+                provider: Arc::clone(&self.bus_provider),
+            })),
             "class" => Ok(Arc::new(ClassDirInode {
                 id: inode_id,
+                root_name: "class",
                 path: Vec::new(),
                 provider: Arc::clone(&self.class_provider),
             })),
             "dev" => Ok(Arc::new(DevInode::new(inode_id))),
-            "devices" => Ok(Arc::new(DevicesInode::new(inode_id))),
+            "devices" => Ok(Arc::new(ClassDirInode {
+                id: inode_id,
+                root_name: "devices",
+                path: Vec::new(),
+                provider: Arc::clone(&self.devices_provider),
+            })),
             "firmware" => Ok(Arc::new(FirmwareInode::new(inode_id))),
             "fs" => Ok(Arc::new(FsInode::new(inode_id))),
             "kernel" => Ok(Arc::new(KernelInode::new(inode_id))),
@@ -553,9 +568,9 @@ impl Inode for RootInode {
     }
 
     async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
-        let mut entries = Vec::with_capacity(7);
+        let mut entries = Vec::with_capacity(8);
         for name in [
-            "block", "class", "dev", "devices", "firmware", "fs", "kernel",
+            "block", "bus", "class", "dev", "devices", "firmware", "fs", "kernel",
         ] {
             entries.push(Dirent {
                 id: InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&["", name])),
@@ -578,7 +593,7 @@ pub struct SysFs {
 }
 
 impl SysFs {
-    /// Creates a new [`SysFs`] with empty `/sys/block/` and `/sys/class/` directories.
+    /// Creates a new [`SysFs`] with empty dynamic subtrees.
     #[must_use]
     pub fn new() -> Arc<Self> {
         Self::with_providers(Arc::new(EmptyBlockProvider), Arc::new(EmptyClassProvider))
@@ -590,17 +605,35 @@ impl SysFs {
         Self::with_providers(provider, Arc::new(EmptyClassProvider))
     }
 
-    /// Creates a new [`SysFs`] backed by both block and class providers.
+    /// Creates a new [`SysFs`] backed by block and class providers.
     #[must_use]
     pub fn with_providers(
         block_provider: Arc<dyn SysfsBlockProvider>,
         class_provider: Arc<dyn SysfsClassProvider>,
+    ) -> Arc<Self> {
+        Self::with_all_providers(
+            block_provider,
+            class_provider,
+            Arc::new(EmptyClassProvider),
+            Arc::new(EmptyClassProvider),
+        )
+    }
+
+    /// Creates a new [`SysFs`] backed by block, class, devices, and bus providers.
+    #[must_use]
+    pub fn with_all_providers(
+        block_provider: Arc<dyn SysfsBlockProvider>,
+        class_provider: Arc<dyn SysfsClassProvider>,
+        devices_provider: Arc<dyn SysfsClassProvider>,
+        bus_provider: Arc<dyn SysfsClassProvider>,
     ) -> Arc<Self> {
         Arc::new(Self {
             root: Arc::new(RootInode::new(
                 InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&[])),
                 block_provider,
                 class_provider,
+                devices_provider,
+                bus_provider,
             )),
         })
     }
@@ -655,7 +688,7 @@ mod tests {
         assert_eq!(
             names,
             alloc::vec![
-                "block", "class", "dev", "devices", "firmware", "fs", "kernel"
+                "block", "bus", "class", "dev", "devices", "firmware", "fs", "kernel"
             ]
         );
         assert_eq!(
@@ -810,5 +843,133 @@ mod tests {
         );
         assert_eq!(reset.truncate(0).await, Ok(()));
         assert_eq!(reset.write_at(0, b"1\n").await, Ok(2));
+    }
+
+    struct MockTreeProvider {
+        prefix: &'static [&'static str],
+        attr_name: &'static str,
+        attr: Arc<MockAttr>,
+    }
+
+    impl SysfsClassProvider for MockTreeProvider {
+        fn children(&self, path: &[String]) -> Option<Vec<(String, SysfsClassEntryKind)>> {
+            if path.len() < self.prefix.len() {
+                if path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(self.prefix[..path.len()].iter().copied())
+                {
+                    return Some(alloc::vec![(
+                        self.prefix[path.len()].to_string(),
+                        SysfsClassEntryKind::Dir,
+                    )]);
+                }
+                return None;
+            }
+            if path
+                .iter()
+                .map(String::as_str)
+                .eq(self.prefix.iter().copied())
+            {
+                return Some(alloc::vec![(
+                    self.attr_name.to_string(),
+                    SysfsClassEntryKind::Attr,
+                )]);
+            }
+            None
+        }
+
+        fn lookup_attr(&self, path: &[String]) -> Option<Arc<dyn SysfsAttrOps>> {
+            if path.len() == self.prefix.len() + 1
+                && path[..self.prefix.len()]
+                    .iter()
+                    .map(String::as_str)
+                    .eq(self.prefix.iter().copied())
+                && path[self.prefix.len()] == self.attr_name
+            {
+                let attr: Arc<dyn SysfsAttrOps> = self.attr.clone();
+                Some(attr)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sysfs_devices_and_bus_providers_lookup_read_write() {
+        let devices = Arc::new(MockTreeProvider {
+            prefix: &["system", "cpu", "cpu0", "cpufreq"],
+            attr_name: "scaling_governor",
+            attr: Arc::new(MockAttr {
+                mode: 0o644,
+                value: Arc::new(std::sync::Mutex::new("schedutil\n".to_string())),
+            }),
+        });
+        let bus = Arc::new(MockTreeProvider {
+            prefix: &["platform", "drivers", "amd_x3d_vcache", "AMDI0101:00"],
+            attr_name: "amd_x3d_mode",
+            attr: Arc::new(MockAttr {
+                mode: 0o644,
+                value: Arc::new(std::sync::Mutex::new("frequency\n".to_string())),
+            }),
+        });
+        let fs = SysFs::with_all_providers(
+            Arc::new(EmptyBlockProvider),
+            Arc::new(EmptyClassProvider),
+            devices,
+            bus,
+        );
+        let root = fs.root_inode().await.expect("root");
+
+        let gov = root
+            .lookup("devices")
+            .await
+            .expect("devices")
+            .lookup("system")
+            .await
+            .expect("system")
+            .lookup("cpu")
+            .await
+            .expect("cpu")
+            .lookup("cpu0")
+            .await
+            .expect("cpu0")
+            .lookup("cpufreq")
+            .await
+            .expect("cpufreq")
+            .lookup("scaling_governor")
+            .await
+            .expect("scaling_governor");
+        let mut buf = [0u8; 64];
+        let n = gov.read_at(0, &mut buf).await.expect("read gov");
+        assert_eq!(&buf[..n], b"schedutil\n");
+        gov.write_at(0, b"performance\n").await.expect("write gov");
+        let n2 = gov.read_at(0, &mut buf).await.expect("read gov 2");
+        assert_eq!(&buf[..n2], b"performance\n");
+
+        let x3d = root
+            .lookup("bus")
+            .await
+            .expect("bus")
+            .lookup("platform")
+            .await
+            .expect("platform")
+            .lookup("drivers")
+            .await
+            .expect("drivers")
+            .lookup("amd_x3d_vcache")
+            .await
+            .expect("amd_x3d_vcache")
+            .lookup("AMDI0101:00")
+            .await
+            .expect("AMDI0101:00")
+            .lookup("amd_x3d_mode")
+            .await
+            .expect("amd_x3d_mode");
+        let n3 = x3d.read_at(0, &mut buf).await.expect("read x3d");
+        assert_eq!(&buf[..n3], b"frequency\n");
+        x3d.write_at(0, b"cache\n").await.expect("write x3d");
+        let n4 = x3d.read_at(0, &mut buf).await.expect("read x3d 2");
+        assert_eq!(&buf[..n4], b"cache\n");
     }
 }

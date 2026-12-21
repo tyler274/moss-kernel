@@ -2,6 +2,8 @@
 //! attribute dispatch to pure-safe `#![forbid(unsafe_code)]` crate
 //! `libkernel_fs_sys`.
 
+pub mod cpufreq;
+
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use async_trait::async_trait;
 use libkernel::{
@@ -75,30 +77,62 @@ struct KernelClassRegistry;
 
 static CLASS_REGISTRY: SpinLock<ClassAttrMap> = SpinLock::new(BTreeMap::new());
 
+fn tree_children(
+    reg: &ClassAttrMap,
+    path: &[String],
+) -> Option<Vec<(String, SysfsClassEntryKind)>> {
+    let mut out: BTreeMap<String, SysfsClassEntryKind> = BTreeMap::new();
+    for key in reg.keys() {
+        if key.len() <= path.len() || key[..path.len()] != *path {
+            continue;
+        }
+        let kind = if key.len() == path.len() + 1 {
+            SysfsClassEntryKind::Attr
+        } else {
+            SysfsClassEntryKind::Dir
+        };
+        out.entry(key[path.len()].clone()).or_insert(kind);
+    }
+    if out.is_empty() && !path.is_empty() {
+        None
+    } else {
+        Some(out.into_iter().collect())
+    }
+}
+
 impl SysfsClassProvider for KernelClassRegistry {
     fn children(&self, path: &[String]) -> Option<Vec<(String, SysfsClassEntryKind)>> {
-        let reg = CLASS_REGISTRY.lock_save_irq();
-        let mut out: BTreeMap<String, SysfsClassEntryKind> = BTreeMap::new();
-        for key in reg.keys() {
-            if key.len() <= path.len() || key[..path.len()] != *path {
-                continue;
-            }
-            let kind = if key.len() == path.len() + 1 {
-                SysfsClassEntryKind::Attr
-            } else {
-                SysfsClassEntryKind::Dir
-            };
-            out.entry(key[path.len()].clone()).or_insert(kind);
-        }
-        if out.is_empty() && !path.is_empty() {
-            None
-        } else {
-            Some(out.into_iter().collect())
-        }
+        tree_children(&CLASS_REGISTRY.lock_save_irq(), path)
     }
 
     fn lookup_attr(&self, path: &[String]) -> Option<Arc<dyn SysfsAttrOps>> {
         CLASS_REGISTRY.lock_save_irq().get(path).cloned()
+    }
+}
+
+struct KernelDevicesRegistry;
+static DEVICES_REGISTRY: SpinLock<ClassAttrMap> = SpinLock::new(BTreeMap::new());
+
+impl SysfsClassProvider for KernelDevicesRegistry {
+    fn children(&self, path: &[String]) -> Option<Vec<(String, SysfsClassEntryKind)>> {
+        tree_children(&DEVICES_REGISTRY.lock_save_irq(), path)
+    }
+
+    fn lookup_attr(&self, path: &[String]) -> Option<Arc<dyn SysfsAttrOps>> {
+        DEVICES_REGISTRY.lock_save_irq().get(path).cloned()
+    }
+}
+
+struct KernelBusRegistry;
+static BUS_REGISTRY: SpinLock<ClassAttrMap> = SpinLock::new(BTreeMap::new());
+
+impl SysfsClassProvider for KernelBusRegistry {
+    fn children(&self, path: &[String]) -> Option<Vec<(String, SysfsClassEntryKind)>> {
+        tree_children(&BUS_REGISTRY.lock_save_irq(), path)
+    }
+
+    fn lookup_attr(&self, path: &[String]) -> Option<Arc<dyn SysfsAttrOps>> {
+        BUS_REGISTRY.lock_save_irq().get(path).cloned()
     }
 }
 
@@ -115,12 +149,40 @@ pub fn register_class_attr(path: &[&str], ops: Arc<dyn SysfsAttrOps>) -> Result<
     Ok(())
 }
 
+/// Registers a `/sys/devices/<path...>` attribute handler (e.g.
+/// `["system", "cpu", "cpu0", "cpufreq", "scaling_governor"]`).
+pub fn register_device_attr(path: &[&str], ops: Arc<dyn SysfsAttrOps>) -> Result<()> {
+    if path.is_empty() || !path.iter().all(|s| is_valid_sysfs_segment(s)) {
+        return Err(KernelError::InvalidValue);
+    }
+    let key: Vec<String> = path.iter().map(|s| String::from(*s)).collect();
+    DEVICES_REGISTRY.lock_save_irq().insert(key, ops);
+    Ok(())
+}
+
+/// Registers a `/sys/bus/<path...>` attribute handler (e.g.
+/// `["platform", "drivers", "amd_x3d_vcache", "AMDI0101:00", "amd_x3d_mode"]`).
+pub fn register_bus_attr(path: &[&str], ops: Arc<dyn SysfsAttrOps>) -> Result<()> {
+    if path.is_empty() || !path.iter().all(|s| is_valid_sysfs_segment(s)) {
+        return Err(KernelError::InvalidValue);
+    }
+    let key: Vec<String> = path.iter().map(|s| String::from(*s)).collect();
+    BUS_REGISTRY.lock_save_irq().insert(key, ops);
+    Ok(())
+}
+
 /// Initializes and/or returns the global singleton [`SysFs`] instance.
 pub fn sysfs() -> Arc<SysFs> {
     SYSFS_INSTANCE
         .get_or_init(|| {
             log::info!("sysfs initialized");
-            SysFs::with_providers(Arc::new(KernelBlockRegistry), Arc::new(KernelClassRegistry))
+            cpufreq::register_default_sysfs();
+            SysFs::with_all_providers(
+                Arc::new(KernelBlockRegistry),
+                Arc::new(KernelClassRegistry),
+                Arc::new(KernelDevicesRegistry),
+                Arc::new(KernelBusRegistry),
+            )
         })
         .clone()
 }

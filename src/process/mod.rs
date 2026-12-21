@@ -262,6 +262,10 @@ pub struct Task {
     pub rt_priority: AtomicU8,
     /// Temporary priority boost inherited from higher-priority PI futex waiters (`0` = none).
     pub pi_boost_priority: AtomicU8,
+    /// Task minimum utilization clamp (`0..=1024`, default `0`).
+    pub uclamp_min: core::sync::atomic::AtomicU16,
+    /// Task maximum utilization clamp (`0..=1024`, default `1024`).
+    pub uclamp_max: core::sync::atomic::AtomicU16,
     /// EDF parameters and replenishment state when `sched_policy == SCHED_DEADLINE (6)`.
     pub deadline_params: SpinLock<Option<DeadlineState>>,
     /// Saved `set_robust_list` user pointer (per thread).

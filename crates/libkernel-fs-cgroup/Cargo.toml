@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 async-trait = { workspace = true }
 libkernel-core = { workspace = true }
+libkernel-sched-policy = { workspace = true }
 libkernel-sync = { workspace = true }
 libkernel-vfs = { workspace = true }
 
