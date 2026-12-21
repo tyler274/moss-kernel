@@ -11,6 +11,23 @@
 extern crate alloc;
 
 pub mod drr;
+pub mod pool_vdev;
+
+pub use pool_vdev::{
+    MAX_NVLIST_ENTRIES, MAX_NVLIST_U64_ARRAY, MAX_VDEV_BATCH, MAX_VDEV_TREE_LEAVES,
+    NVLIST_WIRE_MAGIC, NvPair, NvValue, PoolCheckpointReq, PoolClearReq, PoolDiscardCheckpointReq,
+    PoolReguidReq, VdevAddReq, VdevAttachReq, VdevAux, VdevClass, VdevDetachReq, VdevRemoveReq,
+    VdevSetStateReq, VdevSpec, VdevSplitReq, VdevState, VdevTopologyKind, ZFS_IMPORT_ANY_HOST,
+    ZFS_IMPORT_MISSING_LOG, ZFS_IMPORT_NORMAL, ZFS_IMPORT_VERBATIM, ZFS_IOC_CLEAR,
+    ZFS_IOC_POOL_CHECKPOINT, ZFS_IOC_POOL_DISCARD_CHECKPOINT, ZFS_IOC_POOL_REGUID,
+    ZFS_IOC_VDEV_ADD, ZFS_IOC_VDEV_ATTACH, ZFS_IOC_VDEV_DETACH, ZFS_IOC_VDEV_REMOVE,
+    ZFS_IOC_VDEV_SET_STATE, ZFS_IOC_VDEV_SPLIT, ZFS_OFFLINE_TEMPORARY, ZFS_ONLINE_ALL_MASK,
+    ZFS_ONLINE_CHECKREMOVE, ZFS_ONLINE_EXPAND, ZFS_ONLINE_FORCEFAULT, ZFS_ONLINE_SPARE,
+    ZFS_ONLINE_UNSPARE, ZPOOL_CONFIG_ASHIFT, ZPOOL_CONFIG_ASIZE, ZPOOL_CONFIG_CHILDREN,
+    ZPOOL_CONFIG_GUID, ZPOOL_CONFIG_PATH, ZPOOL_CONFIG_TYPE, ZPOOL_CONFIG_VDEV_TREE,
+    decode_nvlist_header, decode_nvlist_le, encode_nvlist_le, validate_set_state_flags,
+    validate_vdev_path,
+};
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -184,6 +201,26 @@ pub enum ZfsIoctlCmd {
     ChangeKey = ZFS_IOC_CHANGE_KEY,
     /// `ZFS_IOC_MOUNT`
     Mount = ZFS_IOC_MOUNT,
+    /// `ZFS_IOC_VDEV_ADD` (`0x5A0B`)
+    VdevAdd = ZFS_IOC_VDEV_ADD,
+    /// `ZFS_IOC_VDEV_REMOVE` (`0x5A0C`)
+    VdevRemove = ZFS_IOC_VDEV_REMOVE,
+    /// `ZFS_IOC_VDEV_SET_STATE` (`0x5A0D`)
+    VdevSetState = ZFS_IOC_VDEV_SET_STATE,
+    /// `ZFS_IOC_VDEV_ATTACH` (`0x5A0E`)
+    VdevAttach = ZFS_IOC_VDEV_ATTACH,
+    /// `ZFS_IOC_VDEV_DETACH` (`0x5A0F`)
+    VdevDetach = ZFS_IOC_VDEV_DETACH,
+    /// `ZFS_IOC_CLEAR` (`0x5A21`)
+    PoolClear = ZFS_IOC_CLEAR,
+    /// `ZFS_IOC_VDEV_SPLIT` (`0x5A34`)
+    VdevSplit = ZFS_IOC_VDEV_SPLIT,
+    /// `ZFS_IOC_POOL_REGUID` (`0x5A3C`)
+    PoolReguid = ZFS_IOC_POOL_REGUID,
+    /// `ZFS_IOC_POOL_CHECKPOINT` (`0x5A4D`)
+    PoolCheckpoint = ZFS_IOC_POOL_CHECKPOINT,
+    /// `ZFS_IOC_POOL_DISCARD_CHECKPOINT` (`0x5A4E`)
+    PoolDiscardCheckpoint = ZFS_IOC_POOL_DISCARD_CHECKPOINT,
 }
 
 impl ZfsIoctlCmd {
@@ -224,6 +261,16 @@ impl ZfsIoctlCmd {
             ZFS_IOC_POOL_TRIM => Ok(Self::PoolTrim),
             ZFS_IOC_CHANGE_KEY => Ok(Self::ChangeKey),
             ZFS_IOC_MOUNT => Ok(Self::Mount),
+            ZFS_IOC_VDEV_ADD => Ok(Self::VdevAdd),
+            ZFS_IOC_VDEV_REMOVE => Ok(Self::VdevRemove),
+            ZFS_IOC_VDEV_SET_STATE => Ok(Self::VdevSetState),
+            ZFS_IOC_VDEV_ATTACH => Ok(Self::VdevAttach),
+            ZFS_IOC_VDEV_DETACH => Ok(Self::VdevDetach),
+            ZFS_IOC_CLEAR => Ok(Self::PoolClear),
+            ZFS_IOC_VDEV_SPLIT => Ok(Self::VdevSplit),
+            ZFS_IOC_POOL_REGUID => Ok(Self::PoolReguid),
+            ZFS_IOC_POOL_CHECKPOINT => Ok(Self::PoolCheckpoint),
+            ZFS_IOC_POOL_DISCARD_CHECKPOINT => Ok(Self::PoolDiscardCheckpoint),
             _ => Err(IoctlError::UnknownCommand(raw)),
         }
     }
@@ -906,6 +953,26 @@ pub enum ZfsIoctlRequest {
     ChangeKey(KeyLoadReq),
     /// `ZFS_IOC_MOUNT`
     Mount(MountReq),
+    /// `ZFS_IOC_VDEV_ADD`
+    VdevAdd(VdevAddReq),
+    /// `ZFS_IOC_VDEV_REMOVE`
+    VdevRemove(VdevRemoveReq),
+    /// `ZFS_IOC_VDEV_SET_STATE`
+    VdevSetState(VdevSetStateReq),
+    /// `ZFS_IOC_VDEV_ATTACH` (or `replace` when `replacing == true`)
+    VdevAttach(VdevAttachReq),
+    /// `ZFS_IOC_VDEV_DETACH`
+    VdevDetach(VdevDetachReq),
+    /// `ZFS_IOC_CLEAR`
+    PoolClear(PoolClearReq),
+    /// `ZFS_IOC_VDEV_SPLIT`
+    VdevSplit(VdevSplitReq),
+    /// `ZFS_IOC_POOL_REGUID`
+    PoolReguid(PoolReguidReq),
+    /// `ZFS_IOC_POOL_CHECKPOINT`
+    PoolCheckpoint(PoolCheckpointReq),
+    /// `ZFS_IOC_POOL_DISCARD_CHECKPOINT`
+    PoolDiscardCheckpoint(PoolDiscardCheckpointReq),
 }
 
 impl ZfsIoctlRequest {
@@ -946,6 +1013,16 @@ impl ZfsIoctlRequest {
             Self::PoolTrim(_) => ZfsIoctlCmd::PoolTrim,
             Self::ChangeKey(_) => ZfsIoctlCmd::ChangeKey,
             Self::Mount(_) => ZfsIoctlCmd::Mount,
+            Self::VdevAdd(_) => ZfsIoctlCmd::VdevAdd,
+            Self::VdevRemove(_) => ZfsIoctlCmd::VdevRemove,
+            Self::VdevSetState(_) => ZfsIoctlCmd::VdevSetState,
+            Self::VdevAttach(_) => ZfsIoctlCmd::VdevAttach,
+            Self::VdevDetach(_) => ZfsIoctlCmd::VdevDetach,
+            Self::PoolClear(_) => ZfsIoctlCmd::PoolClear,
+            Self::VdevSplit(_) => ZfsIoctlCmd::VdevSplit,
+            Self::PoolReguid(_) => ZfsIoctlCmd::PoolReguid,
+            Self::PoolCheckpoint(_) => ZfsIoctlCmd::PoolCheckpoint,
+            Self::PoolDiscardCheckpoint(_) => ZfsIoctlCmd::PoolDiscardCheckpoint,
         }
     }
 
@@ -1170,6 +1247,22 @@ impl ZfsIoctlRequest {
                 push_str(&mut payload, &m.mountpoint)?;
                 payload.push(u8::from(m.readonly));
                 payload.push(u8::from(m.nomount));
+            }
+            Self::VdevAdd(r) => r.encode_payload(&mut payload)?,
+            Self::VdevRemove(r) => r.encode_payload(&mut payload)?,
+            Self::VdevSetState(r) => r.encode_payload(&mut payload)?,
+            Self::VdevAttach(r) => r.encode_payload(&mut payload)?,
+            Self::VdevDetach(r) => r.encode_payload(&mut payload)?,
+            Self::PoolClear(r) => r.encode_payload(&mut payload)?,
+            Self::VdevSplit(r) => r.encode_payload(&mut payload)?,
+            Self::PoolReguid(r) => r.encode_payload(&mut payload)?,
+            Self::PoolCheckpoint(r) => {
+                r.validate()?;
+                push_str(&mut payload, &r.pool_name)?;
+            }
+            Self::PoolDiscardCheckpoint(r) => {
+                r.validate()?;
+                push_str(&mut payload, &r.pool_name)?;
             }
         }
         if payload.len() > ZFS_IOCTL_MAX_PAYLOAD {
@@ -1556,6 +1649,34 @@ impl ZfsIoctlRequest {
                     readonly,
                     nomount,
                 })
+            }
+            ZfsIoctlCmd::VdevAdd => Self::VdevAdd(VdevAddReq::decode_payload(&mut cursor)?),
+            ZfsIoctlCmd::VdevRemove => {
+                Self::VdevRemove(VdevRemoveReq::decode_payload(&mut cursor)?)
+            }
+            ZfsIoctlCmd::VdevSetState => {
+                Self::VdevSetState(VdevSetStateReq::decode_payload(&mut cursor)?)
+            }
+            ZfsIoctlCmd::VdevAttach => {
+                Self::VdevAttach(VdevAttachReq::decode_payload(&mut cursor)?)
+            }
+            ZfsIoctlCmd::VdevDetach => {
+                Self::VdevDetach(VdevDetachReq::decode_payload(&mut cursor)?)
+            }
+            ZfsIoctlCmd::PoolClear => Self::PoolClear(PoolClearReq::decode_payload(&mut cursor)?),
+            ZfsIoctlCmd::VdevSplit => Self::VdevSplit(VdevSplitReq::decode_payload(&mut cursor)?),
+            ZfsIoctlCmd::PoolReguid => {
+                Self::PoolReguid(PoolReguidReq::decode_payload(&mut cursor)?)
+            }
+            ZfsIoctlCmd::PoolCheckpoint => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                Self::PoolCheckpoint(PoolCheckpointReq { pool_name })
+            }
+            ZfsIoctlCmd::PoolDiscardCheckpoint => {
+                let pool_name = take_str(&mut cursor)?;
+                validate_zfs_name(&pool_name)?;
+                Self::PoolDiscardCheckpoint(PoolDiscardCheckpointReq { pool_name })
             }
         };
         if !cursor.is_empty() {

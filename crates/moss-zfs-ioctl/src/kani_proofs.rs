@@ -238,3 +238,99 @@ fn kani_hold_release_get_holds_header_and_discriminants() {
         );
     }
 }
+
+#[kani::proof]
+fn kani_wave18_ioctl_constants_and_vdev_discriminants() {
+    // OpenZFS 2.4.5 include/sys/fs/zfs.h numeric constants ('Z' << 8 = 0x5A00).
+    assert_eq!(ZfsIoctlCmd::VdevAdd.to_raw(), 0x5A0B);
+    assert_eq!(ZfsIoctlCmd::VdevRemove.to_raw(), 0x5A0C);
+    assert_eq!(ZfsIoctlCmd::VdevSetState.to_raw(), 0x5A0D);
+    assert_eq!(ZfsIoctlCmd::VdevAttach.to_raw(), 0x5A0E);
+    assert_eq!(ZfsIoctlCmd::VdevDetach.to_raw(), 0x5A0F);
+    assert_eq!(ZfsIoctlCmd::PoolClear.to_raw(), 0x5A21);
+    assert_eq!(ZfsIoctlCmd::VdevSplit.to_raw(), 0x5A34);
+    assert_eq!(ZfsIoctlCmd::PoolReguid.to_raw(), 0x5A3C);
+    assert_eq!(ZfsIoctlCmd::PoolCheckpoint.to_raw(), 0x5A4D);
+    assert_eq!(ZfsIoctlCmd::PoolDiscardCheckpoint.to_raw(), 0x5A4E);
+
+    let raw_state: u32 = kani::any();
+    if let Ok(state) = crate::VdevState::from_raw(raw_state) {
+        assert_eq!(state.to_raw(), raw_state);
+    }
+    let raw_aux: u32 = kani::any();
+    if let Ok(aux) = crate::VdevAux::from_raw(raw_aux) {
+        assert_eq!(aux as u32, raw_aux);
+    }
+    let raw_class: u8 = kani::any();
+    if let Ok(class) = crate::VdevClass::from_raw(raw_class) {
+        assert_eq!(class as u8, raw_class);
+    }
+    let raw_kind: u8 = kani::any();
+    if let Ok(kind) = crate::VdevTopologyKind::from_raw(raw_kind) {
+        assert_eq!(kind as u8, raw_kind);
+    }
+}
+
+#[kani::proof]
+fn kani_vdev_set_state_flag_policy_and_header() {
+    let raw_state: u32 = kani::any();
+    let flags: u64 = kani::any();
+    let raw_aux: u32 = kani::any();
+    let (Ok(state), Ok(aux)) = (
+        crate::VdevState::from_raw(raw_state),
+        crate::VdevAux::from_raw(raw_aux),
+    ) else {
+        return;
+    };
+    if crate::validate_set_state_flags(state, flags, aux).is_ok() {
+        match state {
+            crate::VdevState::Healthy => {
+                assert_eq!(flags & !crate::ZFS_ONLINE_ALL_MASK, 0);
+                assert_eq!(aux, crate::VdevAux::None);
+            }
+            crate::VdevState::Offline => {
+                assert_eq!(flags & !crate::ZFS_OFFLINE_TEMPORARY, 0);
+                assert_eq!(aux, crate::VdevAux::None);
+            }
+            crate::VdevState::Faulted => {
+                assert_eq!(flags, 0);
+                assert!(matches!(
+                    aux,
+                    crate::VdevAux::ErrExceeded
+                        | crate::VdevAux::External
+                        | crate::VdevAux::ExternalPersist
+                ));
+            }
+            crate::VdevState::Degraded => {
+                assert_eq!(flags, 0);
+                assert!(matches!(
+                    aux,
+                    crate::VdevAux::ErrExceeded | crate::VdevAux::External
+                ));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[kani::proof]
+fn kani_nvlist_header_fail_closed() {
+    let mut hdr: [u8; 6] = kani::any();
+    if let Ok((count, rest)) = crate::pool_vdev::decode_nvlist_header(&hdr) {
+        let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        assert_eq!(magic, crate::NVLIST_WIRE_MAGIC);
+        assert!(count as usize <= crate::MAX_NVLIST_ENTRIES);
+        assert!(rest.is_empty());
+        // Flipping any magic bit must fail closed with BadMagic.
+        hdr[0] ^= 1;
+        assert!(matches!(
+            crate::pool_vdev::decode_nvlist_header(&hdr),
+            Err(IoctlError::BadMagic(_))
+        ));
+    }
+    // Any slice shorter than 6 bytes must return Truncated.
+    assert_eq!(
+        crate::pool_vdev::decode_nvlist_header(&hdr[..5]),
+        Err(IoctlError::Truncated)
+    );
+}
