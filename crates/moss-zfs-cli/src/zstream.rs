@@ -27,10 +27,16 @@ pub const MAX_DRR_PAYLOAD: usize = 16 * 1024 * 1024;
 pub const MAX_TOKEN_NVLIST_SIZE: usize = 1024 * 1024;
 /// OpenZFS `ZFS_SEND_RESUME_TOKEN_VERSION`.
 pub const ZFS_SEND_RESUME_TOKEN_VERSION: u64 = 1;
-/// `DRR_FLAG_COMPRESSED` / `drr_write` raw-encrypted flag bits.
-pub const DRR_RAW_BYTES: u32 = 1 << 0;
-/// `DRR_CHECKSUM_DEDUP` flag bit.
-pub const DRR_CHECKSUM_DEDUP: u32 = 1 << 0;
+/// `DMU_BACKUP_FEATURE_RAW` flag bit in `DRR_BEGIN.drr_versioninfo` (`zfs_ioctl.h:130`).
+pub const DMU_BACKUP_FEATURE_RAW: u64 = 1 << 24;
+/// `DRR_CHECKSUM_DEDUP` flag bit (`zfs_ioctl.h:212`).
+pub const DRR_CHECKSUM_DEDUP: u8 = 1 << 0;
+/// `DRR_RAW_BYTESWAP` flag bit (`zfs_ioctl.h:213`).
+pub const DRR_RAW_BYTESWAP: u8 = 1 << 1;
+/// `DRR_OBJECT_SPILL` flag bit (`zfs_ioctl.h:214`).
+pub const DRR_OBJECT_SPILL: u8 = 1 << 2;
+/// `DRR_SPILL_UNMODIFIED` flag bit (`zfs_ioctl.h:215`).
+pub const DRR_SPILL_UNMODIFIED: u8 = 1 << 2;
 
 /// OpenZFS `dmu_replay_record.drr_type` discriminant values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -208,34 +214,38 @@ pub struct DrrObject {
     pub checksum_type: u8,
     /// `zio_compress`.
     pub compress: u8,
-    /// `dn_flags`.
-    pub dn_flags: u8,
-    /// Padding byte.
-    pub pad: u8,
-    /// `drr_maxblkid` / `raw_bonuslen`.
+    /// `drr_dn_slots` (offset 34).
+    pub dn_slots: u8,
+    /// `drr_flags` (offset 35).
+    pub flags: u8,
+    /// `drr_raw_bonuslen` (offset 36..40).
     pub raw_bonuslen: u32,
-    /// `drr_indblkshift`.
+    /// `drr_toguid` (offset 40..48).
+    pub toguid: u64,
+    /// `drr_indblkshift` (offset 48).
     pub indblkshift: u8,
-    /// `drr_nlevels`.
+    /// `drr_nlevels` (offset 49).
     pub nlevels: u8,
-    /// `drr_nblkptr`.
+    /// `drr_nblkptr` (offset 50).
     pub nblkptr: u8,
-    /// Trailing padding byte.
-    pub pad2: u8,
-    /// `drr_toguid`.
+    /// `drr_pad[5]` (offset 51..56).
+    pub pad: [u8; 5],
+    /// `drr_maxblkid` (offset 56..64).
+    pub maxblkid: u64,
+}
+
+/// Decoded `DRR_FREEOBJECTS` payload fields (`zfs_ioctl.h:280-284`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrrFreeObjects {
+    /// First object ID (offset 8..16).
+    pub firstobj: u64,
+    /// Number of objects (offset 16..24).
+    pub numobjs: u64,
+    /// `drr_toguid` (offset 24..32).
     pub toguid: u64,
 }
 
-/// Decoded `DRR_FREEOBJECTS` payload fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DrrFreeObjects {
-    /// First object ID.
-    pub firstobj: u64,
-    /// Number of objects.
-    pub numobjs: u64,
-}
-
-/// Decoded `DRR_WRITE` payload fields.
+/// Decoded `DRR_WRITE` payload fields (`zfs_ioctl.h:285-305`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrrWrite {
     /// Object ID.
@@ -252,13 +262,13 @@ pub struct DrrWrite {
     pub toguid: u64,
     /// `drr_checksumtype`.
     pub checksum_type: u8,
-    /// `drr_checksumflags`.
-    pub checksum_flags: u8,
+    /// `drr_flags` (`DRR_CHECKSUM_DEDUP`, `DRR_RAW_BYTESWAP`).
+    pub flags: u8,
     /// `drr_compressiontype`.
     pub compress: u8,
-    /// `drr_pad2`.
-    pub pad2: u8,
-    /// `drr_compressed_size`.
+    /// `drr_pad2[5]` (offset 51..56).
+    pub pad2: [u8; 5],
+    /// `drr_compressed_size` (offset 96..104).
     pub compressed_size: u64,
     /// `drr_key.ddk_cksum` (32 bytes at record offset 56..88).
     pub key_cksum: [u8; 32],
@@ -272,15 +282,17 @@ pub struct DrrWrite {
     pub mac: [u8; 16],
 }
 
-/// Decoded `DRR_FREE` payload fields.
+/// Decoded `DRR_FREE` payload fields (`zfs_ioctl.h:306-311`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrrFree {
-    /// Object ID.
+    /// Object ID (offset 8..16).
     pub object: u64,
-    /// Starting byte offset.
+    /// Starting byte offset (offset 16..24).
     pub offset: u64,
-    /// Length in bytes (`u64::MAX` for remainder of object).
+    /// Length in bytes (`u64::MAX` for remainder of object, offset 24..32).
     pub length: u64,
+    /// `drr_toguid` (offset 32..40).
+    pub toguid: u64,
 }
 
 /// Decoded `DRR_END` payload fields.
@@ -292,86 +304,105 @@ pub struct DrrEnd {
     pub toguid: u64,
 }
 
-/// Decoded `DRR_WRITE_BYREF` payload fields.
+/// Decoded `DRR_WRITE_BYREF` payload fields (`zfs_ioctl.h:312-327`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrrWriteByref {
-    /// Target object ID.
+    /// Target object ID (offset 8..16).
     pub object: u64,
-    /// Target byte offset.
+    /// Target byte offset (offset 16..24).
     pub offset: u64,
-    /// Logical byte length.
+    /// Logical byte length (offset 24..32).
     pub length: u64,
-    /// Snapshot GUID.
+    /// Snapshot GUID (offset 32..40).
     pub toguid: u64,
-    /// Referenced snapshot GUID.
+    /// Referenced snapshot GUID (offset 40..48).
     pub refguid: u64,
-    /// Referenced object ID.
+    /// Referenced object ID (offset 48..56).
     pub refobject: u64,
-    /// Referenced byte offset.
+    /// Referenced byte offset (offset 56..64).
     pub refoffset: u64,
-    /// Checksum type.
+    /// Checksum type (offset 64).
     pub checksum_type: u8,
-    /// Checksum flags.
-    pub checksum_flags: u8,
-    /// Compression type.
-    pub compress: u8,
-    /// Padding.
-    pub pad: u8,
+    /// `drr_flags` (offset 65).
+    pub flags: u8,
+    /// `drr_pad2[6]` (offset 66..72).
+    pub pad2: [u8; 6],
+    /// `drr_key.ddk_cksum` (offset 72..104).
+    pub key_cksum: [u8; 32],
+    /// `drr_key.ddk_prop` (offset 104..112).
+    pub key_prop: u64,
 }
 
-/// Decoded `DRR_SPILL` payload fields.
+/// Decoded `DRR_SPILL` payload fields (`zfs_ioctl.h:328-342`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrrSpill {
-    /// Object ID.
+    /// Object ID (offset 8..16).
     pub object: u64,
-    /// Logical spill length.
+    /// Logical spill length (offset 16..24).
     pub length: u64,
-    /// Snapshot GUID.
+    /// Snapshot GUID (offset 24..32).
     pub toguid: u64,
-    /// Flags.
-    pub flags: u32,
-    /// Compression algorithm ID.
+    /// `drr_flags` (offset 32).
+    pub flags: u8,
+    /// `drr_compressiontype` (offset 33).
     pub compress: u8,
-    /// Compressed byte length.
+    /// `drr_pad[6]` (offset 34..40).
+    pub pad: [u8; 6],
+    /// `drr_compressed_size` (offset 40..48).
     pub compressed_size: u64,
+    /// `drr_salt[8]` (offset 48..56).
+    pub salt: [u8; 8],
+    /// `drr_iv[12]` (offset 56..68).
+    pub iv: [u8; 12],
+    /// `drr_mac[16]` (offset 68..84).
+    pub mac: [u8; 16],
+    /// `drr_type` (`dmu_object_type_t`, offset 84..88).
+    pub obj_type: u32,
 }
 
-/// Decoded `DRR_WRITE_EMBEDDED` payload fields.
+/// Decoded `DRR_WRITE_EMBEDDED` payload fields (`zfs_ioctl.h:343-355`).
+/// Payload bytes follow the 312-byte header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrrWriteEmbedded {
-    /// Object ID.
+    /// Object ID (offset 8..16).
     pub object: u64,
-    /// Byte offset.
+    /// Byte offset (offset 16..24).
     pub offset: u64,
-    /// Logical length.
+    /// Logical length (offset 24..32).
     pub length: u64,
-    /// Snapshot GUID.
+    /// Snapshot GUID (offset 32..40).
     pub toguid: u64,
-    /// Compression type.
+    /// Compression type (offset 40).
     pub compress: u8,
-    /// Embedded block type.
+    /// Embedded block type (offset 41).
     pub etype: u8,
-    /// Padding.
-    pub pad: u8,
-    /// Logical size.
+    /// `drr_pad[6]` (offset 42..48).
+    pub pad: [u8; 6],
+    /// Uncompressed size of payload (offset 48..52).
     pub lsize: u32,
-    /// Physical encoded size (<= 112).
+    /// Compressed (real) size of payload (offset 52..56).
     pub psize: u32,
-    /// Raw embedded data bytes.
-    pub data: [u8; 112],
 }
 
-/// Decoded `DRR_OBJECT_RANGE` payload fields.
+/// Decoded `DRR_OBJECT_RANGE` payload fields (`zfs_ioctl.h:356-365`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrrObjectRange {
-    /// First object ID.
+    /// First object ID (offset 8..16).
     pub firstobj: u64,
-    /// Number of objects.
-    pub numobjs: u64,
-    /// Snapshot GUID.
+    /// `drr_numslots` (offset 16..24).
+    pub numslots: u64,
+    /// Snapshot GUID (offset 24..32).
     pub toguid: u64,
-    /// Flags.
-    pub flags: u32,
+    /// `drr_salt[8]` (offset 32..40).
+    pub salt: [u8; 8],
+    /// `drr_iv[12]` (offset 40..52).
+    pub iv: [u8; 12],
+    /// `drr_mac[16]` (offset 52..68).
+    pub mac: [u8; 16],
+    /// `drr_flags` (offset 68).
+    pub flags: u8,
+    /// `drr_pad[3]` (offset 69..72).
+    pub pad: [u8; 3],
 }
 
 /// Decoded `DRR_REDACT` payload fields.
@@ -504,36 +535,44 @@ fn decode_body(drr_type: DrrType, hdr: &[u8; DRR_RECORD_SIZE]) -> Result<DrrBody
                 toname: read_cstr(&hdr[56..312]),
             }))
         }
-        DrrType::Object => Ok(DrrBody::Object(DrrObject {
-            object: read_u64_le(hdr, 8),
-            obj_type: read_u32_le(hdr, 16),
-            bonus_type: read_u32_le(hdr, 20),
-            blksz: read_u32_le(hdr, 24),
-            bonus_len: read_u32_le(hdr, 28),
-            checksum_type: hdr[32],
-            compress: hdr[33],
-            dn_flags: hdr[34],
-            pad: hdr[35],
-            raw_bonuslen: read_u32_le(hdr, 36),
-            toguid: read_u64_le(hdr, 40),
-            indblkshift: hdr[48],
-            nlevels: hdr[49],
-            nblkptr: hdr[50],
-            pad2: hdr[51],
-        })),
+        DrrType::Object => {
+            let mut pad = [0u8; 5];
+            pad.copy_from_slice(&hdr[51..56]);
+            Ok(DrrBody::Object(DrrObject {
+                object: read_u64_le(hdr, 8),
+                obj_type: read_u32_le(hdr, 16),
+                bonus_type: read_u32_le(hdr, 20),
+                blksz: read_u32_le(hdr, 24),
+                bonus_len: read_u32_le(hdr, 28),
+                checksum_type: hdr[32],
+                compress: hdr[33],
+                dn_slots: hdr[34],
+                flags: hdr[35],
+                raw_bonuslen: read_u32_le(hdr, 36),
+                toguid: read_u64_le(hdr, 40),
+                indblkshift: hdr[48],
+                nlevels: hdr[49],
+                nblkptr: hdr[50],
+                pad,
+                maxblkid: read_u64_le(hdr, 56),
+            }))
+        }
         DrrType::FreeObjects => Ok(DrrBody::FreeObjects(DrrFreeObjects {
             firstobj: read_u64_le(hdr, 8),
             numobjs: read_u64_le(hdr, 16),
+            toguid: read_u64_le(hdr, 24),
         })),
         DrrType::Write => {
-            // Exact OpenZFS 2.4.5 `drr_write` layout verified against `zstream dump -v`:
-            // 56..88 `drr_key.ddk_cksum`, 88..96 `drr_key.ddk_prop`,
-            // 96..104 `drr_compressed_size`, 104..112 `drr_salt`,
-            // 112..124 `drr_iv`, 124..140 `drr_mac`.
+            // Exact OpenZFS 2.4.5 `drr_write` layout (`zfs_ioctl.h:285-305`):
+            // 51..56 `drr_pad2[5]`, 56..88 `drr_key.ddk_cksum`,
+            // 88..96 `drr_key.ddk_prop`, 96..104 `drr_compressed_size`,
+            // 104..112 `drr_salt`, 112..124 `drr_iv`, 124..140 `drr_mac`.
+            let mut pad2 = [0u8; 5];
             let mut key_cksum = [0u8; 32];
             let mut salt = [0u8; 8];
             let mut iv = [0u8; 12];
             let mut mac = [0u8; 16];
+            pad2.copy_from_slice(&hdr[51..56]);
             key_cksum.copy_from_slice(&hdr[56..88]);
             salt.copy_from_slice(&hdr[104..112]);
             iv.copy_from_slice(&hdr[112..124]);
@@ -546,9 +585,9 @@ fn decode_body(drr_type: DrrType, hdr: &[u8; DRR_RECORD_SIZE]) -> Result<DrrBody
                 logical_size: read_u64_le(hdr, 32),
                 toguid: read_u64_le(hdr, 40),
                 checksum_type: hdr[48],
-                checksum_flags: hdr[49],
+                flags: hdr[49],
                 compress: hdr[50],
-                pad2: hdr[51],
+                pad2,
                 key_cksum,
                 key_prop: read_u64_le(hdr, 88),
                 compressed_size: read_u64_le(hdr, 96),
@@ -561,6 +600,7 @@ fn decode_body(drr_type: DrrType, hdr: &[u8; DRR_RECORD_SIZE]) -> Result<DrrBody
             object: read_u64_le(hdr, 8),
             offset: read_u64_le(hdr, 16),
             length: read_u64_le(hdr, 24),
+            toguid: read_u64_le(hdr, 32),
         })),
         DrrType::End => Ok(DrrBody::End(DrrEnd {
             checksum: ZioCksum::new([
@@ -571,30 +611,52 @@ fn decode_body(drr_type: DrrType, hdr: &[u8; DRR_RECORD_SIZE]) -> Result<DrrBody
             ]),
             toguid: read_u64_le(hdr, 40),
         })),
-        DrrType::WriteByref => Ok(DrrBody::WriteByref(DrrWriteByref {
-            object: read_u64_le(hdr, 8),
-            offset: read_u64_le(hdr, 16),
-            length: read_u64_le(hdr, 24),
-            toguid: read_u64_le(hdr, 32),
-            refguid: read_u64_le(hdr, 40),
-            refobject: read_u64_le(hdr, 48),
-            refoffset: read_u64_le(hdr, 56),
-            checksum_type: hdr[64],
-            checksum_flags: hdr[65],
-            compress: hdr[66],
-            pad: hdr[67],
-        })),
-        DrrType::Spill => Ok(DrrBody::Spill(DrrSpill {
-            object: read_u64_le(hdr, 8),
-            length: read_u64_le(hdr, 16),
-            toguid: read_u64_le(hdr, 24),
-            flags: read_u32_le(hdr, 32),
-            compress: hdr[36],
-            compressed_size: read_u64_le(hdr, 40),
-        })),
+        DrrType::WriteByref => {
+            let mut pad2 = [0u8; 6];
+            let mut key_cksum = [0u8; 32];
+            pad2.copy_from_slice(&hdr[66..72]);
+            key_cksum.copy_from_slice(&hdr[72..104]);
+            Ok(DrrBody::WriteByref(DrrWriteByref {
+                object: read_u64_le(hdr, 8),
+                offset: read_u64_le(hdr, 16),
+                length: read_u64_le(hdr, 24),
+                toguid: read_u64_le(hdr, 32),
+                refguid: read_u64_le(hdr, 40),
+                refobject: read_u64_le(hdr, 48),
+                refoffset: read_u64_le(hdr, 56),
+                checksum_type: hdr[64],
+                flags: hdr[65],
+                pad2,
+                key_cksum,
+                key_prop: read_u64_le(hdr, 104),
+            }))
+        }
+        DrrType::Spill => {
+            let mut pad = [0u8; 6];
+            let mut salt = [0u8; 8];
+            let mut iv = [0u8; 12];
+            let mut mac = [0u8; 16];
+            pad.copy_from_slice(&hdr[34..40]);
+            salt.copy_from_slice(&hdr[48..56]);
+            iv.copy_from_slice(&hdr[56..68]);
+            mac.copy_from_slice(&hdr[68..84]);
+            Ok(DrrBody::Spill(DrrSpill {
+                object: read_u64_le(hdr, 8),
+                length: read_u64_le(hdr, 16),
+                toguid: read_u64_le(hdr, 24),
+                flags: hdr[32],
+                compress: hdr[33],
+                pad,
+                compressed_size: read_u64_le(hdr, 40),
+                salt,
+                iv,
+                mac,
+                obj_type: read_u32_le(hdr, 84),
+            }))
+        }
         DrrType::WriteEmbedded => {
-            let mut data = [0u8; 112];
-            data.copy_from_slice(&hdr[56..168]);
+            let mut pad = [0u8; 6];
+            pad.copy_from_slice(&hdr[42..48]);
             Ok(DrrBody::WriteEmbedded(DrrWriteEmbedded {
                 object: read_u64_le(hdr, 8),
                 offset: read_u64_le(hdr, 16),
@@ -602,18 +664,31 @@ fn decode_body(drr_type: DrrType, hdr: &[u8; DRR_RECORD_SIZE]) -> Result<DrrBody
                 toguid: read_u64_le(hdr, 32),
                 compress: hdr[40],
                 etype: hdr[41],
-                pad: hdr[42],
-                lsize: read_u32_le(hdr, 44),
-                psize: read_u32_le(hdr, 48),
-                data,
+                pad,
+                lsize: read_u32_le(hdr, 48),
+                psize: read_u32_le(hdr, 52),
             }))
         }
-        DrrType::ObjectRange => Ok(DrrBody::ObjectRange(DrrObjectRange {
-            firstobj: read_u64_le(hdr, 8),
-            numobjs: read_u64_le(hdr, 16),
-            toguid: read_u64_le(hdr, 24),
-            flags: read_u32_le(hdr, 32),
-        })),
+        DrrType::ObjectRange => {
+            let mut salt = [0u8; 8];
+            let mut iv = [0u8; 12];
+            let mut mac = [0u8; 16];
+            let mut pad = [0u8; 3];
+            salt.copy_from_slice(&hdr[32..40]);
+            iv.copy_from_slice(&hdr[40..52]);
+            mac.copy_from_slice(&hdr[52..68]);
+            pad.copy_from_slice(&hdr[69..72]);
+            Ok(DrrBody::ObjectRange(DrrObjectRange {
+                firstobj: read_u64_le(hdr, 8),
+                numslots: read_u64_le(hdr, 16),
+                toguid: read_u64_le(hdr, 24),
+                salt,
+                iv,
+                mac,
+                flags: hdr[68],
+                pad,
+            }))
+        }
         DrrType::Redact => Ok(DrrBody::Redact(DrrRedact {
             object: read_u64_le(hdr, 8),
             offset: read_u64_le(hdr, 16),
@@ -628,10 +703,10 @@ fn decode_body(drr_type: DrrType, hdr: &[u8; DRR_RECORD_SIZE]) -> Result<DrrBody
 pub fn encode_drr_header(rec: &DrrRecord) -> [u8; DRR_RECORD_SIZE] {
     let mut hdr = [0u8; DRR_RECORD_SIZE];
     write_u32_le(&mut hdr, 0, rec.drr_type as u32);
-    // OpenZFS `DRR_WRITE` leaves `drr_payloadlen == 0` in the common header;
-    // readers derive payload size from `compressed_size` / `logical_size`.
+    // OpenZFS `DRR_WRITE`/`DRR_OBJECT`/`DRR_SPILL`/`DRR_WRITE_EMBEDDED` leave
+    // `drr_payloadlen == 0`; readers derive payload size from body fields.
     let hdr_payload_len = match rec.drr_type {
-        DrrType::Write => 0,
+        DrrType::Write | DrrType::Object | DrrType::Spill | DrrType::WriteEmbedded => 0,
         _ => rec.payload.len() as u32,
     };
     write_u32_le(&mut hdr, 4, hdr_payload_len);
@@ -656,18 +731,20 @@ pub fn encode_drr_header(rec: &DrrRecord) -> [u8; DRR_RECORD_SIZE] {
             write_u32_le(&mut hdr, 28, o.bonus_len);
             hdr[32] = o.checksum_type;
             hdr[33] = o.compress;
-            hdr[34] = o.dn_flags;
-            hdr[35] = o.pad;
+            hdr[34] = o.dn_slots;
+            hdr[35] = o.flags;
             write_u32_le(&mut hdr, 36, o.raw_bonuslen);
             write_u64_le(&mut hdr, 40, o.toguid);
             hdr[48] = o.indblkshift;
             hdr[49] = o.nlevels;
             hdr[50] = o.nblkptr;
-            hdr[51] = o.pad2;
+            hdr[51..56].copy_from_slice(&o.pad);
+            write_u64_le(&mut hdr, 56, o.maxblkid);
         }
         DrrBody::FreeObjects(fo) => {
             write_u64_le(&mut hdr, 8, fo.firstobj);
             write_u64_le(&mut hdr, 16, fo.numobjs);
+            write_u64_le(&mut hdr, 24, fo.toguid);
         }
         DrrBody::Write(w) => {
             write_u64_le(&mut hdr, 8, w.object);
@@ -677,9 +754,9 @@ pub fn encode_drr_header(rec: &DrrRecord) -> [u8; DRR_RECORD_SIZE] {
             write_u64_le(&mut hdr, 32, w.logical_size);
             write_u64_le(&mut hdr, 40, w.toguid);
             hdr[48] = w.checksum_type;
-            hdr[49] = w.checksum_flags;
+            hdr[49] = w.flags;
             hdr[50] = w.compress;
-            hdr[51] = w.pad2;
+            hdr[51..56].copy_from_slice(&w.pad2);
             hdr[56..88].copy_from_slice(&w.key_cksum);
             write_u64_le(&mut hdr, 88, w.key_prop);
             write_u64_le(&mut hdr, 96, w.compressed_size);
@@ -691,6 +768,7 @@ pub fn encode_drr_header(rec: &DrrRecord) -> [u8; DRR_RECORD_SIZE] {
             write_u64_le(&mut hdr, 8, fr.object);
             write_u64_le(&mut hdr, 16, fr.offset);
             write_u64_le(&mut hdr, 24, fr.length);
+            write_u64_le(&mut hdr, 32, fr.toguid);
         }
         DrrBody::End(e) => {
             write_u64_le(&mut hdr, 8, e.checksum.words[0]);
@@ -708,17 +786,23 @@ pub fn encode_drr_header(rec: &DrrRecord) -> [u8; DRR_RECORD_SIZE] {
             write_u64_le(&mut hdr, 48, wb.refobject);
             write_u64_le(&mut hdr, 56, wb.refoffset);
             hdr[64] = wb.checksum_type;
-            hdr[65] = wb.checksum_flags;
-            hdr[66] = wb.compress;
-            hdr[67] = wb.pad;
+            hdr[65] = wb.flags;
+            hdr[66..72].copy_from_slice(&wb.pad2);
+            hdr[72..104].copy_from_slice(&wb.key_cksum);
+            write_u64_le(&mut hdr, 104, wb.key_prop);
         }
         DrrBody::Spill(sp) => {
             write_u64_le(&mut hdr, 8, sp.object);
             write_u64_le(&mut hdr, 16, sp.length);
             write_u64_le(&mut hdr, 24, sp.toguid);
-            write_u32_le(&mut hdr, 32, sp.flags);
-            hdr[36] = sp.compress;
+            hdr[32] = sp.flags;
+            hdr[33] = sp.compress;
+            hdr[34..40].copy_from_slice(&sp.pad);
             write_u64_le(&mut hdr, 40, sp.compressed_size);
+            hdr[48..56].copy_from_slice(&sp.salt);
+            hdr[56..68].copy_from_slice(&sp.iv);
+            hdr[68..84].copy_from_slice(&sp.mac);
+            write_u32_le(&mut hdr, 84, sp.obj_type);
         }
         DrrBody::WriteEmbedded(we) => {
             write_u64_le(&mut hdr, 8, we.object);
@@ -727,16 +811,19 @@ pub fn encode_drr_header(rec: &DrrRecord) -> [u8; DRR_RECORD_SIZE] {
             write_u64_le(&mut hdr, 32, we.toguid);
             hdr[40] = we.compress;
             hdr[41] = we.etype;
-            hdr[42] = we.pad;
-            write_u32_le(&mut hdr, 44, we.lsize);
-            write_u32_le(&mut hdr, 48, we.psize);
-            hdr[56..168].copy_from_slice(&we.data);
+            hdr[42..48].copy_from_slice(&we.pad);
+            write_u32_le(&mut hdr, 48, we.lsize);
+            write_u32_le(&mut hdr, 52, we.psize);
         }
         DrrBody::ObjectRange(or) => {
             write_u64_le(&mut hdr, 8, or.firstobj);
-            write_u64_le(&mut hdr, 16, or.numobjs);
+            write_u64_le(&mut hdr, 16, or.numslots);
             write_u64_le(&mut hdr, 24, or.toguid);
-            write_u32_le(&mut hdr, 32, or.flags);
+            hdr[32..40].copy_from_slice(&or.salt);
+            hdr[40..52].copy_from_slice(&or.iv);
+            hdr[52..68].copy_from_slice(&or.mac);
+            hdr[68] = or.flags;
+            hdr[69..72].copy_from_slice(&or.pad);
         }
         DrrBody::Redact(rd) => {
             write_u64_le(&mut hdr, 8, rd.object);
@@ -767,12 +854,52 @@ pub fn parse_stream(input: &[u8], skip_checksum: bool) -> Result<Vec<DrrRecord>,
         let prefix = parse_drr_header_prefix(&hdr)?;
         let body = decode_body(prefix.drr_type, &hdr)?;
         let payload_len = match &body {
-            // Match OpenZFS `DRR_WRITE_PAYLOAD_SIZE(w)`.
+            // Match OpenZFS `DRR_WRITE_PAYLOAD_SIZE(w)` (`zfs_ioctl.h:223-226`).
             DrrBody::Write(w) => {
-                let raw = if w.compressed_size != 0 {
+                let raw = if w.compress != 0 {
                     w.compressed_size
                 } else {
                     w.logical_size
+                };
+                if raw > MAX_DRR_PAYLOAD as u64 || !raw.is_multiple_of(4) {
+                    return Err(StreamError::InvalidPayloadLength(raw as u32));
+                }
+                raw as usize
+            }
+            // Match OpenZFS `DRR_OBJECT_PAYLOAD_SIZE(o)` (`zfs_ioctl.h:230-232`).
+            DrrBody::Object(o) => {
+                let raw = if prefix.payload_len != 0 {
+                    u64::from(prefix.payload_len)
+                } else if o.raw_bonuslen != 0 {
+                    u64::from(o.raw_bonuslen)
+                } else {
+                    u64::from(o.bonus_len).next_multiple_of(8)
+                };
+                if raw > MAX_DRR_PAYLOAD as u64 || !raw.is_multiple_of(4) {
+                    return Err(StreamError::InvalidPayloadLength(raw as u32));
+                }
+                raw as usize
+            }
+            // Match OpenZFS `DRR_SPILL_PAYLOAD_SIZE(s)` (`zfs_ioctl.h:227-229`).
+            DrrBody::Spill(sp) => {
+                let raw = if prefix.payload_len != 0 {
+                    u64::from(prefix.payload_len)
+                } else if sp.compressed_size != 0 {
+                    sp.compressed_size
+                } else {
+                    sp.length
+                };
+                if raw > MAX_DRR_PAYLOAD as u64 || !raw.is_multiple_of(4) {
+                    return Err(StreamError::InvalidPayloadLength(raw as u32));
+                }
+                raw as usize
+            }
+            // Match OpenZFS `drr_write_embedded` trailing payload (`P2ROUNDUP(psize, 8)`).
+            DrrBody::WriteEmbedded(we) => {
+                let raw = if prefix.payload_len != 0 {
+                    u64::from(prefix.payload_len)
+                } else {
+                    u64::from(we.psize).next_multiple_of(8)
                 };
                 if raw > MAX_DRR_PAYLOAD as u64 || !raw.is_multiple_of(4) {
                     return Err(StreamError::InvalidPayloadLength(raw as u32));
@@ -1127,8 +1254,8 @@ pub fn dump_stream(
             DrrBody::ObjectRange(or) if verbose => {
                 let _ = writeln!(
                     out,
-                    "OBJECT_RANGE firstobj = {} numobjs = {} toguid = {:x}",
-                    or.firstobj, or.numobjs, or.toguid
+                    "OBJECT_RANGE firstobj = {} numslots = {} toguid = {:x} flags = {}",
+                    or.firstobj, or.numslots, or.toguid, or.flags
                 );
             }
             DrrBody::Redact(rd) if verbose => {
@@ -1249,8 +1376,15 @@ pub fn decompress_stream(
     filters: &[DecompressFilter],
 ) -> Result<Vec<u8>, StreamError> {
     let mut records = parse_stream(input, false)?;
+    let mut in_raw_stream = false;
     for rec in &mut records {
         match &mut rec.body {
+            DrrBody::Begin(b) => {
+                in_raw_stream = (b.versioninfo & DMU_BACKUP_FEATURE_RAW) != 0;
+            }
+            DrrBody::End(_) => {
+                in_raw_stream = false;
+            }
             DrrBody::Write(w) => {
                 if !filters.is_empty()
                     && !filters
@@ -1259,7 +1393,9 @@ pub fn decompress_stream(
                 {
                     continue;
                 }
-                if (u32::from(w.checksum_flags) & DRR_RAW_BYTES) != 0 {
+                // Raw encrypted streams are signalled on `DRR_BEGIN.drr_versioninfo`
+                // (`DMU_BACKUP_FEATURE_RAW`); `drr_flags` bit 0 is `DRR_CHECKSUM_DEDUP`.
+                if in_raw_stream {
                     continue;
                 }
                 let algo = CompressionAlgo::from_u8(w.compress);
@@ -1272,7 +1408,8 @@ pub fn decompress_stream(
                 }
                 let raw = decompress_payload(w.compress, &rec.payload, w.logical_size as usize)?;
                 rec.payload = raw;
-                w.compress = CompressionAlgo::Off as u8;
+                // OpenZFS `DRR_WRITE_COMPRESSED(w)` checks `drr_compressiontype != 0`.
+                w.compress = 0;
                 w.compressed_size = 0;
             }
             DrrBody::Spill(sp) => {
@@ -1283,7 +1420,7 @@ pub fn decompress_stream(
                 {
                     continue;
                 }
-                if (sp.flags & DRR_RAW_BYTES) != 0 {
+                if in_raw_stream {
                     continue;
                 }
                 let algo = CompressionAlgo::from_u8(sp.compress);
@@ -1296,7 +1433,7 @@ pub fn decompress_stream(
                 }
                 let raw = decompress_payload(sp.compress, &rec.payload, sp.length as usize)?;
                 rec.payload = raw;
-                sp.compress = CompressionAlgo::Off as u8;
+                sp.compress = 0;
                 sp.compressed_size = 0;
             }
             _ => {}
@@ -1340,14 +1477,14 @@ fn pad4(mut buf: Vec<u8>) -> Vec<u8> {
 
 fn compress_for_target(raw: &[u8], target: RecompressTarget) -> (Vec<u8>, u8, u64) {
     match target {
-        RecompressTarget::Off => (raw.to_vec(), CompressionAlgo::Off as u8, 0),
+        RecompressTarget::Off => (raw.to_vec(), 0, 0),
         RecompressTarget::Zle => {
             let enc = pad4(zfs_zle_compress(raw));
             if enc.len() < raw.len() {
                 let csz = enc.len() as u64;
                 (enc, CompressionAlgo::Zle as u8, csz)
             } else {
-                (raw.to_vec(), CompressionAlgo::Off as u8, 0)
+                (raw.to_vec(), 0, 0)
             }
         }
         RecompressTarget::Lz4 => {
@@ -1356,7 +1493,7 @@ fn compress_for_target(raw: &[u8], target: RecompressTarget) -> (Vec<u8>, u8, u6
                 let csz = enc.len() as u64;
                 (enc, CompressionAlgo::Lz4 as u8, csz)
             } else {
-                (raw.to_vec(), CompressionAlgo::Off as u8, 0)
+                (raw.to_vec(), 0, 0)
             }
         }
     }
@@ -1367,10 +1504,17 @@ fn compress_for_target(raw: &[u8], target: RecompressTarget) -> (Vec<u8>, u8, u6
 /// the block, and recomputing the running Fletcher-4 checksum at `DRR_END`.
 pub fn recompress_stream(input: &[u8], target: RecompressTarget) -> Result<Vec<u8>, StreamError> {
     let mut records = parse_stream(input, false)?;
+    let mut in_raw_stream = false;
     for rec in &mut records {
         match &mut rec.body {
+            DrrBody::Begin(b) => {
+                in_raw_stream = (b.versioninfo & DMU_BACKUP_FEATURE_RAW) != 0;
+            }
+            DrrBody::End(_) => {
+                in_raw_stream = false;
+            }
             DrrBody::Write(w) => {
-                if (u32::from(w.checksum_flags) & DRR_RAW_BYTES) != 0 {
+                if in_raw_stream {
                     continue;
                 }
                 let raw = decompress_payload(w.compress, &rec.payload, w.logical_size as usize)?;
@@ -1380,7 +1524,7 @@ pub fn recompress_stream(input: &[u8], target: RecompressTarget) -> Result<Vec<u
                 w.compressed_size = csz;
             }
             DrrBody::Spill(sp) => {
-                if (sp.flags & DRR_RAW_BYTES) != 0 {
+                if in_raw_stream {
                     continue;
                 }
                 let raw = decompress_payload(sp.compress, &rec.payload, sp.length as usize)?;
@@ -1425,9 +1569,9 @@ pub fn redup_stream(input: &[u8]) -> Result<(Vec<u8>, usize), StreamError> {
                     logical_size: wb.length,
                     toguid: wb.toguid,
                     checksum_type: wb.checksum_type,
-                    checksum_flags: wb.checksum_flags,
+                    flags: wb.flags,
                     compress: src_w.compress,
-                    pad2: 0,
+                    pad2: [0; 5],
                     compressed_size: src_w.compressed_size,
                     key_cksum: src_w.key_cksum,
                     key_prop: src_w.key_prop,
