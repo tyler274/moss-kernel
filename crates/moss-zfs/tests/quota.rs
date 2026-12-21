@@ -48,6 +48,14 @@ fn parse_quota_and_limit_values() {
 
 #[test]
 fn space_prop_name_and_zap_key_roundtrip() {
+    assert_eq!(dmu_space_ot::USERGROUP_USED, 39);
+    assert_eq!(dmu_space_ot::USERGROUP_QUOTA, 40);
+    assert_eq!(dmu_space_ot::USERUSED_OBJECT, u64::MAX);
+    assert_eq!(dmu_space_ot::GROUPUSED_OBJECT, u64::MAX - 1);
+    assert_eq!(dmu_space_ot::PROJECTUSED_OBJECT, u64::MAX - 2);
+    assert_eq!(dmu_space_ot::OBJACCT_PREFIX, "obj-");
+    assert_eq!(dmu_space_ot::OBJACCT_PREFIX_LEN, 4);
+
     let cases = [
         (
             "userquota@1000",
@@ -56,6 +64,7 @@ fn space_prop_name_and_zap_key_roundtrip() {
             true,
             1000u64,
             dmu_space_ot::USERGROUP_QUOTA,
+            None,
         ),
         (
             "groupquota@100",
@@ -64,6 +73,7 @@ fn space_prop_name_and_zap_key_roundtrip() {
             true,
             100,
             dmu_space_ot::USERGROUP_QUOTA,
+            None,
         ),
         (
             "projectquota@42",
@@ -71,7 +81,8 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Bytes,
             true,
             42,
-            dmu_space_ot::PROJECT_QUOTA,
+            dmu_space_ot::USERGROUP_QUOTA,
+            None,
         ),
         (
             "userobjquota@0",
@@ -79,7 +90,8 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Objects,
             true,
             0,
-            dmu_space_ot::USEROBJ_QUOTA,
+            dmu_space_ot::USERGROUP_QUOTA,
+            None,
         ),
         (
             "groupobjquota@7",
@@ -87,7 +99,8 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Objects,
             true,
             7,
-            dmu_space_ot::USEROBJ_QUOTA,
+            dmu_space_ot::USERGROUP_QUOTA,
+            None,
         ),
         (
             "projectobjquota@99",
@@ -95,7 +108,8 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Objects,
             true,
             99,
-            dmu_space_ot::PROJECTOBJ_QUOTA,
+            dmu_space_ot::USERGROUP_QUOTA,
+            None,
         ),
         (
             "userused@1000",
@@ -104,6 +118,7 @@ fn space_prop_name_and_zap_key_roundtrip() {
             false,
             1000,
             dmu_space_ot::USERGROUP_USED,
+            Some(dmu_space_ot::USERUSED_OBJECT),
         ),
         (
             "groupused@200",
@@ -112,6 +127,7 @@ fn space_prop_name_and_zap_key_roundtrip() {
             false,
             200,
             dmu_space_ot::USERGROUP_USED,
+            Some(dmu_space_ot::GROUPUSED_OBJECT),
         ),
         (
             "projectused@77",
@@ -119,7 +135,8 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Bytes,
             false,
             77,
-            dmu_space_ot::PROJECT_USED,
+            dmu_space_ot::USERGROUP_USED,
+            Some(dmu_space_ot::PROJECTUSED_OBJECT),
         ),
         (
             "userobjused@5",
@@ -127,7 +144,8 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Objects,
             false,
             5,
-            dmu_space_ot::USEROBJ_USED,
+            dmu_space_ot::USERGROUP_USED,
+            Some(dmu_space_ot::USERUSED_OBJECT),
         ),
         (
             "groupobjused@6",
@@ -135,7 +153,8 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Objects,
             false,
             6,
-            dmu_space_ot::USEROBJ_USED,
+            dmu_space_ot::USERGROUP_USED,
+            Some(dmu_space_ot::GROUPUSED_OBJECT),
         ),
         (
             "projectobjused@8",
@@ -143,11 +162,12 @@ fn space_prop_name_and_zap_key_roundtrip() {
             SpaceQuotaKind::Objects,
             false,
             8,
-            dmu_space_ot::PROJECTOBJ_USED,
+            dmu_space_ot::USERGROUP_USED,
+            Some(dmu_space_ot::PROJECTUSED_OBJECT),
         ),
     ];
 
-    for (name, space, kind, is_quota, id, ot) in cases {
+    for (name, space, kind, is_quota, id, ot, used_obj) in cases {
         let parsed = parse_space_prop_name(name).unwrap();
         assert_eq!(
             parsed,
@@ -160,9 +180,15 @@ fn space_prop_name_and_zap_key_roundtrip() {
         );
         assert_eq!(parsed.format_prop_name(), name);
         assert_eq!(parsed.zap_object_type(), ot);
+        assert_eq!(parsed.used_object_id(), used_obj);
         let zkey = parsed.format_zap_key();
-        assert_eq!(zkey, format_id_zap_key(id));
-        assert_eq!(parse_id_zap_key(&zkey), Ok(id));
+        let hex_part = if !is_quota && kind == SpaceQuotaKind::Objects {
+            zkey.strip_prefix(dmu_space_ot::OBJACCT_PREFIX).unwrap()
+        } else {
+            zkey.as_str()
+        };
+        assert_eq!(hex_part, format_id_zap_key(id));
+        assert_eq!(parse_id_zap_key(hex_part), Ok(id));
     }
 
     assert_eq!(

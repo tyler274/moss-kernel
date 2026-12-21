@@ -28,24 +28,23 @@ pub const DD_USED_REFRSRV: usize = 4;
 /// Number of `dd_used_breakdown` slots.
 pub const DD_USED_NUM: usize = 5;
 
-/// OpenZFS `2.4.5` DMU object type constants for space-accounting ZAP objects.
+/// OpenZFS `2.4.5` DMU object type, special object ID, and ZAP prefix constants
+/// for user/group/project space and object accounting (`include/sys/dmu.h`).
 pub mod dmu_space_ot {
-    /// `DMU_OT_USERGROUP_USED`: per-user/group byte accounting.
-    pub const USERGROUP_USED: u8 = 48;
-    /// `DMU_OT_USERGROUP_QUOTA`: per-user/group byte quota limits.
-    pub const USERGROUP_QUOTA: u8 = 49;
-    /// `DMU_OT_USEROBJ_USED`: per-user/group object accounting.
-    pub const USEROBJ_USED: u8 = 52;
-    /// `DMU_OT_USEROBJ_QUOTA`: per-user/group object quota limits.
-    pub const USEROBJ_QUOTA: u8 = 53;
-    /// `DMU_OT_PROJECT_USED`: per-project byte accounting.
-    pub const PROJECT_USED: u8 = 54;
-    /// `DMU_OT_PROJECT_QUOTA`: per-project byte quota limits.
-    pub const PROJECT_QUOTA: u8 = 55;
-    /// `DMU_OT_PROJECTOBJ_USED`: per-project object accounting.
-    pub const PROJECTOBJ_USED: u8 = 56;
-    /// `DMU_OT_PROJECTOBJ_QUOTA`: per-project object quota limits.
-    pub const PROJECTOBJ_QUOTA: u8 = 57;
+    /// `DMU_OT_USERGROUP_USED`: ZAP storing user, group, and project usage.
+    pub const USERGROUP_USED: u8 = 39;
+    /// `DMU_OT_USERGROUP_QUOTA`: ZAP storing user, group, and project quotas.
+    pub const USERGROUP_QUOTA: u8 = 40;
+    /// `DMU_USERUSED_OBJECT` (`-1ULL`).
+    pub const USERUSED_OBJECT: u64 = u64::MAX;
+    /// `DMU_GROUPUSED_OBJECT` (`-2ULL`).
+    pub const GROUPUSED_OBJECT: u64 = u64::MAX - 1;
+    /// `DMU_PROJECTUSED_OBJECT` (`-3ULL`).
+    pub const PROJECTUSED_OBJECT: u64 = u64::MAX - 2;
+    /// `DMU_OBJACCT_PREFIX`: ZAP key prefix for object counts inside `*USED_OBJECT`.
+    pub const OBJACCT_PREFIX: &str = "obj-";
+    /// `DMU_OBJACCT_PREFIX_LEN`.
+    pub const OBJACCT_PREFIX_LEN: usize = 4;
 }
 
 /// Errors produced by quota validation, parsing, and admission checks.
@@ -156,31 +155,39 @@ impl SpacePropKey {
         format!("{}{}", self.prefix(), self.id)
     }
 
-    /// Formats the numeric ID as the lowercase hexadecimal ZAP entry key used on disk.
+    /// Formats the numeric ID as the on-disk ZAP entry key (`"obj-<hex>"` for
+    /// object accounting inside `DMU_{USER,GROUP,PROJECT}USED_OBJECT`, else `"<hex>"`).
     pub fn format_zap_key(self) -> String {
-        format_id_zap_key(self.id)
+        if !self.is_quota && self.kind == SpaceQuotaKind::Objects {
+            format!("{}{:x}", dmu_space_ot::OBJACCT_PREFIX, self.id)
+        } else {
+            format_id_zap_key(self.id)
+        }
+    }
+
+    /// Returns the OpenZFS `2.4.5` `DMU_*USED_OBJECT` ID for `*used@`/`*objused@` keys.
+    #[inline]
+    pub const fn used_object_id(self) -> Option<u64> {
+        if self.is_quota {
+            return None;
+        }
+        Some(match self.space {
+            IdSpace::User => dmu_space_ot::USERUSED_OBJECT,
+            IdSpace::Group => dmu_space_ot::GROUPUSED_OBJECT,
+            IdSpace::Project => dmu_space_ot::PROJECTUSED_OBJECT,
+        })
     }
 
     /// Returns the OpenZFS `2.4.5` `dmu_object_type_t` storing this key's ZAP map.
+    ///
+    /// Per `dmu_objset.c:2115-2128` and `zfs_quota.c:383`, all usage ZAPs use
+    /// `DMU_OT_USERGROUP_USED` (`39`) and all quota ZAPs use `DMU_OT_USERGROUP_QUOTA` (`40`).
     #[inline]
     pub const fn zap_object_type(self) -> u8 {
-        match (self.space, self.kind, self.is_quota) {
-            (IdSpace::User | IdSpace::Group, SpaceQuotaKind::Bytes, false) => {
-                dmu_space_ot::USERGROUP_USED
-            }
-            (IdSpace::User | IdSpace::Group, SpaceQuotaKind::Bytes, true) => {
-                dmu_space_ot::USERGROUP_QUOTA
-            }
-            (IdSpace::User | IdSpace::Group, SpaceQuotaKind::Objects, false) => {
-                dmu_space_ot::USEROBJ_USED
-            }
-            (IdSpace::User | IdSpace::Group, SpaceQuotaKind::Objects, true) => {
-                dmu_space_ot::USEROBJ_QUOTA
-            }
-            (IdSpace::Project, SpaceQuotaKind::Bytes, false) => dmu_space_ot::PROJECT_USED,
-            (IdSpace::Project, SpaceQuotaKind::Bytes, true) => dmu_space_ot::PROJECT_QUOTA,
-            (IdSpace::Project, SpaceQuotaKind::Objects, false) => dmu_space_ot::PROJECTOBJ_USED,
-            (IdSpace::Project, SpaceQuotaKind::Objects, true) => dmu_space_ot::PROJECTOBJ_QUOTA,
+        if self.is_quota {
+            dmu_space_ot::USERGROUP_QUOTA
+        } else {
+            dmu_space_ot::USERGROUP_USED
         }
     }
 }
