@@ -25,6 +25,7 @@ extern crate alloc;
 pub mod arena;
 pub mod bpffs;
 pub mod btf;
+pub mod complexity;
 pub mod hooks;
 pub mod interp;
 pub mod isa;
@@ -55,6 +56,12 @@ pub use btf::{
     BTF_LOC_ENTRY_SIZE, BTF_LOC_PARAM_ADDR, BTF_LOC_PARAM_CONST, BTF_LOC_PARAM_DEREF,
     BTF_LOC_PARAM_FBREG, BTF_LOC_PARAM_OFFSET, BTF_LOC_PARAM_REG, BTF_LOC_PARAM_SIGNED, Btf,
     BtfError, BtfHeader, BtfIndex, BtfKind, BtfLocEntry, BtfTypeRef,
+};
+pub use complexity::{
+    ComplexityConfig, ComplexityError, ComplexityReport, GEO_COST_HEADER_LEN, GEO_COST_MAGIC,
+    GEO_COST_VERSION, GEO_MAX_BLOCKS, GEO_MAX_INSNS, GeoCostCertificate, Q16_SHIFT, VALID_REG_MASK,
+    combine_cut_rank, emit_geo_cost_certificate, mean_cut_width_q16, precheck_complexity,
+    validate_geo_cost_header, validate_reg_mask, verify_geo_cost_certificate,
 };
 pub use hooks::{
     BPF_HOOKS_CMDLINE_KEY, BpfHookProfile, HidFixupRule, HidRewriteTarget, HookError,

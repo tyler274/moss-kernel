@@ -1064,3 +1064,82 @@ fn kani_btf_loc_kind_payload_len_overflow_free() {
         _ => unreachable!(),
     }
 }
+
+#[kani::proof]
+fn kani_cut_rank_combine_subadditive_and_bounded() {
+    use crate::complexity::{VALID_REG_MASK, combine_cut_rank};
+    let cf: u32 = kani::any();
+    let back: u32 = kani::any();
+    let mask_a: u16 = kani::any();
+    let mask_b: u16 = kani::any();
+
+    let ra = combine_cut_rank(0, 0, mask_a);
+    let rb = combine_cut_rank(0, 0, mask_b);
+    let rab = combine_cut_rank(0, 0, mask_a | mask_b);
+    assert!(ra <= crate::isa::NUM_REGS as u32);
+    assert!(rb <= crate::isa::NUM_REGS as u32);
+    assert!(rab <= ra + rb);
+    assert_eq!(combine_cut_rank(0, 0, mask_a & !VALID_REG_MASK), 0);
+
+    let total = combine_cut_rank(cf, back, mask_a);
+    assert!(total >= cf.min(u32::MAX));
+    assert!(total >= ra);
+}
+
+#[kani::proof]
+fn kani_mean_cut_width_q16_exact_and_no_panic() {
+    use crate::complexity::{Q16_SHIFT, mean_cut_width_q16};
+    let integrated: u64 = kani::any();
+    let cuts: u32 = kani::any();
+    let res = mean_cut_width_q16(integrated, cuts);
+    if cuts == 0 || integrated == 0 {
+        assert_eq!(res, 0);
+    } else if integrated <= (u64::MAX >> Q16_SHIFT) && res < u32::MAX {
+        // Prove exact Euclidean quotient specification without a second symbolic division.
+        let scaled = (integrated as u128) << Q16_SHIFT;
+        let q = res as u128;
+        let d = cuts as u128;
+        assert!(q * d <= scaled);
+        assert!(scaled - q * d < d);
+    }
+}
+
+#[kani::proof]
+fn kani_geo_cost_cert_decode_rejects_bad_magic_and_reserved() {
+    use crate::complexity::{
+        ComplexityError, GEO_COST_HEADER_LEN, GEO_COST_MAGIC, GEO_COST_VERSION, VALID_REG_MASK,
+        validate_geo_cost_header, validate_reg_mask,
+    };
+    let mut raw = [0u8; GEO_COST_HEADER_LEN + 2];
+    let magic0: u8 = kani::any();
+    let version: u32 = kani::any();
+    let mask: u16 = kani::any();
+
+    raw[0..8].copy_from_slice(&GEO_COST_MAGIC);
+    raw[0] = magic0;
+    raw[8..12].copy_from_slice(&version.to_le_bytes());
+    raw[48..52].copy_from_slice(&2u32.to_le_bytes()); // block_count = 2
+    raw[88..92].copy_from_slice(&1u32.to_le_bytes()); // mask_count = 1
+
+    let hdr = validate_geo_cost_header(&raw);
+    if magic0 != GEO_COST_MAGIC[0] {
+        assert!(matches!(hdr, Err(ComplexityError::BadMagic)));
+    } else if version != GEO_COST_VERSION {
+        assert!(matches!(
+            hdr,
+            Err(ComplexityError::UnsupportedVersion(v)) if v == version
+        ));
+    } else {
+        assert!(matches!(hdr, Ok((0, 2, 1))));
+    }
+
+    let mr = validate_reg_mask(mask);
+    if (mask & !VALID_REG_MASK) != 0 {
+        assert!(matches!(
+            mr,
+            Err(ComplexityError::InvalidRegMask(m)) if m == mask
+        ));
+    } else {
+        assert!(matches!(mr, Ok(m) if m == mask));
+    }
+}
