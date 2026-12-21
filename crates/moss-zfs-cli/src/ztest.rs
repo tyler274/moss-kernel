@@ -127,6 +127,61 @@ struct ZtestArgs {
     json: bool,
     #[arg(long = "pool")]
     pools: Vec<String>,
+    // OpenZFS 2.4.5 `ztest` CLI parity options.
+    #[arg(short = 'v', long = "vdevs", default_value_t = 5)]
+    vdevs: usize,
+    #[arg(short = 's', long = "vdev-size", default_value = "256M")]
+    vdev_size: String,
+    #[arg(short = 'a', long = "alignment-shift", default_value_t = 9)]
+    alignment_shift: u8,
+    #[arg(short = 'm', long = "mirror-copies", default_value_t = 2)]
+    mirror_copies: usize,
+    #[arg(short = 'r', long = "raid-disks", default_value_t = 4)]
+    raid_disks: usize,
+    #[arg(short = 'R', long = "raid-parity", default_value_t = 1)]
+    raid_parity: u8,
+    #[arg(short = 'K', long = "raid-kind", default_value = "random")]
+    raid_kind: String,
+    #[arg(short = 'D', long = "draid-data", default_value_t = 4)]
+    draid_data: usize,
+    #[arg(short = 'S', long = "draid-spares", default_value_t = 1)]
+    draid_spares: usize,
+    #[arg(short = 'd', long = "datasets", default_value_t = 7)]
+    datasets: usize,
+    #[arg(short = 't', long = "threads", default_value_t = 23)]
+    threads: usize,
+    #[arg(short = 'g', long = "gang-block-threshold", default_value = "64K")]
+    gang_block_threshold: String,
+    #[arg(short = 'i', long = "init-count", default_value_t = 1)]
+    init_count: usize,
+    #[arg(short = 'k', long = "kill-percentage", default_value_t = 70)]
+    kill_percentage: u8,
+    #[arg(short = 'p', long = "pool-name", default_value = "ztest")]
+    pool_name: String,
+    #[arg(short = 'f', long = "vdev-file-directory", default_value = "/tmp")]
+    vdev_file_dir: String,
+    #[arg(short = 'M', long = "multi-host")]
+    multi_host: bool,
+    #[arg(short = 'E', long = "use-existing-pool")]
+    use_existing_pool: bool,
+    #[arg(short = 'T', long = "run-time", default_value_t = 300)]
+    run_time: u64,
+    #[arg(short = 'P', long = "pass-time", default_value_t = 60)]
+    pass_time: u64,
+    #[arg(short = 'F', long = "freeze-loops", default_value_t = 50)]
+    freeze_loops: usize,
+    #[arg(short = 'B', long = "alt-ztest")]
+    alt_ztest: Option<String>,
+    #[arg(short = 'C', long = "vdev-class-state", default_value = "random")]
+    vdev_class_state: String,
+    #[arg(short = 'X', long = "raidz-expansion")]
+    raidz_expansion: bool,
+    #[arg(short = 'o', long = "option", action = clap::ArgAction::Append)]
+    options: Vec<String>,
+    #[arg(short = 'G', long = "dump-debug-msg")]
+    dump_dbgmsg: bool,
+    #[arg(short = 'V', long = "verbose", action = clap::ArgAction::Count)]
+    verbose: u8,
     images: Vec<String>,
 }
 
@@ -135,6 +190,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         return Ok(());
     };
     let seed = parse_u64_auto(&parsed.seed)?;
+    let vdev_size_bytes = parse_size_bytes(&parsed.vdev_size)?;
+    let gang_threshold_bytes = parse_size_bytes(&parsed.gang_block_threshold)?;
+    validate_ztest_config(&parsed, vdev_size_bytes, gang_threshold_bytes)?;
+
     let ops = parsed.ops;
     let chaos_flips = parsed.chaos_flips;
     let raidz = parsed.raidz;
@@ -143,38 +202,70 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     pool_paths.extend(parsed.images);
 
     let mut rng = Xorshift64::new(seed);
-
-    // 1. Deterministic RAIDZ1 & RAIDZ2 parity + degraded reconstruction stress.
-    let raidz_iters = ops.max(1);
-    for iter in 0..raidz_iters {
-        run_raidz_chaos_step(&mut rng, iter)?;
+    let mut dbgmsg: Vec<String> = Vec::new();
+    dbgmsg.push(format!(
+        "ztest cfg pool={} vdevs={} vdev_size={} ashift={} raid_kind={} raid_parity={} datasets={} threads={} init_count={}",
+        parsed.pool_name,
+        parsed.vdevs,
+        vdev_size_bytes,
+        parsed.alignment_shift,
+        parsed.raid_kind,
+        parsed.raid_parity,
+        parsed.datasets,
+        parsed.threads,
+        parsed.init_count
+    ));
+    if parsed.verbose > 0 {
+        let _ = writeln!(out, "{}", dbgmsg[0]);
     }
 
-    // 2. Deterministic TxgCoordinator + ZfsArc + MetaslabTxgGuard stress.
-    run_concurrent_state_stress(&mut rng, ops.max(1))?;
+    let step_res = (|| -> Result<(usize, usize, usize), String> {
+        // 1. Deterministic RAIDZ1 & RAIDZ2 parity + degraded reconstruction stress.
+        let raidz_iters = ops.max(1);
+        for iter in 0..raidz_iters {
+            run_raidz_chaos_step(&mut rng, iter)?;
+        }
 
-    // 2b. Verify SIMD-accelerated checksums match scalar reference on x86_64.
-    verify_accel_parity(&mut rng, ops.max(1))?;
+        // 2. Deterministic TxgCoordinator + ZfsArc + MetaslabTxgGuard stress.
+        run_concurrent_state_stress(&mut rng, ops.max(1))?;
 
-    // 2c. Deterministic DRR send/recv stream roundtrip & Fletcher4 corruption rejection.
-    verify_drr_send_recv_stress(&mut rng, ops.max(1))?;
+        // 2b. Verify SIMD-accelerated checksums match scalar reference on x86_64.
+        verify_accel_parity(&mut rng, ops.max(1))?;
 
-    // 3. If pool image(s) were provided, run in-memory CoW TXG + snapshot/clone + label bit-flip
-    //    self-healing scrub verification (or multi-disk RAIDZ chaos scrub when --raidz is set).
-    let mut cow_ops_done = 0usize;
-    let mut healed_labels = 0usize;
-    if raidz && pool_paths.len() > 1 {
-        healed_labels = run_raidz_pool_chaos(&pool_paths, chaos_flips)?;
-    } else if let Some(path) = pool_paths.first() {
-        let (done, healed) = run_pool_cow_and_chaos(&mut rng, path, ops, chaos_flips)?;
-        cow_ops_done = done;
-        healed_labels = healed;
-    }
+        // 2c. Deterministic DRR send/recv stream roundtrip & Fletcher4 corruption rejection.
+        verify_drr_send_recv_stress(&mut rng, ops.max(1))?;
+
+        // 3. If pool image(s) were provided, run in-memory CoW TXG + snapshot/clone + label bit-flip
+        //    self-healing scrub verification (or multi-disk RAIDZ chaos scrub when --raidz is set).
+        let mut cow_ops_done = 0usize;
+        let mut healed_labels = 0usize;
+        if raidz && pool_paths.len() > 1 {
+            healed_labels = run_raidz_pool_chaos(&pool_paths, chaos_flips)?;
+        } else if let Some(path) = pool_paths.first() {
+            let (done, healed) = run_pool_cow_and_chaos(&mut rng, path, ops, chaos_flips)?;
+            cow_ops_done = done;
+            healed_labels = healed;
+        }
+        Ok((raidz_iters, cow_ops_done, healed_labels))
+    })();
+
+    let (raidz_iters, cow_ops_done, healed_labels) = match step_res {
+        Ok(vals) => vals,
+        Err(err) => {
+            if parsed.dump_dbgmsg {
+                for line in &dbgmsg {
+                    let _ = writeln!(out, "dbgmsg: {line}");
+                }
+            }
+            return Err(err);
+        }
+    };
 
     if json {
         let _ = writeln!(
             out,
-            "{{\"status\":\"PASS\",\"seed\":{seed},\"ops\":{ops},\"raidz\":{raidz},\"chaos_flips\":{chaos_flips},\"raidz_iters\":{raidz_iters},\"cow_ops\":{cow_ops_done},\"healed_labels\":{healed_labels},\"drr_send_recv_ok\":true}}"
+            "{{\"status\":\"PASS\",\"seed\":{seed},\"ops\":{ops},\"raidz\":{raidz},\"chaos_flips\":{chaos_flips},\"raidz_iters\":{raidz_iters},\"cow_ops\":{cow_ops_done},\"healed_labels\":{healed_labels},\"drr_send_recv_ok\":true,\"pool_name\":\"{}\",\"vdevs\":{},\"raid_kind\":\"{}\",\"raid_parity\":{}}}",
+            parsed.pool_name, parsed.vdevs, parsed.raid_kind, parsed.raid_parity
         );
     } else {
         let _ = writeln!(
@@ -183,6 +274,84 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn validate_ztest_config(
+    cfg: &ZtestArgs,
+    vdev_size_bytes: u64,
+    gang_threshold_bytes: u64,
+) -> Result<(), String> {
+    if cfg.vdevs == 0 {
+        return Err(String::from("invalid --vdevs: must be >= 1"));
+    }
+    if vdev_size_bytes == 0 || gang_threshold_bytes == 0 {
+        return Err(String::from("vdev size and gang threshold must be > 0"));
+    }
+    if cfg.alignment_shift != 0 && !(9..=16).contains(&cfg.alignment_shift) {
+        return Err(format!(
+            "invalid --alignment-shift `{}`: expected 0 (random) or 9..=16",
+            cfg.alignment_shift
+        ));
+    }
+    if !(1..=3).contains(&cfg.raid_parity) {
+        return Err(format!(
+            "invalid --raid-parity `{}`: expected 1..=3",
+            cfg.raid_parity
+        ));
+    }
+    if !matches!(
+        cfg.raid_kind.as_str(),
+        "raidz" | "eraidz" | "draid" | "random"
+    ) {
+        return Err(format!(
+            "invalid --raid-kind `{}`: expected raidz|eraidz|draid|random",
+            cfg.raid_kind
+        ));
+    }
+    if !matches!(cfg.vdev_class_state.as_str(), "on" | "off" | "random") {
+        return Err(format!(
+            "invalid --vdev-class-state `{}`: expected on|off|random",
+            cfg.vdev_class_state
+        ));
+    }
+    if cfg.kill_percentage > 100 {
+        return Err(format!(
+            "invalid --kill-percentage `{}`: expected 0..=100",
+            cfg.kill_percentage
+        ));
+    }
+    for opt in &cfg.options {
+        let Some((name, _val)) = opt.split_once('=') else {
+            return Err(format!("invalid -o option `{opt}`: expected NAME=VALUE"));
+        };
+        if name.trim().is_empty() || name.contains(char::is_whitespace) {
+            return Err(format!("invalid -o option name `{name}`"));
+        }
+    }
+    if cfg.pool_name.is_empty() || cfg.pool_name.contains(['/', '\0']) {
+        return Err(format!("invalid --pool-name `{}`", cfg.pool_name));
+    }
+    Ok(())
+}
+
+fn parse_size_bytes(s: &str) -> Result<u64, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("empty size string"));
+    }
+    let (num_str, mult) = match trimmed.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1024u64),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024 * 1024),
+        Some(b't' | b'T') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024 * 1024 * 1024),
+        _ => (trimmed, 1u64),
+    };
+    let n = num_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| format!("invalid size `{s}`: {e}"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("size overflow `{s}`"))
 }
 
 fn parse_u64_auto(s: &str) -> Result<u64, String> {
