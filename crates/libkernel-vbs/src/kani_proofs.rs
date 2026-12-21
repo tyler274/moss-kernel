@@ -2037,3 +2037,115 @@ fn kani_dma_skinit_drtm_deterministic_and_sensitive() {
     assert_eq!(a.pcr_value(DrtmPcr::Pcr18).unwrap()[0], bank_a.pcr18[0]);
     assert_eq!(b.launch_epoch(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// Wave 19 Track 19H: AMD Zen 5 GMET execute-trap & 2 MiB NPT packing proofs
+// ---------------------------------------------------------------------------
+
+#[kani::proof]
+fn kani_gmet_npt_encode_decode_wx_and_cpl() {
+    let is_2m: bool = kani::any();
+    let pfn: u64 = kani::any();
+    let hpa = (pfn & 0xFFFF) << if is_2m { 21 } else { 12 };
+    let perm = AccessPerm {
+        read: kani::any(),
+        write: kani::any(),
+        exec: kani::any(),
+    };
+    let exec_perm = Stage2ExecPerm {
+        supervisor_exec: kani::any(),
+        user_exec: kani::any(),
+    };
+    let cpl: u8 = kani::any();
+
+    let res = crate::gmet_npt::encode_gmet_npt_entry(hpa, perm, exec_perm, is_2m);
+    let any_exec = exec_perm.supervisor_exec || exec_perm.user_exec;
+    let user_only = exec_perm.user_exec && !exec_perm.supervisor_exec;
+    if !perm.is_wx_safe() || perm.exec != any_exec || user_only {
+        assert_eq!(res, Err(VbsError::IsolationViolation));
+        return;
+    }
+    let raw = res.unwrap();
+    if !perm.read && !perm.write && !perm.exec {
+        assert_eq!(raw, 0);
+        assert_eq!(
+            crate::gmet_npt::check_gmet_execute_trap(raw, true, cpl),
+            Err(TrapReason::Npf)
+        );
+        return;
+    }
+    let decoded = crate::gmet_npt::decode_gmet_npt_entry(raw, true);
+    assert!(decoded.present);
+    assert_eq!(decoded.is_2m, is_2m);
+    assert_eq!(decoded.hpa, hpa);
+    assert!(decoded.perm.is_wx_safe());
+    assert_eq!(decoded.perm.write, perm.write);
+    assert_eq!(decoded.exec_perm, exec_perm);
+
+    let gmet_fetch = crate::gmet_npt::check_gmet_execute_trap(raw, true, cpl);
+    let expect_ok = if cpl >= 3 {
+        exec_perm.user_exec
+    } else {
+        exec_perm.supervisor_exec
+    };
+    assert_eq!(gmet_fetch.is_ok(), expect_ok);
+
+    // Without GMET, supervisor-only entries (U=0) trap all CPLs.
+    let no_gmet_fetch = crate::gmet_npt::check_gmet_execute_trap(raw, false, cpl);
+    if !exec_perm.user_exec {
+        assert_eq!(no_gmet_fetch, Err(TrapReason::Npf));
+    }
+}
+
+#[kani::proof]
+fn kani_gmet_erratum_1218_exact() {
+    let exit_info1: u64 = kani::any();
+    let misc_ctl: u64 = kani::any();
+    let guest_cpl: u8 = kani::any();
+    let is_sev_es: bool = kani::any();
+
+    let out =
+        crate::gmet_npt::normalize_gmet_exit_info1(exit_info1, misc_ctl, guest_cpl, is_sev_es);
+    // All bits except PFERR_USER are strictly preserved.
+    assert_eq!(
+        out & !crate::gmet_npt::PFERR_USER,
+        exit_info1 & !crate::gmet_npt::PFERR_USER
+    );
+    if !is_sev_es
+        && (misc_ctl & crate::gmet_npt::SVM_MISC_ENABLE_GMET) != 0
+        && (exit_info1 & crate::gmet_npt::PFERR_FETCH) != 0
+    {
+        assert_eq!((out & crate::gmet_npt::PFERR_USER) != 0, guest_cpl == 3);
+    } else {
+        assert_eq!(out, exit_info1);
+    }
+}
+
+#[kani::proof]
+fn kani_gmet_packed_subpage_roundtrip_and_isolation() {
+    let perm = AccessPerm {
+        read: kani::any(),
+        write: kani::any(),
+        exec: kani::any(),
+    };
+    let exec_perm = Stage2ExecPerm {
+        supervisor_exec: kani::any(),
+        user_exec: kani::any(),
+    };
+    let any_exec = exec_perm.supervisor_exec || exec_perm.user_exec;
+    let user_only = exec_perm.user_exec && !exec_perm.supervisor_exec;
+
+    match crate::gmet_npt::PackedSubpagePerm::pack(perm, exec_perm) {
+        Ok(packed) => {
+            assert!(perm.is_wx_safe());
+            assert_eq!(perm.exec, any_exec);
+            assert!(!user_only);
+            assert_eq!(packed.perm(), perm);
+            assert_eq!(packed.exec_perm(), exec_perm);
+        }
+        Err(err) => {
+            assert_eq!(err, VbsError::IsolationViolation);
+            assert!(!perm.is_wx_safe() || perm.exec != any_exec || user_only);
+        }
+    }
+}

@@ -31,6 +31,7 @@
 pub mod backend;
 pub mod dma_drtm;
 pub mod enclave;
+pub mod gmet_npt;
 pub mod hvci;
 pub mod lsa_guard;
 pub mod npt;
@@ -56,6 +57,14 @@ pub use enclave::{
     ENCLAVE_TAG_LEN, EnclaveCrypto, EnclaveError, EnclaveId, EnclaveKeyHandle, EnclaveResponse,
     EnclaveRpc, KeyOp, KeyOpMask, ProvisionParams, SecretClass, UnwrapChildPolicy,
     VbsEnclaveRuntime,
+};
+pub use gmet_npt::{
+    CPUID_8000_000A_EDX_GMET, DecodedNptEntry, GmetHardwareState, GmetHugepage2M, Hugepage2MState,
+    NPT_2M_OFFSET_MASK, NPT_2M_PHYS_ADDR_MASK, NPT_2M_SHIFT, NPT_MAX_PHYS_ADDR, NPT_NX,
+    NPT_PAGE_SIZE, NPT_PAGES_PER_2M, NPT_PHYS_ADDR_MASK, NPT_PRESENT, NPT_USER, NPT_WRITABLE,
+    PFERR_FETCH, PFERR_PRESENT, PFERR_USER, PFERR_WRITE, PackedSubpagePerm, SVM_MISC_ENABLE_GMET,
+    SVM_MISC_ENABLE_NP, check_gmet_execute_trap, decode_gmet_npt_entry, encode_gmet_npt_entry,
+    is_2m_aligned, normalize_gmet_exit_info1,
 };
 pub use hvci::{
     CodePageState, DEFAULT_MAX_BLOCKLIST_ENTRIES, DEFAULT_MAX_HVCI_REGIONS, DriverBlocklist,
