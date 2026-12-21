@@ -42,6 +42,7 @@ mod uverbs;
 mod wave6e;
 mod wave6f;
 mod wave6g;
+mod wine_e2e;
 mod wireguard;
 mod zram;
 

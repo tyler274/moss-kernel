@@ -695,14 +695,56 @@ const SCAUSE_ECALL_U: u64 = 8;
 const SYS_WRITE: u64 = 64;
 const SYS_EXIT: u64 = 93;
 const SYS_EXIT_GROUP: u64 = 94;
+const SYS_PRCTL: u64 = libkernel_riscv64::sud::SYS_PRCTL;
 const SYS_GETPID: u64 = 172;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
 const ENOSYS: i64 = 38;
 const WRITE_MAX: u64 = 4096;
 
 static USER_SYSCALLS: AtomicU32 = AtomicU32::new(0);
 static USER_EFAULTS: AtomicU32 = AtomicU32::new(0);
+static USER_SUD_DISPATCHES: AtomicU32 = AtomicU32::new(0);
+static SUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SUD_OFFSET: AtomicU64 = AtomicU64::new(0);
+static SUD_LEN: AtomicU64 = AtomicU64::new(0);
+static SUD_SELECTOR: AtomicU64 = AtomicU64::new(0);
+
+fn load_sud_state() -> libkernel_riscv64::sud::SudState {
+    let mut st = libkernel_riscv64::sud::SudState::new();
+    if SUD_ACTIVE.load(Ordering::Acquire) {
+        let _ = st.configure(
+            libkernel_riscv64::sud::PR_SYS_DISPATCH_ON,
+            SUD_OFFSET.load(Ordering::Relaxed),
+            SUD_LEN.load(Ordering::Relaxed),
+            SUD_SELECTOR.load(Ordering::Relaxed),
+        );
+    }
+    st
+}
+
+fn sys_prctl_riscv(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    if option != libkernel_riscv64::sud::PR_SET_SYSCALL_USER_DISPATCH {
+        return -EINVAL;
+    }
+    let mut st = load_sud_state();
+    if st.configure(arg2, arg3, arg4, arg5).is_err() {
+        return -EINVAL;
+    }
+    if st.is_active() {
+        SUD_OFFSET.store(arg3, Ordering::Relaxed);
+        SUD_LEN.store(arg4, Ordering::Relaxed);
+        SUD_SELECTOR.store(arg5, Ordering::Relaxed);
+        SUD_ACTIVE.store(true, Ordering::Release);
+    } else {
+        SUD_ACTIVE.store(false, Ordering::Release);
+        SUD_OFFSET.store(0, Ordering::Relaxed);
+        SUD_LEN.store(0, Ordering::Relaxed);
+        SUD_SELECTOR.store(0, Ordering::Relaxed);
+    }
+    0
+}
 
 fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     if fd != 1 && fd != 2 {
@@ -764,17 +806,54 @@ extern "C" fn user_trap(frame: &mut UserFrame) {
         sbi_shutdown(SrstReason::SystemFailure);
     }
     USER_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    let ecall_pc = frame.sepc;
+    let nr = frame.regs[17];
     frame.sepc += 4;
-    let [a0, a1, a2] = [frame.regs[10], frame.regs[11], frame.regs[12]];
-    let ret = match frame.regs[17] {
+    let sud = load_sud_state();
+    if !sud.bypasses(ecall_pc) {
+        let verdict = match sud.selector_va() {
+            Some(sel_va) => match user_translate(sel_va, PTE_R).and_then(arena_byte) {
+                Some(byte) => {
+                    libkernel_riscv64::sud::SudState::selector_verdict(byte.load(Ordering::Relaxed))
+                }
+                None => {
+                    USER_EFAULTS.fetch_add(1, Ordering::Relaxed);
+                    println!(
+                        "moss-riscv64: SUD selector fault at {sel_va:#x} (SIGSYS nr={nr} sepc={ecall_pc:#x})"
+                    );
+                    sbi_shutdown(SrstReason::SystemFailure);
+                }
+            },
+            None => libkernel_riscv64::sud::SelectorVerdict::Block,
+        };
+        if !matches!(verdict, libkernel_riscv64::sud::SelectorVerdict::Allow) {
+            USER_SUD_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+            println!(
+                "moss-riscv64: SUD SIGSYS={} code={} syscall={nr} sepc={ecall_pc:#x} verdict={verdict:?}",
+                libkernel_riscv64::sud::SIGSYS,
+                libkernel_riscv64::sud::SYS_USER_DISPATCH
+            );
+            sbi_shutdown(SrstReason::SystemFailure);
+        }
+    }
+    let [a0, a1, a2, a3, a4] = [
+        frame.regs[10],
+        frame.regs[11],
+        frame.regs[12],
+        frame.regs[13],
+        frame.regs[14],
+    ];
+    let ret = match nr {
         SYS_GETPID => 1,
+        SYS_PRCTL => sys_prctl_riscv(a0, a1, a2, a3, a4),
         SYS_WRITE => sys_write(a0, a1, a2),
         SYS_EXIT | SYS_EXIT_GROUP => {
             let status = a0 as i32;
             println!(
-                "RISCV64_PID1_EXIT status={status} syscalls={} efaults={}",
+                "RISCV64_PID1_EXIT status={status} syscalls={} efaults={} sud={}",
                 USER_SYSCALLS.load(Ordering::Relaxed),
-                USER_EFAULTS.load(Ordering::Relaxed)
+                USER_EFAULTS.load(Ordering::Relaxed),
+                USER_SUD_DISPATCHES.load(Ordering::Relaxed)
             );
             sbi_shutdown(if status == 0 {
                 SrstReason::NoReason

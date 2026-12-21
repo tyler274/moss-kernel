@@ -485,6 +485,7 @@ struct DrmFileOps {
     framebuffers: SpinLock<BTreeMap<u32, DrmFramebuffer>>,
     crtc_fbs: SpinLock<[u32; libkernel::pci::gsp_r620::kms::MAX_CRTCS]>,
     fallback_kms: SpinLock<libkernel::pci::gsp_r620::kms::ModesetState>,
+    syncobjs: super::syncobj::SyncobjTable,
 }
 
 impl DrmFileOps {
@@ -500,6 +501,7 @@ impl DrmFileOps {
             framebuffers: SpinLock::new(BTreeMap::new()),
             crtc_fbs: SpinLock::new([0; libkernel::pci::gsp_r620::kms::MAX_CRTCS]),
             fallback_kms: SpinLock::new(fallback),
+            syncobjs: super::syncobj::SyncobjTable::new(),
         }
     }
 
@@ -689,12 +691,16 @@ impl FileOps for DrmFileOps {
                 cap.value = match cap.capability {
                     DRM_CAP_DUMB_BUFFER | DRM_CAP_TIMESTAMP_MONOTONIC => 1,
                     DRM_CAP_PRIME => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
+                    super::syncobj::DRM_CAP_SYNCOBJ => 1,
                     _ => 0,
                 };
                 copy_to_user(TUA::<DrmGetCap>::from_value(argp), cap).await?;
                 Ok(0)
             }
             DRM_IOCTL_SET_CLIENT_CAP => Ok(0),
+            req if super::syncobj::is_syncobj_ioctl(req) => {
+                super::syncobj::handle_ioctl(&self.syncobjs, req, argp).await
+            }
             DRM_IOCTL_GEM_CLOSE => {
                 let req = SingleFetchGuard::from_single_copy(
                     copy_from_user(TUA::<DrmGemClose>::from_value(argp)).await?,

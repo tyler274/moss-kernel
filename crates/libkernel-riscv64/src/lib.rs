@@ -11,6 +11,7 @@
 pub mod elf;
 pub mod pmp;
 pub mod sbi;
+pub mod sud;
 pub mod sv_mmu;
 
 #[cfg(kani)]

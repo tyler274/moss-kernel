@@ -105,3 +105,48 @@ fn kani_hart_mask_contains_iff_in_window() {
         assert_eq!(mask.contains(probe), probe == h0 || probe == h1);
     }
 }
+
+#[kani::proof]
+fn kani_sud_state_configure_and_bypass_sound() {
+    use crate::sud::{
+        PR_SYS_DISPATCH_OFF, PR_SYS_DISPATCH_ON, SYSCALL_DISPATCH_FILTER_ALLOW,
+        SYSCALL_DISPATCH_FILTER_BLOCK, SelectorVerdict, SudState,
+    };
+
+    let mut sud = SudState::new();
+    let op: u64 = kani::any();
+    let offset: u64 = kani::any();
+    let len: u64 = kani::any();
+    let sel: u64 = kani::any();
+    let sepc: u64 = kani::any();
+
+    let res = sud.configure(op, offset, len, sel);
+    match res {
+        Ok(()) => {
+            if op == PR_SYS_DISPATCH_OFF {
+                assert!(!sud.is_active());
+                assert!(sud.bypasses(sepc));
+            } else {
+                assert!(op == PR_SYS_DISPATCH_ON);
+                assert!(sud.is_active());
+                assert!(offset.checked_add(len).is_some());
+                if len == 0 {
+                    assert!(!sud.bypasses(sepc));
+                }
+            }
+        }
+        Err(_) => {
+            assert!(!sud.is_active());
+        }
+    }
+
+    let b: u8 = kani::any();
+    let v = SudState::selector_verdict(b);
+    if b == SYSCALL_DISPATCH_FILTER_ALLOW {
+        assert!(v == SelectorVerdict::Allow);
+    } else if b == SYSCALL_DISPATCH_FILTER_BLOCK {
+        assert!(v == SelectorVerdict::Block);
+    } else {
+        assert!(v == SelectorVerdict::Kill);
+    }
+}
