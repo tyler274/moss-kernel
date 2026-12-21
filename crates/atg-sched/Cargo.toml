@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "atg-sched"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pure-safe no_std ATG-assisted asymmetric scheduler and governor integration for Elysia"
+
+[dependencies]
+libkernel-asym-sched = { path = "../libkernel-asym-sched" }
+libkernel-atg = { path = "../libkernel-atg" }
+libkernel-cpufreq = { path = "../libkernel-cpufreq" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+
+[lints.clippy]
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"

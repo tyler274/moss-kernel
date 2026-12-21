@@ -6,6 +6,7 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 PURE_SAFE_CRATES=(
+    "crates/atg-sched"
     "crates/elysia"
     "crates/libkernel-asym-sched"
     "crates/libkernel-atg"
