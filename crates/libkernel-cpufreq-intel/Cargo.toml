@@ -1,0 +1,14 @@
+[package]
+name = "libkernel-cpufreq-intel"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std Intel HWP, ITMT, Thread Director HFI parser, thermal APIC IRQ, and lock-free double-buffered snapshot primitives for Moss"
+license = "MIT"
+
+[dependencies]
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[lints]
+workspace = true

@@ -17,6 +17,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-cpu"
     "crates/libkernel-cpufreq-arm"
     "crates/libkernel-cpufreq"
+    "crates/libkernel-cpufreq-intel"
     "crates/libkernel-dm-crypt"
     "crates/libkernel-epoll"
     "crates/libkernel-exit-state"

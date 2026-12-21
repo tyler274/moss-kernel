@@ -813,6 +813,13 @@ name = "libkernel-cpufreq-arm"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-cpufreq-intel"
+version = "0.1.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "libkernel-dm-crypt"
 version = "0.1.0"
 
@@ -1428,6 +1435,7 @@ dependencies = [
  "libkernel-clone",
  "libkernel-copy-range",
  "libkernel-cpufreq-amd",
+ "libkernel-cpufreq-intel",
  "libkernel-dm-crypt",
  "libkernel-epoll",
  "libkernel-exit-state",
