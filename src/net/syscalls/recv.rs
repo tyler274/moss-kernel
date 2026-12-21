@@ -35,7 +35,7 @@ pub async fn sys_recvfrom(
     };
     let (message_len, recv_addr) = socket.recvfrom(ctx, buf, len, flags, socket_addr).await?;
     if let Some(recv_addr) = recv_addr
-        && addr.is_null()
+        && !addr.is_null()
     {
         if addrlen.is_null() {
             return Err(KernelError::InvalidValue);

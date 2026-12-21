@@ -2,16 +2,18 @@
   "$comment": "TCB ratchet: the #![forbid(unsafe_code)] share by crate and by lines, as scripts/tcb-coverage-report.sh counts them. Checked by scripts/proof-ratchet.sh; raise with scripts/proof-ratchet.sh --update. Shares only go up and no crate leaves forbid_crates.",
   "target_pct": 88,
   "crate_share": {
-    "pct": 92.1,
+    "pct": 92.7,
     "forbid_crates": [
       "crates/elysia",
       "crates/libkernel-bpf",
       "crates/libkernel-bpf-jit",
+      "crates/libkernel-caps",
       "crates/libkernel-clone",
       "crates/libkernel-copy-range",
       "crates/libkernel-cpu",
       "crates/libkernel-dm-crypt",
       "crates/libkernel-epoll",
+      "crates/libkernel-exit-state",
       "crates/libkernel-fd-table",
       "crates/libkernel-flock",
       "crates/libkernel-fs-anon",
@@ -28,8 +30,11 @@
       "crates/libkernel-inotify",
       "crates/libkernel-input",
       "crates/libkernel-iommu",
+      "crates/libkernel-iov",
       "crates/libkernel-irq-core",
       "crates/libkernel-itimer",
+      "crates/libkernel-linuxkpi",
+      "crates/libkernel-macho",
       "crates/libkernel-media",
       "crates/libkernel-mount",
       "crates/libkernel-nested-svm",
@@ -65,6 +70,7 @@
       "crates/libkernel-socket-desc",
       "crates/libkernel-stat",
       "crates/libkernel-stat-abi",
+      "crates/libkernel-statfs-abi",
       "crates/libkernel-timerfd",
       "crates/libkernel-ttd",
       "crates/libkernel-tty",
@@ -81,6 +87,8 @@
       "crates/libkernel-zswap",
       "crates/moss-bhyve",
       "crates/moss-fw-tables",
+      "crates/moss-nv-shim",
+      "crates/moss-recover",
       "crates/moss-ttd",
       "crates/moss-zfs",
       "crates/moss-zfs-cli",
@@ -89,6 +97,6 @@
     ]
   },
   "loc_share": {
-    "pct": 69.5
+    "pct": 70.2
   }
 }
