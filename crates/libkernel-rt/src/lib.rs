@@ -7,6 +7,7 @@
 //! - [`cache_partition`]: `RT-M8.1` L3 CAT/CDP and page-colouring isolation plans.
 //! - [`memguard`]: `RT-M8.1` PMU-driven MemGuard bandwidth admission and regulation.
 //! - [`sched_ext`]: `M7.12e` nested `sched_ext` sub-scheduler hierarchy, watchdog, and hard-RT isolation.
+//! - [`scx_cpuperf`]: `M6.10` `sched_ext` `cpuperf` kfuncs and Linux `v7.4` lazy preemption / proxy execution hooks.
 //! - [`zen5_qos`]: `RT-M8` AMD Zen 5 L3 CAT/CDP and MBA register encoders/validators.
 
 #![cfg_attr(not(any(test, loom)), no_std)]
@@ -20,6 +21,7 @@ pub mod memguard;
 pub mod multicore;
 pub mod partition;
 pub mod sched_ext;
+pub mod scx_cpuperf;
 pub mod zen5_qos;
 
 #[cfg(kani)]
