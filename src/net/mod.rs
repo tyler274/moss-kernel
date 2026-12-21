@@ -4,6 +4,7 @@ mod sops;
 pub mod syscalls;
 mod tcp;
 mod unix;
+pub mod vnet;
 pub mod wireguard;
 
 use crate::drivers::timer::now;

@@ -1,6 +1,5 @@
-//! Landlock v1 filesystem rights over stable VFS walks. No version query until
-//! every v1 hook exists: MAKE_CHAR, MAKE_SOCK, MAKE_FIFO and MAKE_BLOCK have no
-//! creating syscall yet, and REFER-free reparenting stays denied.
+//! Landlock v1/v2 (`REFER`) filesystem rights and Linux `v7.4` (ABI v12)
+//! namespace/capability permission rules over stable VFS walks.
 //!
 //! Grants follow pinned inode objects. A relative walk vouches only for its
 //! start directory and what lies below it, so grants on ancestors of a dirfd
@@ -24,7 +23,11 @@ use libkernel::{
     fs::{FileType, Inode, OpenFlags},
     memory::address::UA,
 };
-use libkernel_security::landlock::{Domain, Error, Object, Ruleset, path_beneath};
+use libkernel_security::landlock::{
+    CREATE_RULESET_VERSION, Domain, Error, Object, RULE_CAPABILITY, RULE_NAMESPACE,
+    RULE_PATH_BENEATH, ReferError, ReferKind, Ruleset, SUPPORTED_ABI_VERSION, capability_attr,
+    namespace_attr, path_beneath_v2,
+};
 const RULES: usize = 4;
 
 #[derive(Clone)]
@@ -71,15 +74,25 @@ fn file(task: &Task, fd: Fd) -> Result<Arc<OpenFile>> {
 }
 
 pub async fn create(ctx: &ProcessCtx, attr: UA, size: usize, flags: u32) -> Result<usize> {
-    if flags == 1 {
-        return Err(KernelError::NotSupported);
+    if flags == CREATE_RULESET_VERSION {
+        if !attr.is_null() || size != 0 {
+            return Err(KernelError::InvalidValue);
+        }
+        return Ok(SUPPORTED_ABI_VERSION as usize);
     }
-    if size != 8 || flags != 0 {
+    if flags != 0 || !(8..=56).contains(&size) {
         return Err(KernelError::InvalidValue);
     }
-    let mut bytes = [0; 8];
-    copy_from_user_slice(attr, &mut bytes).await?;
-    let rules = Ruleset::create(bytes, flags).map_err(errno)?;
+    let mut raw = [0u8; 56];
+    copy_from_user_slice(attr, &mut raw[..size]).await?;
+    let handled_fs = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    // Linux v7.4 `struct landlock_ruleset_attr` carries `handled_permissions` at bytes 48..56.
+    let handled_permissions = if size >= 56 {
+        u64::from_ne_bytes(raw[48..56].try_into().unwrap())
+    } else {
+        0
+    };
+    let rules = Ruleset::create_v74(handled_fs, handled_permissions, flags).map_err(errno)?;
     let file = Arc::new(OpenFile::new(Box::new(RulesFile(rules)), OpenFlags::O_RDWR));
     let fd = ctx
         .shared()
@@ -92,22 +105,55 @@ pub async fn create(ctx: &ProcessCtx, attr: UA, size: usize, flags: u32) -> Resu
 pub async fn add(ctx: &ProcessCtx, fd: Fd, kind: u32, attr: UA, flags: u32) -> Result<usize> {
     let task = ctx.shared();
     let rules = file(task, fd)?;
-    let mut bytes = [0; 12];
-    copy_from_user_slice(attr, &mut bytes).await?;
-    let (allowed, parent) = path_beneath(kind, flags, bytes).map_err(errno)?;
-    let inode = file(task, Fd(parent))?.inode().ok_or(KernelError::BadFd)?;
-    if inode.getattr().await?.file_type != FileType::Directory {
-        return Err(KernelError::InvalidValue);
+    match kind {
+        RULE_PATH_BENEATH => {
+            let mut bytes = [0; 12];
+            copy_from_user_slice(attr, &mut bytes).await?;
+            let (allowed, parent) = path_beneath_v2(kind, flags, bytes).map_err(errno)?;
+            let inode = file(task, Fd(parent))?.inode().ok_or(KernelError::BadFd)?;
+            if inode.getattr().await?.file_type != FileType::Directory {
+                return Err(KernelError::InvalidValue);
+            }
+            let mut guard = rules.lock().await;
+            guard
+                .0
+                .as_landlock()
+                .ok_or(KernelError::BadFd)?
+                .0
+                .add(Object::Directory(Pinned(inode)), allowed)
+                .map_err(errno)?;
+            Ok(0)
+        }
+        RULE_NAMESPACE => {
+            let mut bytes = [0; 24];
+            copy_from_user_slice(attr, &mut bytes).await?;
+            let ns = namespace_attr(kind, flags, bytes).map_err(errno)?;
+            let mut guard = rules.lock().await;
+            guard
+                .0
+                .as_landlock()
+                .ok_or(KernelError::BadFd)?
+                .0
+                .add_namespace_rule(ns)
+                .map_err(errno)?;
+            Ok(0)
+        }
+        RULE_CAPABILITY => {
+            let mut bytes = [0; 24];
+            copy_from_user_slice(attr, &mut bytes).await?;
+            let cap = capability_attr(kind, flags, bytes).map_err(errno)?;
+            let mut guard = rules.lock().await;
+            guard
+                .0
+                .as_landlock()
+                .ok_or(KernelError::BadFd)?
+                .0
+                .add_capability_rule(cap)
+                .map_err(errno)?;
+            Ok(0)
+        }
+        _ => Err(KernelError::InvalidValue),
     }
-    let mut guard = rules.lock().await;
-    guard
-        .0
-        .as_landlock()
-        .ok_or(KernelError::BadFd)?
-        .0
-        .add(Object::Directory(Pinned(inode)), allowed)
-        .map_err(errno)?;
-    Ok(0)
 }
 
 pub async fn restrict(ctx: &ProcessCtx, fd: Fd, flags: u32) -> Result<usize> {
@@ -169,7 +215,49 @@ pub(crate) async fn check_in(task: &Task, parent: &[Arc<dyn Inode>], request: u6
     }
 }
 
-/// Without REFER and race-free reparent checks, deny even same-parent moves.
+/// Mediates `link`/`rename` using Linux `v7.4` `LANDLOCK_ACCESS_FS_REFER` rules.
+///
+/// Supplying only direct parent inodes fails closed (never grants more than the
+/// full ancestor chain). `EACCES` takes precedence over `EXDEV`.
+pub(crate) fn check_refer(
+    task: &Task,
+    kind: ReferKind,
+    file_is_dir: bool,
+    src_ancestors: &[Arc<dyn Inode>],
+    dst_ancestors: &[Arc<dyn Inode>],
+    same_parent: bool,
+) -> Result<()> {
+    let Some(domain) = active(task) else {
+        return Ok(());
+    };
+    let src: Vec<_> = src_ancestors.iter().cloned().map(Pinned).collect();
+    let dst: Vec<_> = dst_ancestors.iter().cloned().map(Pinned).collect();
+    match domain.allows_refer(kind, file_is_dir, &src, &dst, same_parent) {
+        Ok(()) => Ok(()),
+        Err(ReferError::PermissionDenied) => Err(FsError::PermissionDenied.into()),
+        Err(ReferError::CrossDevice) => Err(FsError::CrossDevice.into()),
+    }
+}
+
+/// Mediates `LANDLOCK_PERMISSION_NAMESPACE_USE` (Linux `v7.4`, ABI v12).
+#[allow(dead_code)]
+pub(crate) fn check_namespace(task: &Task, ns_types: u64) -> Result<()> {
+    match active(task) {
+        Some(domain) if !domain.allows_namespace(ns_types) => Err(KernelError::NotPermitted),
+        _ => Ok(()),
+    }
+}
+
+/// Mediates `LANDLOCK_PERMISSION_CAPABILITY_USE` (Linux `v7.4`, ABI v12).
+#[allow(dead_code)]
+pub(crate) fn check_capability(task: &Task, cap: u32) -> Result<()> {
+    match active(task) {
+        Some(domain) if !domain.allows_capability(cap) => Err(KernelError::NotPermitted),
+        _ => Ok(()),
+    }
+}
+
+/// Without full mount-namespace revalidation, deny mount topology changes.
 pub(crate) fn deny_topology_change(task: &Task) -> Result<()> {
     if task.landlock.lock_save_irq().is_some() {
         return Err(KernelError::NotPermitted);

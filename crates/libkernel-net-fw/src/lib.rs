@@ -27,6 +27,7 @@ pub mod netlink;
 pub mod packet;
 pub mod rpfilter;
 pub mod rules;
+pub mod vnet;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -69,4 +70,11 @@ pub use rules::{
     CYRENE_TAILSCALE_TCP_PORT, Chain, EvalTrace, EvalVerdict, Hook, IfPattern, IpSet,
     MAX_CHAIN_NAME, MAX_EVAL_STEPS, MAX_JUMP_DEPTH, Match, Policy, PortRange, RejectReason, Rule,
     Table, Verdict, build_cyrene_table, init_cyrene_table_in_place,
+};
+pub use vnet::{
+    BridgeFdbEntry, CarrierState, DEFAULT_MTU, IF_FLAG_LOWER_UP, IF_FLAG_MULTICAST, IF_FLAG_NOARP,
+    IF_FLAG_PROMISC, IF_FLAG_RUNNING, IF_FLAG_UP, IFF_MULTI_QUEUE, IFF_NO_PI, IFF_TAP, IFF_TUN,
+    IFF_TUN_EXCL, IFF_VNET_HDR, MAX_MTU, MIN_MTU, TUN_FEATURES_SUPPORTED, TUNGETFEATURES,
+    TUNGETIFF, TUNSETGROUP, TUNSETIFF, TUNSETOWNER, TUNSETPERSIST, TunConfig, VnetError, VnetIf,
+    VnetKind, VnetTable, validate_mtu, validate_tunsetiff,
 };

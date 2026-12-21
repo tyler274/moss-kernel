@@ -40,7 +40,6 @@ pub async fn sys_renameat2(
     new_path: TUA<c_char>,
     flags: u32,
 ) -> Result<usize> {
-    crate::process::landlock::deny_topology_change(ctx.shared())?;
     let no_replace = flags & AT_RENAME_NOREPLACE != 0;
     let exchange = flags & AT_RENAME_EXCHANGE != 0;
     let whiteout = flags & AT_RENAME_WHITEOUT != 0; // TODO: implement whiteout, at some point
@@ -121,9 +120,60 @@ pub async fn sys_renameat2(
     }
 
     if exchange {
+        if crate::process::landlock::active(&task).is_some() {
+            let old_is_dir = old_parent_inode
+                .lookup(old_name)
+                .await?
+                .getattr()
+                .await?
+                .file_type
+                == FileType::Directory;
+            let new_is_dir = new_parent_inode
+                .lookup(new_name)
+                .await?
+                .getattr()
+                .await?
+                .file_type
+                == FileType::Directory;
+            let same_parent = alloc::sync::Arc::ptr_eq(&old_parent_inode, &new_parent_inode);
+            crate::process::landlock::check_refer(
+                &task,
+                libkernel_security::landlock::ReferKind::Rename,
+                old_is_dir,
+                core::slice::from_ref(&old_parent_inode),
+                core::slice::from_ref(&new_parent_inode),
+                same_parent,
+            )?;
+            crate::process::landlock::check_refer(
+                &task,
+                libkernel_security::landlock::ReferKind::Rename,
+                new_is_dir,
+                core::slice::from_ref(&new_parent_inode),
+                core::slice::from_ref(&old_parent_inode),
+                same_parent,
+            )?;
+        }
         VFS.exchange(old_parent_inode, old_name, new_parent_inode, new_name)
             .await?;
     } else {
+        if crate::process::landlock::active(&task).is_some() {
+            let old_is_dir = old_parent_inode
+                .lookup(old_name)
+                .await?
+                .getattr()
+                .await?
+                .file_type
+                == FileType::Directory;
+            let same_parent = alloc::sync::Arc::ptr_eq(&old_parent_inode, &new_parent_inode);
+            crate::process::landlock::check_refer(
+                &task,
+                libkernel_security::landlock::ReferKind::Rename,
+                old_is_dir,
+                core::slice::from_ref(&old_parent_inode),
+                core::slice::from_ref(&new_parent_inode),
+                same_parent,
+            )?;
+        }
         VFS.rename(
             old_parent_inode,
             old_name,

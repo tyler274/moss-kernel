@@ -28,7 +28,6 @@ pub async fn sys_linkat(
     let mut buf = [0; 1024];
     let mut buf2 = [0; 1024];
 
-    crate::process::landlock::deny_topology_change(ctx.shared())?;
     let task = ctx.shared().clone();
     let mut flags = AtFlags::from_bits_retain(flags);
 
@@ -89,6 +88,23 @@ pub async fn sys_linkat(
 
     if parent_inode.getattr().await?.file_type != FileType::Directory {
         return Err(FsError::NotADirectory.into());
+    }
+
+    if crate::process::landlock::active(&task).is_some() {
+        let old_parent = if let Some(p) = old_path.parent() {
+            VFS.resolve_path(p, old_start_node, &task).await?
+        } else {
+            old_start_node
+        };
+        let same_parent = alloc::sync::Arc::ptr_eq(&old_parent, &parent_inode);
+        crate::process::landlock::check_refer(
+            &task,
+            libkernel_security::landlock::ReferKind::Link,
+            false,
+            &[old_parent],
+            core::slice::from_ref(&parent_inode),
+            same_parent,
+        )?;
     }
 
     VFS.link(

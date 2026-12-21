@@ -794,3 +794,116 @@ fn kani_map_stack_mmap_fixed_validation_sound() {
         assert!(!valid);
     }
 }
+
+#[kani::proof]
+#[kani::solver(cadical)]
+fn kani_landlock_refer_eacces_precedes_exdev_and_no_escalation() {
+    use crate::landlock::{
+        FS_V2, MAKE_DIR, MAKE_REG, REFER, REMOVE_DIR, REMOVE_FILE, ReferError, ReferKind,
+        check_refer_masks,
+    };
+
+    let handled: u64 = kani::any::<u64>() & FS_V2;
+    let src_grant: u64 = kani::any::<u64>() & FS_V2;
+    let dst_grant: u64 = kani::any::<u64>() & FS_V2;
+    let is_rename: bool = kani::any();
+    let file_is_dir: bool = kani::any();
+    let same_parent: bool = kani::any();
+
+    let kind = if is_rename {
+        ReferKind::Rename
+    } else {
+        ReferKind::Link
+    };
+    let res = check_refer_masks(
+        handled,
+        src_grant,
+        dst_grant,
+        kind,
+        file_is_dir,
+        same_parent,
+    );
+
+    if handled == 0 {
+        assert_eq!(res, Ok(()));
+        return;
+    }
+    let make_right = if file_is_dir { MAKE_DIR } else { MAKE_REG };
+    let remove_right = if file_is_dir { REMOVE_DIR } else { REMOVE_FILE };
+    let missing_make = (make_right & handled) != 0 && (dst_grant & make_right) == 0;
+    let missing_rm = is_rename && (remove_right & handled) != 0 && (src_grant & remove_right) == 0;
+    if missing_make || missing_rm {
+        assert_eq!(res, Err(ReferError::PermissionDenied));
+    } else if same_parent {
+        assert_eq!(res, Ok(()));
+    } else if (src_grant & REFER) == 0 || (dst_grant & REFER) == 0 {
+        assert_eq!(res, Err(ReferError::CrossDevice));
+    } else if ((dst_grant & handled) & !(src_grant & handled)) != 0 {
+        assert_eq!(res, Err(ReferError::CrossDevice));
+    } else {
+        assert_eq!(res, Ok(()));
+    }
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(18)]
+fn kani_landlock_v74_ns_and_cap_stacking_monotonic() {
+    use crate::landlock::{
+        CAP_LAST_CAP, CAP_VALID_MASK, CLONE_NS_ALL, CapabilityAttr, Domain, NamespaceAttr,
+        PERMISSION_CAPABILITY_USE, PERMISSION_NAMESPACE_USE, PERMISSIONS_V74, Ruleset,
+    };
+
+    let ns_allow1: u64 = kani::any();
+    let ns_allow2: u64 = kani::any();
+    let cap_allow1: u64 = kani::any();
+    let cap_allow2: u64 = kani::any();
+    let query_ns: u64 = kani::any();
+    let query_cap: u32 = kani::any();
+
+    let mut l1 = Ruleset::<u8, 1>::create_v74(0, PERMISSIONS_V74, 0).unwrap();
+    l1.add_namespace_rule(NamespaceAttr {
+        permissions: PERMISSION_NAMESPACE_USE,
+        allowed_namespace_types: ns_allow1,
+        quiet_namespace_types: 0,
+    })
+    .unwrap();
+    l1.add_capability_rule(CapabilityAttr {
+        permissions: PERMISSION_CAPABILITY_USE,
+        allowed_capabilities: cap_allow1,
+        quiet_capabilities: 0,
+    })
+    .unwrap();
+
+    let mut dom = Domain::UNRESTRICTED;
+    dom.restrict_self(l1, true, 0).unwrap();
+    let ns1 = dom.allows_namespace(query_ns);
+    let cap1 = dom.allows_capability(query_cap);
+    if query_cap > CAP_LAST_CAP {
+        assert!(!cap1);
+    }
+
+    let mut l2 = Ruleset::<u8, 1>::create_v74(0, PERMISSIONS_V74, 0).unwrap();
+    l2.add_namespace_rule(NamespaceAttr {
+        permissions: PERMISSION_NAMESPACE_USE,
+        allowed_namespace_types: ns_allow2,
+        quiet_namespace_types: 0,
+    })
+    .unwrap();
+    l2.add_capability_rule(CapabilityAttr {
+        permissions: PERMISSION_CAPABILITY_USE,
+        allowed_capabilities: cap_allow2,
+        quiet_capabilities: 0,
+    })
+    .unwrap();
+    dom.restrict_self(l2, true, 0).unwrap();
+
+    let ns2 = dom.allows_namespace(query_ns);
+    let cap2 = dom.allows_capability(query_cap);
+    assert!(!ns2 || ns1);
+    assert!(!cap2 || cap1);
+    if (query_ns & CLONE_NS_ALL) == 0 {
+        assert!(ns1 && ns2);
+    }
+    let _ = CAP_VALID_MASK;
+}

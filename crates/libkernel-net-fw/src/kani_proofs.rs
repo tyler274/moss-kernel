@@ -369,3 +369,51 @@ fn kani_nat_rewrite_bounds_safe() {
         assert!(res.is_err());
     }
 }
+
+#[kani::proof]
+#[kani::solver(cadical)]
+fn kani_vnet_tun_tap_flags_and_mtu_bounds() {
+    use crate::vnet::{IFF_TAP, IFF_TUN, MAX_MTU, MIN_MTU, validate_mtu, validate_tunsetiff};
+
+    let flags: u16 = kani::any();
+    let res = validate_tunsetiff(b"tun0", flags);
+    if let Ok(cfg) = res {
+        let is_tun = (cfg.flags & IFF_TUN) != 0;
+        let is_tap = (cfg.flags & IFF_TAP) != 0;
+        assert!(is_tun ^ is_tap);
+    }
+
+    let mtu: u32 = kani::any();
+    let mtu_res = validate_mtu(mtu);
+    assert_eq!(mtu_res.is_ok(), (MIN_MTU..=MAX_MTU).contains(&mtu));
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+fn kani_vnet_veth_carrier_and_bridge_isolation() {
+    use crate::vnet::{CarrierState, IFF_TUN, VnetTable};
+
+    let mut tbl: VnetTable<4, 2, 2> = VnetTable::new();
+    let up_a: bool = kani::any();
+    let up_b: bool = kani::any();
+    let (a, b) = tbl.create_veth_pair(b"veth0", b"veth1", true).unwrap();
+    tbl.set_admin_up(a, up_a, true).unwrap();
+    tbl.set_admin_up(b, up_b, true).unwrap();
+
+    let ca = tbl.get(a).unwrap().carrier;
+    let cb = tbl.get(b).unwrap().carrier;
+    if up_a && up_b {
+        assert_eq!(ca, CarrierState::Up);
+        assert_eq!(cb, CarrierState::Up);
+    } else if up_a {
+        assert_eq!(ca, CarrierState::LowerLayerDown);
+        assert_eq!(cb, CarrierState::AdminDown);
+    } else {
+        assert_eq!(ca, CarrierState::AdminDown);
+    }
+
+    // L3 TUN device cannot attach to an L2 bridge port.
+    let br0 = tbl.create_bridge(b"br0", true).unwrap();
+    let tun0 = tbl.open_tun_tap(b"tun0", IFF_TUN, 0, 0, true).unwrap();
+    assert!(tbl.bridge_add_port(br0, tun0, true).is_err());
+}
