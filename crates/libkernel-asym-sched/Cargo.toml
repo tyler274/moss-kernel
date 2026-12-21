@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-asym-sched"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std firmware-assisted asymmetric scheduler arbitration, misfit, asym_packing, and EAS delta-E"
+license = "MIT"
+
+[lints]
+workspace = true
