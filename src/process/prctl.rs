@@ -12,13 +12,16 @@ use libkernel_security::sud::{PR_SET_SYSCALL_USER_DISPATCH, SudConfig};
 
 use libkernel_prctl::{
     AmbientCapOp, PR_CAP_AMBIENT, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_DUMPABLE, PR_GET_NAME,
-    PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG, PR_GET_SECCOMP, PR_GET_SECUREBITS, PR_MOSS_CAP_ENTER,
-    PR_MOSS_CAP_GETMODE, PR_MOSS_CAP_IOCTLS_LIMIT, PR_MOSS_CAP_RIGHTS_GET,
+    PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG, PR_GET_SECCOMP, PR_GET_SECUREBITS,
+    PR_GET_SHADOW_STACK_STATUS, PR_GET_TAGGED_ADDR_CTRL, PR_LOCK_SHADOW_STACK_STATUS,
+    PR_MOSS_CAP_ENTER, PR_MOSS_CAP_GETMODE, PR_MOSS_CAP_IOCTLS_LIMIT, PR_MOSS_CAP_RIGHTS_GET,
     PR_MOSS_CAP_RIGHTS_LIMIT, PR_MOSS_GET_FAULT_POLICY, PR_MOSS_PARTITION_ACL,
     PR_MOSS_SET_CACHE_EXCLUSIVE, PR_MOSS_SET_CBS_BUDGET, PR_MOSS_SET_CHECKPOINT,
-    PR_MOSS_SET_FAULT_POLICY, PR_MOSS_SET_MEMGUARD, PR_MOSS_SET_PARTITION_QOS, PR_SET_DUMPABLE,
-    PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_SECCOMP, capability_bit_mask,
-    validate_cache_exclusive, validate_dumpable, validate_no_new_privs, validate_pdeathsig,
+    PR_MOSS_SET_FAULT_POLICY, PR_MOSS_SET_MEMGUARD, PR_MOSS_SET_PARTITION_QOS,
+    PR_PAC_GET_ENABLED_KEYS, PR_PAC_RESET_KEYS, PR_PAC_SET_ENABLED_KEYS, PR_SET_DUMPABLE,
+    PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_SECCOMP, PR_SET_SHADOW_STACK_STATUS,
+    PR_SET_TAGGED_ADDR_CTRL, capability_bit_mask, validate_cache_exclusive, validate_dumpable,
+    validate_no_new_privs, validate_pdeathsig,
 };
 
 fn cap_flag(what: u64) -> Result<CapabilitiesFlags> {
@@ -161,6 +164,91 @@ pub async fn sys_prctl(
             .load(core::sync::atomic::Ordering::Acquire)
             as usize),
         PR_CAP_AMBIENT => pr_cap_ambient(ctx, arg1, arg2).await,
+        PR_GET_SHADOW_STACK_STATUS => {
+            if (arg2 | arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            let status = ctx.shared().hardening.lock_save_irq().shstk.status();
+            copy_to_user_slice(
+                &status.to_ne_bytes(),
+                TUA::<u64>::from_value(arg1 as usize).to_untyped(),
+            )
+            .await?;
+            Ok(0)
+        }
+        PR_SET_SHADOW_STACK_STATUS => {
+            if (arg2 | arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            ctx.shared()
+                .hardening
+                .lock_save_irq()
+                .shstk
+                .set_status(arg1)
+                .map_err(crate::memory::uaccess::map_sec_err)?;
+            Ok(0)
+        }
+        PR_LOCK_SHADOW_STACK_STATUS => {
+            if (arg2 | arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            ctx.shared()
+                .hardening
+                .lock_save_irq()
+                .shstk
+                .lock_status(arg1)
+                .map_err(crate::memory::uaccess::map_sec_err)?;
+            Ok(0)
+        }
+        PR_PAC_RESET_KEYS => {
+            if (arg2 | arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            libkernel_security::mitigations::PacBtiControl::validate_reset_keys(arg1)
+                .map_err(crate::memory::uaccess::map_sec_err)?;
+            Ok(0)
+        }
+        PR_PAC_SET_ENABLED_KEYS => {
+            if (arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            ctx.shared()
+                .hardening
+                .lock_save_irq()
+                .pac
+                .set_enabled_keys(arg1, arg2)
+                .map_err(crate::memory::uaccess::map_sec_err)?;
+            Ok(0)
+        }
+        PR_PAC_GET_ENABLED_KEYS => {
+            if (arg1 | arg2 | arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            Ok(ctx.shared().hardening.lock_save_irq().pac.enabled_keys() as usize)
+        }
+        PR_SET_TAGGED_ADDR_CTRL => {
+            if (arg2 | arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            ctx.shared()
+                .hardening
+                .lock_save_irq()
+                .pac
+                .set_tagged_addr_ctrl(arg1)
+                .map_err(crate::memory::uaccess::map_sec_err)?;
+            Ok(0)
+        }
+        PR_GET_TAGGED_ADDR_CTRL => {
+            if (arg1 | arg2 | arg3 | arg4) != 0 {
+                return Err(KernelError::InvalidValue);
+            }
+            Ok(ctx
+                .shared()
+                .hardening
+                .lock_save_irq()
+                .pac
+                .tagged_addr_ctrl() as usize)
+        }
         PR_MOSS_SET_FAULT_POLICY => {
             let policy = u32::try_from(arg1).map_err(|_| KernelError::InvalidValue)?;
             #[allow(clippy::clone_on_copy)]

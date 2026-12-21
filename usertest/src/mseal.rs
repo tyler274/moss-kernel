@@ -6,6 +6,14 @@ use crate::register_test;
 use std::ptr;
 
 const SYS_MSEAL: libc::c_long = 462;
+#[cfg(target_arch = "x86_64")]
+const SYS_PKEY_MPROTECT: libc::c_long = 329;
+#[cfg(target_arch = "aarch64")]
+const SYS_PKEY_MPROTECT: libc::c_long = 288;
+const SYS_CLOSE_RANGE: libc::c_long = 436;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+const CLOSE_RANGE_EXCEPT: u32 = 1 << 3;
+const CLOSE_RANGE_CLOEXEC_ONLY: u32 = 1 << 4;
 
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap()
@@ -209,3 +217,75 @@ fn test_mseal_survives_fork() {
 }
 
 register_test!(test_mseal_survives_fork);
+
+fn test_mseal_blocks_pkey_mprotect() {
+    let base = map(1, libc::PROT_READ | libc::PROT_WRITE);
+    assert_eq!(mseal(base, page(), 0), 0, "{}", errno());
+    unsafe {
+        assert_eperm(
+            libc::syscall(SYS_PKEY_MPROTECT, base, page(), libc::PROT_READ, 0) as i64,
+            "pkey_mprotect",
+        );
+        // Even an invalid pkey must return EPERM on a sealed range.
+        assert_eperm(
+            libc::syscall(SYS_PKEY_MPROTECT, base, page(), libc::PROT_READ, 99) as i64,
+            "pkey_mprotect(invalid key)",
+        );
+    }
+}
+
+register_test!(test_mseal_blocks_pkey_mprotect);
+
+fn test_close_range_v74_flags_and_dev_zero_private() {
+    unsafe {
+        // Mutual exclusion: CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_CLOEXEC_ONLY -> EINVAL.
+        let ret = libc::syscall(
+            SYS_CLOSE_RANGE,
+            0u32,
+            10u32,
+            CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_CLOEXEC_ONLY,
+        );
+        assert_eq!(ret, -1);
+        assert_eq!(errno(), libc::EINVAL);
+
+        // Verify CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC_ONLY closes only cloexec fds outside range.
+        let f1 = libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        assert!(f1 >= 0, "open /dev/zero failed: {}", errno());
+        let f2 = libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY);
+        assert!(f2 >= 0, "open /dev/zero failed: {}", errno());
+        let keep = f2 as u32;
+        assert_eq!(
+            libc::syscall(
+                SYS_CLOSE_RANGE,
+                keep,
+                keep,
+                CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC_ONLY,
+            ),
+            0,
+            "close_range v7.4 failed: {}",
+            errno()
+        );
+        assert_eq!(libc::fcntl(f1, libc::F_GETFD), -1);
+        assert_eq!(errno(), libc::EBADF);
+        assert!(libc::fcntl(f2, libc::F_GETFD) >= 0);
+
+        // MAP_PRIVATE on /dev/zero yields truly anonymous writable zero-filled memory.
+        let p = libc::mmap(
+            ptr::null_mut(),
+            page(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE,
+            f2,
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED, "mmap /dev/zero failed: {}", errno());
+        let bytes = p.cast::<u8>();
+        assert_eq!(bytes.read(), 0);
+        bytes.write(0x42);
+        assert_eq!(bytes.read(), 0x42);
+        assert_eq!(libc::munmap(p, page()), 0);
+        assert_eq!(libc::close(f2), 0);
+    }
+}
+
+register_test!(test_close_range_v74_flags_and_dev_zero_private);

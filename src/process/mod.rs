@@ -292,6 +292,8 @@ pub struct Task {
     pub sud_armed: AtomicBool,
     /// Syscall User Dispatch configuration (per thread, cleared on clone/exec).
     pub sud: SpinLock<Option<libkernel_security::sud::SudConfig>>,
+    /// Per-process CET `SHSTK` and ARM64 `PAC+BTI` control state (inherited on fork/clone).
+    pub hardening: SpinLock<libkernel_security::mitigations::ArchHardeningState>,
 }
 
 /// Per-user-namespace UID/GID mapping and `setgroups` denial state (`M7.3`).

@@ -207,8 +207,29 @@ impl FileDescriptorTable {
         self.inner.set_cloexec_range(first, last);
     }
 
+    pub fn set_cloexec_range_filtered(&mut self, first: u32, last: u32, except: bool) {
+        self.inner.set_cloexec_range_filtered(first, last, except);
+    }
+
+    pub fn is_cloexec(&self, fd: Fd) -> bool {
+        self.inner
+            .slot(fd.0)
+            .is_some_and(|s| s.flags.contains(FdFlags::CLOEXEC))
+    }
+
     pub fn remove_range(&mut self, first: u32, last: u32) -> Vec<Arc<OpenFile>> {
         self.inner.remove_range(first, last)
+    }
+
+    pub fn remove_range_filtered(
+        &mut self,
+        first: u32,
+        last: u32,
+        except: bool,
+        cloexec_only: bool,
+    ) -> Vec<Arc<OpenFile>> {
+        self.inner
+            .remove_range_filtered(first, last, except, cloexec_only)
     }
 
     pub fn remove(&mut self, fd: Fd) -> Option<Arc<OpenFile>> {

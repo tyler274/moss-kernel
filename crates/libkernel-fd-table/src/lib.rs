@@ -275,14 +275,23 @@ impl<F> FdTable<F> {
 
     /// Marks every currently open descriptor in `[first, last]` as `CLOEXEC`.
     pub fn set_cloexec_range(&mut self, first: u32, last: u32) {
-        let table_len = self.entries.len();
-        let start = first as usize;
-        if start >= table_len {
-            return;
-        }
-        let end = (last as usize).min(table_len - 1);
-        for entry in &mut self.entries[start..=end] {
-            if let Some(e) = entry.as_mut() {
+        self.set_cloexec_range_filtered(first, last, false);
+    }
+
+    /// Marks every currently open descriptor inside `[first, last]` (or outside
+    /// `[first, last]` when `except` is `true`, matching Linux v7.4
+    /// `CLOSE_RANGE_EXCEPT`) as `CLOEXEC`.
+    pub fn set_cloexec_range_filtered(&mut self, first: u32, last: u32, except: bool) {
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
+            let Some(e) = entry.as_mut() else {
+                continue;
+            };
+            let fd = match u32::try_from(idx) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let in_range = fd >= first && fd <= last;
+            if in_range != except {
                 e.flags.insert(FdFlags::CLOEXEC);
             }
         }
@@ -290,14 +299,49 @@ impl<F> FdTable<F> {
 
     /// Removes and returns all installed files in `[first, last]`.
     pub fn remove_range(&mut self, first: u32, last: u32) -> Vec<F> {
+        self.remove_range_filtered(first, last, false, false)
+    }
+
+    /// Removes and returns installed files selected by `[first, last]`,
+    /// `except` (Linux v7.4 `CLOSE_RANGE_EXCEPT`), and `cloexec_only` (Linux
+    /// v7.4 `CLOSE_RANGE_CLOEXEC_ONLY`), in highest-fd-first order matching
+    /// Linux `fs/file.c:__range_close`.
+    pub fn remove_range_filtered(
+        &mut self,
+        first: u32,
+        last: u32,
+        except: bool,
+        cloexec_only: bool,
+    ) -> Vec<F> {
         let table_len = self.entries.len();
-        let start = first as usize;
-        if start >= table_len {
+        if table_len == 0 {
             return Vec::new();
         }
-        let end = (last as usize).min(table_len - 1);
+        let max_idx = if except {
+            table_len - 1
+        } else {
+            let start = first as usize;
+            if start >= table_len {
+                return Vec::new();
+            }
+            (last as usize).min(table_len - 1)
+        };
+        let min_idx = if except { 0 } else { first as usize };
         let mut files = Vec::new();
-        for idx in start..=end {
+        for idx in (min_idx..=max_idx).rev() {
+            let fd = idx as u32;
+            let in_range = fd >= first && fd <= last;
+            if in_range == except {
+                continue;
+            }
+            if cloexec_only {
+                let is_cloexec = self.entries[idx]
+                    .as_ref()
+                    .is_some_and(|s| s.flags.contains(FdFlags::CLOEXEC));
+                if !is_cloexec {
+                    continue;
+                }
+            }
             if let Some(file) = self.remove(idx as i32) {
                 files.push(file);
             }
@@ -441,6 +485,57 @@ mod tests {
             .unwrap();
         t.set_cloexec_range(0, 1);
         assert_eq!(t.take_cloexec_entries(), alloc::vec![1, 3]);
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn close_range_v74_except_and_cloexec_only() {
+        let mut t = FdTable::new();
+        for fd in 0..=5 {
+            let flags = if fd == 1 || fd == 4 {
+                FdFlags::CLOEXEC
+            } else {
+                FdFlags::empty()
+            };
+            t.try_insert_at(
+                fd,
+                FdSlot {
+                    file: fd as u32,
+                    flags,
+                    rights: FdRights::UNLIMITED,
+                },
+            )
+            .unwrap();
+        }
+
+        // CLOSE_RANGE_CLOEXEC_ONLY inside [0, 3]: removes only fd 1.
+        assert_eq!(t.remove_range_filtered(0, 3, false, true), alloc::vec![1]);
+        assert!(t.slot(0).is_some() && t.slot(1).is_none() && t.slot(4).is_some());
+
+        // CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC_ONLY keeping [0, 2]: removes fd 4.
+        assert_eq!(t.remove_range_filtered(0, 2, true, true), alloc::vec![4]);
+        assert!(t.slot(4).is_none() && t.slot(5).is_some());
+
+        // CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC keeping [2, 3]: marks 0, 5.
+        t.set_cloexec_range_filtered(2, 3, true);
+        assert!(t.slot(0).unwrap().flags.contains(FdFlags::CLOEXEC));
+        assert!(!t.slot(2).unwrap().flags.contains(FdFlags::CLOEXEC));
+        assert!(!t.slot(3).unwrap().flags.contains(FdFlags::CLOEXEC));
+        assert!(t.slot(5).unwrap().flags.contains(FdFlags::CLOEXEC));
+
+        // CLOSE_RANGE_EXCEPT keeping [2, 2]: removes 5, 3, 0 in descending order.
+        assert_eq!(
+            t.remove_range_filtered(2, 2, true, false),
+            alloc::vec![5, 3, 0]
+        );
+        assert_eq!(t.len(), 1);
+        assert!(t.slot(2).is_some());
+
+        // u32::MAX range sentinel (keep none when combined with EXCEPT).
+        assert_eq!(
+            t.remove_range_filtered(u32::MAX, u32::MAX, true, false),
+            alloc::vec![2]
+        );
         assert!(t.is_empty());
     }
 }

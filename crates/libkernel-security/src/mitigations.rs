@@ -192,4 +192,213 @@ impl MitigationPolicy {
         }
         Ok(())
     }
+
+    /// Validates a `pkey_mprotect(2)` request under `mseal(2)`, `NX` stack
+    /// policy, and PKU hardware availability.
+    ///
+    /// Sealed ranges fail closed with [`SecurityError::Eperm`] before key
+    /// validation so sealed memory is never mutated or probed through
+    /// `pkey_mprotect(2)`.
+    #[inline]
+    pub const fn check_pkey_mprotect(
+        &self,
+        prot: u64,
+        pkey: i32,
+        is_sealed: bool,
+        is_stack: bool,
+    ) -> Result<u8, SecurityError> {
+        if is_sealed {
+            return Err(SecurityError::Eperm);
+        }
+        let key = match validate_pkey(pkey) {
+            Ok(k) => k,
+            Err(e) => return Err(e),
+        };
+        if key != 0 && !self.enable_pku {
+            return Err(SecurityError::Einval);
+        }
+        if self.enable_nx && is_stack && (prot & PROT_EXEC) != 0 {
+            return Err(SecurityError::Eperm);
+        }
+        Ok(key)
+    }
+}
+
+/// Number of x86_64/Zen 5 userspace protection keys (`0..16`).
+pub const PKEY_COUNT: usize = 16;
+/// Linux `PKEY_DISABLE_ACCESS` bit.
+pub const PKEY_DISABLE_ACCESS: u64 = 0x1;
+/// Linux `PKEY_DISABLE_WRITE` bit.
+pub const PKEY_DISABLE_WRITE: u64 = 0x2;
+/// Mask of all supported `pkey_alloc(2)` access-right bits.
+pub const PKEY_ACCESS_MASK: u64 = PKEY_DISABLE_ACCESS | PKEY_DISABLE_WRITE;
+
+/// Returns `true` when `prot` requests execute-only memory (`XOM`):
+/// `PROT_EXEC` without `PROT_READ` or `PROT_WRITE`.
+#[inline]
+pub const fn is_xom_request(prot: u64) -> bool {
+    (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == PROT_EXEC
+}
+
+/// Validates a `pkey_mprotect(2)` protection key index (`0..16`).
+#[inline]
+pub const fn validate_pkey(pkey: i32) -> Result<u8, SecurityError> {
+    if pkey < 0 || (pkey as usize) >= PKEY_COUNT {
+        return Err(SecurityError::Einval);
+    }
+    Ok(pkey as u8)
+}
+
+/// Validates `pkey_alloc(2)` arguments (`flags == 0`, known `init_val` bits).
+#[inline]
+pub const fn validate_pkey_alloc(flags: u64, init_val: u64) -> Result<u64, SecurityError> {
+    if flags != 0 || (init_val & !PKEY_ACCESS_MASK) != 0 {
+        return Err(SecurityError::Einval);
+    }
+    Ok(init_val)
+}
+
+/// Linux v7.4 `PR_SHADOW_STACK_ENABLE` bit.
+pub const PR_SHADOW_STACK_ENABLE: u64 = 1 << 0;
+/// Linux v7.4 `PR_SHADOW_STACK_WRITE` bit.
+pub const PR_SHADOW_STACK_WRITE: u64 = 1 << 1;
+/// Linux v7.4 `PR_SHADOW_STACK_PUSH` bit.
+pub const PR_SHADOW_STACK_PUSH: u64 = 1 << 2;
+/// Mask of all valid `PR_SET_SHADOW_STACK_STATUS` / `PR_LOCK_SHADOW_STACK_STATUS` bits.
+pub const PR_SHADOW_STACK_MASK: u64 =
+    PR_SHADOW_STACK_ENABLE | PR_SHADOW_STACK_WRITE | PR_SHADOW_STACK_PUSH;
+
+/// Per-task CET shadow-stack (`SHSTK`) control state with irreversible locking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowStackControl {
+    status: u64,
+    locked: u64,
+}
+
+impl ShadowStackControl {
+    /// Returns the active shadow-stack status bitmask.
+    #[inline]
+    pub const fn status(self) -> u64 {
+        self.status
+    }
+
+    /// Returns the irreversibly locked shadow-stack status bitmask.
+    #[inline]
+    pub const fn locked(self) -> u64 {
+        self.locked
+    }
+
+    /// Updates shadow-stack status bits, rejecting unknown bits with `Einval`
+    /// and attempts to modify locked bits with `Eperm`.
+    #[inline]
+    pub fn set_status(&mut self, next: u64) -> Result<(), SecurityError> {
+        if (next & !PR_SHADOW_STACK_MASK) != 0 {
+            return Err(SecurityError::Einval);
+        }
+        if ((self.status ^ next) & self.locked) != 0 {
+            return Err(SecurityError::Eperm);
+        }
+        self.status = next;
+        Ok(())
+    }
+
+    /// Irreversibly locks the shadow-stack status bits indicated by `mask`.
+    #[inline]
+    pub fn lock_status(&mut self, mask: u64) -> Result<(), SecurityError> {
+        if (mask & !PR_SHADOW_STACK_MASK) != 0 {
+            return Err(SecurityError::Einval);
+        }
+        self.locked |= mask;
+        Ok(())
+    }
+}
+
+/// Linux v7.4 `PR_PAC_APIAKEY` bit.
+pub const PR_PAC_APIAKEY: u64 = 1 << 0;
+/// Linux v7.4 `PR_PAC_APIBKEY` bit.
+pub const PR_PAC_APIBKEY: u64 = 1 << 1;
+/// Linux v7.4 `PR_PAC_APDAKEY` bit.
+pub const PR_PAC_APDAKEY: u64 = 1 << 2;
+/// Linux v7.4 `PR_PAC_APDBKEY` bit.
+pub const PR_PAC_APDBKEY: u64 = 1 << 3;
+/// Linux v7.4 `PR_PAC_APGAKEY` bit.
+pub const PR_PAC_APGAKEY: u64 = 1 << 4;
+/// Mask of all valid `PR_PAC_*` key bits.
+pub const PR_PAC_KEYS_MASK: u64 =
+    PR_PAC_APIAKEY | PR_PAC_APIBKEY | PR_PAC_APDAKEY | PR_PAC_APDBKEY | PR_PAC_APGAKEY;
+
+/// Linux v7.4 `PR_TAGGED_ADDR_ENABLE` bit.
+pub const PR_TAGGED_ADDR_ENABLE: u64 = 1 << 0;
+/// Linux v7.4 `PR_MTE_TCF_SYNC` bit.
+pub const PR_MTE_TCF_SYNC: u64 = 1 << 1;
+/// Linux v7.4 `PR_MTE_TCF_ASYNC` bit.
+pub const PR_MTE_TCF_ASYNC: u64 = 1 << 2;
+/// Linux v7.4 `PR_MTE_TCF_MASK` bitmask.
+pub const PR_MTE_TCF_MASK: u64 = PR_MTE_TCF_SYNC | PR_MTE_TCF_ASYNC;
+/// Linux v7.4 `PR_MTE_TAG_MASK` bitmask.
+pub const PR_MTE_TAG_MASK: u64 = 0xffffu64 << 3;
+/// Linux v7.4 `PR_MTE_STORE_ONLY` bit.
+pub const PR_MTE_STORE_ONLY: u64 = 1 << 19;
+/// Mask of all accepted ARM64 `PR_SET_TAGGED_ADDR_CTRL` bits.
+pub const PR_TAGGED_ADDR_CTRL_MASK: u64 =
+    PR_TAGGED_ADDR_ENABLE | PR_MTE_TCF_MASK | PR_MTE_TAG_MASK | PR_MTE_STORE_ONLY;
+
+/// Per-task ARM64 PAC/BTI and tagged-address control state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacBtiControl {
+    enabled_keys: u64,
+    tagged_addr_ctrl: u64,
+}
+
+impl PacBtiControl {
+    /// Returns the bitmask of enabled PAC keys.
+    #[inline]
+    pub const fn enabled_keys(self) -> u64 {
+        self.enabled_keys
+    }
+
+    /// Returns the active tagged-address control word.
+    #[inline]
+    pub const fn tagged_addr_ctrl(self) -> u64 {
+        self.tagged_addr_ctrl
+    }
+
+    /// Validates a `PR_PAC_RESET_KEYS` mask (rejecting unknown bits).
+    #[inline]
+    pub const fn validate_reset_keys(keys: u64) -> Result<(), SecurityError> {
+        if (keys & !PR_PAC_KEYS_MASK) != 0 {
+            return Err(SecurityError::Einval);
+        }
+        Ok(())
+    }
+
+    /// Updates the enabled PAC keys selected by `mask` to `values`.
+    #[inline]
+    pub fn set_enabled_keys(&mut self, mask: u64, values: u64) -> Result<(), SecurityError> {
+        if (mask & !PR_PAC_KEYS_MASK) != 0 || (values & !mask) != 0 {
+            return Err(SecurityError::Einval);
+        }
+        self.enabled_keys = (self.enabled_keys & !mask) | values;
+        Ok(())
+    }
+
+    /// Updates `PR_SET_TAGGED_ADDR_CTRL`, rejecting unknown bits with `Einval`.
+    #[inline]
+    pub fn set_tagged_addr_ctrl(&mut self, ctrl: u64) -> Result<(), SecurityError> {
+        if (ctrl & !PR_TAGGED_ADDR_CTRL_MASK) != 0 {
+            return Err(SecurityError::Einval);
+        }
+        self.tagged_addr_ctrl = ctrl;
+        Ok(())
+    }
+}
+
+/// Combined per-process architecture hardening control state (CET `SHSTK` and
+/// ARM64 `PAC+BTI` / tagged addressing), inherited across `fork`/`clone`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArchHardeningState {
+    /// CET shadow-stack status and lock mask.
+    pub shstk: ShadowStackControl,
+    /// ARM64 PAC key and tagged-address control state.
+    pub pac: PacBtiControl,
 }

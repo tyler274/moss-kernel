@@ -280,21 +280,31 @@ pub async fn sys_mmap(
             if (prot & PROT_EXEC) != 0 && crate::fs::VFS.is_noexec_fs(inode.id().fs_id()) {
                 return Err(KernelError::NotPermitted);
             }
-            if matches!(
-                inode.getattr().await?.file_type,
-                libkernel::fs::FileType::CharDevice(_)
-            ) {
-                return Err(KernelError::NotSupported);
-            }
-            let name = if is_secret {
-                String::from(MEMFD_SECRET_VMA_NAME)
-            } else {
-                file.path()
-                    .map(|x| x.as_str().to_string())
-                    .unwrap_or_default()
-            };
+            match inode.getattr().await?.file_type {
+                libkernel::fs::FileType::CharDevice(desc)
+                    if desc.major == crate::drivers::ReservedMajors::Zero as u64
+                        && desc.minor == 0 =>
+                {
+                    // Linux `MAP_PRIVATE` on `/dev/zero` backs the VMA with
+                    // truly anonymous zero-filled pages (independent per fault,
+                    // never touching the character device).
+                    (VMAreaKind::Anon, String::new())
+                }
+                libkernel::fs::FileType::CharDevice(_) => {
+                    return Err(KernelError::NotSupported);
+                }
+                _ => {
+                    let name = if is_secret {
+                        String::from(MEMFD_SECRET_VMA_NAME)
+                    } else {
+                        file.path()
+                            .map(|x| x.as_str().to_string())
+                            .unwrap_or_default()
+                    };
 
-            (VMAreaKind::new_file(inode, offset, len), name)
+                    (VMAreaKind::new_file(inode, offset, len), name)
+                }
+            }
         }
     };
 
@@ -585,6 +595,61 @@ pub fn sys_mprotect(ctx: &ProcessCtx, addr: VA, len: usize, prot: u64) -> Result
     }
     vm_guard.mm_mut().mprotect(region, perms)?;
 
+    Ok(0)
+}
+
+/// Handles `pkey_mprotect(2)`, enforcing `mseal(2)` immutability before key
+/// validation, `memfd_secret` sealing, `NX` stack policy, `noexec` checks, and
+/// PKU key validation (including execute-only memory `XOM` requests).
+pub fn sys_pkey_mprotect(
+    ctx: &ProcessCtx,
+    addr: VA,
+    len: usize,
+    prot: u64,
+    pkey: i32,
+) -> Result<usize> {
+    let region = VirtMemoryRegion::new(addr, len);
+    let proc_vm = ctx.shared().vm.shared_vm();
+    let (is_sealed, is_stack) = {
+        let vm_guard = proc_vm.lock_save_irq();
+        let checked_range =
+            addr.is_page_aligned() && len > 0 && addr.value().checked_add(len).is_some();
+        if checked_range {
+            let aligned = region.align_to_page_boundary();
+            let sealed = vm_guard.mm().ensure_unsealed(aligned).is_err();
+            let stack = vm_guard
+                .mm()
+                .iter_vmas()
+                .any(|vma| vma.region().overlaps(aligned) && is_stack_vma_name(vma.name()));
+            (sealed, stack)
+        } else {
+            (false, false)
+        }
+    };
+    let _validated_key = MMAP_SECURITY_POLICY
+        .check_pkey_mprotect(prot, pkey, is_sealed, is_stack)
+        .map_err(security_err_to_kernel)?;
+    sys_mprotect(ctx, addr, len, prot)
+}
+
+/// Handles `pkey_alloc(2)`. Validates `flags == 0` and known `init_val` bits;
+/// reports `ENOSPC` when hardware PKU protection keys are not enabled.
+pub fn sys_pkey_alloc(flags: u64, init_val: u64) -> Result<usize> {
+    let _ = libkernel_security::mitigations::validate_pkey_alloc(flags, init_val)
+        .map_err(security_err_to_kernel)?;
+    if !MMAP_SECURITY_POLICY.enable_pku {
+        return Err(KernelError::NoSpace);
+    }
+    Err(KernelError::NoSpace)
+}
+
+/// Handles `pkey_free(2)`. Rejects default key `0` and out-of-range keys.
+pub fn sys_pkey_free(pkey: i32) -> Result<usize> {
+    let key =
+        libkernel_security::mitigations::validate_pkey(pkey).map_err(security_err_to_kernel)?;
+    if key == 0 {
+        return Err(KernelError::InvalidValue);
+    }
     Ok(0)
 }
 

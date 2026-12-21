@@ -33,6 +33,22 @@ pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
 pub const PR_GET_NO_NEW_PRIVS: i32 = 39;
 /// Manipulate ambient capability set.
 pub const PR_CAP_AMBIENT: i32 = 47;
+/// Reset arm64 pointer authentication keys.
+pub const PR_PAC_RESET_KEYS: i32 = 54;
+/// Set arm64/RISC-V tagged user address controls.
+pub const PR_SET_TAGGED_ADDR_CTRL: i32 = 55;
+/// Get arm64/RISC-V tagged user address controls.
+pub const PR_GET_TAGGED_ADDR_CTRL: i32 = 56;
+/// Set enabled arm64 pointer authentication keys.
+pub const PR_PAC_SET_ENABLED_KEYS: i32 = 60;
+/// Get enabled arm64 pointer authentication keys.
+pub const PR_PAC_GET_ENABLED_KEYS: i32 = 61;
+/// Get CET shadow-stack status (Linux v7.4).
+pub const PR_GET_SHADOW_STACK_STATUS: i32 = 74;
+/// Set CET shadow-stack status (Linux v7.4).
+pub const PR_SET_SHADOW_STACK_STATUS: i32 = 75;
+/// Irreversibly lock CET shadow-stack status bits (Linux v7.4).
+pub const PR_LOCK_SHADOW_STACK_STATUS: i32 = 76;
 
 /// Moss: configure fault recovery policy.
 pub const PR_MOSS_SET_FAULT_POLICY: i32 = 0x4d4f_5353;

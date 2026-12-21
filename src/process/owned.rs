@@ -104,6 +104,9 @@ impl OwnedTask {
             fault_recovery: SpinLock::new(super::partition::TaskFaultRecovery::default()),
             sud_armed: AtomicBool::new(false),
             sud: SpinLock::new(None),
+            hardening: SpinLock::new(
+                libkernel_security::mitigations::ArchHardeningState::default(),
+            ),
         };
 
         Self {
@@ -160,6 +163,9 @@ impl OwnedTask {
             fault_recovery: SpinLock::new(super::partition::TaskFaultRecovery::default()),
             sud_armed: AtomicBool::new(false),
             sud: SpinLock::new(None),
+            hardening: SpinLock::new(
+                libkernel_security::mitigations::ArchHardeningState::default(),
+            ),
         };
 
         Self {

@@ -244,6 +244,98 @@ mod tests {
     }
 
     #[test]
+    fn pkey_xom_shstk_and_pac_bti_controls() {
+        use crate::mitigations::{
+            ArchHardeningState, PKEY_DISABLE_ACCESS, PKEY_DISABLE_WRITE, PR_MTE_STORE_ONLY,
+            PR_MTE_TCF_SYNC, PR_PAC_APDAKEY, PR_PAC_APIAKEY, PR_SHADOW_STACK_ENABLE,
+            PR_SHADOW_STACK_WRITE, PR_TAGGED_ADDR_ENABLE, PROT_EXEC, PROT_READ, is_xom_request,
+            validate_pkey, validate_pkey_alloc,
+        };
+
+        assert!(is_xom_request(PROT_EXEC));
+        assert!(!is_xom_request(PROT_READ | PROT_EXEC));
+
+        assert_eq!(validate_pkey(0), Ok(0));
+        assert_eq!(validate_pkey(15), Ok(15));
+        assert_eq!(validate_pkey(-1), Err(SecurityError::Einval));
+        assert_eq!(validate_pkey(16), Err(SecurityError::Einval));
+
+        assert_eq!(
+            validate_pkey_alloc(0, PKEY_DISABLE_ACCESS | PKEY_DISABLE_WRITE),
+            Ok(PKEY_DISABLE_ACCESS | PKEY_DISABLE_WRITE)
+        );
+        assert_eq!(validate_pkey_alloc(1, 0), Err(SecurityError::Einval));
+        assert_eq!(validate_pkey_alloc(0, 0x4), Err(SecurityError::Einval));
+
+        let nx = MitigationPolicy::nx_only();
+        // Sealed range always returns EPERM before key validation.
+        assert_eq!(
+            nx.check_pkey_mprotect(PROT_READ, 99, true, false),
+            Err(SecurityError::Eperm)
+        );
+        // Non-zero key fails closed when PKU is disabled.
+        assert_eq!(
+            nx.check_pkey_mprotect(PROT_READ, 1, false, false),
+            Err(SecurityError::Einval)
+        );
+        // Key 0 enforces NX stack rule.
+        assert_eq!(
+            nx.check_pkey_mprotect(PROT_EXEC, 0, false, true),
+            Err(SecurityError::Eperm)
+        );
+        assert_eq!(nx.check_pkey_mprotect(PROT_EXEC, 0, false, false), Ok(0));
+
+        // With PKU enabled, non-zero keys are accepted.
+        let pku = MitigationPolicy::from_caps(CpuMitigationCaps {
+            nx: true,
+            pku: true,
+            ..CpuMitigationCaps::default()
+        });
+        assert_eq!(pku.check_pkey_mprotect(PROT_EXEC, 3, false, false), Ok(3));
+
+        // CET shadow-stack status & irreversible lock mask.
+        let mut h = ArchHardeningState::default();
+        assert_eq!(h.shstk.set_status(PR_SHADOW_STACK_ENABLE), Ok(()));
+        assert_eq!(h.shstk.status(), PR_SHADOW_STACK_ENABLE);
+        assert_eq!(h.shstk.set_status(1 << 20), Err(SecurityError::Einval));
+        assert_eq!(h.shstk.lock_status(PR_SHADOW_STACK_ENABLE), Ok(()));
+        assert_eq!(h.shstk.set_status(0), Err(SecurityError::Eperm));
+        assert_eq!(
+            h.shstk
+                .set_status(PR_SHADOW_STACK_ENABLE | PR_SHADOW_STACK_WRITE),
+            Ok(())
+        );
+        assert_eq!(h.shstk.lock_status(1 << 20), Err(SecurityError::Einval));
+
+        // ARM64 PAC keys & tagged-address control.
+        assert_eq!(
+            crate::mitigations::PacBtiControl::validate_reset_keys(PR_PAC_APIAKEY | PR_PAC_APDAKEY),
+            Ok(())
+        );
+        assert_eq!(
+            crate::mitigations::PacBtiControl::validate_reset_keys(1 << 10),
+            Err(SecurityError::Einval)
+        );
+        assert_eq!(
+            h.pac
+                .set_enabled_keys(PR_PAC_APIAKEY | PR_PAC_APDAKEY, PR_PAC_APIAKEY),
+            Ok(())
+        );
+        assert_eq!(h.pac.enabled_keys(), PR_PAC_APIAKEY);
+        assert_eq!(
+            h.pac.set_enabled_keys(PR_PAC_APIAKEY, PR_PAC_APDAKEY),
+            Err(SecurityError::Einval)
+        );
+        let ctrl = PR_TAGGED_ADDR_ENABLE | PR_MTE_TCF_SYNC | PR_MTE_STORE_ONLY;
+        assert_eq!(h.pac.set_tagged_addr_ctrl(ctrl), Ok(()));
+        assert_eq!(h.pac.tagged_addr_ctrl(), ctrl);
+        assert_eq!(
+            h.pac.set_tagged_addr_ctrl(1 << 60),
+            Err(SecurityError::Einval)
+        );
+    }
+
+    #[test]
     fn seccomp_verifier_abi_stacking_and_toctou() {
         use crate::seccomp::{
             AUDIT_ARCH_X86_64, BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_LSH,

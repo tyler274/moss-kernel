@@ -61,7 +61,10 @@ use crate::{
         brk::sys_brk,
         memfd_secret::sys_memfd_secret,
         mincore::sys_mincore,
-        mmap::{sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_mseal, sys_msync, sys_munmap},
+        mmap::{
+            sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_mseal, sys_msync, sys_munmap,
+            sys_pkey_alloc, sys_pkey_free, sys_pkey_mprotect,
+        },
         process_vm::{sys_process_vm_readv, sys_process_vm_writev},
         userfaultfd::sys_userfaultfd,
     },
@@ -1053,6 +1056,15 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
             )
             .await
         }
+        0x120 => sys_pkey_mprotect(
+            &ctx,
+            VA::from_value(arg1 as _),
+            arg2 as _,
+            arg3 as _,
+            arg4 as _,
+        ),
+        0x121 => sys_pkey_alloc(arg1 as _, arg2 as _),
+        0x122 => sys_pkey_free(arg1 as _),
         0x123 => {
             sys_statx(
                 &ctx,
