@@ -15,7 +15,14 @@
 //! live `RLIMIT_MEMLOCK`, bypassed by `CAP_IPC_LOCK`) and the caller's per-partition
 //! `ArenaQuota` (`DEFAULT_PARTITION_PIN_BYTES`).
 
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use async_trait::async_trait;
 use core::{future::Future, pin::Pin};
 use libkernel::{
@@ -25,12 +32,29 @@ use libkernel::{
     memory::address::UA,
     proc::caps::CapabilitiesFlags,
 };
+use libkernel_net_sockopt::{RecvFlags, SendFlags};
 use libkernel_rdma::{
     handle::Key,
     loopback::{LoopbackCopyOp, PreparedSend, compute_icrc},
     quota::PinLimits,
+    rdma_core::{
+        IOCTL_ATTR_SIZE, IOCTL_HDR_SIZE, NldevInfo, RDMA_NL_NLDEV, RDMA_NLDEV_CMD_GET,
+        RDMA_NLDEV_CMD_PORT_GET, RDMA_NODE_IB_CA, RDMA_USER_CM_CMD_BIND_IP,
+        RDMA_USER_CM_CMD_CONNECT, RDMA_USER_CM_CMD_CREATE_ID, RDMA_USER_CM_CMD_DESTROY_ID,
+        RDMA_USER_CM_CMD_DISCONNECT, RDMA_USER_CM_CMD_GET_EVENT, RDMA_USER_CM_CMD_LISTEN,
+        RDMA_USER_CM_CMD_RESOLVE_IP, RDMA_USER_CM_CMD_RESOLVE_ROUTE, RDMA_VERBS_IOCTL,
+        UVERBS_ATTR_COMP_CNTR_MAX_COUNTERS, UVERBS_ATTR_COMP_CNTR_MAX_VALUE,
+        UVERBS_ATTR_COMP_CNTR_QP_ATTACH_OPS, UVERBS_ATTR_CORE_SUPPORT, UVERBS_ATTR_F_VALID_OUTPUT,
+        UVERBS_ATTR_NUM_COMP_VECTORS, UVERBS_ATTR_QUERY_PORT_PORT_NUM, UVERBS_ATTR_QUERY_PORT_RESP,
+        UVERBS_METHOD_GET_CONTEXT, UVERBS_METHOD_QUERY_COMP_CNTR_CAPS, UVERBS_METHOD_QUERY_CONTEXT,
+        UVERBS_METHOD_QUERY_PORT, UVERBS_OBJECT_DEVICE, UcmaFile, decode_ioctl_attrs,
+        decode_ioctl_hdr, decode_ucm_create_id, decode_ucm_destroy_id, decode_ucm_hdr,
+        encode_nldev_get_reply, encode_nldev_port_get_reply, encode_nlmsg_done, encode_nlmsg_error,
+        format_guid_colon, format_link_layer, format_phys_state, format_port_state,
+        parse_nlmsg_header, rdma_nl_client, rdma_nl_op,
+    },
     sge::Sge,
-    uapi::{CMD_HDR_SIZE, Command, UverbsError, decode_write, response_copy},
+    uapi::{ABI_VERSION, CMD_HDR_SIZE, Command, UverbsError, decode_write, response_copy},
     uverbs::{
         AsyncFdSlot, DEFAULT_PARTITION_PIN_BYTES, Outcome, PdBudget, Reply, SoftDevice,
         USER_MAX_PD, UndoObject, UserPdQuotas, UserPinQuotas, UverbsFile,
@@ -41,7 +65,10 @@ use crate::{
     drivers::{
         CharDriver, DriverManager, OpenableDevice,
         display::dma_buf::{self, DmaBuf},
-        fs::dev::devfs,
+        fs::{
+            dev::devfs,
+            sys::{self, SysfsAttrOps},
+        },
         init::PlatformBus,
     },
     fs::{
@@ -50,6 +77,7 @@ use crate::{
     },
     kernel_driver,
     memory::uaccess::{copy_from_user_slice, copy_to_user_slice, validate_user_buf},
+    net::{AF_NETLINK, SOCK_RAW, SockAddr, SockAddrNl, SocketOps},
     process::{
         fd_table::{Fd, FdFlags, FileDescriptorTable, ReservedFd},
         partition::partition_for_task,
@@ -64,6 +92,8 @@ use crate::{
 
 /// Linux `IB_UVERBS_BASE_MINOR`.
 const UVERBS_MINOR: u64 = 192;
+/// Linux `RDMA_CM` misc minor (`rdma_ucm`).
+const UCMA_MINOR: u64 = 231;
 /// Protection domains the software device allows across every open file.
 const DEVICE_MAX_PD: u32 = 1024;
 /// Largest legacy write: a header with the maximum `in_words`.
@@ -482,6 +512,99 @@ impl FileOps for UverbsFileOps {
         Err(KernelError::SeekPipe)
     }
 
+    async fn ioctl(&mut self, _ctx: &mut FileCtx, request: usize, argp: usize) -> Result<usize> {
+        if request != RDMA_VERBS_IOCTL {
+            return Err(KernelError::NotATty);
+        }
+        let hdr_ua = user_addr(argp as u64, IOCTL_HDR_SIZE)?;
+        let mut hdr_buf = [0u8; IOCTL_HDR_SIZE];
+        copy_from_user_slice(hdr_ua, &mut hdr_buf).await?;
+        let hdr = decode_ioctl_hdr(&hdr_buf).map_err(errno)?;
+        let full_len = usize::from(hdr.num_attrs)
+            .checked_mul(IOCTL_ATTR_SIZE)
+            .and_then(|n| n.checked_add(IOCTL_HDR_SIZE))
+            .ok_or(KernelError::InvalidValue)?;
+        let full_ua = user_addr(argp as u64, full_len)?;
+        let mut full_buf = vec![0u8; full_len];
+        copy_from_user_slice(full_ua, &mut full_buf).await?;
+        let mut attrs = decode_ioctl_attrs(&full_buf, hdr).map_err(errno)?;
+
+        if hdr.object_id != UVERBS_OBJECT_DEVICE {
+            return Err(KernelError::OpNotSupported);
+        }
+        match hdr.method_id {
+            UVERBS_METHOD_QUERY_CONTEXT | UVERBS_METHOD_GET_CONTEXT => {
+                for attr in &mut attrs {
+                    match attr.attr_id {
+                        UVERBS_ATTR_NUM_COMP_VECTORS => {
+                            let val = self.dev.soft.num_comp_vectors.to_le_bytes();
+                            let dst = user_addr(attr.data, val.len())?;
+                            copy_to_user_slice(&val, dst).await?;
+                            attr.flags |= UVERBS_ATTR_F_VALID_OUTPUT;
+                        }
+                        UVERBS_ATTR_CORE_SUPPORT => {
+                            let val = 0u64.to_le_bytes();
+                            let dst = user_addr(attr.data, val.len())?;
+                            copy_to_user_slice(&val, dst).await?;
+                            attr.flags |= UVERBS_ATTR_F_VALID_OUTPUT;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            UVERBS_METHOD_QUERY_PORT => {
+                let mut port_num = 1u8;
+                for attr in &attrs {
+                    if attr.attr_id == UVERBS_ATTR_QUERY_PORT_PORT_NUM {
+                        port_num = attr.data as u8;
+                    }
+                }
+                let port = self.dev.soft.query_port(port_num).map_err(errno)?;
+                let enc = port.encode();
+                for attr in &mut attrs {
+                    if attr.attr_id == UVERBS_ATTR_QUERY_PORT_RESP {
+                        let out_len = usize::from(attr.len).min(enc.len());
+                        let dst = user_addr(attr.data, out_len)?;
+                        copy_to_user_slice(&enc[..out_len], dst).await?;
+                        attr.flags |= UVERBS_ATTR_F_VALID_OUTPUT;
+                    }
+                }
+            }
+            UVERBS_METHOD_QUERY_COMP_CNTR_CAPS => {
+                // Linux v7.4 query_comp_cntr_caps: software loopback exposes 0 counters.
+                for attr in &mut attrs {
+                    match attr.attr_id {
+                        UVERBS_ATTR_COMP_CNTR_MAX_COUNTERS => {
+                            let val = 0u32.to_le_bytes();
+                            let dst = user_addr(attr.data, val.len())?;
+                            copy_to_user_slice(&val, dst).await?;
+                            attr.flags |= UVERBS_ATTR_F_VALID_OUTPUT;
+                        }
+                        UVERBS_ATTR_COMP_CNTR_MAX_VALUE | UVERBS_ATTR_COMP_CNTR_QP_ATTACH_OPS => {
+                            let val = 0u64.to_le_bytes();
+                            let dst = user_addr(attr.data, val.len())?;
+                            copy_to_user_slice(&val, dst).await?;
+                            attr.flags |= UVERBS_ATTR_F_VALID_OUTPUT;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => return Err(KernelError::OpNotSupported),
+        }
+
+        for (i, attr) in attrs.iter().enumerate() {
+            let off = IOCTL_HDR_SIZE + i * IOCTL_ATTR_SIZE;
+            full_buf[off..off + IOCTL_ATTR_SIZE].copy_from_slice(&attr.encode());
+        }
+        copy_to_user_slice(
+            &full_buf[IOCTL_HDR_SIZE..],
+            full_ua.add_bytes(IOCTL_HDR_SIZE),
+        )
+        .await?;
+        Ok(0)
+    }
+
     async fn release(&mut self, _ctx: &FileCtx) -> Result<()> {
         self.file.teardown();
         for (_mr, (dmabuf, listener_id)) in core::mem::take(&mut self.dmabuf_refs) {
@@ -531,13 +654,340 @@ impl OpenableDevice for UverbsOpenable {
     }
 }
 
+struct StaticSysfsAttr {
+    value: String,
+}
+
+impl SysfsAttrOps for StaticSysfsAttr {
+    fn mode(&self) -> u16 {
+        0o444
+    }
+
+    fn read(&self) -> Result<String> {
+        Ok(self.value.clone())
+    }
+}
+
+fn register_rdma_sysfs(soft: &SoftDevice, major: u64) {
+    let reg = |path: &[&str], value: String| {
+        let _ = sys::register_class_attr(path, Arc::new(StaticSysfsAttr { value }));
+    };
+    let mut abi_str = String::new();
+    let _ = core::fmt::Write::write_fmt(&mut abi_str, format_args!("{ABI_VERSION}\n"));
+    let mut dev_str = String::new();
+    let _ = core::fmt::Write::write_fmt(&mut dev_str, format_args!("{major}:{UVERBS_MINOR}\n"));
+    reg(&["infiniband_verbs", "uverbs0", "abi_version"], abi_str);
+    reg(
+        &["infiniband_verbs", "uverbs0", "ibdev"],
+        String::from("moss0\n"),
+    );
+    reg(&["infiniband_verbs", "uverbs0", "dev"], dev_str);
+
+    reg(&["infiniband", "moss0", "fw_ver"], String::from("0.2.2\n"));
+    reg(
+        &["infiniband", "moss0", "node_type"],
+        String::from("1: CA\n"),
+    );
+    reg(
+        &["infiniband", "moss0", "node_guid"],
+        format_guid_colon(soft.device.node_guid),
+    );
+    reg(
+        &["infiniband", "moss0", "sys_image_guid"],
+        format_guid_colon(soft.device.sys_image_guid),
+    );
+    reg(
+        &["infiniband", "moss0", "ports", "1", "state"],
+        String::from(format_port_state(soft.port.state)),
+    );
+    reg(
+        &["infiniband", "moss0", "ports", "1", "phys_state"],
+        String::from(format_phys_state(soft.port.phys_state)),
+    );
+    reg(
+        &["infiniband", "moss0", "ports", "1", "link_layer"],
+        String::from(format_link_layer(soft.port.link_layer)),
+    );
+}
+
+/// Pure-safe `NETLINK_RDMA` (`20`) socket serving `RDMA_NL_NLDEV` device/port dumps.
+pub struct RdmaNetlinkSocket {
+    bound_pid: SpinLock<u32>,
+    replies: VecDeque<Vec<u8>>,
+}
+
+impl Default for RdmaNetlinkSocket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RdmaNetlinkSocket {
+    /// Creates a new `NETLINK_RDMA` socket exposing `moss0`.
+    pub const fn new() -> Self {
+        Self {
+            bound_pid: SpinLock::new(0),
+            replies: VecDeque::new(),
+        }
+    }
+
+    async fn process_send(&mut self, buf: UA, count: usize) -> Result<usize> {
+        if !(16..=MAX_WRITE).contains(&count) {
+            return Err(KernelError::InvalidValue);
+        }
+        let mut raw = vec![0u8; count];
+        copy_from_user_slice(buf, &mut raw).await?;
+        let (_len, msg_type, _flags, seq, pid) = parse_nlmsg_header(&raw).map_err(errno)?;
+        let out_pid = if pid != 0 {
+            pid
+        } else {
+            *self.bound_pid.lock_save_irq()
+        };
+        let soft = SoftDevice::moss(DEVICE_MAX_PD);
+        if rdma_nl_client(msg_type) == RDMA_NL_NLDEV {
+            match rdma_nl_op(msg_type) {
+                RDMA_NLDEV_CMD_GET => {
+                    let info = NldevInfo {
+                        dev_index: 1,
+                        dev_name: "moss0",
+                        fw_ver: "0.2.2",
+                        port_count: u32::from(soft.device.phys_port_cnt),
+                        node_guid: soft.device.node_guid,
+                        sys_image_guid: soft.device.sys_image_guid,
+                        node_type: RDMA_NODE_IB_CA,
+                    };
+                    self.replies
+                        .push_back(encode_nldev_get_reply(seq, out_pid, info));
+                    self.replies.push_back(encode_nlmsg_done(seq, out_pid));
+                }
+                RDMA_NLDEV_CMD_PORT_GET => {
+                    self.replies.push_back(encode_nldev_port_get_reply(
+                        seq,
+                        out_pid,
+                        1,
+                        1,
+                        soft.port.state,
+                        soft.port.phys_state,
+                    ));
+                    self.replies.push_back(encode_nlmsg_done(seq, out_pid));
+                }
+                _ => {
+                    self.replies
+                        .push_back(encode_nlmsg_error(seq, out_pid, -95, &raw));
+                }
+            }
+        } else {
+            self.replies
+                .push_back(encode_nlmsg_error(seq, out_pid, -95, &raw));
+        }
+        Ok(count)
+    }
+
+    async fn process_recv(&mut self, buf: UA, count: usize) -> Result<(usize, Option<SockAddr>)> {
+        let Some(msg) = self.replies.pop_front() else {
+            return Err(KernelError::TryAgain);
+        };
+        let n = msg.len().min(count);
+        if n > 0 {
+            copy_to_user_slice(&msg[..n], buf).await?;
+        }
+        let addr = SockAddr::Nl(SockAddrNl {
+            family: AF_NETLINK as u16,
+            pad: 0,
+            pid: 0,
+            groups: 0,
+        });
+        Ok((n, Some(addr)))
+    }
+}
+
+#[async_trait]
+impl SocketOps for RdmaNetlinkSocket {
+    async fn bind(&self, addr: SockAddr) -> Result<()> {
+        match addr {
+            SockAddr::Nl(nl) => {
+                *self.bound_pid.lock_save_irq() = nl.pid;
+                Ok(())
+            }
+            _ => Err(KernelError::InvalidValue),
+        }
+    }
+
+    async fn recv(
+        &mut self,
+        _ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: RecvFlags,
+    ) -> Result<(usize, Option<SockAddr>)> {
+        self.process_recv(buf, count).await
+    }
+
+    async fn recvfrom(
+        &mut self,
+        _ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: RecvFlags,
+        _addr: Option<SockAddr>,
+    ) -> Result<(usize, Option<SockAddr>)> {
+        self.process_recv(buf, count).await
+    }
+
+    async fn send(
+        &mut self,
+        _ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: SendFlags,
+    ) -> Result<usize> {
+        self.process_send(buf, count).await
+    }
+
+    async fn sendto(
+        &mut self,
+        _ctx: &mut FileCtx,
+        buf: UA,
+        count: usize,
+        _flags: SendFlags,
+        addr: SockAddr,
+    ) -> Result<usize> {
+        if !matches!(addr, SockAddr::Nl(_)) {
+            return Err(KernelError::InvalidValue);
+        }
+        self.process_send(buf, count).await
+    }
+
+    fn socket_domain(&self) -> i32 {
+        AF_NETLINK
+    }
+
+    fn socket_type(&self) -> i32 {
+        SOCK_RAW
+    }
+
+    fn poll_read_ready(&self) -> Pin<Box<dyn Future<Output = Result<()>> + 'static + Send>> {
+        let ready = !self.replies.is_empty();
+        Box::pin(async move {
+            if ready {
+                Ok(())
+            } else {
+                Err(KernelError::TryAgain)
+            }
+        })
+    }
+
+    fn as_file(self: Box<Self>) -> Box<dyn FileOps> {
+        self
+    }
+}
+
+/// Pure-safe `/dev/infiniband/rdma_cm` (`ucma`) file handle.
+struct UcmaFileOps {
+    cm: UcmaFile,
+}
+
+#[async_trait]
+impl FileOps for UcmaFileOps {
+    async fn readat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::InvalidValue)
+    }
+
+    async fn writeat(&mut self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::SeekPipe)
+    }
+
+    async fn write(&mut self, _ctx: &mut FileCtx, buf: UA, count: usize) -> Result<usize> {
+        if !(8..=MAX_WRITE).contains(&count) {
+            return Err(KernelError::InvalidValue);
+        }
+        let mut raw = vec![0u8; count];
+        copy_from_user_slice(buf, &mut raw).await?;
+        let (hdr, body) = decode_ucm_hdr(&raw).map_err(errno)?;
+        match hdr.cmd {
+            RDMA_USER_CM_CMD_CREATE_ID => {
+                let req = decode_ucm_create_id(body).map_err(errno)?;
+                let id = self.cm.create_id(&req).map_err(errno)?;
+                let dst = user_addr(req.response, 4)?;
+                if let Err(err) = copy_to_user_slice(&id.to_le_bytes(), dst).await {
+                    let _ = self.cm.destroy_id(id);
+                    return Err(err);
+                }
+            }
+            RDMA_USER_CM_CMD_DESTROY_ID => {
+                let req = decode_ucm_destroy_id(body).map_err(errno)?;
+                let events = self.cm.destroy_id(req.id).map_err(errno)?;
+                if req.response != 0 {
+                    let dst = user_addr(req.response, 4)?;
+                    copy_to_user_slice(&events.to_le_bytes(), dst).await?;
+                }
+            }
+            RDMA_USER_CM_CMD_BIND_IP
+            | RDMA_USER_CM_CMD_RESOLVE_IP
+            | RDMA_USER_CM_CMD_RESOLVE_ROUTE
+            | RDMA_USER_CM_CMD_CONNECT
+            | RDMA_USER_CM_CMD_LISTEN
+            | RDMA_USER_CM_CMD_DISCONNECT => {
+                if body.len() < 4 {
+                    return Err(KernelError::NoSpace);
+                }
+                let id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                self.cm.step(id, hdr.cmd).map_err(errno)?;
+            }
+            RDMA_USER_CM_CMD_GET_EVENT => {
+                if body.len() < 8 {
+                    return Err(KernelError::NoSpace);
+                }
+                let resp = u64::from_le_bytes([
+                    body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+                ]);
+                let Some(ev) = self.cm.pop_event() else {
+                    return Err(KernelError::TryAgain);
+                };
+                let mut enc = [0u8; 24];
+                enc[0..8].copy_from_slice(&ev.uid.to_le_bytes());
+                enc[8..12].copy_from_slice(&ev.id.to_le_bytes());
+                enc[12..16].copy_from_slice(&ev.event.to_le_bytes());
+                enc[16..20].copy_from_slice(&ev.status.to_le_bytes());
+                let dst = user_addr(resp, enc.len())?;
+                copy_to_user_slice(&enc, dst).await?;
+            }
+            _ => return Err(KernelError::OpNotSupported),
+        }
+        Ok(count)
+    }
+
+    async fn release(&mut self, _ctx: &FileCtx) -> Result<()> {
+        self.cm.teardown();
+        Ok(())
+    }
+}
+
+struct UcmaOpenable;
+
+impl OpenableDevice for UcmaOpenable {
+    fn open(&self, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        Ok(Arc::new(OpenFile::new(
+            Box::new(UcmaFileOps {
+                cm: UcmaFile::new(),
+            }),
+            flags,
+        )))
+    }
+}
+
 struct UverbsCharDev {
     dev: Arc<dyn OpenableDevice>,
+    ucma: Arc<dyn OpenableDevice>,
 }
 
 impl CharDriver for UverbsCharDev {
     fn get_device(&self, minor: u64) -> Option<Arc<dyn OpenableDevice>> {
-        (minor == UVERBS_MINOR).then(|| self.dev.clone())
+        match minor {
+            UVERBS_MINOR => Some(self.dev.clone()),
+            UCMA_MINOR => Some(self.ucma.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -552,8 +1002,19 @@ pub fn uverbs_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Re
         },
         FilePermissions::from_bits_retain(0o666),
     )?;
+    devfs().mknod_in_dir(
+        "infiniband",
+        "rdma_cm",
+        CharDevDescriptor {
+            major,
+            minor: UCMA_MINOR,
+        },
+        FilePermissions::from_bits_retain(0o666),
+    )?;
+    let soft = SoftDevice::moss(DEVICE_MAX_PD);
+    register_rdma_sysfs(&soft, major);
     let dev = Arc::new(UverbsDevice {
-        soft: SoftDevice::moss(DEVICE_MAX_PD),
+        soft,
         budget: Arc::new(PdBudget::new(DEVICE_MAX_PD)),
         users: SpinLock::new(UserPdQuotas::new(USER_MAX_PD)),
         pin_quotas: SpinLock::new(UserPinQuotas::new(DEFAULT_PARTITION_PIN_BYTES)),
@@ -562,6 +1023,7 @@ pub fn uverbs_chardev_init(_bus: &mut PlatformBus, dm: &mut DriverManager) -> Re
         major,
         Arc::new(UverbsCharDev {
             dev: Arc::new(UverbsOpenable(dev)),
+            ucma: Arc::new(UcmaOpenable),
         }),
     )
 }

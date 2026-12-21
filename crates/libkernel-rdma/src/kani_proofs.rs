@@ -499,3 +499,74 @@ fn kani_modify_srq_bounds_and_mask_enforced() {
         }
     }
 }
+
+/// Zero-`assume` proof: `validate_rcq_qp_flags` fails closed when unsupported, missing
+/// `IONIC_CTX_CMASK_IONIC_FLAGS`, or given invalid sign bits / windows / flag bits.
+#[kani::proof]
+fn kani_rcq_flags_and_sign_bit_fail_closed() {
+    use crate::rdma_core::{
+        IONIC_CTX_CMASK_IONIC_FLAGS, MAX_RCQ_WINDOW, RcqCapabilities, validate_rcq_qp_flags,
+    };
+    let caps = RcqCapabilities {
+        supported: kani::any(),
+        sign_bit: kani::any(),
+        comp_mask: kani::any(),
+        max_reorder_window: kani::any(),
+    };
+    let qp_flags: u32 = kani::any();
+    let expected_ok = qp_flags == 0
+        || (caps.supported
+            && (caps.comp_mask & IONIC_CTX_CMASK_IONIC_FLAGS) != 0
+            && caps.sign_bit < 64
+            && caps.max_reorder_window >= 1
+            && caps.max_reorder_window <= MAX_RCQ_WINDOW
+            && (qp_flags & !1u32) == 0);
+    assert_eq!(validate_rcq_qp_flags(caps, qp_flags).is_ok(), expected_ok);
+}
+
+/// Zero-`assume` proof: `ucma_transition` rejects illegal state jumps and only enters
+/// `Connected` from `RouteResolved`.
+#[kani::proof]
+fn kani_ucma_state_transitions_sound() {
+    use crate::rdma_core::{
+        RDMA_USER_CM_CMD_CONNECT, RDMA_USER_CM_CMD_DISCONNECT, UcmaState, ucma_transition,
+    };
+    let state_id: u8 = kani::any();
+    let cur = match state_id % 7 {
+        0 => UcmaState::Idle,
+        1 => UcmaState::Bound,
+        2 => UcmaState::AddrResolved,
+        3 => UcmaState::RouteResolved,
+        4 => UcmaState::Listening,
+        5 => UcmaState::Connected,
+        _ => UcmaState::Disconnected,
+    };
+    let cmd: u32 = kani::any();
+    if let Ok(next) = ucma_transition(cur, cmd) {
+        if next == UcmaState::Connected {
+            assert_eq!(cur, UcmaState::RouteResolved);
+            assert_eq!(cmd, RDMA_USER_CM_CMD_CONNECT);
+        }
+        if next == UcmaState::Disconnected {
+            assert_eq!(cur, UcmaState::Connected);
+            assert_eq!(cmd, RDMA_USER_CM_CMD_DISCONNECT);
+        }
+    }
+}
+
+/// Zero-`assume` proof: `decode_ioctl_hdr` never overflows and enforces reserved-zero
+/// fields, `MAX_IOCTL_ATTRS`, and exact minimum length.
+#[kani::proof]
+fn kani_ioctl_hdr_decode_bounds_safe() {
+    use crate::rdma_core::{IOCTL_ATTR_SIZE, IOCTL_HDR_SIZE, MAX_IOCTL_ATTRS, decode_ioctl_hdr};
+    let buf: [u8; IOCTL_HDR_SIZE] = kani::any();
+    if let Ok(hdr) = decode_ioctl_hdr(&buf) {
+        assert_eq!(hdr.reserved1, 0);
+        assert_eq!(hdr.reserved2, 0);
+        assert!(usize::from(hdr.num_attrs) <= MAX_IOCTL_ATTRS);
+        assert!(
+            usize::from(hdr.length)
+                >= IOCTL_HDR_SIZE + usize::from(hdr.num_attrs) * IOCTL_ATTR_SIZE
+        );
+    }
+}

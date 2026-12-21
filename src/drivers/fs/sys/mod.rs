@@ -8,7 +8,9 @@ use libkernel::{
     error::{KernelError, Result},
     fs::{BlockDevice, Filesystem},
 };
-pub use libkernel_fs_sys::{SysFs, SysfsAttrOps, SysfsBlockProvider};
+pub use libkernel_fs_sys::{
+    SysFs, SysfsAttrOps, SysfsBlockProvider, SysfsClassEntryKind, SysfsClassProvider,
+};
 use log::warn;
 
 use crate::{
@@ -67,12 +69,58 @@ pub fn register_block_attr(
     Ok(())
 }
 
+type ClassAttrMap = BTreeMap<Vec<String>, Arc<dyn SysfsAttrOps>>;
+
+struct KernelClassRegistry;
+
+static CLASS_REGISTRY: SpinLock<ClassAttrMap> = SpinLock::new(BTreeMap::new());
+
+impl SysfsClassProvider for KernelClassRegistry {
+    fn children(&self, path: &[String]) -> Option<Vec<(String, SysfsClassEntryKind)>> {
+        let reg = CLASS_REGISTRY.lock_save_irq();
+        let mut out: BTreeMap<String, SysfsClassEntryKind> = BTreeMap::new();
+        for key in reg.keys() {
+            if key.len() <= path.len() || key[..path.len()] != *path {
+                continue;
+            }
+            let kind = if key.len() == path.len() + 1 {
+                SysfsClassEntryKind::Attr
+            } else {
+                SysfsClassEntryKind::Dir
+            };
+            out.entry(key[path.len()].clone()).or_insert(kind);
+        }
+        if out.is_empty() && !path.is_empty() {
+            None
+        } else {
+            Some(out.into_iter().collect())
+        }
+    }
+
+    fn lookup_attr(&self, path: &[String]) -> Option<Arc<dyn SysfsAttrOps>> {
+        CLASS_REGISTRY.lock_save_irq().get(path).cloned()
+    }
+}
+
+/// Registers a `/sys/class/<path...>` attribute handler (e.g.
+/// `["infiniband", "moss0", "ports", "1", "state"]`).
+///
+/// Safe to invoke either before or after [`sysfs`] is first initialized.
+pub fn register_class_attr(path: &[&str], ops: Arc<dyn SysfsAttrOps>) -> Result<()> {
+    if path.is_empty() || !path.iter().all(|s| is_valid_sysfs_segment(s)) {
+        return Err(KernelError::InvalidValue);
+    }
+    let key: Vec<String> = path.iter().map(|s| String::from(*s)).collect();
+    CLASS_REGISTRY.lock_save_irq().insert(key, ops);
+    Ok(())
+}
+
 /// Initializes and/or returns the global singleton [`SysFs`] instance.
 pub fn sysfs() -> Arc<SysFs> {
     SYSFS_INSTANCE
         .get_or_init(|| {
             log::info!("sysfs initialized");
-            SysFs::with_block_provider(Arc::new(KernelBlockRegistry))
+            SysFs::with_providers(Arc::new(KernelBlockRegistry), Arc::new(KernelClassRegistry))
         })
         .clone()
 }

@@ -58,6 +58,112 @@ pub trait SysfsBlockProvider: Send + Sync {
     fn lookup_attr(&self, dev: &str, attr: &str) -> Option<Arc<dyn SysfsAttrOps>>;
 }
 
+/// One entry returned by [`SysfsClassProvider`] under `/sys/class/...`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysfsClassEntryKind {
+    /// Virtual subdirectory.
+    Dir,
+    /// Virtual attribute file.
+    Attr,
+}
+
+/// Dynamic tree registry backing `/sys/class/<class>/...` hierarchies
+/// (e.g. `/sys/class/infiniband/moss0/ports/1/state`).
+pub trait SysfsClassProvider: Send + Sync {
+    /// Sorted immediate children `(name, kind)` under `path` (`&[]` is `/sys/class`).
+    fn children(&self, path: &[String]) -> Option<Vec<(String, SysfsClassEntryKind)>>;
+
+    /// Returns the attribute handler if `path` names a registered attribute file.
+    fn lookup_attr(&self, path: &[String]) -> Option<Arc<dyn SysfsAttrOps>>;
+}
+
+struct EmptyClassProvider;
+
+impl SysfsClassProvider for EmptyClassProvider {
+    fn children(&self, path: &[String]) -> Option<Vec<(String, SysfsClassEntryKind)>> {
+        path.is_empty().then(Vec::new)
+    }
+
+    fn lookup_attr(&self, _path: &[String]) -> Option<Arc<dyn SysfsAttrOps>> {
+        None
+    }
+}
+
+struct ClassDirInode {
+    id: InodeId,
+    path: Vec<String>,
+    provider: Arc<dyn SysfsClassProvider>,
+}
+
+#[async_trait]
+impl Inode for ClassDirInode {
+    fn id(&self) -> InodeId {
+        self.id
+    }
+
+    async fn getattr(&self) -> Result<FileAttr> {
+        Ok(FileAttr {
+            id: self.id,
+            file_type: FileType::Directory,
+            permissions: FilePermissions::from_bits_retain(0o555),
+            ..FileAttr::default()
+        })
+    }
+
+    async fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
+        let mut child_path = self.path.clone();
+        child_path.push(name.to_string());
+        let mut segs = Vec::with_capacity(child_path.len() + 1);
+        segs.push("class");
+        for p in &child_path {
+            segs.push(p.as_str());
+        }
+        let inode_id = InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&segs));
+        if let Some(ops) = self.provider.lookup_attr(&child_path) {
+            return Ok(Arc::new(SysfsAttrInode::new(inode_id, ops)));
+        }
+        if self.provider.children(&child_path).is_some() {
+            return Ok(Arc::new(ClassDirInode {
+                id: inode_id,
+                path: child_path,
+                provider: Arc::clone(&self.provider),
+            }));
+        }
+        Err(KernelError::Fs(FsError::NotFound))
+    }
+
+    async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
+        let children = self
+            .provider
+            .children(&self.path)
+            .ok_or(KernelError::Fs(FsError::NotFound))?;
+        let mut entries = Vec::with_capacity(children.len());
+        for (name, kind) in children {
+            let mut segs = Vec::with_capacity(self.path.len() + 2);
+            segs.push("class");
+            for p in &self.path {
+                segs.push(p.as_str());
+            }
+            segs.push(name.as_str());
+            let file_type = match kind {
+                SysfsClassEntryKind::Dir => FileType::Directory,
+                SysfsClassEntryKind::Attr => FileType::File,
+            };
+            entries.push(Dirent {
+                id: InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&segs)),
+                name,
+                offset: (entries.len() + 1) as u64,
+                file_type,
+            });
+        }
+        Ok(Box::new(SimpleDirStream::new(entries, start_offset)))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 struct EmptyBlockProvider;
 
 impl SysfsBlockProvider for EmptyBlockProvider {
@@ -392,10 +498,15 @@ struct RootInode {
     id: InodeId,
     attr: FileAttr,
     block_provider: Arc<dyn SysfsBlockProvider>,
+    class_provider: Arc<dyn SysfsClassProvider>,
 }
 
 impl RootInode {
-    fn new(id: InodeId, block_provider: Arc<dyn SysfsBlockProvider>) -> Self {
+    fn new(
+        id: InodeId,
+        block_provider: Arc<dyn SysfsBlockProvider>,
+        class_provider: Arc<dyn SysfsClassProvider>,
+    ) -> Self {
         Self {
             id,
             attr: FileAttr {
@@ -405,6 +516,7 @@ impl RootInode {
                 ..FileAttr::default()
             },
             block_provider,
+            class_provider,
         }
     }
 }
@@ -426,6 +538,11 @@ impl Inode for RootInode {
                 inode_id,
                 Arc::clone(&self.block_provider),
             ))),
+            "class" => Ok(Arc::new(ClassDirInode {
+                id: inode_id,
+                path: Vec::new(),
+                provider: Arc::clone(&self.class_provider),
+            })),
             "dev" => Ok(Arc::new(DevInode::new(inode_id))),
             "devices" => Ok(Arc::new(DevicesInode::new(inode_id))),
             "firmware" => Ok(Arc::new(FirmwareInode::new(inode_id))),
@@ -436,8 +553,10 @@ impl Inode for RootInode {
     }
 
     async fn readdir(&self, start_offset: u64) -> Result<Box<dyn DirStream>> {
-        let mut entries = Vec::with_capacity(6);
-        for name in ["block", "dev", "devices", "firmware", "fs", "kernel"] {
+        let mut entries = Vec::with_capacity(7);
+        for name in [
+            "block", "class", "dev", "devices", "firmware", "fs", "kernel",
+        ] {
             entries.push(Dirent {
                 id: InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&["", name])),
                 name: name.to_string(),
@@ -459,19 +578,29 @@ pub struct SysFs {
 }
 
 impl SysFs {
-    /// Creates a new [`SysFs`] with an empty `/sys/block/` directory.
+    /// Creates a new [`SysFs`] with empty `/sys/block/` and `/sys/class/` directories.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Self::with_block_provider(Arc::new(EmptyBlockProvider))
+        Self::with_providers(Arc::new(EmptyBlockProvider), Arc::new(EmptyClassProvider))
     }
 
     /// Creates a new [`SysFs`] whose `/sys/block/` subtree is backed by `provider`.
     #[must_use]
     pub fn with_block_provider(provider: Arc<dyn SysfsBlockProvider>) -> Arc<Self> {
+        Self::with_providers(provider, Arc::new(EmptyClassProvider))
+    }
+
+    /// Creates a new [`SysFs`] backed by both block and class providers.
+    #[must_use]
+    pub fn with_providers(
+        block_provider: Arc<dyn SysfsBlockProvider>,
+        class_provider: Arc<dyn SysfsClassProvider>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             root: Arc::new(RootInode::new(
                 InodeId::from_fsid_and_inodeid(SYSFS_ID, get_inode_id(&[])),
-                provider,
+                block_provider,
+                class_provider,
             )),
         })
     }
@@ -525,7 +654,9 @@ mod tests {
         }
         assert_eq!(
             names,
-            alloc::vec!["block", "dev", "devices", "firmware", "fs", "kernel"]
+            alloc::vec![
+                "block", "class", "dev", "devices", "firmware", "fs", "kernel"
+            ]
         );
         assert_eq!(
             get_inode_id(&["dev", "char"]),

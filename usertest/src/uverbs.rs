@@ -160,8 +160,14 @@ fn query_port(fd: i32, port: u8, resp: &mut [u8; 40]) -> Result<(), i32> {
 fn test_uverbs_context_device_port_and_pd() {
     let fd = open_uverbs();
 
-    // ioctl is absent, which makes libibverbs fall back to the write ABI.
+    // RDMA_VERBS_IOCTL (0xc018_1b01) with null pointer returns EFAULT; unknown ioctl returns ENOTTY.
     let rc = unsafe { libc::ioctl(fd, 0xc018_1b01u64 as _, 0usize) };
+    assert_eq!(rc, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EFAULT)
+    );
+    let rc = unsafe { libc::ioctl(fd, 0xc018_1b99u64 as _, 0usize) };
     assert_eq!(rc, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
@@ -1017,3 +1023,116 @@ fn test_uverbs_mr_cq_qp_modify_post_send_recv_srq_loopback() {
 }
 
 register_test!(test_uverbs_mr_cq_qp_modify_post_send_recv_srq_loopback);
+
+/// Live E2E test for `rdma-core` discovery surfaces (`/sys/class/infiniband*`,
+/// `RDMA_VERBS_IOCTL` + Linux `v7.4` `query_comp_cntr_caps`, `NETLINK_RDMA`
+/// `RDMA_NLDEV_CMD_GET`, and `/dev/infiniband/rdma_cm` `CREATE_ID`/`DESTROY_ID`).
+fn test_rdma_core_sysfs_ioctl_netlink_and_rdma_cm() {
+    // 1. sysfs class attributes.
+    if let Ok(abi) = std::fs::read_to_string("/sys/class/infiniband_verbs/uverbs0/abi_version") {
+        assert_eq!(abi, "6\n");
+        assert_eq!(
+            std::fs::read_to_string("/sys/class/infiniband_verbs/uverbs0/ibdev").unwrap(),
+            "moss0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string("/sys/class/infiniband/moss0/node_type").unwrap(),
+            "1: CA\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string("/sys/class/infiniband/moss0/ports/1/state").unwrap(),
+            "1: DOWN\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string("/sys/class/infiniband/moss0/ports/1/link_layer").unwrap(),
+            "Ethernet\n"
+        );
+    }
+
+    // 2. RDMA_VERBS_IOCTL: QUERY_CONTEXT and Linux v7.4 QUERY_COMP_CNTR_CAPS.
+    let fd = open_uverbs();
+    let mut num_comp_vectors = 0u32;
+    let mut ioctl_buf = [0u8; 24 + 16];
+    let ioctl_len = ioctl_buf.len() as u16;
+    ioctl_buf[0..2].copy_from_slice(&ioctl_len.to_le_bytes());
+    ioctl_buf[2..4].copy_from_slice(&0u16.to_le_bytes()); // UVERBS_OBJECT_DEVICE
+    ioctl_buf[4..6].copy_from_slice(&4u16.to_le_bytes()); // UVERBS_METHOD_QUERY_CONTEXT
+    ioctl_buf[6..8].copy_from_slice(&1u16.to_le_bytes()); // num_attrs
+    ioctl_buf[24..26].copy_from_slice(&0u16.to_le_bytes()); // NUM_COMP_VECTORS
+    ioctl_buf[26..28].copy_from_slice(&4u16.to_le_bytes()); // len
+    ioctl_buf[32..40].copy_from_slice(&((&raw mut num_comp_vectors) as u64).to_le_bytes());
+    assert_eq!(
+        unsafe { libc::ioctl(fd, 0xc018_1b01u64 as _, ioctl_buf.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(num_comp_vectors, 1);
+    let out_flags = u16::from_le_bytes([ioctl_buf[28], ioctl_buf[29]]);
+    assert_ne!(out_flags & 2, 0, "UVERBS_ATTR_F_VALID_OUTPUT must be set");
+
+    let mut max_counters = 99u32;
+    ioctl_buf[4..6].copy_from_slice(&8u16.to_le_bytes()); // UVERBS_METHOD_QUERY_COMP_CNTR_CAPS
+    ioctl_buf[28..30].copy_from_slice(&0u16.to_le_bytes());
+    ioctl_buf[32..40].copy_from_slice(&((&raw mut max_counters) as u64).to_le_bytes());
+    assert_eq!(
+        unsafe { libc::ioctl(fd, 0xc018_1b01u64 as _, ioctl_buf.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(max_counters, 0);
+    unsafe { libc::close(fd) };
+
+    // 3. NETLINK_RDMA (20) RDMA_NLDEV_CMD_GET dump.
+    let nl = unsafe {
+        libc::socket(
+            16, /* AF_NETLINK */
+            libc::SOCK_RAW,
+            20, /* NETLINK_RDMA */
+        )
+    };
+    assert!(nl >= 0, "socket(AF_NETLINK, NETLINK_RDMA) failed");
+    let mut req = [0u8; 16];
+    req[0..4].copy_from_slice(&16u32.to_le_bytes());
+    let nlmsg_type: u16 = (5 << 10) | 1; // RDMA_NL_NLDEV | RDMA_NLDEV_CMD_GET
+    req[4..6].copy_from_slice(&nlmsg_type.to_le_bytes());
+    req[8..12].copy_from_slice(&7u32.to_le_bytes());
+    let sent = unsafe { libc::send(nl, req.as_ptr().cast(), req.len(), 0) };
+    assert_eq!(sent, 16);
+    let mut rx = [0u8; 256];
+    let n = unsafe { libc::recv(nl, rx.as_mut_ptr().cast(), rx.len(), 0) };
+    assert!(n > 16);
+    assert!(rx[..n as usize].windows(5).any(|w| w == b"moss0"));
+    unsafe { libc::close(nl) };
+
+    // 4. /dev/infiniband/rdma_cm CREATE_ID / DESTROY_ID.
+    let cm_path = CString::new("/dev/infiniband/rdma_cm").unwrap();
+    let cm_fd = unsafe { libc::open(cm_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    assert!(cm_fd >= 0, "open /dev/infiniband/rdma_cm failed");
+    let mut cm_id = 0u32;
+    let mut create_cmd = [0u8; 8 + 24];
+    create_cmd[0..4].copy_from_slice(&0u32.to_le_bytes()); // CREATE_ID
+    create_cmd[4..6].copy_from_slice(&24u16.to_le_bytes());
+    create_cmd[6..8].copy_from_slice(&4u16.to_le_bytes());
+    create_cmd[8..16].copy_from_slice(&0x1234u64.to_le_bytes()); // uid
+    create_cmd[16..24].copy_from_slice(&((&raw mut cm_id) as u64).to_le_bytes());
+    create_cmd[24..26].copy_from_slice(&0x0106u16.to_le_bytes()); // RDMA_PS_TCP
+    create_cmd[26] = 2; // IB_QPT_RC
+    assert_eq!(
+        unsafe { libc::write(cm_fd, create_cmd.as_ptr().cast(), create_cmd.len()) },
+        create_cmd.len() as isize
+    );
+    assert!(cm_id > 0);
+    let mut events = 99u32;
+    let mut destroy_cmd = [0u8; 8 + 16];
+    destroy_cmd[0..4].copy_from_slice(&1u32.to_le_bytes()); // DESTROY_ID
+    destroy_cmd[4..6].copy_from_slice(&16u16.to_le_bytes());
+    destroy_cmd[6..8].copy_from_slice(&4u16.to_le_bytes());
+    destroy_cmd[8..16].copy_from_slice(&((&raw mut events) as u64).to_le_bytes());
+    destroy_cmd[16..20].copy_from_slice(&cm_id.to_le_bytes());
+    assert_eq!(
+        unsafe { libc::write(cm_fd, destroy_cmd.as_ptr().cast(), destroy_cmd.len()) },
+        destroy_cmd.len() as isize
+    );
+    assert_eq!(events, 0);
+    unsafe { libc::close(cm_fd) };
+}
+
+register_test!(test_rdma_core_sysfs_ioctl_netlink_and_rdma_cm);

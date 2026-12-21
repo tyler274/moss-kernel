@@ -53,6 +53,11 @@ pub async fn sys_socket(
                         crate::net::wireguard::SOCK_RAW | SOCK_DGRAM,
                         crate::net::wireguard::NETLINK_GENERIC,
                     ) => Box::new(crate::net::wireguard::GenlWgSocket::new()),
+                    (
+                        AF_NETLINK,
+                        SOCK_RAW | SOCK_DGRAM,
+                        libkernel_rdma::rdma_core::NETLINK_RDMA,
+                    ) => Box::new(crate::drivers::chrdev::uverbs::RdmaNetlinkSocket::new()),
                     (AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER)
                     | (AF_NETLINK, SOCK_DGRAM, NETLINK_NETFILTER) => {
                         Box::new(crate::net::firewall::NetfilterNetlinkSocket::new())

@@ -20,6 +20,7 @@ pub mod handle;
 pub mod loopback;
 pub mod pin;
 pub mod quota;
+pub mod rdma_core;
 pub mod sge;
 pub mod table;
 pub mod uapi;
