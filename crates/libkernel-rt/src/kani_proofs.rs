@@ -902,4 +902,103 @@ mod sched_ext_proofs {
             }
         }
     }
+
+    #[kani::proof]
+    fn kani_rt_asym_lock_engage_masks_irqs_and_pins_opp() {
+        use crate::rt_asym_lock::{RtAsymLockError, RtDeterminismLock};
+
+        let online: u64 = kani::any();
+        let rt_mask: u64 = kani::any();
+        let opp_level: u32 = kani::any();
+        let khz: u32 = kani::any();
+        let req_hfi: u64 = kani::any();
+        let req_thermal: u64 = kani::any();
+
+        match RtDeterminismLock::engage(online, rt_mask, opp_level, khz, req_hfi, req_thermal) {
+            Ok(lock) => {
+                assert!(lock.is_locked());
+                assert!(lock.invariant_holds());
+                assert_eq!(lock.rt_isolated_mask(), rt_mask);
+                assert_eq!(lock.pinned_opp(), Some((opp_level, khz)));
+                assert_ne!(rt_mask, 0);
+                assert_eq!(rt_mask & !online, 0);
+                assert!(khz > 0);
+                assert_eq!(lock.hfi_irq_mask() & rt_mask, 0);
+                assert_eq!(lock.thermal_irq_mask() & rt_mask, 0);
+                assert_eq!(lock.hfi_irq_mask() & !online, 0);
+                assert_eq!(lock.thermal_irq_mask() & !online, 0);
+            }
+            Err(RtAsymLockError::EmptyRtMask) => assert_eq!(rt_mask, 0),
+            Err(RtAsymLockError::OfflineCoreInRtMask) => {
+                assert_ne!(rt_mask, 0);
+                assert_ne!(rt_mask & !online, 0);
+            }
+            Err(RtAsymLockError::ZeroOppFrequency) => assert_eq!(khz, 0),
+            Err(_) => unreachable!("unexpected engage error"),
+        }
+    }
+
+    #[kani::proof]
+    fn kani_rt_asym_lock_rejects_opp_irq_and_migration_on_rt_cores() {
+        use crate::rt_asym_lock::RtDeterminismLock;
+
+        let online: u64 = kani::any();
+        let rt_mask: u64 = kani::any();
+        let khz: u32 = kani::any();
+        let target: u64 = kani::any();
+        let new_min: u32 = kani::any();
+        let new_max: u32 = kani::any();
+        let dst_cpu: u32 = kani::any();
+        let is_rt_task: bool = kani::any();
+
+        if let Ok(lock) = RtDeterminismLock::engage(online, rt_mask, 3, khz, u64::MAX, u64::MAX) {
+            if (target & rt_mask) != 0 {
+                assert!(lock.check_opp_change(target, new_min, new_max).is_err());
+                assert!(lock.check_hfi_irq_route(target).is_err());
+                assert!(lock.check_thermal_irq_route(target).is_err());
+            } else if new_min <= new_max {
+                assert!(lock.check_opp_change(target, new_min, new_max).is_ok());
+                assert!(lock.check_hfi_irq_route(target).is_ok());
+                assert!(lock.check_thermal_irq_route(target).is_ok());
+            }
+
+            let mig = lock.check_task_migration(dst_cpu, is_rt_task);
+            if dst_cpu >= 64 {
+                assert!(mig.is_err());
+            } else if !is_rt_task && (rt_mask & (1u64 << dst_cpu)) != 0 {
+                assert!(mig.is_err());
+            } else {
+                assert!(mig.is_ok());
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_rt_asym_lock_update_mask_preserves_disjointness() {
+        use crate::rt_asym_lock::RtDeterminismLock;
+
+        let online: u64 = kani::any();
+        let initial_rt: u64 = kani::any();
+        let next_rt: u64 = kani::any();
+        let khz: u32 = kani::any();
+        let req_hfi: u64 = kani::any();
+        let req_thermal: u64 = kani::any();
+
+        if let Ok(lock) =
+            RtDeterminismLock::engage(online, initial_rt, 1, khz, req_hfi, req_thermal)
+        {
+            if let Ok(updated) = lock.with_rt_mask(next_rt) {
+                assert!(updated.invariant_holds());
+                assert_eq!(updated.rt_isolated_mask(), next_rt);
+                assert_eq!(updated.hfi_irq_mask() & next_rt, 0);
+                assert_eq!(updated.thermal_irq_mask() & next_rt, 0);
+                assert_eq!(updated.effective_hfi_mask(req_hfi) & next_rt, 0);
+                assert_eq!(updated.effective_thermal_mask(req_thermal) & next_rt, 0);
+                let unlocked = updated.disengaged();
+                assert!(!unlocked.is_locked());
+                assert!(unlocked.invariant_holds());
+                assert_eq!(unlocked.rt_isolated_mask(), 0);
+            }
+        }
+    }
 }

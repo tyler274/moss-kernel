@@ -8,6 +8,7 @@
 //! - [`memguard`]: `RT-M8.1` PMU-driven MemGuard bandwidth admission and regulation.
 //! - [`sched_ext`]: `M7.12e` nested `sched_ext` sub-scheduler hierarchy, watchdog, and hard-RT isolation.
 //! - [`zen5_qos`]: `RT-M8` AMD Zen 5 L3 CAT/CDP and MBA register encoders/validators.
+//! - [`rt_asym_lock`]: `M6.10` hard-RT determinism lock (fixed OPP, HFI/thermal IRQ masking, migration isolation).
 
 #![cfg_attr(not(any(test, loom)), no_std)]
 #![forbid(unsafe_code)]
@@ -19,6 +20,7 @@ pub mod fault_policy;
 pub mod memguard;
 pub mod multicore;
 pub mod partition;
+pub mod rt_asym_lock;
 pub mod sched_ext;
 pub mod zen5_qos;
 
