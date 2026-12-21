@@ -80,6 +80,7 @@ members = [
     "crates/libkernel-proc-fmt",
     "crates/libkernel-ptrace",
     "crates/libkernel-riscv64",
+    "crates/libkernel-cpufreq-rv",
     "crates/libkernel-rtl8126",
     "crates/libkernel-rt",
     "crates/libkernel-ftmr",
