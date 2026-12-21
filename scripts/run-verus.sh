@@ -74,9 +74,65 @@ if [[ ${#PROOFS[@]} -eq 0 ]]; then
     exit 1
 fi
 
+VERUS_JOBS="${VERUS_JOBS:-$(nproc 2>/dev/null || echo 2)}"
+if ! [[ "${VERUS_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+    VERUS_JOBS=2
+fi
+
+LOG_DIR="$(mktemp -d)"
+cleanup() {
+    rm -rf "${LOG_DIR}"
+}
+trap cleanup EXIT
+
+declare -a PIDS=()
+declare -a NAMES=()
+
+run_one() {
+    local proof="$1"
+    local name="$2"
+    local log="${LOG_DIR}/${name}.log"
+    local rc=0
+    "${VERUS_BIN}" --crate-type=lib "${proof}" >"${log}" 2>&1 || rc=$?
+    printf '%s\n' "${rc}" >"${LOG_DIR}/${name}.rc"
+}
+
+active=0
 for proof in "${PROOFS[@]}"; do
-    echo "=== Verus verifying $(basename "${proof}") ==="
-    "${VERUS_BIN}" --crate-type=lib "${proof}"
+    name="$(basename "${proof}")"
+    NAMES+=("${name}")
+    run_one "${proof}" "${name}" &
+    PIDS+=("$!")
+    active=$((active + 1))
+    if [[ "${active}" -ge "${VERUS_JOBS}" ]]; then
+        wait "${PIDS[0]}" || true
+        PIDS=("${PIDS[@]:1}")
+        active=$((active - 1))
+    fi
 done
 
-echo "All ${#PROOFS[@]} Verus proof modules verified with 0 errors."
+for pid in "${PIDS[@]}"; do
+    wait "${pid}" || true
+done
+
+failed=0
+while IFS= read -r name; do
+    echo "=== Verus verifying ${name} ==="
+    if [[ -f "${LOG_DIR}/${name}.log" ]]; then
+        cat "${LOG_DIR}/${name}.log"
+    fi
+    rc=1
+    if [[ -f "${LOG_DIR}/${name}.rc" ]]; then
+        rc="$(cat "${LOG_DIR}/${name}.rc")"
+    fi
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "ERROR: Verus proof ${name} failed with exit code ${rc}" >&2
+        failed=1
+    fi
+done < <(printf '%s\n' "${NAMES[@]}" | LC_ALL=C sort)
+
+if [[ "${failed}" -ne 0 ]]; then
+    exit 1
+fi
+
+echo "All ${#PROOFS[@]} Verus proof modules verified with 0 errors (VERUS_JOBS=${VERUS_JOBS})."

@@ -238,7 +238,6 @@ libkernel-ptrace = { workspace = true }
 libkernel-perf = { path = "crates/libkernel-perf" }
 libkernel-platform = { path = "crates/libkernel-platform" }
 libkernel-ntsync = { path = "crates/libkernel-ntsync" }
-libkernel-nvme-core = { workspace = true }
 libkernel-rdma = { path = "crates/libkernel-rdma" }
 libkernel-rtl8126 = { workspace = true }
 libkernel-rt = { path = "crates/libkernel-rt" }
@@ -281,6 +280,7 @@ arm-pl011-uart = { version = "0.5.0", default-features = false }
 libkernel-iommu = { workspace = true }
 libkernel-nested-svm = { workspace = true }
 libkernel-nvme = { workspace = true }
+libkernel-nvme-core = { workspace = true }
 libkernel-pvclock = { workspace = true }
 libkernel-usb = { workspace = true }
 libkernel-vmm = { workspace = true }

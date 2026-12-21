@@ -116,16 +116,32 @@ jobs:
         with:
           rustflags: ""
 
-      - name: Install Kani verifier
+      - name: Cache Kani verifier and Cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-kani-0.68.0-${{ hashFiles('rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-0.68.0-
+
+      - name: Install Kani verifier (if not cached)
         run: |
-          cargo install --locked --target x86_64-unknown-linux-gnu kani-verifier
-          cargo kani setup
+          if ! command -v cargo-kani >/dev/null 2>&1 || ! cargo kani --version 2>/dev/null | grep -q "0.68.0"; then
+            cargo install --locked --version 0.68.0 --target x86_64-unknown-linux-gnu kani-verifier
+            cargo kani setup
+          fi
+          cargo kani --version
 
       - name: Run bounded Kani proofs for moss-zfs
         working-directory: crates/moss-zfs
         env:
           CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
-        run: cargo kani
+        run: cargo kani -j --output-format terse
 
   moss-zfs-loom:
     name: Moss-ZFS — Loom Exhaustive DPOR Concurrency Verification
@@ -144,7 +160,7 @@ jobs:
           rustflags: "--cfg loom"
 
       - name: Cache Cargo registry & Loom release artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -179,7 +195,7 @@ jobs:
           rustflags: ""
 
       - name: Cache Cargo registry & Miri build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -261,11 +277,27 @@ jobs:
           rustup component add miri
           cargo +nightly miri test --target x86_64-unknown-linux-gnu --lib -- --skip ioctl_request_roundtrip --skip ioctl_reply_roundtrip --skip drr_stream_roundtrip
 
+      - name: Cache Kani verifier and Cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-kani-0.68.0-${{ hashFiles('rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-0.68.0-
+
       - name: Install Kani & run bounded proofs
         working-directory: crates/moss-zfs-ioctl
         env:
           CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
         run: |
-          cargo install --locked --target x86_64-unknown-linux-gnu kani-verifier
-          cargo kani setup
-          cargo kani
+          if ! command -v cargo-kani >/dev/null 2>&1 || ! cargo kani --version 2>/dev/null | grep -q "0.68.0"; then
+            cargo install --locked --version 0.68.0 --target x86_64-unknown-linux-gnu kani-verifier
+            cargo kani setup
+          fi
+          cargo kani --version
+          cargo kani -j --output-format terse
