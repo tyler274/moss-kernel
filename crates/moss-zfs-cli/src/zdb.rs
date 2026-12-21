@@ -515,9 +515,20 @@ fn dump_object_by_path(
     let datasets = pool
         .list_datasets()
         .map_err(|e| format!("list datasets `{path}`: {e}"))?;
-    let ds = datasets
-        .first()
-        .ok_or_else(|| format!("pool `{path}` has no datasets"))?;
+    let (target_ds_name, rel_path) = match obj_path.split_once(':') {
+        Some((ds_spec, sub)) if !ds_spec.is_empty() => (Some(ds_spec), sub),
+        _ => (None, obj_path),
+    };
+    let ds = if let Some(name) = target_ds_name {
+        datasets
+            .iter()
+            .find(|d| d.name == name)
+            .ok_or_else(|| format!("dataset `{name}` not found in pool `{path}`"))?
+    } else {
+        datasets
+            .first()
+            .ok_or_else(|| format!("pool `{path}` has no datasets"))?
+    };
     let key = if ds.is_encrypted {
         key_mat.as_dataset_key()
     } else {
@@ -528,7 +539,7 @@ fn dump_object_by_path(
         .map_err(|e| format!("open dataset `{}`: {e}", ds.name))?;
     let zpl = ZplFilesystem::open(&dev, &opened).map_err(|e| format!("open ZPL: {e}"))?;
     let mut cur_ino = zpl.root_ino();
-    for seg in obj_path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+    for seg in rel_path.split('/').filter(|s| !s.is_empty() && *s != ".") {
         let entry = zpl
             .lookup(cur_ino, seg)
             .map_err(|e| format!("lookup `{seg}` in `{obj_path}`: {e}"))?;
@@ -581,16 +592,24 @@ fn dump_ddt_stats(path: &str, quiet: bool, out: &mut dyn Write) -> Result<(), St
     }
     for (name, obj_id) in ddt_objs {
         match read_dnode(&dev, &pool.mos().meta_dnode, obj_id, &ctx) {
-            Ok(ddt_dn) => {
-                let ddt_entries = read_zap_entries(&dev, &ddt_dn, &ctx).unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "DDT {name}: obj={obj_id} entries={} used={} maxblkid={}",
-                    ddt_entries.len(),
-                    ddt_dn.dn_used,
-                    ddt_dn.dn_maxblkid,
-                );
-            }
+            Ok(ddt_dn) => match read_zap_entries(&dev, &ddt_dn, &ctx) {
+                Ok(ddt_entries) => {
+                    let _ = writeln!(
+                        out,
+                        "DDT {name}: obj={obj_id} entries={} used={} maxblkid={}",
+                        ddt_entries.len(),
+                        ddt_dn.dn_used,
+                        ddt_dn.dn_maxblkid,
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        out,
+                        "DDT {name}: obj={obj_id} (unreadable entries: {e}) used={} maxblkid={}",
+                        ddt_dn.dn_used, ddt_dn.dn_maxblkid,
+                    );
+                }
+            },
             Err(e) => {
                 let _ = writeln!(out, "DDT {name}: obj={obj_id} (unreadable: {e})");
             }

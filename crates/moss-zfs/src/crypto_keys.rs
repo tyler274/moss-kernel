@@ -812,6 +812,17 @@ impl ZfsKeyStore {
             node.wrapped = Some(parent_wrapped.clone());
             node.unwrapped = None;
 
+            // Reparent any existing child datasets whose encryption root was `dataset`.
+            let old_root_prefix = dataset.to_string();
+            for (child_name, child) in self.nodes.iter_mut() {
+                if child_name != dataset && child.encryption_root == old_root_prefix {
+                    child.encryption_root = parent_root.clone();
+                    child.root_ddobj = parent_root_ddobj;
+                    child.wrapped = Some(parent_wrapped.clone());
+                    child.unwrapped = None;
+                }
+            }
+
             return Ok(KeyChangePlan {
                 dataset: dataset.to_string(),
                 new_encryption_root: parent_root,
@@ -834,7 +845,7 @@ impl ZfsKeyStore {
                 spec.new_pbkdf2_salt,
                 Some(spec.new_pbkdf2_iters.unwrap_or(DEFAULT_PBKDF2_ITERATIONS)),
             ),
-            ZfsKeyFormat::Raw | ZfsKeyFormat::Hex => (spec.new_pbkdf2_salt, spec.new_pbkdf2_iters),
+            ZfsKeyFormat::Raw | ZfsKeyFormat::Hex => (None, None),
             ZfsKeyFormat::None => return Err(ZfsError::MissingEncryptionKey),
         };
         let new_wkey = derive_wrapping_key(

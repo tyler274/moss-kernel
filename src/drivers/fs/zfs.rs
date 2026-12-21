@@ -1061,6 +1061,20 @@ fn handle_dataset_rename(
     }
 }
 
+fn pool_vdev_status(
+    mounts: &[Arc<ZfsMountState>],
+    pool_name: &str,
+) -> (moss_zfs_ioctl::ReplyStatus, u64, u64, u64) {
+    use moss_zfs_ioctl::ReplyStatus;
+    let Some(m) = find_mount_for_pool(mounts, pool_name) else {
+        return (ReplyStatus::NotFound, 0, 0, 0);
+    };
+    if m.rw.lock_save_irq().writer.is_none() {
+        return (ReplyStatus::ReadOnly, 0, 0, 0);
+    }
+    (ReplyStatus::NotSupported, 0, 0, 0)
+}
+
 /// Dispatches one packed `/dev/zfs` `DevZfsTransportCodec` frame against live
 /// mounted `Moss-ZFS` instances and returns `(encoded_reply, reply)`.
 pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl::ZfsIoctlReply)> {
@@ -1258,6 +1272,16 @@ pub fn handle_zfs_ioctl_envelope(raw: &[u8]) -> Result<(Vec<u8>, moss_zfs_ioctl:
             handle_dataset_rename(&mounts, &r.src_name, &r.dst_name, r.recursive)
         }
         ZfsIoctlRequest::Send(_) => (ReplyStatus::Ok, 0, 0, 0),
+        ZfsIoctlRequest::VdevAdd(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::VdevRemove(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::VdevSetState(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::VdevAttach(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::VdevDetach(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::PoolClear(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::VdevSplit(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::PoolReguid(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::PoolCheckpoint(r) => pool_vdev_status(&mounts, &r.pool_name),
+        ZfsIoctlRequest::PoolDiscardCheckpoint(r) => pool_vdev_status(&mounts, &r.pool_name),
         _ => (ReplyStatus::ReadOnly, 0, 0, 0),
     };
 

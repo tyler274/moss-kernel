@@ -23,17 +23,22 @@ extern crate alloc;
 extern crate std;
 
 pub mod accel;
+pub mod acl_xattr;
 pub mod arc_pressure;
 pub mod blkptr;
 pub mod bookmark;
 pub mod boot_key;
 pub mod casefold;
 pub mod checksum;
+pub mod codec_ddt;
 pub mod compress;
 pub mod concurrent;
 pub mod crypto;
+pub mod crypto_keys;
+pub mod delegation_vdev;
 pub mod dmu;
 pub mod error;
+pub mod inject;
 pub mod label;
 #[cfg(all(test, loom))]
 pub mod loom_tests;
@@ -42,9 +47,11 @@ pub mod mirror;
 pub mod mos;
 pub mod nvlist;
 pub mod pool;
+pub mod pool_ops;
 pub mod props;
 #[cfg(all(test, not(target_os = "none"), not(miri), not(loom)))]
 mod proptest_tests;
+pub mod quota;
 pub mod raidz;
 pub mod sa;
 pub mod scrub;
@@ -57,6 +64,7 @@ pub mod verify;
 pub mod zil;
 pub mod zio;
 pub mod zpl;
+pub mod zvol;
 
 pub use accel::{ScalarAccel, ZfsAccel};
 pub use arc_pressure::{ArcPressureAdapter, ArcPressureSnapshot};

@@ -6,3 +6,4 @@ pub mod uverbs;
 pub mod zero;
 pub mod zfs;
 pub mod zram;
+pub mod zvol;

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
-use moss_zfs::label::format_vdev_phys;
+use moss_zfs::label::{VDEV_PHYS_OFFSET, aligned_vdev_size, format_vdev_phys};
 use moss_zfs::{
     BlockDevice, BlockDeviceMut, Endianness, FileDevice, FileDeviceMut, VDEV_LABELS, ZfsError,
     ZfsPool, read_dnode, read_vdev_label, read_zap_entries, scrub_pool, vdev_label_offset,
@@ -401,8 +401,8 @@ fn open_pool_file(path: &Path) -> Result<ZfsPool<FileDevice>, String> {
 pub fn read_feature_stat(path: &Path) -> Result<FeatureStatSnapshot, String> {
     let dev =
         FileDevice::open(path).map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
-    let pool = ZfsPool::open(FileDevice::open(path).map_err(|e| format!("open: {e}"))?)
-        .map_err(|e| format!("cannot open pool `{}`: {e}", path.display()))?;
+    let pool =
+        ZfsPool::open(&dev).map_err(|e| format!("cannot open pool `{}`: {e}", path.display()))?;
     let mos = pool.mos();
     let ctx = pool.mos_context();
     let dir_dn = read_dnode(&dev, &mos.meta_dnode, DMU_POOL_DIRECTORY_OBJECT, &ctx)
@@ -605,8 +605,10 @@ fn run_label_repair(
                 device.display()
             ));
         };
+        let aligned_size =
+            aligned_vdev_size(dev_size).map_err(|e| format!("aligned_vdev_size: {e}"))?;
         for idx in damaged {
-            let phys_off = vdev_label_offset(dev_size, idx, 0x4000)
+            let phys_off = vdev_label_offset(aligned_size, idx, VDEV_PHYS_OFFSET as u64)
                 .map_err(|e| format!("vdev_label_offset label {idx}: {e}"))?;
             let encoded = format_vdev_phys(nvl, phys_off, healthy_endian)
                 .map_err(|e| format!("format_vdev_phys label {idx}: {e}"))?;

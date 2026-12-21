@@ -285,7 +285,10 @@ pub fn plan_pool_create(
     let mut seen = Vec::new();
     let mut data_vdevs = 0usize;
     for top in &top_vdevs {
-        if top.guid == 0 || seen.contains(&top.guid) || !(9..=16).contains(&top.ashift) {
+        if top.guid == 0 || !(9..=16).contains(&top.ashift) {
+            return Err(PoolOpError::InvalidArg);
+        }
+        if seen.contains(&top.guid) {
             return Err(PoolOpError::DuplicateGuid);
         }
         seen.push(top.guid);
@@ -296,7 +299,10 @@ pub fn plan_pool_create(
             return Err(PoolOpError::InvalidArg);
         }
         for leaf in &top.leaves {
-            if leaf.guid == 0 || seen.contains(&leaf.guid) || leaf.path.is_empty() {
+            if leaf.guid == 0 || leaf.path.is_empty() {
+                return Err(PoolOpError::InvalidArg);
+            }
+            if seen.contains(&leaf.guid) {
                 return Err(PoolOpError::DuplicateGuid);
             }
             seen.push(leaf.guid);

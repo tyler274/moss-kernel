@@ -663,7 +663,7 @@ fn format_pool_inner(
         e,
     )?;
     let child_dir_bp = b.alloc_and_write(&child_dir_blk, DMU_OT_DSL_DIR_CHILD_MAP, 0, 1)?;
-    let origin_snaps_blk = encode_micro_zap(&[("origin", 22)], 0x5a46_5321, 512, e)?;
+    let origin_snaps_blk = encode_micro_zap(&[("$ORIGIN", 22)], 0x5a46_5321, 512, e)?;
     let origin_snaps_bp =
         b.alloc_and_write(&origin_snaps_blk, DMU_OT_DSL_DATASET_SNAP_MAP, 0, 1)?;
 
