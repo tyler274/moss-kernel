@@ -8,6 +8,7 @@ cd "${REPO_ROOT}"
 PURE_SAFE_CRATES=(
     "crates/elysia"
     "crates/libkernel-asym-sched"
+    "crates/libkernel-atg"
     "crates/libkernel-bpf"
     "crates/libkernel-bpf-jit"
     "crates/libkernel-caps"

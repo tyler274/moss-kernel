@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-atg"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std finite-dimensional ATG geometry primitives (mean-width pricing, CAT(0) barycenter, two-error bounds, subadditive cut-rank algebra)"
+license = "MIT"
+
+[lints]
+workspace = true
