@@ -11,7 +11,7 @@ use libkernel::fs::path::Path;
 use libkernel::fs::stats::FilesystemStats;
 use libkernel::memory::address::TUA;
 use libkernel::pod::Pod;
-use libkernel_stat::{effective_frsize, fsid_words};
+use libkernel_statfs_abi::{normalize_frsize, split_fsid_i32};
 
 // `__statfs_word` is `__kernel_long_t` on AArch64. Keep this definition in
 // sync with include/uapi/asm-generic/statfs.h rather than with the host ABI.
@@ -28,7 +28,7 @@ struct Fsid {
 impl From<u64> for Fsid {
     fn from(value: u64) -> Self {
         Self {
-            val: fsid_words(value),
+            val: split_fsid_i32(value),
         }
     }
 }
@@ -82,7 +82,7 @@ impl From<FilesystemStats> for StatFs {
             f_ffree: stats.files_free,
             f_fsid: stats.id.into(),
             f_namelen: stats.name_length as _,
-            f_frsize: effective_frsize(stats.block_size, stats.fragment_size) as _,
+            f_frsize: normalize_frsize(stats.block_size, stats.fragment_size) as _,
             f_flags: stats.flags as _,
             f_spare: [0; 4],
         }

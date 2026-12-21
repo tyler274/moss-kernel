@@ -8,6 +8,7 @@ use libkernel::{
     error::{KernelError, Result},
     memory::address::{TUA, UA},
 };
+use libkernel_iov::iov_array_byte_len;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -28,13 +29,13 @@ pub async fn sys_writev(
         .lock_save_irq()
         .get_checked(fd, libkernel_security::capsicum::Rights::WRITE)?;
 
-    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
-        return Err(KernelError::InvalidValue);
-    }
-    validate_user_buf(
-        iov_ptr.to_untyped(),
-        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
-    )?;
+    let bytes = iov_array_byte_len(
+        no_iov,
+        core::mem::size_of::<IoVec>(),
+        libkernel_security::uaccess::MAX_IOV_COUNT,
+    )
+    .map_err(|_| KernelError::InvalidValue)?;
+    validate_user_buf(iov_ptr.to_untyped(), bytes)?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
     validate_user_iovs(&iovs)?;
 
@@ -62,13 +63,13 @@ pub async fn sys_readv(
         .lock_save_irq()
         .get_checked(fd, libkernel_security::capsicum::Rights::READ)?;
 
-    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
-        return Err(KernelError::InvalidValue);
-    }
-    validate_user_buf(
-        iov_ptr.to_untyped(),
-        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
-    )?;
+    let bytes = iov_array_byte_len(
+        no_iov,
+        core::mem::size_of::<IoVec>(),
+        libkernel_security::uaccess::MAX_IOV_COUNT,
+    )
+    .map_err(|_| KernelError::InvalidValue)?;
+    validate_user_buf(iov_ptr.to_untyped(), bytes)?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
     validate_user_iovs(&iovs)?;
 
@@ -112,13 +113,13 @@ pub async fn sys_pwritev2(
             .union(libkernel_security::capsicum::Rights::SEEK),
     )?;
 
-    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
-        return Err(KernelError::InvalidValue);
-    }
-    validate_user_buf(
-        iov_ptr.to_untyped(),
-        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
-    )?;
+    let bytes = iov_array_byte_len(
+        no_iov,
+        core::mem::size_of::<IoVec>(),
+        libkernel_security::uaccess::MAX_IOV_COUNT,
+    )
+    .map_err(|_| KernelError::InvalidValue)?;
+    validate_user_buf(iov_ptr.to_untyped(), bytes)?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
     validate_user_iovs(&iovs)?;
 
@@ -148,13 +149,13 @@ pub async fn sys_preadv2(
             .union(libkernel_security::capsicum::Rights::SEEK),
     )?;
 
-    if no_iov > libkernel_security::uaccess::MAX_IOV_COUNT {
-        return Err(KernelError::InvalidValue);
-    }
-    validate_user_buf(
-        iov_ptr.to_untyped(),
-        no_iov.saturating_mul(core::mem::size_of::<IoVec>()),
-    )?;
+    let bytes = iov_array_byte_len(
+        no_iov,
+        core::mem::size_of::<IoVec>(),
+        libkernel_security::uaccess::MAX_IOV_COUNT,
+    )
+    .map_err(|_| KernelError::InvalidValue)?;
+    validate_user_buf(iov_ptr.to_untyped(), bytes)?;
     let iovs = copy_obj_array_from_user(iov_ptr, no_iov).await?;
     validate_user_iovs(&iovs)?;
 

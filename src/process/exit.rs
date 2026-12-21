@@ -10,6 +10,9 @@ use crate::sched::syscall_ctx::ProcessCtx;
 use crate::sched::{self};
 use alloc::vec::Vec;
 use libkernel::error::Result;
+use libkernel_exit_state::{
+    GroupExitDecision, ThreadExitDecision, decide_group_exit, decide_thread_exit,
+};
 use log::warn;
 use ringbuf::Arc;
 
@@ -44,7 +47,9 @@ pub fn do_exit_group(task: &Arc<Task>, exit_code: ChildState) {
 
         // Check if we're already exiting (e.g., two threads call exit_group at
         // once)
-        if *process_state != ProcessState::Running {
+        if decide_group_exit(*process_state == ProcessState::Running)
+            == GroupExitDecision::FinishThreadOnly
+        {
             // We're already on our way out. Just kill this thread.
             drop(process_state);
             sched::current_work().state.finish();
@@ -160,7 +165,7 @@ pub async fn sys_exit(ctx: &mut ProcessCtx, exit_code: usize) -> Result<usize> {
 
     TASK_LIST.lock_save_irq().remove(&task.descriptor().tid());
 
-    if live_tasks <= 1 {
+    if decide_thread_exit(live_tasks) == ThreadExitDecision::EscalateToGroupExit {
         // We are the last task. This is equivalent to an exit_group. The exit
         // code for an implicit exit_group is often 0.
         drop(tasks_lock);

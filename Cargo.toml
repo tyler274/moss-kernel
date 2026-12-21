@@ -9,16 +9,19 @@ members = [
     "crates/elysia",
     "crates/libkernel-bpf",
     "crates/libkernel-bpf-jit",
+    "crates/libkernel-caps",
     "crates/libkernel-clone",
     "crates/libkernel-copy-range",
     "crates/libkernel-core",
     "crates/libkernel-cpu",
     "crates/libkernel-dm-crypt",
     "crates/libkernel-epoll",
+    "crates/libkernel-exit-state",
     "crates/libkernel-fd-table",
     "crates/libkernel-flock",
     "crates/libkernel-futex",
     "crates/libkernel-input",
+    "crates/libkernel-iov",
     "crates/libkernel-irq-core",
     "crates/libkernel-itimer",
     "crates/libkernel-mount",
@@ -38,6 +41,7 @@ members = [
     "crates/libkernel-socket-desc",
     "crates/libkernel-stat",
     "crates/libkernel-stat-abi",
+    "crates/libkernel-statfs-abi",
     "crates/libkernel-sync",
     "crates/libkernel-tty",
     "crates/libkernel-uts",
@@ -111,15 +115,18 @@ thiserror = { version = "2.0.12", default-features = false }
 tock-registers = "0.10.1"
 tokio = { version = "1.47.1", features = ["full"] }
 
+libkernel-caps = { path = "crates/libkernel-caps" }
 libkernel-clone = { path = "crates/libkernel-clone" }
 libkernel-copy-range = { path = "crates/libkernel-copy-range" }
 libkernel-core = { path = "crates/libkernel-core" }
 libkernel-cpu = { path = "crates/libkernel-cpu" }
 libkernel-epoll = { path = "crates/libkernel-epoll" }
+libkernel-exit-state = { path = "crates/libkernel-exit-state" }
 libkernel-fd-table = { path = "crates/libkernel-fd-table" }
 libkernel-flock = { path = "crates/libkernel-flock" }
 libkernel-futex = { path = "crates/libkernel-futex" }
 libkernel-input = { path = "crates/libkernel-input" }
+libkernel-iov = { path = "crates/libkernel-iov" }
 libkernel-irq-core = { path = "crates/libkernel-irq-core" }
 libkernel-itimer = { path = "crates/libkernel-itimer" }
 libkernel-mount = { path = "crates/libkernel-mount" }
@@ -137,6 +144,7 @@ libkernel-seek = { path = "crates/libkernel-seek" }
 libkernel-socket-desc = { path = "crates/libkernel-socket-desc" }
 libkernel-stat = { path = "crates/libkernel-stat" }
 libkernel-stat-abi = { path = "crates/libkernel-stat-abi" }
+libkernel-statfs-abi = { path = "crates/libkernel-statfs-abi" }
 libkernel-tty = { path = "crates/libkernel-tty" }
 libkernel-uts = { path = "crates/libkernel-uts" }
 libkernel-wait = { path = "crates/libkernel-wait" }
@@ -195,14 +203,17 @@ bench = false
 libkernel = { path = "libkernel", features = ["all"] }
 libkernel-bpf = { path = "crates/libkernel-bpf" }
 libkernel-bpf-jit = { path = "crates/libkernel-bpf-jit" }
+libkernel-caps = { workspace = true }
 libkernel-clone = { workspace = true }
 libkernel-copy-range = { workspace = true }
 libkernel-dm-crypt = { path = "crates/libkernel-dm-crypt" }
 libkernel-epoll = { workspace = true }
+libkernel-exit-state = { workspace = true }
 libkernel-fd-table = { workspace = true }
 libkernel-flock = { workspace = true }
 libkernel-futex = { workspace = true }
 libkernel-input = { workspace = true }
+libkernel-iov = { workspace = true }
 libkernel-irq-core = { workspace = true }
 libkernel-itimer = { workspace = true }
 libkernel-mount = { workspace = true }
@@ -219,6 +230,7 @@ libkernel-seek = { workspace = true }
 libkernel-socket-desc = { workspace = true }
 libkernel-stat = { workspace = true }
 libkernel-stat-abi = { workspace = true }
+libkernel-statfs-abi = { workspace = true }
 libkernel-tty = { workspace = true }
 libkernel-uts = { workspace = true }
 libkernel-wait = { workspace = true }

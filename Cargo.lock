@@ -762,6 +762,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-caps"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-clone"
 version = "0.1.0"
 dependencies = [
@@ -794,6 +798,10 @@ version = "0.1.0"
 
 [[package]]
 name = "libkernel-epoll"
+version = "0.1.0"
+
+[[package]]
+name = "libkernel-exit-state"
 version = "0.1.0"
 
 [[package]]
@@ -938,6 +946,10 @@ dependencies = [
  "libkernel-pci",
  "log",
 ]
+
+[[package]]
+name = "libkernel-iov"
+version = "0.1.0"
 
 [[package]]
 name = "libkernel-irq-core"
@@ -1178,6 +1190,10 @@ name = "libkernel-stat-abi"
 version = "0.1.0"
 
 [[package]]
+name = "libkernel-statfs-abi"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-sync"
 version = "0.2.2"
 dependencies = [
@@ -1379,10 +1395,12 @@ dependencies = [
  "libkernel",
  "libkernel-bpf",
  "libkernel-bpf-jit",
+ "libkernel-caps",
  "libkernel-clone",
  "libkernel-copy-range",
  "libkernel-dm-crypt",
  "libkernel-epoll",
+ "libkernel-exit-state",
  "libkernel-fd-table",
  "libkernel-flock",
  "libkernel-fs-anon",
@@ -1394,6 +1412,7 @@ dependencies = [
  "libkernel-inotify",
  "libkernel-input",
  "libkernel-iommu",
+ "libkernel-iov",
  "libkernel-irq-core",
  "libkernel-itimer",
  "libkernel-media",
@@ -1427,6 +1446,7 @@ dependencies = [
  "libkernel-socket-desc",
  "libkernel-stat",
  "libkernel-stat-abi",
+ "libkernel-statfs-abi",
  "libkernel-timerfd",
  "libkernel-ttd",
  "libkernel-tty",
