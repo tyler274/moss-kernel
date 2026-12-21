@@ -43,6 +43,7 @@ members = [
     "crates/libkernel-uts",
     "crates/libkernel-wait",
     "crates/libkernel-xattr",
+    "crates/libkernel-zcp",
     "crates/libkernel-memory",
     "crates/libkernel-arch",
     "crates/libkernel-vfs",

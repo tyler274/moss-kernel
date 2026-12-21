@@ -1265,6 +1265,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-zcp"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-zswap"
 version = "0.2.2"
 dependencies = [

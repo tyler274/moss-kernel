@@ -79,6 +79,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-perf"
     "crates/libkernel-platform"
     "crates/libkernel-rdma"
+    "crates/libkernel-zcp"
     "crates/libkernel-zswap"
     "crates/moss-fw-tables"
     "crates/moss-ttd"

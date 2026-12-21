@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-zcp"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std bounded Lua-subset evaluator for ZFS Channel Programs (zfs program / ZFS_IOC_CHANNEL_PROGRAM)"
+license = "MIT"
+
+[lints]
+workspace = true
