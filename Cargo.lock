@@ -793,6 +793,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-cpufreq-arm"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-dm-crypt"
 version = "0.1.0"
 

@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-cpufreq-arm"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std ARM CPU frequency and energy scaling models: SCMI v3/v4 perf protocol, ACPI CPPC FFH/PCC, ARMv8.4 AMU FIE, Energy Model/EAS, and Apple Silicon DVFS"
+license = "MIT"
+
+[lints]
+workspace = true

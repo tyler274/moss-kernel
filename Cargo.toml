@@ -14,6 +14,7 @@ members = [
     "crates/libkernel-copy-range",
     "crates/libkernel-core",
     "crates/libkernel-cpu",
+    "crates/libkernel-cpufreq-arm",
     "crates/libkernel-dm-crypt",
     "crates/libkernel-epoll",
     "crates/libkernel-exit-state",
