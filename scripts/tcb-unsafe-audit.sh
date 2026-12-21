@@ -15,6 +15,7 @@ PURE_SAFE_CRATES=(
     "crates/libkernel-copy-range"
     "crates/libkernel-cpu"
     "crates/libkernel-cpufreq-arm"
+    "crates/libkernel-cpufreq"
     "crates/libkernel-dm-crypt"
     "crates/libkernel-epoll"
     "crates/libkernel-exit-state"

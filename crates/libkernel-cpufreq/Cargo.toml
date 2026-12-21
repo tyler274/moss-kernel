@@ -1,0 +1,9 @@
+[package]
+name = "libkernel-cpufreq"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-safe no_std cpufreq governors (schedutil, PELT, FIE, uclamp, EPP, performance, powersave, conservative, userspace) and Linux v7.4 steal_governor state machines"
+license = "MIT"
+
+[lints]
+workspace = true

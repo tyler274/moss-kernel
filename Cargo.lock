@@ -797,6 +797,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "libkernel-cpufreq"
+version = "0.1.0"
+
+[[package]]
 name = "libkernel-cpufreq-arm"
 version = "0.1.0"
 
